@@ -48,12 +48,12 @@ crates/libmmd-bridge/
 venv/
 python/tests/
 
-# Local runtime vault data, mounted volumes & exported image archives
-.vault/
-vault/
-data/
-models/
-deploy/
+# Local runtime vault data, mounted volumes & exported image archives (anchored at repo root)
+/.vault/
+/vault/
+/data/
+/models/
+/deploy/
 
 # Documentation & Docker orchestration files
 docs/

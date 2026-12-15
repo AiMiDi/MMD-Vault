@@ -1,0 +1,641 @@
+import type {
+  BuildAssemblyRequest,
+  BuildAssemblyResponse,
+  CategoriesListResponse,
+  MediaTracksResponse,
+  PartItem,
+  Preview3dMeshPayload,
+  Preview3dResponse,
+  Preview3dSubmesh,
+  ResolveAssemblyRequest,
+  ResolveAssemblyResponse,
+} from '../types/models';
+
+export function buildDemoParts(): PartItem[] {
+  return [
+    {
+      id: 'part-body-ac',
+      occurrenceId: 'occ-body-ac',
+      assetId: 'var-anch-body-hi',
+      assetName: '00_安克雷奇_高模',
+      characterName: '安克雷奇',
+      commitId: 'ver-anch-body-2',
+      versionLabel: 'v2.1',
+      fileId: 'f-body-pmx',
+      sourceFormat: 'pmx',
+      name: 'AC_Body_Base',
+      displayName: '安克雷奇高模素体',
+      slot: 'body',
+      groupKey: 'ac-body-core',
+      level: 'L2',
+      partAssetId: 'part-asset-body-ac',
+      partCommitId: 'part-c-body-1',
+      vertexCount: 39_409,
+      faceCount: 65_617,
+      materials: ['Skin_Body', 'Face_Main', 'Eye_Iris'],
+      textures: ['tex/body_albedo.png', 'tex/face_tex.png'],
+      bones: ['センター', '上半身', '下半身', '左腕', '右腕'],
+      dependencies: ['tex/body_albedo.png', 'tex/face_tex.png'],
+      confidence: 0.98,
+      needsReview: false,
+      excluded: false,
+      reviewState: 'confirmed',
+      compatibleChars: ['安克雷奇'],
+      tags: ['素体', 'AC_Body_Rig', '标准骨架'],
+      warnings: [],
+    },
+    {
+      id: 'part-shirt-top',
+      occurrenceId: 'occ-shirt-top',
+      assetId: 'var-anch-pajama',
+      assetName: '安克雷奇_睡衣版',
+      characterName: '安克雷奇',
+      commitId: 'ver-anch-pj-4',
+      versionLabel: 'v1.4',
+      fileId: 'f-shirt-blend',
+      sourceFormat: 'blend',
+      name: 'AC_T_01_偏肩长上衣',
+      displayName: '偏肩长上衣（睡衣主件）',
+      slot: 'top',
+      groupKey: 'ac-sleep-top',
+      level: 'L2',
+      partAssetId: 'part-asset-shirt-top',
+      partCommitId: 'part-c-shirt-2',
+      vertexCount: 41_052,
+      faceCount: 78_920,
+      materials: ['Sleep_Silk', 'Lace_Trim'],
+      textures: ['tex/0026_Sleep_Color.png', 'tex/0025_Lace_Color.png'],
+      bones: ['上半身2', 'スカート_前L_04', 'スカート_前R_04'],
+      dependencies: ['AC_Body_Rig', 'tex/0026_Sleep_Color.png', 'tex/0025_Lace_Color.png'],
+      confidence: 0.95,
+      needsReview: false,
+      excluded: false,
+      reviewState: 'confirmed',
+      compatibleChars: ['安克雷奇'],
+      tags: ['长上衣', '25形态键', '五圈下摆'],
+      warnings: [],
+    },
+    {
+      id: 'part-moon-hair',
+      occurrenceId: 'occ-moon-hair',
+      assetId: 'var-anch-moon',
+      assetName: '舟畔共明月',
+      characterName: '安克雷奇',
+      commitId: 'ver-anch-moon-2',
+      versionLabel: 'v1.2',
+      fileId: 'f-moon-pmx',
+      sourceFormat: 'pmx',
+      name: 'Moon_Twin_Braids',
+      displayName: '舟畔共明月 · 双辫披发',
+      slot: 'hair',
+      groupKey: 'ac-moon-hair',
+      level: 'L2',
+      partAssetId: 'part-asset-moon-hair',
+      partCommitId: 'part-c-hair-1',
+      vertexCount: 28_640,
+      faceCount: 51_120,
+      materials: ['Hair_Front', 'Hair_Braid_L', 'Hair_Braid_R'],
+      textures: ['tex/hair_moon_diff.png', 'tex/hair_spec.spa'],
+      bones: ['頭', '左辫_01', '右辫_01'],
+      dependencies: ['tex/hair_moon_diff.png', 'tex/hair_spec.spa'],
+      confidence: 0.92,
+      needsReview: false,
+      excluded: false,
+      reviewState: 'confirmed',
+      compatibleChars: ['安克雷奇'],
+      tags: ['发型', '双辫', '物理发束'],
+      warnings: ['合图材质 Hair_Front 共享部分刘海 UV 区域'],
+    },
+    {
+      id: 'part-full-merged',
+      occurrenceId: 'occ-full-merged',
+      assetId: 'var-anch-orig-rel',
+      assetName: '安克雷奇_正式版1',
+      characterName: '安克雷奇',
+      commitId: 'ver-anch-orig-3',
+      versionLabel: 'v1.5',
+      fileId: 'f-full-blend',
+      sourceFormat: 'blend',
+      name: 'AC_Full',
+      displayName: '原服装完整版（25 材质合并网格）',
+      slot: 'outfit',
+      groupKey: null,
+      level: 'L1',
+      partAssetId: null,
+      partCommitId: null,
+      vertexCount: 48_384,
+      faceCount: 76_393,
+      materials: ['Mat_Dress_01', 'Mat_Ribbon', 'Mat_Collar', 'Mat_Metal'],
+      textures: ['tex/orig_atlas_4k.png'],
+      bones: ['AC_Full_Rig', '上半身', '下半身'],
+      dependencies: ['AC_Full_Rig', 'tex/orig_atlas_4k.png'],
+      confidence: 0.58,
+      needsReview: true,
+      excluded: false,
+      reviewState: 'auto',
+      compatibleChars: ['安克雷奇'],
+      tags: ['合并网格', '待人工拆分'],
+      warnings: ['合并网格包含 25 个材质槽与共用顶点，需人工核对后方可独立提取'],
+    },
+    {
+      id: 'part-nakh-jacket',
+      occurrenceId: 'occ-nakh-jacket',
+      assetId: 'var-nakh-race',
+      assetName: '纳西莫夫赛车服_精修',
+      characterName: '纳西莫夫',
+      commitId: 'ver-nakh-race-2',
+      versionLabel: 'v1.3',
+      fileId: 'f-nakh-pmx',
+      sourceFormat: 'pmx',
+      name: 'Nakh_Race_Jacket',
+      displayName: '纳西莫夫漆皮赛车外套',
+      slot: 'top',
+      groupKey: 'nakh-race-top',
+      level: 'L2',
+      partAssetId: 'part-asset-nakh-jacket',
+      partCommitId: 'part-c-nakh-1',
+      vertexCount: 31_220,
+      faceCount: 58_410,
+      materials: ['Latex_Jacket', 'Zipper_Metal'],
+      textures: ['tex/suit_gloss.png'],
+      bones: ['上半身', '左肩', '右肩', '拉链_01'],
+      dependencies: ['tex/suit_gloss.png'],
+      confidence: 0.91,
+      needsReview: false,
+      excluded: false,
+      reviewState: 'confirmed',
+      compatibleChars: ['纳西莫夫'],
+      tags: ['赛车服', '跨角色需适配'],
+      warnings: [],
+    },
+    {
+      id: 'part-moon-shoes',
+      occurrenceId: 'occ-moon-shoes',
+      assetId: 'var-anch-moon',
+      assetName: '舟畔共明月',
+      characterName: '安克雷奇',
+      commitId: 'ver-anch-moon-2',
+      versionLabel: 'v1.2',
+      fileId: 'f-moon-pmx',
+      sourceFormat: 'pmx',
+      name: 'Moon_Silk_Shoes',
+      displayName: '舟畔绣花鞋',
+      slot: 'shoes',
+      groupKey: 'ac-moon-shoes',
+      level: 'L2',
+      partAssetId: 'part-asset-moon-shoes',
+      partCommitId: 'part-c-shoes-1',
+      vertexCount: 8_420,
+      faceCount: 15_120,
+      materials: ['Shoe_Silk', 'Shoe_Sole'],
+      textures: ['tex/shoes_embroidery.png'],
+      bones: ['左足首', '右足首'],
+      dependencies: ['tex/shoes_embroidery.png'],
+      confidence: 0.94,
+      needsReview: false,
+      excluded: false,
+      reviewState: 'confirmed',
+      compatibleChars: ['安克雷奇'],
+      tags: ['鞋', '高跟基准'],
+      warnings: [],
+    },
+  ];
+}
+
+export function buildDemoMediaTracks(): MediaTracksResponse {
+  const peaks = Array.from({ length: 128 }, (_, i) => {
+    const t = i / 128;
+    const wave =
+      0.35 +
+      0.32 * Math.abs(Math.sin(t * Math.PI * 10)) +
+      0.24 * Math.abs(Math.cos(t * Math.PI * 23));
+    return Number(Math.min(1, Math.max(0.08, wave)).toFixed(3));
+  });
+
+  return {
+    assetId: 'media-stage-demo',
+    assetName: '双角色共舞 · 步态与配乐工程',
+    commitId: 'media-c-2',
+    versionLabel: 'v1.1',
+    tracks: [
+      {
+        id: 'trk-dancer-a',
+        trackKind: 'motion',
+        trackName: '安克雷奇主舞动作 (StepTest.vmd)',
+        targetAssetId: 'var-anch-pajama',
+        targetCommitId: 'ver-anch-pj-4',
+        fileId: 'f-vmd-a',
+        relPath: 'motion/StepTest.vmd',
+        blake3Hash: '711c04a149d5aa01',
+        offsetUs: 0,
+        fpsNum: 30,
+        fpsDen: 1,
+        inUs: 0,
+        outUs: 8_000_000,
+        speed: 1,
+        loopFlag: false,
+        frameMax: 240,
+        keyframeCount: 497,
+        isCameraOnly: false,
+        isPose: false,
+      },
+      {
+        id: 'trk-dancer-b',
+        trackKind: 'motion',
+        trackName: '纳西莫夫伴舞动作 (Hair_Test.vmd)',
+        targetAssetId: 'var-nakh-race',
+        targetCommitId: 'ver-nakh-race-2',
+        fileId: 'f-vmd-b',
+        relPath: 'motion/Hair_Test.vmd',
+        blake3Hash: 'aa990122bc33ef11',
+        offsetUs: 33_333,
+        fpsNum: 30,
+        fpsDen: 1,
+        inUs: 0,
+        outUs: 10_000_000,
+        speed: 1,
+        loopFlag: false,
+        frameMax: 300,
+        keyframeCount: 900,
+        isCameraOnly: false,
+        isPose: false,
+      },
+      {
+        id: 'trk-cam',
+        trackKind: 'camera',
+        trackName: '镜头轨 (Toon_Camera.vmd)',
+        fileId: 'f-vmd-cam',
+        relPath: 'camera/Toon_Camera.vmd',
+        blake3Hash: 'cc33445511229900',
+        offsetUs: 0,
+        fpsNum: 30,
+        fpsDen: 1,
+        speed: 1,
+        loopFlag: false,
+        frameMax: 240,
+        keyframeCount: 15,
+        isCameraOnly: true,
+        isPose: false,
+      },
+      {
+        id: 'trk-audio',
+        trackKind: 'audio',
+        trackName: '主配乐原曲 (bgm_master.wav)',
+        fileId: 'f-wav-1',
+        relPath: 'audio/bgm_master.wav',
+        blake3Hash: '88aa77bb66cc55dd',
+        offsetUs: 0,
+        fpsNum: 30,
+        fpsDen: 1,
+        speed: 1,
+        loopFlag: false,
+      },
+    ],
+    audioInfos: [
+      {
+        fileId: 'f-wav-1',
+        commitId: 'media-c-2',
+        fileName: 'audio/bgm_master.wav',
+        blake3Hash: '88aa77bb66cc55dd1122334455667788',
+        formatTag: 'PCM',
+        sampleRate: 48_000,
+        bitsPerSample: 16,
+        channels: 2,
+        sampleCount: 384_000,
+        durationUs: 8_000_000,
+        waveformPeaks: peaks,
+        riffChunks: ['fmt ', 'LIST', 'data'],
+        warnings: [],
+      },
+      {
+        fileId: 'f-wav-2',
+        commitId: 'media-c-2',
+        fileName: 'alt/bgm_master.wav',
+        blake3Hash: 'ff00ee11dd22cc339988776655443322',
+        formatTag: 'PCM',
+        sampleRate: 44_100,
+        bitsPerSample: 16,
+        channels: 2,
+        sampleCount: 441_000,
+        durationUs: 10_000_000,
+        waveformPeaks: peaks.map((p) => Number((p * 0.78).toFixed(3))),
+        riffChunks: ['fmt ', 'data'],
+        warnings: ['存在同名但内容哈希不同的 WAV 文件，请按 BLAKE3 核对配对'],
+      },
+    ],
+    pairings: [
+      {
+        vmdFileId: 'f-vmd-a',
+        vmdRelPath: 'motion/StepTest.vmd',
+        wavFileId: 'f-wav-1',
+        wavRelPath: 'audio/bgm_master.wav',
+        wavBlake3Hash: '88aa77bb66cc55dd1122334455667788',
+        confidence: 0.96,
+        durationDiffMs: 0,
+        reasons: ['同项目目录关联', '30fps 时长 (8.00s) 与音频精准匹配'],
+        sameNameConflict: false,
+      },
+      {
+        vmdFileId: 'f-vmd-a',
+        vmdRelPath: 'motion/StepTest.vmd',
+        wavFileId: 'f-wav-2',
+        wavRelPath: 'alt/bgm_master.wav',
+        wavBlake3Hash: 'ff00ee11dd22cc339988776655443322',
+        confidence: 0.48,
+        durationDiffMs: 2000,
+        reasons: ['同名候选，但 BLAKE3 内容哈希不同且时长相差 2.0s'],
+        sameNameConflict: true,
+      },
+    ],
+  };
+}
+
+function makeBoxSubmesh(
+  materialIndex: number,
+  materialName: string,
+  diffuse: [number, number, number, number],
+  cx: number,
+  cy: number,
+  cz: number,
+  sx: number,
+  sy: number,
+  sz: number,
+): Preview3dSubmesh {
+  const hx = sx / 2;
+  const hy = sy / 2;
+  const hz = sz / 2;
+  const faces: Array<{ n: [number, number, number]; v: Array<[number, number, number]> }> = [
+    { n: [0, 0, 1], v: [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]] },
+    { n: [0, 0, -1], v: [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]] },
+    { n: [0, 1, 0], v: [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]] },
+    { n: [0, -1, 0], v: [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]] },
+    { n: [1, 0, 0], v: [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]] },
+    { n: [-1, 0, 0], v: [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]] },
+  ];
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  faces.forEach((f, fi) => {
+    const base = fi * 4;
+    f.v.forEach(([x, y, z], vi) => {
+      positions.push(cx + x, cy + y, cz + z);
+      normals.push(f.n[0], f.n[1], f.n[2]);
+      uvs.push(vi === 1 || vi === 2 ? 1 : 0, vi >= 2 ? 1 : 0);
+    });
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  });
+  return { materialIndex, materialName, diffuse, positions, normals, uvs, indices };
+}
+
+function makeStylizedFigurePayload(
+  commitId: string,
+  versionLabel: string,
+  fileName: string,
+  skirtScale = 1.0,
+): Preview3dMeshPayload {
+  const submeshes: Preview3dSubmesh[] = [
+    makeBoxSubmesh(0, 'Face_Head', [0.95, 0.85, 0.78, 1], 0, 15.2, 0, 2.2, 2.4, 2.2),
+    makeBoxSubmesh(1, 'Hair_TwinBraid', [0.82, 0.88, 0.98, 1], 0, 15.5, -0.4, 3.2, 3.1, 2.4),
+    makeBoxSubmesh(2, 'Sleep_Top_Silk', [0.46, 0.67, 0.96, 1], 0, 11.4, 0, 3.4, 4.4, 2.0),
+    makeBoxSubmesh(
+      3,
+      'Skirt_FiveRing',
+      [0.92, 0.78, 0.45, 1],
+      0,
+      7.4,
+      0,
+      4.4 * skirtScale,
+      3.6,
+      3.4 * skirtScale,
+    ),
+    makeBoxSubmesh(4, 'Body_Legs', [0.93, 0.83, 0.76, 1], 0, 3.2, 0, 2.2, 5.8, 1.5),
+  ];
+
+  const vertexCount = submeshes.reduce((s, m) => s + m.positions.length / 3, 0);
+  const faceCount = submeshes.reduce((s, m) => s + m.indices.length / 3, 0);
+
+  return {
+    commitId,
+    versionLabel,
+    fileId: `demo-pmx-${commitId}`,
+    fileName,
+    format: 'pmx',
+    vertexCount,
+    faceCount,
+    submeshes,
+    bones: [
+      { name: 'センター', parentPos: [0, 0, 0], pos: [0, 8.5, 0] },
+      { name: '上半身', parentPos: [0, 8.5, 0], pos: [0, 12.2, 0] },
+      { name: '頭', parentPos: [0, 12.2, 0], pos: [0, 15.2, 0] },
+      { name: '左腕', parentPos: [0, 12.2, 0], pos: [-2.6, 11.4, 0] },
+      { name: '右腕', parentPos: [0, 12.2, 0], pos: [2.6, 11.4, 0] },
+      { name: '左足', parentPos: [0, 8.5, 0], pos: [-0.9, 1.0, 0] },
+      { name: '右足', parentPos: [0, 8.5, 0], pos: [0.9, 1.0, 0] },
+    ],
+    rigidBodies: [
+      { name: '胸碰撞体', shape: 'capsule', size: [1.1, 2.2, 1.1], position: [0, 11.4, 0], rotation: [0, 0, 0], physicsMode: 0 },
+      { name: '裙摆_前L', shape: 'sphere', size: [0.85, 0.85, 0.85], position: [-1.4, 7.2, 1.2], rotation: [0, 0, 0], physicsMode: 1 },
+      { name: '裙摆_前R', shape: 'sphere', size: [0.85, 0.85, 0.85], position: [1.4, 7.2, 1.2], rotation: [0, 0, 0], physicsMode: 1 },
+      { name: '发束_L', shape: 'box', size: [0.6, 2.4, 0.6], position: [-1.7, 13.6, -0.7], rotation: [0, 0, 0], physicsMode: 1 },
+    ],
+  };
+}
+
+export function buildDemoPreview3d(
+  commitId: string,
+  compareCommitId?: string,
+): Preview3dResponse {
+  const primary = makeStylizedFigurePayload(commitId, 'v1.4', 'AC_Sleep_v1.pmx', 1.06);
+  const compare = compareCommitId
+    ? makeStylizedFigurePayload(compareCommitId, 'v1.2', 'AC_Sleep_v1.pmx', 0.94)
+    : null;
+  const vertexMask = compare
+    ? Array.from({ length: primary.vertexCount }, (_, idx) => {
+        if (idx >= 72 && idx < 96) return 2; // skirt position changed
+        if (idx >= 48 && idx < 72) return 1; // top weight changed
+        return 0;
+      })
+    : undefined;
+
+  return {
+    primary,
+    compare,
+    vertexDiff: compare
+      ? {
+          topologyMatched: true,
+          coveragePct: 100,
+          reason: null,
+          changedVertexCount: 48,
+          weightChangedCount: 24,
+          positionChangedCount: 24,
+          vertexMask,
+        }
+      : null,
+    disclaimer:
+      '预览器用于网格、材质分区、骨架与刚体结构检视；未复现 MMD 专属 Toon/SPA 渲染管线、Blender 驱动器与实时物理求解。',
+  };
+}
+
+export function buildDemoResolveAssembly(
+  req: ResolveAssemblyRequest,
+): ResolveAssemblyResponse {
+  const hasBody = req.slots.some((s) => s.slot === 'body');
+  const hasCrossChar = req.slots.some(
+    (s) => s.characterName && s.characterName !== '安克雷奇',
+  );
+  const hasL1Merged = req.slots.some((s) => s.level === 'L1');
+  const issues: ResolveAssemblyResponse['compatibility']['issues'] = [];
+
+  if (!hasBody) {
+    issues.push({
+      severity: 'error',
+      code: 'MISSING_BODY_SLOT',
+      slot: 'body',
+      message: '缺少必需的「素体 (body)」槽位，无法生成独立可运行装配模型',
+      fixHint: '请在左侧选择「素体」槽位并绑定已验证的高模素体部件',
+    });
+  }
+  if (hasL1Merged) {
+    issues.push({
+      severity: 'error',
+      code: 'UNEXTRACTED_L1_PART',
+      slot: 'outfit',
+      message: '所选部件仍为 L1 未拆分的合并网格，禁止直接自动装配为 L3',
+      fixHint: '请先在「部件衣柜」核对材质并提取为独立 L2 部件，或仅下载 L2 原件包',
+    });
+  }
+  if (hasCrossChar) {
+    issues.push({
+      severity: 'warning',
+      code: 'CROSS_CHARACTER_ADAPTATION',
+      slot: 'top',
+      message: '检测到跨角色服装部件（纳西莫夫 → 安克雷奇），骨架比例与肩宽需要适配校正',
+      fixHint: '可先下载原件包或创建「跨角色派生适配版本 (M9)」',
+    });
+  }
+
+  const rig = !hasBody
+    ? 'incompatible'
+    : hasCrossChar
+      ? 'needs_adaptation'
+      : 'compatible';
+  const geometry = hasL1Merged ? 'incompatible' : hasCrossChar ? 'needs_adaptation' : 'compatible';
+  const overall =
+    rig === 'incompatible' || geometry === 'incompatible'
+      ? 'incompatible'
+      : rig === 'needs_adaptation' || geometry === 'needs_adaptation'
+        ? 'needs_adaptation'
+        : 'compatible';
+
+  return {
+    name: req.name || '未命名换装搭配',
+    slots: req.slots,
+    dependencies: req.slots.map((s, idx) => ({
+      assetId: s.assetId,
+      assetName: s.assetName ?? s.assetId,
+      commitId: s.commitId,
+      versionLabel: s.versionLabel ?? 'v1.0',
+      role: s.slot,
+      requiredBy: s.slot,
+      rawSize: 28_000_000 + idx * 14_500_000,
+    })),
+    totalBytes: req.slots.reduce((sum, _, idx) => sum + 28_000_000 + idx * 14_500_000, 0),
+    compatibility: {
+      overall,
+      rig,
+      textures: 'compatible',
+      geometry,
+      motion: 'unverified',
+      issues,
+    },
+    allowedOutputs:
+      overall === 'incompatible' ? ['sources'] : ['sources', 'pmx', 'blend'],
+    manifestHash: 'd8a2f4c19e07b31a',
+  };
+}
+
+export function buildDemoAssemblyBuild(req: BuildAssemblyRequest): BuildAssemblyResponse {
+  return {
+    jobId: `demo-job-${Date.now()}`,
+    status: 'succeeded',
+    targetFormat: req.targetFormat,
+    downloadUrl: '#demo-assembly-download',
+    outputAssetId: req.saveAsAssetName ? `asset-assembled-${Date.now()}` : null,
+    outputCommitId: req.saveAsAssetName ? `commit-assembled-${Date.now()}` : null,
+    verificationReport: {
+      ok: true,
+      engine: req.targetFormat === 'pmx' ? 'scanner-pmx + libmmd-cpp' : 'blender-5.3',
+      vertexCount: 109_101,
+      boneCount: 427,
+      materialCount: 28,
+      missingTextures: [],
+      warnings: [],
+      errors: [],
+      physicsVerified: false,
+    },
+  };
+}
+
+export function buildDemoCategories(): CategoriesListResponse {
+  return {
+    categories: [
+      {
+        id: 'cat-wip',
+        parentId: null,
+        name: '重点精修',
+        kind: 'custom',
+        color: '#f59e0b',
+        icon: 'folder',
+        sortOrder: 0,
+        assetCount: 2,
+      },
+      {
+        id: 'cat-physics',
+        parentId: 'cat-wip',
+        name: '物理调校待测',
+        kind: 'custom',
+        color: '#38bdf8',
+        icon: 'folder',
+        sortOrder: 1,
+        assetCount: 1,
+      },
+      {
+        id: 'cat-release',
+        parentId: null,
+        name: '可发布成品',
+        kind: 'custom',
+        color: '#34d399',
+        icon: 'folder',
+        sortOrder: 2,
+        assetCount: 2,
+      },
+      {
+        id: 'cat-azur',
+        parentId: null,
+        name: '碧蓝航线 · 港区',
+        kind: 'character',
+        color: '#a78bfa',
+        icon: 'folder',
+        sortOrder: 3,
+        assetCount: 3,
+      },
+    ],
+    assetCategories: {
+      'var-anch-pajama': ['cat-wip', 'cat-physics', 'cat-release', 'cat-azur'],
+      'var-anch-body-hi': ['cat-release', 'cat-azur'],
+      'var-anch-orig-rel': ['cat-release', 'cat-azur'],
+      'var-anch-moon': ['cat-wip', 'cat-physics', 'cat-azur'],
+      'var-nakh-race': ['cat-release', 'cat-azur'],
+      'var-nakh-pajama': ['cat-wip', 'cat-azur'],
+    },
+    assetKinds: {
+      'var-anch-pajama': 'outfit',
+      'var-anch-body-hi': 'part',
+      'var-anch-orig-rel': 'model',
+      'var-anch-moon': 'outfit',
+      'var-nakh-race': 'model',
+      'var-nakh-pajama': 'model',
+    },
+  };
+}

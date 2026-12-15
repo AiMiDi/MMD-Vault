@@ -38,12 +38,12 @@ src-tauri/gen/
 .venv/
 venv/
 
-# Local runtime vault data, mounted NAS volumes & exported archives
-.vault/
-vault/
-data/
-models/
-deploy/out/
+# Local runtime vault data, mounted NAS volumes & exported archives (anchored at repo root so src/data/ is never ignored!)
+/.vault/
+/vault/
+/data/
+/models/
+/deploy/out/
 
 # Local machine discovery, baseline reports, dev plan & private import plans (contains local workspace paths)
 docs/workspace-discovery.md
