@@ -1235,10 +1235,20 @@ fn sort_outbox_topologically(items: Vec<OutboxRecord>) -> Vec<OutboxRecord> {
 // Server-Side M3 Sync Prepare & Finalize Execution
 // -----------------------------------------------------------------------------
 
-pub fn handle_sync_prepare_core(
+/// DB-only snapshot collected under a brief lock for `sync_prepare_v2`.
+pub struct SyncPrepareDbSnapshot {
+    pub current_head_id: Option<String>,
+    /// Maps normalized `file_hash` -> `Some(chunk_hashes)` if DB records a chunked layout, or `None` for whole_blob.
+    pub db_chunked_layouts: HashMap<String, Vec<String>>,
+    /// Chunks already registered in SQLite `chunks` table (avoids unnecessary DB recovery).
+    pub db_known_chunks: HashSet<String>,
+}
+
+/// Phase 1 of lock-free `sync_prepare`: pure SQLite queries (0 disk I/O).
+pub fn collect_sync_prepare_db_snapshot(
     engine: &VaultEngine,
-    req: SyncPrepareRequest,
-) -> Result<SyncPrepareResponse, ApiError> {
+    req: &SyncPrepareRequest,
+) -> Result<SyncPrepareDbSnapshot, ApiError> {
     let mut current_head_id = None;
     if let Some(ref aid) = req.asset_id {
         if let Ok((resolved_aid, _)) = engine.db().resolve_asset_ids(aid) {
@@ -1250,48 +1260,306 @@ pub fn handle_sync_prepare_core(
         }
     }
 
+    let mut db_chunked_layouts = HashMap::new();
+    let mut db_known_chunks = HashSet::new();
+    let mut seen_f = HashSet::new();
+    let mut seen_c = HashSet::new();
+
+    for f in &req.files {
+        let fh = f.file_hash.trim().to_ascii_lowercase();
+        if !fh.is_empty() && seen_f.insert(fh.clone()) {
+            if let Some(layout) = engine.db().get_file_layout(&fh)? {
+                if layout.layout_kind == vault_core::LayoutKind::Chunked {
+                    let chunks = engine.db().list_file_chunks(&fh)?;
+                    db_chunked_layouts.insert(
+                        fh,
+                        chunks.into_iter().map(|c| c.chunk_hash).collect(),
+                    );
+                }
+            }
+        }
+        for ch in &f.chunk_hashes {
+            let ch_norm = ch.trim().to_ascii_lowercase();
+            if !ch_norm.is_empty() && seen_c.insert(ch_norm.clone()) {
+                if engine.db().get_chunk(&ch_norm)?.is_some() {
+                    db_known_chunks.insert(ch_norm);
+                }
+            }
+        }
+    }
+
+    Ok(SyncPrepareDbSnapshot {
+        current_head_id,
+        db_chunked_layouts,
+        db_known_chunks,
+    })
+}
+
+/// Phase 2 of lock-free `sync_prepare`: all disk `stat`/existence probes run WITHOUT `VaultEngine` lock.
+/// Also returns any on-disk orphan chunks missing from SQLite so caller can register them in a tiny lock.
+pub fn execute_sync_prepare_disk_checks(
+    cas: &vault_core::CasStore,
+    req: &SyncPrepareRequest,
+    snap: SyncPrepareDbSnapshot,
+) -> Result<(SyncPrepareResponse, Vec<(String, u64, u64, CompressionKind)>), ApiError> {
     let head_matches = match &req.expected_head_id {
-        Some(exp) if !exp.trim().is_empty() => current_head_id.as_deref() == Some(exp.trim()),
-        Some(_) => current_head_id.is_none(),
+        Some(exp) if !exp.trim().is_empty() => snap.current_head_id.as_deref() == Some(exp.trim()),
+        Some(_) => snap.current_head_id.is_none(),
         None => true,
     };
 
     let mut existing_files = Vec::new();
     let mut missing_files = Vec::new();
-    let mut all_chunks = Vec::new();
     let mut seen_f = HashSet::new();
 
     for f in &req.files {
         let fh = f.file_hash.trim().to_ascii_lowercase();
-        if !fh.is_empty() && seen_f.insert(fh.clone()) {
-            if vault_core::is_archived_file_available(engine.db(), engine.cas(), &fh) {
-                existing_files.push(fh);
-            } else {
-                missing_files.push(fh);
-            }
+        if fh.is_empty() || !seen_f.insert(fh.clone()) {
+            continue;
         }
-        for ch in &f.chunk_hashes {
-            all_chunks.push(ch.clone());
+        let available = if let Some(chunk_hashes) = snap.db_chunked_layouts.get(&fh) {
+            let mut all_ok = true;
+            for ch in chunk_hashes {
+                if cas.locate_existing_chunk(ch)?.is_none() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            all_ok
+        } else {
+            cas.locate_existing_blob(&fh)?.is_some()
+        };
+
+        if available {
+            existing_files.push(fh);
+        } else {
+            missing_files.push(fh);
         }
     }
 
-    let (existing_chunks, missing_chunks) = engine.check_chunks(&all_chunks)?;
+    let mut existing_chunks = Vec::new();
+    let mut missing_chunks = Vec::new();
+    let mut orphan_chunks_to_register = Vec::new();
+    let mut seen_c = HashSet::new();
 
-    Ok(SyncPrepareResponse {
+    for f in &req.files {
+        for raw_ch in &f.chunk_hashes {
+            let ch = raw_ch.trim().to_ascii_lowercase();
+            if ch.is_empty() || !seen_c.insert(ch.clone()) {
+                continue;
+            }
+            if let Some((_path, codec, stored_size)) = cas.locate_existing_chunk(&ch)? {
+                if !snap.db_known_chunks.contains(&ch) {
+                    let raw_size = cas
+                        .read_chunk_bytes_verified(&ch, Some(codec))
+                        .map(|b| b.len() as u64)
+                        .unwrap_or(stored_size);
+                    orphan_chunks_to_register.push((ch.clone(), raw_size, stored_size, codec));
+                }
+                existing_chunks.push(ch);
+            } else {
+                missing_chunks.push(ch);
+            }
+        }
+    }
+
+    let resp = SyncPrepareResponse {
         protocol_version: 2,
         supported_layouts: vec!["whole_blob".to_string(), "chunked".to_string()],
-        current_head_id,
+        current_head_id: snap.current_head_id,
         head_matches,
         existing_files,
         missing_files,
         existing_chunks,
         missing_chunks,
-    })
+    };
+    Ok((resp, orphan_chunks_to_register))
 }
 
-pub fn handle_sync_finalize_core(
+pub fn handle_sync_prepare_core(
+    engine: &VaultEngine,
+    req: SyncPrepareRequest,
+) -> Result<SyncPrepareResponse, ApiError> {
+    let snap = collect_sync_prepare_db_snapshot(engine, &req)?;
+    let (resp, orphans) = execute_sync_prepare_disk_checks(engine.cas(), &req, snap)?;
+    for (ch, raw_size, stored_size, codec) in orphans {
+        let _ = engine
+            .db()
+            .ensure_chunk_present(&ch, raw_size, stored_size, codec);
+    }
+    Ok(resp)
+}
+
+/// Lock-free pre-verified file record for `sync_finalize_v2`.
+pub enum PreverifiedSyncFile {
+    Chunked {
+        file_hash: String,
+        raw_size: u64,
+        chunker_id: String,
+        layout_rows: Vec<(u32, u64, String, u64, u64, CompressionKind)>,
+    },
+    WholeBlob {
+        file_hash: String,
+        raw_size: u64,
+        compression: CompressionKind,
+        stored_size: u64,
+    },
+    /// Whole-blob file was not found in `objects/`; check in DB whether it already exists as a chunked layout.
+    NeedsDbAvailabilityCheck {
+        file_hash: String,
+        rel_path: String,
+    },
+}
+
+/// Fast read-only idempotency check before running expensive disk verification on `sync_finalize`.
+pub fn check_sync_finalize_idempotent(
+    engine: &VaultEngine,
+    req: &SyncFinalizeRequest,
+) -> Result<Option<SyncFinalizeResponse>, ApiError> {
+    if req.commit_id.trim().is_empty() {
+        return Err(ApiError::bad_request("commitId cannot be empty"));
+    }
+    if let Some(ref aid) = req.asset_id {
+        if let Ok((resolved_aid, _)) = engine.db().resolve_asset_ids(aid) {
+            if let Some(ref key) = req.idempotency_key {
+                let clean = key.trim();
+                if !clean.is_empty() {
+                    if let Some(existing_vid) =
+                        engine.db().get_idempotent_commit(clean, &resolved_aid)?
+                    {
+                        let existing_files = engine.db().list_version_files(&existing_vid)?;
+                        return Ok(Some(SyncFinalizeResponse {
+                            asset_id: resolved_aid,
+                            commit_id: existing_vid,
+                            branch_name: req.branch_name.clone(),
+                            idempotent_replay: true,
+                            manifest_verified: true,
+                            file_count: existing_files.len() as u64,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(existing_ver) = engine.db().get_version(&req.commit_id) {
+        let asset_id = engine
+            .db()
+            .resolve_asset_ids(&existing_ver.variant_id)
+            .map(|(a, _)| a)
+            .unwrap_or_else(|_| req.asset_id.clone().unwrap_or_default());
+        return Ok(Some(SyncFinalizeResponse {
+            asset_id,
+            commit_id: existing_ver.id,
+            branch_name: existing_ver.branch_name,
+            idempotent_replay: true,
+            manifest_verified: true,
+            file_count: existing_ver.file_count,
+        }));
+    }
+    Ok(None)
+}
+
+/// Phase 1 of lock-free `sync_finalize`: locates all chunks/blobs on disk and streams every chunked
+/// file to verify byte-exact BLAKE3 reconstruction completely WITHOUT holding `VaultEngine`!
+pub fn preverify_sync_finalize_files(
+    cas: &vault_core::CasStore,
+    req: &SyncFinalizeRequest,
+) -> Result<Vec<PreverifiedSyncFile>, ApiError> {
+    if req.commit_id.trim().is_empty() {
+        return Err(ApiError::bad_request("commitId cannot be empty"));
+    }
+    let _ = vault_core::v2_engine::validate_ref_name(&req.branch_name)?;
+
+    let mut verified = Vec::with_capacity(req.files.len());
+    for f in &req.files {
+        let _ = vault_core::normalize_rel_path(&f.rel_path)?;
+        let fh = f.file_hash.trim().to_ascii_lowercase();
+        let is_chunked = f
+            .layout_kind
+            .as_deref()
+            .map(|k| k.eq_ignore_ascii_case("chunked"))
+            .unwrap_or(!f.chunks.is_empty());
+
+        if is_chunked {
+            let mut layout_rows = Vec::with_capacity(f.chunks.len());
+            let mut resolved_slices = Vec::with_capacity(f.chunks.len());
+            let mut expected_off = 0u64;
+            for cr in &f.chunks {
+                if cr.offset != expected_off {
+                    return Err(ApiError::bad_request(format!(
+                        "Non-contiguous chunk offset in {}: {} != {expected_off}",
+                        f.rel_path, cr.offset
+                    )));
+                }
+                let ch = cr.chunk_hash.trim().to_ascii_lowercase();
+                let (path, codec, stored_sz) = cas
+                    .locate_existing_chunk(&ch)?
+                    .ok_or_else(|| ApiError::missing_dependency(vec![format!("chunk:{ch}")]))?;
+                layout_rows.push((cr.ordinal, cr.offset, ch.clone(), cr.raw_size, stored_sz, codec));
+                resolved_slices.push(vault_core::ResolvedChunkSlice {
+                    ordinal: cr.ordinal,
+                    offset: cr.offset,
+                    raw_size: cr.raw_size,
+                    chunk_hash: ch,
+                    path,
+                    codec,
+                });
+                expected_off += cr.raw_size;
+            }
+            if expected_off != f.raw_size {
+                return Err(ApiError::bad_request(format!(
+                    "Chunk sizes sum {expected_off} != file rawSize {} for {}",
+                    f.raw_size, f.rel_path
+                )));
+            }
+
+            // Stream & verify full reconstructed file BLAKE3 completely lock-free!
+            let handle = vault_core::ArchivedFileHandle::from_resolved_chunks(
+                fh.clone(),
+                f.raw_size,
+                resolved_slices,
+            );
+            let mut sink = std::io::sink();
+            let (_len, actual) = handle.stream_to_writer(&mut sink)?;
+            if actual != fh {
+                return Err(ApiError::from(vault_core::VaultError::IntegrityMismatch {
+                    hash: fh,
+                    actual,
+                }));
+            }
+
+            verified.push(PreverifiedSyncFile::Chunked {
+                file_hash: fh,
+                raw_size: f.raw_size,
+                chunker_id: f
+                    .chunker_id
+                    .clone()
+                    .unwrap_or_else(|| "m3-sync".to_string()),
+                layout_rows,
+            });
+        } else if let Some((_p, comp, stored_sz)) = cas.locate_existing_blob(&fh)? {
+            verified.push(PreverifiedSyncFile::WholeBlob {
+                file_hash: fh,
+                raw_size: f.raw_size,
+                compression: comp,
+                stored_size: stored_sz,
+            });
+        } else {
+            verified.push(PreverifiedSyncFile::NeedsDbAvailabilityCheck {
+                file_hash: fh,
+                rel_path: f.rel_path.clone(),
+            });
+        }
+    }
+
+    Ok(verified)
+}
+
+/// Phase 2 of lock-free `sync_finalize`: commits pre-verified manifest inside a fast SQLite transaction.
+pub fn handle_sync_finalize_preverified(
     engine: &VaultEngine,
     req: SyncFinalizeRequest,
+    preverified: Vec<PreverifiedSyncFile>,
 ) -> Result<SyncFinalizeResponse, ApiError> {
     if req.commit_id.trim().is_empty() {
         return Err(ApiError::bad_request("commitId cannot be empty"));
@@ -1365,65 +1633,17 @@ pub fn handle_sync_finalize_core(
         }
     }
 
-    // Verify EVERY file (whole_blob or chunked) is physically complete & hashes match!
-    for f in &req.files {
-        let fh = f.file_hash.trim().to_ascii_lowercase();
-        let is_chunked = f
-            .layout_kind
-            .as_deref()
-            .map(|k| k.eq_ignore_ascii_case("chunked"))
-            .unwrap_or(!f.chunks.is_empty());
-
-        if is_chunked {
-            let mut layout_rows = Vec::with_capacity(f.chunks.len());
-            let mut expected_off = 0u64;
-            for cr in &f.chunks {
-                if cr.offset != expected_off {
-                    return Err(ApiError::bad_request(format!(
-                        "Non-contiguous chunk offset in {}: {} != {expected_off}",
-                        f.rel_path, cr.offset
-                    )));
-                }
-                let ch = cr.chunk_hash.trim().to_ascii_lowercase();
-                let (_p, codec, stored_sz) = engine
-                    .cas()
-                    .locate_existing_chunk(&ch)?
-                    .ok_or_else(|| ApiError::missing_dependency(vec![format!("chunk:{ch}")]))?;
-                layout_rows.push((cr.ordinal, cr.offset, ch, cr.raw_size, stored_sz, codec));
-                expected_off += cr.raw_size;
-            }
-            if expected_off != f.raw_size {
-                return Err(ApiError::bad_request(format!(
-                    "Chunk sizes sum {expected_off} != file rawSize {} for {}",
-                    f.raw_size, f.rel_path
-                )));
-            }
-            engine.db().record_chunked_file_layout(
-                &fh,
-                f.raw_size,
-                f.chunker_id.as_deref().unwrap_or("m3-sync"),
-                &layout_rows,
-            )?;
-            // Verify full reconstructed file BLAKE3 matches `file_hash`!
-            let handle = engine.open_archived_file(&fh)?;
-            let mut sink = std::io::sink();
-            let (_len, actual) = handle.stream_to_writer(&mut sink)?;
-            if actual != fh {
-                return Err(ApiError::from(vault_core::VaultError::IntegrityMismatch {
-                    hash: fh,
-                    actual,
-                }));
-            }
-        } else if !vault_core::is_archived_file_available(engine.db(), engine.cas(), &fh) {
-            return Err(ApiError::missing_dependency(vec![format!(
-                "blob:{fh} ({})",
-                f.rel_path
-            )]));
-        } else if engine.db().get_blob(&fh)?.is_none() {
-            if let Some((_p, comp, stored_sz)) = engine.cas().locate_existing_blob(&fh)? {
-                let _ = engine
-                    .db()
-                    .ensure_blob_present(&fh, f.raw_size, stored_sz, comp);
+    // Fallback DB check only for files not located as whole_blob (e.g. already stored as chunked layout)
+    for pf in &preverified {
+        if let PreverifiedSyncFile::NeedsDbAvailabilityCheck {
+            file_hash,
+            rel_path,
+        } = pf
+        {
+            if !vault_core::is_archived_file_available(engine.db(), engine.cas(), file_hash) {
+                return Err(ApiError::missing_dependency(vec![format!(
+                    "blob:{file_hash} ({rel_path})"
+                )]));
             }
         }
     }
@@ -1452,6 +1672,40 @@ pub fn handle_sync_finalize_core(
 
     engine.db().begin_immediate()?;
     let tx_res: Result<(), ApiError> = (|| {
+        for pf in &preverified {
+            match pf {
+                PreverifiedSyncFile::Chunked {
+                    file_hash,
+                    raw_size,
+                    chunker_id,
+                    layout_rows,
+                } => {
+                    engine.db().record_chunked_file_layout(
+                        file_hash,
+                        *raw_size,
+                        chunker_id,
+                        layout_rows,
+                    )?;
+                }
+                PreverifiedSyncFile::WholeBlob {
+                    file_hash,
+                    raw_size,
+                    compression,
+                    stored_size,
+                } => {
+                    if engine.db().get_blob(file_hash)?.is_none() {
+                        let _ = engine.db().ensure_blob_present(
+                            file_hash,
+                            *raw_size,
+                            *stored_size,
+                            *compression,
+                        );
+                    }
+                }
+                PreverifiedSyncFile::NeedsDbAvailabilityCheck { .. } => {}
+            }
+        }
+
         engine.db().insert_version(&version)?;
         if !req.parent_commit_ids.is_empty() {
             engine
@@ -1511,6 +1765,17 @@ pub fn handle_sync_finalize_core(
             Err(err)
         }
     }
+}
+
+pub fn handle_sync_finalize_core(
+    engine: &VaultEngine,
+    req: SyncFinalizeRequest,
+) -> Result<SyncFinalizeResponse, ApiError> {
+    if let Some(replay) = check_sync_finalize_idempotent(engine, &req)? {
+        return Ok(replay);
+    }
+    let preverified = preverify_sync_finalize_files(engine.cas(), &req)?;
+    handle_sync_finalize_preverified(engine, req, preverified)
 }
 
 fn ensure_synced_asset(

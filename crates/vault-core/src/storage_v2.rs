@@ -1,5 +1,7 @@
-use crate::archive_reader::{is_archived_file_available, open_archived_file};
-use crate::cas::CasStore;
+use crate::archive_reader::{
+    is_archived_file_available, ArchivedFileHandle, ResolvedChunkSlice,
+};
+use crate::cas::{CasStore, StoredBlobInfo};
 use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
@@ -7,28 +9,72 @@ use crate::models::{
     StorageStatsResponse,
 };
 use crate::versioning::SAFETY_BACKUP_BRANCH;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
 use vault_chunks::{chunk_file, ChunkCodec, ChunkStrategy, ChunkingConfig};
 
-/// Stores a file on disk into CAS choosing the optimal M3 layout via `vault-chunks`:
-/// - `WholeFileRaw` / `WholeFileZstd` -> sharded `objects/` (zero overhead for PNG/JPG/small files)
-/// - `ZstdFrameSplitter` / `FastCdcZstd` / `VmdFormatAware` -> sharded `chunks/` + `file_layouts` + `file_chunks`
-/// Verifies full byte-exact reconstruction BLAKE3 before returning!
-/// Returns `(file_hash, raw_size, incremental_stored_bytes)`.
-pub fn store_file_with_chunking(
-    db: &VaultDb,
+/// Lock-free staged CAS artifact produced by `stage_file_with_chunking` before acquiring SQLite locks.
+#[derive(Debug, Clone)]
+pub enum StagedM3File {
+    /// Exact `file_hash` was already verified present in the database/CAS before staging.
+    AlreadyArchived { file_hash: String, raw_size: u64 },
+    /// Stored as a whole blob in `<vault_root>/objects/`.
+    WholeBlob(StoredBlobInfo),
+    /// Stored as deduplicated chunks in `<vault_root>/chunks/` and byte-exact BLAKE3 verified.
+    Chunked {
+        file_hash: String,
+        raw_size: u64,
+        algorithm_id: String,
+        unique_chunks: Vec<(String, u64, u64, CompressionKind)>,
+        layout_chunks: Vec<(u32, u64, String, u64, u64, CompressionKind)>,
+    },
+}
+
+impl StagedM3File {
+    pub fn file_hash(&self) -> &str {
+        match self {
+            StagedM3File::AlreadyArchived { file_hash, .. } => file_hash,
+            StagedM3File::WholeBlob(b) => &b.blake3_hash,
+            StagedM3File::Chunked { file_hash, .. } => file_hash,
+        }
+    }
+
+    pub fn raw_size(&self) -> u64 {
+        match self {
+            StagedM3File::AlreadyArchived { raw_size, .. } => *raw_size,
+            StagedM3File::WholeBlob(b) => b.raw_size,
+            StagedM3File::Chunked { raw_size, .. } => *raw_size,
+        }
+    }
+}
+
+/// Performs ALL heavy CPU/disk work (BLAKE3 hashing, M3 chunking, Zstd compression, atomic writes
+/// to `objects/` or `chunks/`, and byte-exact reconstruction BLAKE3 verification) completely
+/// WITHOUT holding a SQLite / `VaultEngine` lock.
+pub fn stage_file_with_chunking(
     cas: &CasStore,
     source_path: &Path,
     config: &ChunkingConfig,
-) -> VaultResult<(String, u64, u64)> {
-    // Fast-path exact whole-file dedup (G1): if this exact file_hash is already stored & readable in CAS, 0 bytes added!
+    known_archived_hashes: &HashSet<String>,
+) -> VaultResult<StagedM3File> {
     let (file_hash, raw_size) = CasStore::hash_file(source_path)?;
-    if is_archived_file_available(db, cas, &file_hash) {
-        return Ok((file_hash, raw_size, 0));
+    if known_archived_hashes.contains(&file_hash) {
+        return Ok(StagedM3File::AlreadyArchived {
+            file_hash,
+            raw_size,
+        });
+    }
+    if let Some((_path, compression, stored_size)) = cas.locate_existing_blob(&file_hash)? {
+        return Ok(StagedM3File::WholeBlob(StoredBlobInfo {
+            blake3_hash: file_hash,
+            raw_size,
+            stored_size,
+            compression,
+            deduplicated: true,
+        }));
     }
 
     let chunked = chunk_file(source_path, config)
@@ -37,40 +83,32 @@ pub fn store_file_with_chunking(
     match chunked.strategy {
         ChunkStrategy::WholeFileRaw | ChunkStrategy::WholeFileZstd => {
             let stored = cas.put_file(source_path)?;
-            let existed = db.ensure_blob_present(
-                &stored.blake3_hash,
-                stored.raw_size,
-                stored.stored_size,
-                stored.compression,
-            )?;
-            let inc = if existed { 0 } else { stored.stored_size };
-            Ok((stored.blake3_hash, stored.raw_size, inc))
+            Ok(StagedM3File::WholeBlob(stored))
         }
         ChunkStrategy::ZstdFrameSplitter
         | ChunkStrategy::FastCdcZstd
         | ChunkStrategy::VmdFormatAware => {
-            // Write each unique encoded chunk directly to `<vault_root>/chunks/` atomically!
-            let mut inc_stored: u64 = 0;
-            let mut chunk_meta_map: std::collections::HashMap<String, (u64, u64, CompressionKind)> =
-                std::collections::HashMap::with_capacity(chunked.unique_chunks.len());
+            let mut chunk_meta_map: HashMap<String, (u64, u64, CompressionKind, std::path::PathBuf)> =
+                HashMap::with_capacity(chunked.unique_chunks.len());
+            let mut unique_chunks = Vec::with_capacity(chunked.unique_chunks.len());
 
             for ec in &chunked.unique_chunks {
                 let codec = match ec.codec {
                     ChunkCodec::Zstd => CompressionKind::Zstd,
                     ChunkCodec::None => CompressionKind::None,
                 };
-                if let Some((_p, existing_codec, existing_stored)) =
+                if let Some((existing_path, existing_codec, existing_stored)) =
                     cas.locate_existing_chunk(&ec.chunk_hash)?
                 {
-                    let _ = db.ensure_chunk_present(
-                        &ec.chunk_hash,
+                    unique_chunks.push((
+                        ec.chunk_hash.clone(),
                         ec.raw_size,
                         existing_stored,
                         existing_codec,
-                    )?;
+                    ));
                     chunk_meta_map.insert(
                         ec.chunk_hash.clone(),
-                        (ec.raw_size, existing_stored, existing_codec),
+                        (ec.raw_size, existing_stored, existing_codec, existing_path),
                     );
                 } else {
                     let shard_dir = cas.chunk_shard_dir(&ec.chunk_hash)?;
@@ -97,41 +135,54 @@ pub fn store_file_with_chunking(
                     } else {
                         let _ = fs::remove_file(&tmp);
                     }
-                    let _ = db.ensure_chunk_present(
-                        &ec.chunk_hash,
+                    unique_chunks.push((
+                        ec.chunk_hash.clone(),
                         ec.raw_size,
                         ec.stored_size,
                         codec,
-                    )?;
-                    inc_stored += ec.stored_size;
+                    ));
                     chunk_meta_map.insert(
                         ec.chunk_hash.clone(),
-                        (ec.raw_size, ec.stored_size, codec),
+                        (ec.raw_size, ec.stored_size, codec, final_path),
                     );
                 }
             }
 
             let mut layout_chunks = Vec::with_capacity(chunked.refs.len());
+            let mut resolved_slices = Vec::with_capacity(chunked.refs.len());
             for r in &chunked.refs {
-                let (craw, cstored, codec) = chunk_meta_map
-                    .get(&r.chunk_hash)
-                    .copied()
-                    .ok_or_else(|| VaultError::CorruptChunk {
-                        hash: r.chunk_hash.clone(),
-                        reason: "Encoded chunk missing during layout persistence".to_string(),
-                    })?;
-                layout_chunks.push((r.ordinal, r.offset, r.chunk_hash.clone(), craw, cstored, codec));
+                let (craw, cstored, codec, path) =
+                    chunk_meta_map
+                        .get(&r.chunk_hash)
+                        .cloned()
+                        .ok_or_else(|| VaultError::CorruptChunk {
+                            hash: r.chunk_hash.clone(),
+                            reason: "Encoded chunk missing during layout persistence".to_string(),
+                        })?;
+                layout_chunks.push((
+                    r.ordinal,
+                    r.offset,
+                    r.chunk_hash.clone(),
+                    craw,
+                    cstored,
+                    codec,
+                ));
+                resolved_slices.push(ResolvedChunkSlice {
+                    ordinal: r.ordinal,
+                    offset: r.offset,
+                    raw_size: craw,
+                    chunk_hash: r.chunk_hash.clone(),
+                    path,
+                    codec,
+                });
             }
 
-            db.record_chunked_file_layout(
-                &chunked.file_hash,
+            // Verify byte-exact reconstruction BLAKE3 completely lock-free!
+            let handle = ArchivedFileHandle::from_resolved_chunks(
+                chunked.file_hash.clone(),
                 chunked.raw_size,
-                &chunked.algorithm_id,
-                &layout_chunks,
-            )?;
-
-            // Verify byte-exact reconstruction BLAKE3 right after recording chunked layout!
-            let handle = open_archived_file(db, cas, &chunked.file_hash)?;
+                resolved_slices,
+            );
             let mut sink = std::io::sink();
             let (reconstructed_len, reconstructed_hash) = handle.stream_to_writer(&mut sink)?;
             if reconstructed_len != chunked.raw_size || reconstructed_hash != chunked.file_hash {
@@ -141,9 +192,92 @@ pub fn store_file_with_chunking(
                 });
             }
 
-            Ok((chunked.file_hash, chunked.raw_size, inc_stored))
+            Ok(StagedM3File::Chunked {
+                file_hash: chunked.file_hash,
+                raw_size: chunked.raw_size,
+                algorithm_id: chunked.algorithm_id,
+                unique_chunks,
+                layout_chunks,
+            })
         }
     }
+}
+
+/// Convenience lock-free staging helper using default M3 chunking config.
+pub fn stage_file_default_chunked(
+    cas: &CasStore,
+    source_path: &Path,
+    known_archived_hashes: &HashSet<String>,
+) -> VaultResult<StagedM3File> {
+    stage_file_with_chunking(
+        cas,
+        source_path,
+        &ChunkingConfig::default(),
+        known_archived_hashes,
+    )
+}
+
+/// Persists metadata for a pre-staged `StagedM3File` into SQLite (pure fast metadata writes, 0 disk I/O).
+/// Returns `(file_hash, raw_size, incremental_stored_bytes)`.
+pub fn commit_staged_m3_file(
+    db: &VaultDb,
+    staged: &StagedM3File,
+) -> VaultResult<(String, u64, u64)> {
+    match staged {
+        StagedM3File::AlreadyArchived {
+            file_hash,
+            raw_size,
+        } => Ok((file_hash.clone(), *raw_size, 0)),
+        StagedM3File::WholeBlob(stored) => {
+            let existed = db.ensure_blob_present(
+                &stored.blake3_hash,
+                stored.raw_size,
+                stored.stored_size,
+                stored.compression,
+            )?;
+            let inc = if existed { 0 } else { stored.stored_size };
+            Ok((stored.blake3_hash.clone(), stored.raw_size, inc))
+        }
+        StagedM3File::Chunked {
+            file_hash,
+            raw_size,
+            algorithm_id,
+            unique_chunks,
+            layout_chunks,
+        } => {
+            let mut inc_stored: u64 = 0;
+            for (chunk_hash, craw, cstored, codec) in unique_chunks {
+                let existed = db.ensure_chunk_present(chunk_hash, *craw, *cstored, *codec)?;
+                if !existed {
+                    inc_stored += *cstored;
+                }
+            }
+            db.record_chunked_file_layout(file_hash, *raw_size, algorithm_id, layout_chunks)?;
+            Ok((file_hash.clone(), *raw_size, inc_stored))
+        }
+    }
+}
+
+/// Stores a file on disk into CAS choosing the optimal M3 layout via `vault-chunks`:
+/// - `WholeFileRaw` / `WholeFileZstd` -> sharded `objects/` (zero overhead for PNG/JPG/small files)
+/// - `ZstdFrameSplitter` / `FastCdcZstd` / `VmdFormatAware` -> sharded `chunks/` + `file_layouts` + `file_chunks`
+/// Verifies full byte-exact reconstruction BLAKE3 before returning!
+/// Returns `(file_hash, raw_size, incremental_stored_bytes)`.
+pub fn store_file_with_chunking(
+    db: &VaultDb,
+    cas: &CasStore,
+    source_path: &Path,
+    config: &ChunkingConfig,
+) -> VaultResult<(String, u64, u64)> {
+    // Fast-path exact whole-file dedup (G1): if this exact file_hash is already stored & readable in CAS, 0 bytes added!
+    let (file_hash, raw_size) = CasStore::hash_file(source_path)?;
+    if is_archived_file_available(db, cas, &file_hash) {
+        return Ok((file_hash, raw_size, 0));
+    }
+
+    let empty = HashSet::new();
+    let staged = stage_file_with_chunking(cas, source_path, config, &empty)?;
+    commit_staged_m3_file(db, &staged)
 }
 
 /// Convenience helper using default M3 chunking config (ZstdFrameSplitter for `.blend`, FastCDC+Zstd3 for `>=1 MiB` `.pmx`/`.blend`, whole-file raw for `.png`/etc.).
@@ -155,14 +289,9 @@ pub fn store_file_default_chunked(
     store_file_with_chunking(db, cas, source_path, &ChunkingConfig::default())
 }
 
-/// Computes exact M3G storage breakdown separating:
-/// - Total logical size across all version_files
-/// - Sum of per-character unique file sizes
-/// - Global unique file payload size (deduped across all characters)
-/// - Cross-character extra savings (= per_character_unique_sum - global_unique_file_bytes)
-/// - Global unique chunk raw size & compressed payload size (whole blobs + chunks)
-/// - SQLite DB, thumbnail cache, and export staging disk sizes
-pub fn compute_storage_stats(db: &VaultDb, cas: &CasStore) -> VaultResult<StorageStatsResponse> {
+/// Computes pure SQLite M3G storage aggregates (0 filesystem directory walks).
+/// Pair with `finalize_storage_stats_disk_usage` outside any engine lock.
+pub fn compute_storage_stats_db_part(db: &VaultDb) -> VaultResult<StorageStatsResponse> {
     let conn = db.connection();
 
     let (total_logical, total_files): (i64, i64) = conn.query_row(
@@ -222,14 +351,6 @@ pub fn compute_storage_stats(db: &VaultDb, cas: &CasStore) -> VaultResult<Storag
     let global_unique_chunk_raw_bytes =
         (chunk_raw_sum.max(0) as u64) + (whole_blob_raw_sum.max(0) as u64);
 
-    let db_bytes = file_size_if_exists(&cas.db_path())
-        + file_size_if_exists(&cas.vault_root().join("vault.db-wal"))
-        + file_size_if_exists(&cas.vault_root().join("vault.db-shm"));
-    let cache_bytes = dir_size_recursive(&cas.cache_dir());
-    let exports_bytes = dir_size_recursive(&cas.exports_dir());
-    let total_vault_disk_bytes =
-        compressed_payload_bytes + db_bytes + cache_bytes + exports_bytes;
-
     let total_logical_bytes = total_logical.max(0) as u64;
     let dedup_ratio = if total_logical_bytes > 0 {
         total_logical_bytes.saturating_sub(compressed_payload_bytes) as f64
@@ -247,10 +368,10 @@ pub fn compute_storage_stats(db: &VaultDb, cas: &CasStore) -> VaultResult<Storag
         compressed_payload_bytes,
         whole_blob_stored_bytes,
         chunked_stored_bytes,
-        db_bytes,
-        cache_bytes,
-        exports_bytes,
-        total_vault_disk_bytes,
+        db_bytes: 0,
+        cache_bytes: 0,
+        exports_bytes: 0,
+        total_vault_disk_bytes: compressed_payload_bytes,
         total_files: total_files.max(0) as u64,
         unique_files: unique_files.max(0) as u64,
         unique_chunks: unique_chunks.max(0) as u64,
@@ -260,6 +381,36 @@ pub fn compute_storage_stats(db: &VaultDb, cas: &CasStore) -> VaultResult<Storag
         per_character_breakdown,
         note: "逻辑总量不等于删除可释放空间；跨角色共享数据块仅物理存储一份。".to_string(),
     })
+}
+
+/// Fills in disk-walked DB, cache, and exports sizes completely lock-free.
+pub fn finalize_storage_stats_disk_usage(
+    mut stats: StorageStatsResponse,
+    cas: &CasStore,
+) -> StorageStatsResponse {
+    let db_bytes = file_size_if_exists(&cas.db_path())
+        + file_size_if_exists(&cas.vault_root().join("vault.db-wal"))
+        + file_size_if_exists(&cas.vault_root().join("vault.db-shm"));
+    let cache_bytes = dir_size_recursive(&cas.cache_dir());
+    let exports_bytes = dir_size_recursive(&cas.exports_dir());
+    stats.db_bytes = db_bytes;
+    stats.cache_bytes = cache_bytes;
+    stats.exports_bytes = exports_bytes;
+    stats.total_vault_disk_bytes =
+        stats.compressed_payload_bytes + db_bytes + cache_bytes + exports_bytes;
+    stats
+}
+
+/// Computes exact M3G storage breakdown separating:
+/// - Total logical size across all version_files
+/// - Sum of per-character unique file sizes
+/// - Global unique file payload size (deduped across all characters)
+/// - Cross-character extra savings (= per_character_unique_sum - global_unique_file_bytes)
+/// - Global unique chunk raw size & compressed payload size (whole blobs + chunks)
+/// - SQLite DB, thumbnail cache, and export staging disk sizes
+pub fn compute_storage_stats(db: &VaultDb, cas: &CasStore) -> VaultResult<StorageStatsResponse> {
+    let stats = compute_storage_stats_db_part(db)?;
+    Ok(finalize_storage_stats_disk_usage(stats, cas))
 }
 
 /// Estimates how many bytes of a proposed file list or commit set are already deduplicated in this vault.

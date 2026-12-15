@@ -9,8 +9,11 @@ import {
   HardDrive,
   Loader2,
   PlugZap,
+  RefreshCw,
+  Server,
   Settings,
   ShieldCheck,
+  WifiOff,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -31,6 +34,12 @@ interface SettingsModalProps {
   verifyResult: VaultVerifyResponse | null;
   testingNas: boolean;
   nasTestResult: NasTestResponse | null;
+  offlineMode?: boolean;
+  settingsLoaded?: boolean;
+  loadingSettings?: boolean;
+  loadError?: string | null;
+  isNasServer?: boolean;
+  onReconnect?: () => Promise<void> | void;
   onSave: (settings: AppSettings) => Promise<void>;
   onVerifyVault: () => Promise<void>;
   onTestNas: (remoteUrl: string, apiToken?: string) => Promise<void>;
@@ -46,12 +55,21 @@ export function SettingsModal({
   verifyResult,
   testingNas,
   nasTestResult,
+  offlineMode = false,
+  settingsLoaded = true,
+  loadingSettings = false,
+  loadError = null,
+  isNasServer = false,
+  onReconnect,
   onSave,
   onVerifyVault,
   onTestNas,
 }: SettingsModalProps) {
   const [form, setForm] = useState<AppSettings>(settings);
   const [showToken, setShowToken] = useState(false);
+
+  const saveBlocked =
+    saving || offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError);
 
   useEffect(() => {
     if (open) {
@@ -62,6 +80,7 @@ export function SettingsModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveBlocked) return;
     await onSave(form);
   };
 
@@ -90,8 +109,15 @@ export function SettingsModal({
           <button
             type="submit"
             form="settings-form"
-            disabled={saving}
-            className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12.5px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+            disabled={saveBlocked}
+            title={
+              offlineMode
+                ? '当前后端离线，已锁定保存以防覆盖真实配置'
+                : !settingsLoaded || loadError
+                  ? '尚未读取到最新服务端配置，暂不允许保存'
+                  : '保存配置更改'
+            }
+            className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-45 disabled:cursor-not-allowed text-[12.5px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
           >
             {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             <span>{saving ? '保存中...' : '保存设置'}</span>
@@ -100,6 +126,55 @@ export function SettingsModal({
       }
     >
       <form id="settings-form" onSubmit={handleSubmit} className="space-y-5">
+        {/* Offline / Unloaded Safety Warning (#145) */}
+        {(offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError)) && (
+          <div
+            data-testid="settings-offline-warning"
+            className="rounded-xl bg-amber-500/12 border border-amber-500/40 px-3.5 py-3 flex items-start justify-between gap-3 text-[12px] text-amber-100"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              {loadingSettings ? (
+                <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0 mt-0.5" />
+              ) : (
+                <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-0.5 leading-snug">
+                {loadingSettings ? (
+                  <span>正在从服务端拉取最新仓库设置，拉取完成前已暂时锁定保存…</span>
+                ) : offlineMode ? (
+                  <>
+                    <div className="font-semibold text-amber-200">
+                      后端服务当前未连接（可能正在重启），已禁止保存设置
+                    </div>
+                    <div className="text-[11.5px] text-amber-100/85">
+                      为避免在离线状态下误将演示或空白路径写入真实服务器，请等待服务恢复并重新连接后再修改配置。
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-semibold text-amber-200">
+                      尚未获取到最新服务端配置，已锁定保存
+                    </div>
+                    {loadError && (
+                      <div className="text-[11.5px] text-amber-100/85">{loadError}</div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+            {onReconnect && !loadingSettings && (
+              <button
+                type="button"
+                onClick={() => void onReconnect()}
+                className="h-7 px-2.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/40 text-amber-100 text-[11.5px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>重新连接</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Vault Health & Dedup Overview */}
         <div className="rounded-xl bg-[#0F131A] border border-[#252D3D] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -112,8 +187,8 @@ export function SettingsModal({
             <button
               type="button"
               onClick={onVerifyVault}
-              disabled={verifying}
-              className="h-7.5 px-3 rounded-lg bg-[#1B2332] hover:bg-[#242F44] disabled:opacity-50 border border-[#32405A] text-[12px] font-medium text-[#B7D0FF] flex items-center gap-1.5 transition cursor-pointer"
+              disabled={verifying || offlineMode}
+              className="h-7.5 px-3 rounded-lg bg-[#1B2332] hover:bg-[#242F44] disabled:opacity-45 disabled:cursor-not-allowed border border-[#32405A] text-[12px] font-medium text-[#B7D0FF] flex items-center gap-1.5 transition cursor-pointer"
             >
               {verifying ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -198,8 +273,10 @@ export function SettingsModal({
             <input
               type="text"
               value={form.workspaceRoot}
+              disabled={offlineMode || !settingsLoaded || loadingSettings}
               onChange={(e) => setForm({ ...form, workspaceRoot: e.target.value })}
-              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white focus:outline-none focus:border-[#4F8CFF]"
+              placeholder={isNasServer ? '/data/models' : 'F:\\blender'}
+              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 focus:outline-none focus:border-[#4F8CFF]"
             />
           </div>
 
@@ -210,8 +287,10 @@ export function SettingsModal({
             <input
               type="text"
               value={form.vaultRoot}
+              disabled={offlineMode || !settingsLoaded || loadingSettings}
               onChange={(e) => setForm({ ...form, vaultRoot: e.target.value })}
-              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white focus:outline-none focus:border-[#4F8CFF]"
+              placeholder={isNasServer ? '/data/vault' : 'F:\\blender\\.model-vault'}
+              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 focus:outline-none focus:border-[#4F8CFF]"
             />
             <p className="text-[11px] text-[#7D879B]">
               支持本地高速磁盘或 NAS 共享目录（例如{' '}
@@ -225,123 +304,145 @@ export function SettingsModal({
         <div className="rounded-xl bg-[#0F131A] border border-[#253147] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Cloud className="w-4 h-4 text-[#5E9BFF]" />
+              {isNasServer ? (
+                <Server className="w-4 h-4 text-[#5E9BFF]" />
+              ) : (
+                <Cloud className="w-4 h-4 text-[#5E9BFF]" />
+              )}
               <span className="text-[13px] font-semibold text-[#EFF3FA]">
                 NAS 远程历史仓库 (ARM64 Docker 联动)
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                void onTestNas(form.remoteVaultUrl ?? '', form.remoteApiToken ?? '')
-              }
-              disabled={testingNas || !(form.remoteVaultUrl ?? '').trim()}
-              className="h-7.5 px-3 rounded-lg bg-[#1B2538] hover:bg-[#24324D] disabled:opacity-45 border border-[#32466B] text-[12px] font-medium text-[#B7D0FF] flex items-center gap-1.5 transition cursor-pointer"
-            >
-              {testingNas ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <PlugZap className="w-3.5 h-3.5 text-[#5E9BFF]" />
-              )}
-              <span>{testingNas ? '正在测试连接...' : '测试 NAS 连接'}</span>
-            </button>
-          </div>
-
-          <p className="text-[11.5px] text-[#8E99AD] leading-relaxed">
-            推荐工作流：本地 <code className="font-mono-num text-[#B5C6E4]">F:\blender</code>{' '}
-            高速编辑，历史版本通过 BLAKE3 增量去重同步至 NAS（未改动贴图与模型块零重复上传）。留空则保持纯本地模式。
-          </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="block text-[12px] font-medium text-[#C5CEDE]">
-                NAS 服务地址
-              </label>
-              <input
-                type="text"
-                value={form.remoteVaultUrl ?? ''}
-                onChange={(e) => setForm({ ...form, remoteVaultUrl: e.target.value })}
-                placeholder="http://192.168.1.100:17420"
-                className="w-full h-9 px-3 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block text-[12px] font-medium text-[#C5CEDE]">
-                访问令牌 (可选)
-              </label>
-              <div className="relative">
-                <input
-                  type={showToken ? 'text' : 'password'}
-                  value={form.remoteApiToken ?? ''}
-                  onChange={(e) => setForm({ ...form, remoteApiToken: e.target.value })}
-                  placeholder="对应 NAS 的 MODEL_VAULT_API_TOKEN"
-                  className="w-full h-9 pl-3 pr-9 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowToken((v) => !v)}
-                  title={showToken ? '隐藏令牌' : '显示令牌'}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#7D879B] hover:text-white cursor-pointer"
-                >
-                  {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-[#141923] border border-[#242C3D] cursor-pointer">
-            <div>
-              <div className="text-[12px] font-medium text-[#E6ECF7]">
-                创建快照后自动推送到 NAS
-              </div>
-              <div className="text-[11px] text-[#7D879B]">
-                在「新建版本」弹窗默认勾选同步至 NAS，仅上传新增与修改的去重块
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={Boolean(form.autoPushToNas)}
-              onChange={(e) => setForm({ ...form, autoPushToNas: e.target.checked })}
-              className="w-4 h-4 accent-[#4F8CFF] cursor-pointer"
-            />
-          </label>
-
-          {nasTestResult && (
-            <div
-              className={`rounded-lg px-3 py-2 text-[12px] flex items-start gap-2 border ${
-                nasTestResult.ok
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                  : 'bg-rose-500/10 border-rose-500/35 text-rose-200'
-              }`}
-            >
-              {nasTestResult.ok ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              )}
-              <div className="leading-snug space-y-0.5">
-                {nasTestResult.ok ? (
-                  <>
-                    <div>
-                      NAS 连接正常 · 延迟{' '}
-                      <strong className="font-mono-num">{nasTestResult.latencyMs} ms</strong>
-                    </div>
-                    {nasTestResult.remoteStats && (
-                      <div className="text-[11px] font-mono-num text-emerald-100/85">
-                        远端去重节省 {formatDedupPercent(nasTestResult.remoteStats.dedupRatio)} (
-                        {formatBytes(nasTestResult.remoteStats.savedBytes)}) · 实占{' '}
-                        {formatBytes(nasTestResult.remoteStats.totalStoredBytes)} ·{' '}
-                        {nasTestResult.remoteStats.totalVersions} 版本 /{' '}
-                        {nasTestResult.remoteStats.totalBlobs} 对象块
-                      </div>
-                    )}
-                  </>
+            {!isNasServer && (
+              <button
+                type="button"
+                onClick={() =>
+                  void onTestNas(form.remoteVaultUrl ?? '', form.remoteApiToken ?? '')
+                }
+                disabled={offlineMode || testingNas || !(form.remoteVaultUrl ?? '').trim()}
+                className="h-7.5 px-3 rounded-lg bg-[#1B2538] hover:bg-[#24324D] disabled:opacity-45 disabled:cursor-not-allowed border border-[#32466B] text-[12px] font-medium text-[#B7D0FF] flex items-center gap-1.5 transition cursor-pointer"
+              >
+                {testingNas ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <span>连接失败：{nasTestResult.error || '无法访问目标 NAS 地址'}</span>
+                  <PlugZap className="w-3.5 h-3.5 text-[#5E9BFF]" />
                 )}
-              </div>
+                <span>{testingNas ? '正在测试连接...' : '测试 NAS 连接'}</span>
+              </button>
+            )}
+          </div>
+
+          {isNasServer ? (
+            <div
+              data-testid="settings-nas-server-notice"
+              className="rounded-lg bg-[#152033] border border-[#2C436B] px-3 py-2.5 text-[12px] text-[#B7D0FF] flex items-start gap-2"
+            >
+              <Server className="w-4 h-4 text-[#6EA5FF] shrink-0 mt-0.5" />
+              <span>
+                当前已是 NAS 服务端，无需填本机地址；该项仅供 Windows 桌面客户端连接本机使用。
+              </span>
             </div>
+          ) : (
+            <>
+              <p className="text-[11.5px] text-[#8E99AD] leading-relaxed">
+                推荐工作流：本地工作目录高速编辑，历史版本通过 BLAKE3 增量去重同步至 NAS（未改动贴图与模型块零重复上传）。留空则保持纯本地模式。
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                    NAS 服务地址
+                  </label>
+                  <input
+                    type="text"
+                    value={form.remoteVaultUrl ?? ''}
+                    disabled={offlineMode || !settingsLoaded || loadingSettings}
+                    onChange={(e) => setForm({ ...form, remoteVaultUrl: e.target.value })}
+                    placeholder="http://192.168.1.100:17420"
+                    className="w-full h-9 px-3 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white disabled:opacity-50 placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                    访问令牌 (可选)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showToken ? 'text' : 'password'}
+                      value={form.remoteApiToken ?? ''}
+                      disabled={offlineMode || !settingsLoaded || loadingSettings}
+                      onChange={(e) => setForm({ ...form, remoteApiToken: e.target.value })}
+                      placeholder="对应 NAS 的 MODEL_VAULT_API_TOKEN"
+                      className="w-full h-9 pl-3 pr-9 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white disabled:opacity-50 placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowToken((v) => !v)}
+                      title={showToken ? '隐藏令牌' : '显示令牌'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#7D879B] hover:text-white cursor-pointer"
+                    >
+                      {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-[#141923] border border-[#242C3D] cursor-pointer">
+                <div>
+                  <div className="text-[12px] font-medium text-[#E6ECF7]">
+                    创建快照后自动推送到 NAS
+                  </div>
+                  <div className="text-[11px] text-[#7D879B]">
+                    在「新建版本」弹窗默认勾选同步至 NAS，仅上传新增与修改的去重块
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.autoPushToNas)}
+                  disabled={offlineMode || !settingsLoaded || loadingSettings}
+                  onChange={(e) => setForm({ ...form, autoPushToNas: e.target.checked })}
+                  className="w-4 h-4 accent-[#4F8CFF] cursor-pointer"
+                />
+              </label>
+
+              {nasTestResult && (
+                <div
+                  className={`rounded-lg px-3 py-2 text-[12px] flex items-start gap-2 border ${
+                    nasTestResult.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                      : 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                  }`}
+                >
+                  {nasTestResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="leading-snug space-y-0.5">
+                    {nasTestResult.ok ? (
+                      <>
+                        <div>
+                          NAS 连接正常 · 延迟{' '}
+                          <strong className="font-mono-num">{nasTestResult.latencyMs} ms</strong>
+                        </div>
+                        {nasTestResult.remoteStats && (
+                          <div className="text-[11px] font-mono-num text-emerald-100/85">
+                            远端去重节省 {formatDedupPercent(nasTestResult.remoteStats.dedupRatio)} (
+                            {formatBytes(nasTestResult.remoteStats.savedBytes)}) · 实占{' '}
+                            {formatBytes(nasTestResult.remoteStats.totalStoredBytes)} ·{' '}
+                            {nasTestResult.remoteStats.totalVersions} 版本 /{' '}
+                            {nasTestResult.remoteStats.totalBlobs} 对象块
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <span>连接失败：{nasTestResult.error || '无法访问目标 NAS 地址'}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
 

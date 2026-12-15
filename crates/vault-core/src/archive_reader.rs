@@ -38,6 +38,38 @@ pub struct ArchivedFileHandle {
 }
 
 impl ArchivedFileHandle {
+    /// Constructs a lock-free handle for an already-located whole blob on disk (no DB needed).
+    pub fn from_whole_blob(
+        file_hash: String,
+        raw_size: u64,
+        blob_path: PathBuf,
+        compression: CompressionKind,
+    ) -> Self {
+        Self {
+            file_hash: file_hash.trim().to_ascii_lowercase(),
+            raw_size,
+            layout_kind: LayoutKind::WholeBlob,
+            backend: ArchivedBackend::WholeBlob {
+                blob_path,
+                compression,
+            },
+        }
+    }
+
+    /// Constructs a lock-free handle for an already-located sequence of chunks on disk (no DB needed).
+    pub fn from_resolved_chunks(
+        file_hash: String,
+        raw_size: u64,
+        chunks: Vec<ResolvedChunkSlice>,
+    ) -> Self {
+        Self {
+            file_hash: file_hash.trim().to_ascii_lowercase(),
+            raw_size,
+            layout_kind: LayoutKind::Chunked,
+            backend: ArchivedBackend::Chunked { chunks },
+        }
+    }
+
     /// Reads the entire archived file into memory from CAS (completely independent of workspace disk).
     pub fn read_all(&self) -> VaultResult<Vec<u8>> {
         match &self.backend {

@@ -243,43 +243,23 @@ pub fn build_commit_graph_node(
     })
 }
 
-/// Creates a commit on `branch_name` with optimistic concurrency (`expected_head_id` -> 409 `HEAD_MOVED`)
-/// and idempotency (`idempotency_key`). All file hashing/compression occurs OUTSIDE the SQLite transaction.
-pub fn create_commit_v2(
-    db: &VaultDb,
+/// Pre-staged M3 file ready for fast SQLite commit in `commit_staged_v2`.
+#[derive(Debug, Clone)]
+pub struct StagedCommitV2File {
+    pub item: SnapshotFileInput,
+    pub staged: crate::storage_v2::StagedM3File,
+    pub mtime: i64,
+}
+
+/// Deduplicates paths and stages every commit file into CAS (auto-selecting M3 Zstd-frame /
+/// FastCDC / whole-blob layout + verifying byte-exact BLAKE3) completely WITHOUT SQLite locks.
+pub fn stage_commit_v2_files(
     cas: &CasStore,
-    input: CreateCommitV2Input,
-) -> VaultResult<CreateCommitV2Result> {
-    let (asset_id, variant_id) = resolve_asset_and_variant(db, &input.asset_id)?;
-    let branch_name = validate_ref_name(if input.branch_name.trim().is_empty() {
-        DEFAULT_BRANCH
-    } else {
-        &input.branch_name
-    })?;
-
-    // 1. Idempotency replay check (fast path before hashing files)
-    if let Some(ref key) = input.idempotency_key {
-        let clean_key = key.trim();
-        if !clean_key.is_empty() {
-            if let Some(existing_vid) = db.get_idempotent_commit(clean_key, &asset_id)? {
-                let commit = build_commit_graph_node(db, cas, &asset_id, &existing_vid)?;
-                let branch_ref = db
-                    .get_ref(&asset_id, RefKind::Branch, &branch_name)?
-                    .ok_or_else(|| {
-                        VaultError::NotFound(format!("Branch '{branch_name}' not found"))
-                    })?;
-                return Ok(CreateCommitV2Result {
-                    commit,
-                    branch_ref,
-                    idempotent_replay: true,
-                });
-            }
-        }
-    }
-
-    // 2. Deduplicate & stream files into CAS OUTSIDE the DB write lock (short-transaction rule)
+    files: Vec<SnapshotFileInput>,
+    known_archived_hashes: &HashSet<String>,
+) -> VaultResult<Vec<StagedCommitV2File>> {
     let mut normalized_inputs: BTreeMap<String, SnapshotFileInput> = BTreeMap::new();
-    for item in input.files {
+    for item in files {
         let norm_rel = normalize_rel_path(&item.rel_path)?;
         normalized_inputs.insert(
             norm_rel.clone(),
@@ -291,12 +271,7 @@ pub fn create_commit_v2(
         );
     }
 
-    let version_id = Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
-    // 2. Store files into CAS (auto-selecting M3 Zstd-frame / FastCDC / whole-blob layout) OUTSIDE SQLite lock!
-    let mut staged_files: Vec<(SnapshotFileInput, String, u64, u64, i64)> =
-        Vec::with_capacity(normalized_inputs.len());
-
+    let mut staged_files = Vec::with_capacity(normalized_inputs.len());
     for item in normalized_inputs.into_values() {
         let src_path = Path::new(&item.abs_source_path);
         if !src_path.is_file() {
@@ -311,14 +286,37 @@ pub fn create_commit_v2(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let (file_hash, raw_size, inc_stored) =
-            crate::storage_v2::store_file_default_chunked(db, cas, src_path)?;
-        staged_files.push((item, file_hash, raw_size, inc_stored, mtime));
+        let staged =
+            crate::storage_v2::stage_file_default_chunked(cas, src_path, known_archived_hashes)?;
+        staged_files.push(StagedCommitV2File {
+            item,
+            staged,
+            mtime,
+        });
     }
+    Ok(staged_files)
+}
 
+/// Commits pre-staged M3 CAS files into SQLite with optimistic concurrency (`expected_head_id`)
+/// and idempotency (`idempotency_key`), holding the DB write lock ONLY for fast SQLite operations.
+pub fn commit_staged_v2(
+    db: &VaultDb,
+    cas: &CasStore,
+    input: CreateCommitV2Input,
+    staged_files: Vec<StagedCommitV2File>,
+) -> VaultResult<CreateCommitV2Result> {
+    let (asset_id, variant_id) = resolve_asset_and_variant(db, &input.asset_id)?;
+    let branch_name = validate_ref_name(if input.branch_name.trim().is_empty() {
+        DEFAULT_BRANCH
+    } else {
+        &input.branch_name
+    })?;
+
+    let version_id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
     let variant = db.get_variant(&variant_id)?;
 
-    // 3. Atomic SQLite transaction: re-check idempotency, verify expectedHeadId, insert commit, advance ref!
+    // Atomic SQLite transaction: re-check idempotency, verify expectedHeadId, persist layouts/commit, advance ref!
     let conn = db.connection();
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let tx_res: VaultResult<(String, RefRecord, bool)> = (|| {
@@ -367,20 +365,22 @@ pub fn create_commit_v2(
         let mut total_stored_size: u64 = 0;
         let mut vf_list: Vec<VersionFile> = Vec::with_capacity(staged_files.len());
 
-        for (item, file_hash, raw_size, inc_stored, mtime) in staged_files {
+        for sf in staged_files {
+            let (file_hash, raw_size, inc_stored) =
+                crate::storage_v2::commit_staged_m3_file(db, &sf.staged)?;
             total_raw_size += raw_size;
             total_stored_size += inc_stored;
 
             let vf = VersionFile {
                 id: Uuid::new_v4().to_string(),
                 version_id: version_id.clone(),
-                rel_path: item.rel_path,
-                abs_source_path: item.abs_source_path,
-                role: item.role,
+                rel_path: sf.item.rel_path,
+                abs_source_path: sf.item.abs_source_path,
+                role: sf.item.role,
                 blake3_hash: file_hash,
                 raw_size,
                 stored_size: inc_stored,
-                mtime,
+                mtime: sf.mtime,
             };
             vf_list.push(vf);
         }
@@ -453,6 +453,47 @@ pub fn create_commit_v2(
             Err(err)
         }
     }
+}
+
+/// Creates a commit on `branch_name` with optimistic concurrency (`expected_head_id` -> 409 `HEAD_MOVED`)
+/// and idempotency (`idempotency_key`). All file hashing/compression occurs OUTSIDE the SQLite transaction.
+pub fn create_commit_v2(
+    db: &VaultDb,
+    cas: &CasStore,
+    mut input: CreateCommitV2Input,
+) -> VaultResult<CreateCommitV2Result> {
+    let (asset_id, _variant_id) = resolve_asset_and_variant(db, &input.asset_id)?;
+    let branch_name = validate_ref_name(if input.branch_name.trim().is_empty() {
+        DEFAULT_BRANCH
+    } else {
+        &input.branch_name
+    })?;
+
+    // 1. Idempotency replay check (fast path before hashing files)
+    if let Some(ref key) = input.idempotency_key {
+        let clean_key = key.trim();
+        if !clean_key.is_empty() {
+            if let Some(existing_vid) = db.get_idempotent_commit(clean_key, &asset_id)? {
+                let commit = build_commit_graph_node(db, cas, &asset_id, &existing_vid)?;
+                let branch_ref = db
+                    .get_ref(&asset_id, RefKind::Branch, &branch_name)?
+                    .ok_or_else(|| {
+                        VaultError::NotFound(format!("Branch '{branch_name}' not found"))
+                    })?;
+                return Ok(CreateCommitV2Result {
+                    commit,
+                    branch_ref,
+                    idempotent_replay: true,
+                });
+            }
+        }
+    }
+
+    // 2. Stage files into CAS (auto-selecting M3 Zstd-frame / FastCDC / whole-blob layout) OUTSIDE SQLite lock!
+    let files = std::mem::take(&mut input.files);
+    let empty_known = HashSet::new();
+    let staged_files = stage_commit_v2_files(cas, files, &empty_known)?;
+    commit_staged_v2(db, cas, input, staged_files)
 }
 
 /// Resolves a branch name, tag name, or raw commit ID to a verified commit ID on `asset_id`.

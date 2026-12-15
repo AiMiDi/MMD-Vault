@@ -23,10 +23,10 @@ use crate::v2_assemblies::{
     ResolveAssemblyResponse, SaveAssemblyRequest, SaveAssemblyResponse,
 };
 use crate::v2_downloads::{
-    build_download_plan, build_restore_plan, execute_download_plan, execute_safe_restore,
-    DownloadAndRestoreRegistry, DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest,
-    ExecuteDownloadResponse, ExecuteRestoreV2Request, ExecuteRestoreV2Response,
-    ReadyDownloadArtifact, RestorePlanRequest, RestorePlanResponse,
+    build_download_plan, build_restore_plan, execute_download_plan_with_handles,
+    execute_safe_restore, DownloadAndRestoreRegistry, DownloadPlanRequest, DownloadPlanResponse,
+    ExecuteDownloadRequest, ExecuteDownloadResponse, ExecuteRestoreV2Request,
+    ExecuteRestoreV2Response, ReadyDownloadArtifact, RestorePlanRequest, RestorePlanResponse,
 };
 use crate::v2_jobs::JobCancelRegistry;
 use crate::v2_m4l::{
@@ -44,9 +44,10 @@ use crate::v2_parts::{
 };
 use crate::v2_preview3d::{get_commit_preview_3d_v2, Preview3dQuery, Preview3dResponse};
 use crate::v2_workspace_service::{
-    build_workspace_summary_dto, ensure_workspace_writable, handle_sync_finalize_core,
-    handle_sync_prepare_core, is_workspace_write_enabled, map_copy_status_dto, map_shelf_dto,
-    map_workspace_plan_dto, ApplyShelfHttpRequest, ApplyShelfHttpResponse,
+    build_workspace_summary_dto, check_sync_finalize_idempotent, collect_sync_prepare_db_snapshot,
+    ensure_workspace_writable, execute_sync_prepare_disk_checks, handle_sync_finalize_preverified,
+    is_workspace_write_enabled, map_copy_status_dto, map_shelf_dto, map_workspace_plan_dto,
+    preverify_sync_finalize_files, ApplyShelfHttpRequest, ApplyShelfHttpResponse,
     BindOrFetchWorkspaceHttpRequest, BindOrFetchWorkspaceHttpResponse, CreateShelfHttpRequest,
     FrozenWorkspacePlan, ShelfEntryDto, SyncFinalizeRequest, SyncFinalizeResponse,
     SyncPrepareRequest, SyncPrepareResponse, WorkspaceActionPlanHttpRequest,
@@ -69,17 +70,18 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use vault_core::{
-    normalize_rel_path, AppSettings, ArchivedFileHandle, AssetGraphResponse, AssetRecord,
-    CommitManifestResponse, CreateCommitV2Input, CreateCommitV2Result, CreateVersionInput,
-    FileRole, FileRoleCounts, LibraryTree, MergeCommitInput, MergeCommitResult,
-    MergePreviewResponse, PmxQuickStats, PruneEmptyReport, RefKind, RefRecord, RestoreOptions,
-    RestoreReport, SnapshotFileInput, SourceType, SyncReceiveVersionPayload,
-    SyncReceiveVersionResult, UpdateVariantInput, VariantSummary, VaultEngine, VaultError, Version,
-    VersionFile,
+    execute_verify_targets, finalize_storage_stats_disk_usage, normalize_rel_path,
+    stage_commit_v2_files, stage_version_files, AppSettings, ArchivedFileHandle,
+    AssetGraphResponse, AssetRecord, CasStore, CommitManifestResponse, CreateCommitV2Input,
+    CreateCommitV2Result, CreateVersionInput, FileRole, FileRoleCounts, LibraryTree,
+    MergeCommitInput, MergeCommitResult, MergePreviewResponse, PmxQuickStats, PruneEmptyReport,
+    RefKind, RefRecord, RestoreOptions, RestoreReport, SnapshotFileInput, SourceType,
+    SyncReceiveVersionPayload, SyncReceiveVersionResult, UpdateVariantInput, VariantSummary,
+    VaultEngine, VaultError, Version, VersionFile,
 };
 use walkdir::WalkDir;
 
@@ -341,6 +343,9 @@ pub struct V2SyncBundle {
 
 pub struct AppState {
     engine: Mutex<VaultEngine>,
+    /// Lock-free / read-mostly handle to the Content-Addressed Store so heavy BLAKE3 hashing,
+    /// Zstd compression/decompression, and NAS disk I/O NEVER contend with `engine` SQLite queries!
+    cas: RwLock<CasStore>,
     settings: Mutex<AppSettings>,
     defaults: AppSettings,
     api_token: Option<String>,
@@ -392,8 +397,10 @@ impl AppState {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
 
+        let cas = engine.cas().clone();
         Ok(Self {
             engine: Mutex::new(engine),
+            cas: RwLock::new(cas),
             settings: Mutex::new(settings),
             defaults,
             api_token: clean_token,
@@ -402,6 +409,13 @@ impl AppState {
             workspace_plans: WorkspacePlanRegistry::default(),
             job_cancel: JobCancelRegistry::default(),
         })
+    }
+
+    pub fn cas_snapshot(&self) -> Result<CasStore, ApiError> {
+        self.cas
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| ApiError::internal("CasStore RwLock poisoned"))
     }
 
     pub fn api_token(&self) -> Option<&str> {
@@ -622,20 +636,27 @@ impl AppState {
             .and_then(|p| parse_pmx_summary_file(Path::new(&p.abs_source_path)).ok())
             .map(|summary| map_pmx_stats(&summary.stats));
 
+        // Heavy hashing, Zstd compression & CAS disk writes happen 100% OUTSIDE `self.engine` lock!
+        let cas = self.cas_snapshot()?;
+        let staged = stage_version_files(&cas, files)?;
+
         let engine = self.lock_engine()?;
-        let (version, _stored_files) = engine.create_version(CreateVersionInput {
-            variant_id: variant_id.to_string(),
-            parent_version_id: req.parent_version_id,
-            branch_name: req.branch_name,
-            version_label: req.version_label,
-            message: req.message.unwrap_or_default(),
-            is_release: req.is_release.unwrap_or(false),
-            source_type: SourceType::Snapshot,
-            source_ref: None,
-            thumbnail_path: None,
-            pmx_stats,
-            files,
-        })?;
+        let (version, _stored_files) = engine.commit_staged_version(
+            CreateVersionInput {
+                variant_id: variant_id.to_string(),
+                parent_version_id: req.parent_version_id,
+                branch_name: req.branch_name,
+                version_label: req.version_label,
+                message: req.message.unwrap_or_default(),
+                is_release: req.is_release.unwrap_or(false),
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats,
+                files: Vec::new(),
+            },
+            staged,
+        )?;
 
         Ok(version)
     }
@@ -667,12 +688,21 @@ impl AppState {
         &self,
         req: CompareVersionsRequest,
     ) -> Result<VersionCompareResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let from_version = engine.db().get_version(&req.from_version_id)?;
-        let to_version = engine.db().get_version(&req.to_version_id)?;
+        let (from_version, to_version, from_files, to_files, pmx_handles) = {
+            let engine = self.lock_engine()?;
+            let from_version = engine.db().get_version(&req.from_version_id)?;
+            let to_version = engine.db().get_version(&req.to_version_id)?;
 
-        let from_files = engine.db().list_version_files(&from_version.id)?;
-        let to_files = engine.db().list_version_files(&to_version.id)?;
+            let from_files = engine.db().list_version_files(&from_version.id)?;
+            let to_files = engine.db().list_version_files(&to_version.id)?;
+
+            let pmx_handles = select_pmx_diff_pair(&from_files, &to_files).and_then(|(f, t)| {
+                let fh = engine.open_archived_file(&f.blake3_hash).ok()?;
+                let th = engine.open_archived_file(&t.blake3_hash).ok()?;
+                Some((f.rel_path.clone(), fh, t.rel_path.clone(), th))
+            });
+            (from_version, to_version, from_files, to_files, pmx_handles)
+        };
 
         let from_map: BTreeMap<String, &VersionFile> =
             from_files.iter().map(|f| (f.rel_path.clone(), f)).collect();
@@ -742,8 +772,10 @@ impl AppState {
             }
         }
 
-        // Compute real PMX structural diff by reading both PMX blobs directly from CAS
-        let pmx_diff = compute_pmx_diff_from_cas(&engine, &from_files, &to_files);
+        // Compute real PMX structural diff lock-free from pre-opened CAS handles
+        let pmx_diff = pmx_handles.and_then(|(from_rel, from_h, to_rel, to_h)| {
+            compute_pmx_diff_from_handles(&from_rel, &from_h, &to_rel, &to_h, &from_files, &to_files)
+        });
 
         Ok(VersionCompareResponse {
             from_version,
@@ -760,19 +792,25 @@ impl AppState {
     }
 
     pub fn get_version_textures(&self, version_id: &str) -> Result<Vec<TextureItemDto>, ApiError> {
-        let engine = self.lock_engine()?;
-        let _ = engine.db().get_version(version_id)?;
-        let files = engine.db().list_version_files(version_id)?;
+        let texture_items: Vec<(VersionFile, Option<ArchivedFileHandle>)> = {
+            let engine = self.lock_engine()?;
+            let _ = engine.db().get_version(version_id)?;
+            let files = engine.db().list_version_files(version_id)?;
+            files
+                .into_iter()
+                .filter(|vf| vf.role == FileRole::Texture || vf.role == FileRole::Thumbnail)
+                .map(|vf| {
+                    let handle = engine.open_archived_file(&vf.blake3_hash).ok();
+                    (vf, handle)
+                })
+                .collect()
+        };
 
-        let mut textures = Vec::new();
-        for vf in files {
-            if vf.role != FileRole::Texture && vf.role != FileRole::Thumbnail {
-                continue;
-            }
-            // Prefer probing from immutable CAS blob so historical versions preserve exact snapshot dimensions!
-            let meta = engine
-                .read_blob(&vf.blake3_hash)
-                .ok()
+        let mut textures = Vec::with_capacity(texture_items.len());
+        for (vf, handle) in texture_items {
+            // Prefer probing from immutable CAS blob (lock-free) so historical versions preserve exact snapshot dimensions!
+            let meta = handle
+                .and_then(|h| h.read_all().ok())
                 .and_then(|bytes| probe_image_bytes(&bytes, &vf.rel_path))
                 .or_else(|| {
                     if !vf.abs_source_path.is_empty() && Path::new(&vf.abs_source_path).is_file() {
@@ -815,7 +853,7 @@ impl AppState {
         // SavePoints manifest is newest-first; import oldest-first to preserve parent chain.
         entries.reverse();
 
-        let engine = self.lock_engine()?;
+        let cas = self.cas_snapshot()?;
         let mut imported = Vec::new();
         let mut skipped_count: u64 = 0;
 
@@ -824,11 +862,14 @@ impl AppState {
                 skipped_count += 1;
                 continue;
             }
-            if engine
-                .db()
-                .find_version_by_source_ref(variant_id, SourceType::Savepoints, &sp.id)?
-                .is_some()
-            {
+            let already_imported = {
+                let engine = self.lock_engine()?;
+                engine
+                    .db()
+                    .find_version_by_source_ref(variant_id, SourceType::Savepoints, &sp.id)?
+                    .is_some()
+            };
+            if already_imported {
                 skipped_count += 1;
                 continue;
             }
@@ -871,22 +912,28 @@ impl AppState {
                 sp.message.clone()
             };
 
-            let (ver, _) = engine.create_version(CreateVersionInput {
-                variant_id: variant_id.to_string(),
-                parent_version_id: None,
-                branch_name: Some("savepoints".to_string()),
-                version_label: Some(sp.version_label.clone()),
-                message: msg,
-                is_release,
-                source_type: SourceType::Savepoints,
-                source_ref: Some(sp.id.clone()),
-                thumbnail_path: sp
-                    .thumbnail_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                pmx_stats: None,
-                files,
-            })?;
+            // Stage SavePoint files into CAS lock-free before committing metadata!
+            let staged = stage_version_files(&cas, files)?;
+            let engine = self.lock_engine()?;
+            let (ver, _) = engine.commit_staged_version(
+                CreateVersionInput {
+                    variant_id: variant_id.to_string(),
+                    parent_version_id: None,
+                    branch_name: Some("savepoints".to_string()),
+                    version_label: Some(sp.version_label.clone()),
+                    message: msg,
+                    is_release,
+                    source_type: SourceType::Savepoints,
+                    source_ref: Some(sp.id.clone()),
+                    thumbnail_path: sp
+                        .thumbnail_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string()),
+                    pmx_stats: None,
+                    files: Vec::new(),
+                },
+                staged,
+            )?;
             imported.push(ver);
         }
 
@@ -929,12 +976,29 @@ impl AppState {
         version_id: &str,
         req: ExportReleaseHttpRequest,
     ) -> Result<ExportReleaseResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let version = engine.db().get_version(version_id)?;
-        let variant = engine.db().get_variant(&version.variant_id)?;
-        let version_files = engine.db().list_version_files(version_id)?;
+        let (version, variant, version_files, handles, vault_root) = {
+            let engine = self.lock_engine()?;
+            let version = engine.db().get_version(version_id)?;
+            let variant = engine.db().get_variant(&version.variant_id)?;
+            let version_files = engine.db().list_version_files(version_id)?;
+            let mut handles: HashMap<String, ArchivedFileHandle> =
+                HashMap::with_capacity(version_files.len());
+            for vf in &version_files {
+                if !handles.contains_key(&vf.blake3_hash) {
+                    let h = engine.open_archived_file(&vf.blake3_hash)?;
+                    handles.insert(vf.blake3_hash.clone(), h);
+                }
+            }
+            (
+                version,
+                variant,
+                version_files,
+                handles,
+                engine.vault_root().to_path_buf(),
+            )
+        };
 
-        // Stage exact historical version bytes from CAS into a temporary directory
+        // Stage exact historical version bytes from CAS lock-free into a temporary directory
         let staging = TempDir::new().map_err(|e| ApiError::internal(e.to_string()))?;
         let mut pkg_files: Vec<PackageFileEntry> = Vec::with_capacity(version_files.len());
         let mut has_pmx = false;
@@ -942,10 +1006,21 @@ impl AppState {
         for vf in &version_files {
             let safe_rel = normalize_rel_path(&vf.rel_path)?;
             let staged_path = staging.path().join(Path::new(&safe_rel));
-            let comp = engine.db().get_blob(&vf.blake3_hash)?.map(|b| b.compression);
-            engine
-                .cas()
-                .extract_blob_to_file(&vf.blake3_hash, comp, &staged_path)?;
+            if let Some(parent) = staged_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
+            }
+            let handle = handles.get(&vf.blake3_hash).ok_or_else(|| {
+                ApiError::missing_dependency(vec![format!("{} ({})", vf.rel_path, vf.blake3_hash)])
+            })?;
+            {
+                let mut writer = std::io::BufWriter::new(
+                    fs::File::create(&staged_path)
+                        .map_err(|e| ApiError::internal(e.to_string()))?,
+                );
+                handle.stream_to_writer(&mut writer)?;
+                std::io::Write::flush(&mut writer)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            }
 
             if vf.role == FileRole::Pmx {
                 has_pmx = true;
@@ -963,7 +1038,7 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| engine.vault_root().join("exports"));
+            .unwrap_or_else(|| vault_root.join("exports"));
 
         let pack_req = ReleasePackageRequest {
             model_name: variant.name.clone(),
@@ -1003,7 +1078,11 @@ impl AppState {
             if vault_changed {
                 let new_engine = VaultEngine::open(&new_settings.vault_root)?;
                 new_engine.db().save_app_settings(&new_settings)?;
+                let new_cas = new_engine.cas().clone();
                 *engine = new_engine;
+                if let Ok(mut cas_guard) = self.cas.write() {
+                    *cas_guard = new_cas;
+                }
             } else {
                 engine.db().save_app_settings(&new_settings)?;
             }
@@ -1014,10 +1093,23 @@ impl AppState {
     }
 
     pub fn verify_vault(&self) -> Result<VaultVerifyResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let report = engine.verify_vault()?;
-        let unreferenced = engine.db().recompute_blob_ref_counts()?.len() as u64;
-        let stats = engine.get_vault_stats()?;
+        // Phase 1: Pure SQLite metadata snapshot (sub-millisecond, 0 disk I/O)
+        let targets = {
+            let engine = self.lock_engine()?;
+            engine.snapshot_verify_targets()?
+        };
+
+        // Phase 2: Stream & BLAKE3-verify every object/chunk on disk 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let report = execute_verify_targets(&cas, targets);
+
+        // Phase 3: Recompute ref counts & stats under brief SQLite lock
+        let (unreferenced, stats) = {
+            let engine = self.lock_engine()?;
+            let unreferenced = engine.db().recompute_blob_ref_counts()?.len() as u64;
+            let stats = engine.get_vault_stats()?;
+            (unreferenced, stats)
+        };
 
         Ok(VaultVerifyResponse {
             ok: report.ok,
@@ -1116,13 +1208,13 @@ impl AppState {
     }
 
     pub fn read_raw_file(&self, candidate_path: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
+        let cache_dir = self.cas_snapshot()?.cache_dir();
         let allowed_roots = {
             let settings = self.lock_settings()?;
-            let engine = self.lock_engine()?;
             let mut roots = vec![
                 PathBuf::from(&settings.workspace_root),
                 PathBuf::from(&settings.vault_root),
-                engine.cas().cache_dir(),
+                cache_dir,
             ];
             if !self.defaults.workspace_root.is_empty() {
                 roots.push(PathBuf::from(&self.defaults.workspace_root));
@@ -1138,15 +1230,21 @@ impl AppState {
     }
 
     pub fn read_blob_raw(&self, hash: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
-        let engine = self.lock_engine()?;
-        let bytes = engine.read_blob(hash)?;
+        let handle = {
+            let engine = self.lock_engine()?;
+            engine.open_archived_file(hash)?
+        };
+        let bytes = handle.read_all()?;
         let mime = sniff_content_type(&bytes);
         Ok((bytes, mime))
     }
 
     pub fn read_blob_bytes(&self, hash: &str) -> Result<Vec<u8>, ApiError> {
-        let engine = self.lock_engine()?;
-        Ok(engine.read_blob(hash)?)
+        let handle = {
+            let engine = self.lock_engine()?;
+            engine.open_archived_file(hash)?
+        };
+        Ok(handle.read_all()?)
     }
 
     // -------------------------------------------------------------------------
@@ -1154,8 +1252,58 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn check_blobs(&self, req: BlobCheckRequest) -> Result<BlobCheckResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let (existing, missing) = engine.check_blobs(&req.hashes)?;
+        let cas = self.cas_snapshot()?;
+        let mut existing_on_disk = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+
+        // Phase 1: Disk existence probes run 100% OUTSIDE `self.engine` lock!
+        for raw_hash in &req.hashes {
+            let h = raw_hash.trim().to_ascii_lowercase();
+            if h.is_empty() || !seen.insert(h.clone()) {
+                continue;
+            }
+            if let Some((_path, comp, stored_size)) = cas.locate_existing_blob(&h)? {
+                existing_on_disk.push((h, comp, stored_size));
+            } else {
+                missing.push(h);
+            }
+        }
+
+        // Phase 2: Fast SQLite check to find any on-disk orphan blobs missing DB rows
+        let missing_in_db: Vec<(String, vault_core::CompressionKind, u64)> =
+            if existing_on_disk.is_empty() {
+                Vec::new()
+            } else {
+                let engine = self.lock_engine()?;
+                let mut orphans = Vec::new();
+                for (h, comp, stored_size) in &existing_on_disk {
+                    if engine.db().get_blob(h)?.is_none() {
+                        orphans.push((h.clone(), *comp, *stored_size));
+                    }
+                }
+                orphans
+            };
+
+        // Phase 3: Only decompress orphans OUTSIDE lock, then register in a tiny SQLite lock
+        if !missing_in_db.is_empty() {
+            let mut recovered = Vec::with_capacity(missing_in_db.len());
+            for (h, comp, stored_size) in missing_in_db {
+                let raw_size = cas
+                    .read_blob_bytes(&h, Some(comp))
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(stored_size);
+                recovered.push((h, raw_size, stored_size, comp));
+            }
+            let engine = self.lock_engine()?;
+            for (h, raw_size, stored_size, comp) in recovered {
+                let _ = engine
+                    .db()
+                    .ensure_blob_present(&h, raw_size, stored_size, comp);
+            }
+        }
+
+        let existing = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
         Ok(BlobCheckResponse { existing, missing })
     }
 
@@ -1164,8 +1312,21 @@ impl AppState {
         expected_hash: &str,
         data: &[u8],
     ) -> Result<PutBlobResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let (info, existed) = engine.put_verified_blob(expected_hash, data)?;
+        // Phase 1: BLAKE3 verify + Zstd compress + atomic disk write 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let info = cas.put_bytes_verified(expected_hash, data)?;
+
+        // Phase 2: Sub-millisecond SQLite metadata upsert ONLY
+        let db_existed = {
+            let engine = self.lock_engine()?;
+            engine.db().ensure_blob_present(
+                &info.blake3_hash,
+                info.raw_size,
+                info.stored_size,
+                info.compression,
+            )?
+        };
+        let existed = info.deduplicated && db_existed;
         Ok(PutBlobResponse {
             blake3_hash: info.blake3_hash,
             raw_size: info.raw_size,
@@ -1176,10 +1337,32 @@ impl AppState {
 
     pub fn receive_synced_version(
         &self,
-        payload: SyncReceiveVersionPayload,
+        mut payload: SyncReceiveVersionPayload,
     ) -> Result<SyncReceiveVersionResult, ApiError> {
+        if payload.version_id.trim().is_empty() {
+            return Err(ApiError::bad_request("versionId cannot be empty"));
+        }
+
+        // Fast idempotency check before probing disk
+        {
+            let engine = self.lock_engine()?;
+            if let Ok(existing_ver) = engine.db().get_version(&payload.version_id) {
+                return Ok(SyncReceiveVersionResult {
+                    version_id: existing_ver.id,
+                    variant_id: existing_ver.variant_id,
+                    synced: true,
+                    already_existed: true,
+                });
+            }
+        }
+
+        // Locate all referenced blobs on disk OUTSIDE `self.engine` lock!
+        let cas = self.cas_snapshot()?;
+        let files = std::mem::take(&mut payload.files);
+        let resolved = VaultEngine::locate_synced_version_blobs(&cas, files)?;
+
         let engine = self.lock_engine()?;
-        Ok(engine.receive_synced_version(payload)?)
+        Ok(engine.receive_synced_version_with_resolved(payload, resolved)?)
     }
 
     pub fn get_version_bundle(&self, version_id: &str) -> Result<VersionBundleResponse, ApiError> {
@@ -1234,11 +1417,6 @@ impl AppState {
             )
         })?;
 
-        let engine = self.lock_engine()?;
-        let _ = engine.db().get_variant(variant_id)?;
-        let thumbs_dir = engine.cas().thumbnails_dir();
-        fs::create_dir_all(&thumbs_dir).map_err(|e| ApiError::internal(e.to_string()))?;
-
         let safe_stem: String = variant_id
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -1246,6 +1424,16 @@ impl AppState {
         if safe_stem.is_empty() {
             return Err(ApiError::bad_request("Invalid variant ID"));
         }
+
+        // Verify variant exists under brief lock before touching disk
+        {
+            let engine = self.lock_engine()?;
+            let _ = engine.db().get_variant(variant_id)?;
+        }
+
+        // Disk writes & atomic rename happen 100% OUTSIDE `self.engine` lock!
+        let thumbs_dir = self.cas_snapshot()?.thumbnails_dir();
+        fs::create_dir_all(&thumbs_dir).map_err(|e| ApiError::internal(e.to_string()))?;
 
         // Clean up any older thumbnail with a different image extension for this variant
         for old_ext in ["png", "jpg", "webp"] {
@@ -1267,7 +1455,10 @@ impl AppState {
         })?;
 
         let path_str = target_path.to_string_lossy().to_string();
-        engine.db().update_variant_thumbnail(variant_id, &path_str)?;
+        {
+            let engine = self.lock_engine()?;
+            engine.db().update_variant_thumbnail(variant_id, &path_str)?;
+        }
 
         Ok(UploadThumbnailResponse {
             variant_id: variant_id.to_string(),
@@ -1434,21 +1625,65 @@ impl AppState {
             .and_then(|p| parse_pmx_summary_file(Path::new(&p.abs_source_path)).ok())
             .map(|summary| map_pmx_stats(&summary.stats));
 
+        // Fast idempotency check before staging large files into CAS
+        if let Some(ref key) = req.idempotency_key {
+            let clean_key = key.trim();
+            if !clean_key.is_empty() {
+                let engine = self.lock_engine()?;
+                let br_name = vault_core::v2_engine::validate_ref_name(
+                    if req.branch_name.trim().is_empty() {
+                        vault_core::DEFAULT_BRANCH
+                    } else {
+                        &req.branch_name
+                    },
+                )?;
+                if let Some(existing_vid) =
+                    engine.db().get_idempotent_commit(clean_key, &asset_id)?
+                {
+                    let commit = vault_core::v2_engine::build_commit_graph_node(
+                        engine.db(),
+                        engine.cas(),
+                        &asset_id,
+                        &existing_vid,
+                    )?;
+                    let branch_ref = engine
+                        .db()
+                        .get_ref(&asset_id, RefKind::Branch, &br_name)?
+                        .ok_or_else(|| {
+                            ApiError::not_found(format!("Branch '{br_name}' not found"))
+                        })?;
+                    return Ok(CreateCommitV2Result {
+                        commit,
+                        branch_ref,
+                        idempotent_replay: true,
+                    });
+                }
+            }
+        }
+
+        // Heavy hashing, M3 chunking, Zstd compression & verification happen 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let empty_known = HashSet::new();
+        let staged = stage_commit_v2_files(&cas, files, &empty_known)?;
+
         let engine = self.lock_engine()?;
-        Ok(engine.create_commit_v2(CreateCommitV2Input {
-            asset_id,
-            branch_name: req.branch_name,
-            expected_head_id: req.expected_head_id,
-            idempotency_key: req.idempotency_key,
-            version_label: req.version_label,
-            message: req.message,
-            is_release: req.is_release,
-            source_type: SourceType::Snapshot,
-            source_ref: None,
-            thumbnail_path: None,
-            pmx_stats,
-            files,
-        })?)
+        Ok(engine.commit_staged_v2(
+            CreateCommitV2Input {
+                asset_id,
+                branch_name: req.branch_name,
+                expected_head_id: req.expected_head_id,
+                idempotency_key: req.idempotency_key,
+                version_label: req.version_label,
+                message: req.message,
+                is_release: req.is_release,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats,
+                files: Vec::new(),
+            },
+            staged,
+        )?)
     }
 
     pub fn preview_merge_v2(
@@ -1513,8 +1748,23 @@ impl AppState {
         req: ExecuteDownloadRequest,
     ) -> Result<ExecuteDownloadResponse, ApiError> {
         let frozen = self.v2_registry.get_download_plan(&req.plan_id)?;
-        let engine = self.lock_engine()?;
-        let artifact = execute_download_plan(&engine, &frozen)?;
+
+        // Phase 1: Pre-open CAS handles under a brief lock (0 file payload streaming!)
+        let (handles, vault_root) = {
+            let engine = self.lock_engine()?;
+            let mut map = HashMap::with_capacity(frozen.response.entries.len());
+            for entry in &frozen.response.entries {
+                if !map.contains_key(&entry.blake3_hash) {
+                    if let Ok(h) = engine.open_archived_file(&entry.blake3_hash) {
+                        map.insert(entry.blake3_hash.clone(), h);
+                    }
+                }
+            }
+            (map, engine.vault_root().to_path_buf())
+        };
+
+        // Phase 2: Stream all files into ZIP64 / raw export & BLAKE3 hash 100% LOCK-FREE!
+        let artifact = execute_download_plan_with_handles(&vault_root, &frozen, &handles)?;
         let resp = ExecuteDownloadResponse {
             download_id: artifact.download_id.clone(),
             plan_id: frozen.response.plan_id.clone(),
@@ -1584,8 +1834,58 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn check_chunks_v2(&self, req: ChunkCheckRequest) -> Result<ChunkCheckResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let (existing, missing) = engine.check_chunks(&req.hashes)?;
+        let cas = self.cas_snapshot()?;
+        let mut existing_on_disk = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+
+        // Phase 1: Disk existence probes run 100% OUTSIDE `self.engine` lock!
+        for raw_hash in &req.hashes {
+            let h = raw_hash.trim().to_ascii_lowercase();
+            if h.is_empty() || !seen.insert(h.clone()) {
+                continue;
+            }
+            if let Some((_path, codec, stored_size)) = cas.locate_existing_chunk(&h)? {
+                existing_on_disk.push((h, codec, stored_size));
+            } else {
+                missing.push(h);
+            }
+        }
+
+        // Phase 2: Fast SQLite check to see if any on-disk orphan chunks need DB registration
+        let missing_in_db: Vec<(String, vault_core::CompressionKind, u64)> =
+            if existing_on_disk.is_empty() {
+                Vec::new()
+            } else {
+                let engine = self.lock_engine()?;
+                let mut orphans = Vec::new();
+                for (h, codec, stored_size) in &existing_on_disk {
+                    if engine.db().get_chunk(h)?.is_none() {
+                        orphans.push((h.clone(), *codec, *stored_size));
+                    }
+                }
+                orphans
+            };
+
+        // Phase 3: Only decompress orphans OUTSIDE lock, then register in tiny SQLite lock
+        if !missing_in_db.is_empty() {
+            let mut recovered = Vec::with_capacity(missing_in_db.len());
+            for (h, codec, stored_size) in missing_in_db {
+                let raw_size = cas
+                    .read_chunk_bytes_verified(&h, Some(codec))
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(stored_size);
+                recovered.push((h, raw_size, stored_size, codec));
+            }
+            let engine = self.lock_engine()?;
+            for (h, raw_size, stored_size, codec) in recovered {
+                let _ = engine
+                    .db()
+                    .ensure_chunk_present(&h, raw_size, stored_size, codec);
+            }
+        }
+
+        let existing = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
         Ok(ChunkCheckResponse { existing, missing })
     }
 
@@ -1595,8 +1895,21 @@ impl AppState {
         raw_data: &[u8],
         try_compress: bool,
     ) -> Result<PutChunkResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let (info, existed) = engine.put_verified_chunk(expected_hash, raw_data, try_compress)?;
+        // Phase 1: BLAKE3 verify + Zstd compress + atomic disk write 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let info = cas.put_chunk_verified(expected_hash, raw_data, try_compress)?;
+
+        // Phase 2: Sub-millisecond SQLite metadata upsert ONLY
+        let db_existed = {
+            let engine = self.lock_engine()?;
+            engine.db().ensure_chunk_present(
+                &info.chunk_hash,
+                info.raw_size,
+                info.stored_size,
+                info.codec,
+            )?
+        };
+        let existed = info.deduplicated && db_existed;
         Ok(PutChunkResponse {
             chunk_hash: info.chunk_hash,
             raw_size: info.raw_size,
@@ -1607,39 +1920,103 @@ impl AppState {
     }
 
     pub fn read_chunk_raw_v2(&self, chunk_hash: &str) -> Result<Vec<u8>, ApiError> {
-        let engine = self.lock_engine()?;
-        Ok(engine.read_chunk_verified(chunk_hash)?)
+        // 100% LOCK-FREE read + BLAKE3 verification directly from CAS!
+        let cas = self.cas_snapshot()?;
+        Ok(cas.read_chunk_bytes_verified(chunk_hash, None)?)
     }
 
     pub fn read_archived_file_bytes_v2(&self, file_hash: &str) -> Result<Vec<u8>, ApiError> {
-        let engine = self.lock_engine()?;
-        Ok(engine.read_blob(file_hash)?)
+        let handle = {
+            let engine = self.lock_engine()?;
+            engine.open_archived_file(file_hash)?
+        };
+        Ok(handle.read_all()?)
     }
 
     pub fn sync_prepare_v2(&self, req: SyncPrepareRequest) -> Result<SyncPrepareResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        handle_sync_prepare_core(&engine, req)
+        // Phase 1: Pure SQLite metadata snapshot (sub-millisecond, 0 disk I/O)
+        let snap = {
+            let engine = self.lock_engine()?;
+            collect_sync_prepare_db_snapshot(&engine, &req)?
+        };
+
+        // Phase 2: All disk existence probes & orphan verification 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let (resp, orphans) = execute_sync_prepare_disk_checks(&cas, &req, snap)?;
+
+        // Phase 3: Register any orphan chunks under a brief lock
+        if !orphans.is_empty() {
+            let engine = self.lock_engine()?;
+            for (ch, raw_size, stored_size, codec) in orphans {
+                let _ = engine
+                    .db()
+                    .ensure_chunk_present(&ch, raw_size, stored_size, codec);
+            }
+        }
+        Ok(resp)
     }
 
     pub fn sync_finalize_v2(
         &self,
         req: SyncFinalizeRequest,
     ) -> Result<SyncFinalizeResponse, ApiError> {
+        // Fast idempotency check before streaming & verifying chunks on disk
+        {
+            let engine = self.lock_engine()?;
+            if let Some(replay) = check_sync_finalize_idempotent(&engine, &req)? {
+                return Ok(replay);
+            }
+        }
+
+        // Phase 1: Locate all blobs/chunks & stream-verify full chunked BLAKE3 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let preverified = preverify_sync_finalize_files(&cas, &req)?;
+
+        // Phase 2: Commit manifest atomically inside fast SQLite transaction
         let engine = self.lock_engine()?;
-        handle_sync_finalize_core(&engine, req)
+        handle_sync_finalize_preverified(&engine, req, preverified)
     }
 
     pub fn storage_stats_v2(&self) -> Result<StorageStatsHttpResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let s = engine.storage_stats_v2()?;
+        // Phase 1: Pure SQLite aggregates under brief lock (0 directory walks!)
+        let (s_db, total_chunks, copy_dirs, per_char) = {
+            let engine = self.lock_engine()?;
+            let s = engine.storage_stats_v2_db_part()?;
+            let total_chunks = engine.db().count_total_file_chunks().unwrap_or(0);
+            let copy_dirs: Vec<PathBuf> = engine
+                .db()
+                .list_working_copies(None)?
+                .into_iter()
+                .map(|wc| PathBuf::from(wc.local_dir))
+                .collect();
 
-        // Compute total chunk reference occurrences across all chunked files + working copy disk bytes
-        let total_chunks = engine.db().count_total_file_chunks().unwrap_or(0);
+            let mut per_char = Vec::with_capacity(s.per_character_breakdown.len());
+            for c in &s.per_character_breakdown {
+                let variant_count = engine
+                    .db()
+                    .count_character_variants(&c.character_id)
+                    .unwrap_or(0);
+                per_char.push(StorageCharacterBreakdownDto {
+                    character_id: c.character_id.clone(),
+                    character_name: c.character_name.clone(),
+                    variant_count,
+                    version_count: c.version_count,
+                    file_count: c.file_count,
+                    logical_bytes: c.logical_bytes,
+                    unique_bytes: c.unique_file_bytes,
+                    unique_file_bytes: c.unique_file_bytes,
+                    stored_bytes: c.unique_file_bytes,
+                });
+            }
+            (s, total_chunks, copy_dirs, per_char)
+        };
 
-        let copies = engine.db().list_working_copies(None)?;
+        // Phase 2: All recursive directory walks (cache/, exports/, working_copies) 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let s = finalize_storage_stats_disk_usage(s_db, &cas);
+
         let mut workspace_copies_bytes: u64 = 0;
-        for wc in &copies {
-            let p = Path::new(&wc.local_dir);
+        for p in &copy_dirs {
             if p.is_dir() {
                 for entry in WalkDir::new(p).follow_links(false).into_iter().flatten() {
                     if entry.file_type().is_file() {
@@ -1649,25 +2026,6 @@ impl AppState {
                     }
                 }
             }
-        }
-
-        let mut per_char = Vec::with_capacity(s.per_character_breakdown.len());
-        for c in s.per_character_breakdown {
-            let variant_count = engine
-                .db()
-                .count_character_variants(&c.character_id)
-                .unwrap_or(0);
-            per_char.push(StorageCharacterBreakdownDto {
-                character_id: c.character_id,
-                character_name: c.character_name,
-                variant_count,
-                version_count: c.version_count,
-                file_count: c.file_count,
-                logical_bytes: c.logical_bytes,
-                unique_bytes: c.unique_file_bytes,
-                unique_file_bytes: c.unique_file_bytes,
-                stored_bytes: c.unique_file_bytes,
-            });
         }
 
         Ok(StorageStatsHttpResponse {
@@ -2784,11 +3142,10 @@ fn select_primary_pmx_from_inputs(files: &[SnapshotFileInput]) -> Option<&Snapsh
     pmx_files.last().copied()
 }
 
-fn compute_pmx_diff_from_cas(
-    engine: &VaultEngine,
-    from_files: &[VersionFile],
-    to_files: &[VersionFile],
-) -> Option<PmxDiffReport> {
+fn select_pmx_diff_pair<'a>(
+    from_files: &'a [VersionFile],
+    to_files: &'a [VersionFile],
+) -> Option<(&'a VersionFile, &'a VersionFile)> {
     let from_pmx_list: Vec<&VersionFile> = from_files
         .iter()
         .filter(|f| f.role == FileRole::Pmx)
@@ -2813,32 +3170,41 @@ fn compute_pmx_diff_from_cas(
         }
     }
 
-    let (from_pmx, to_pmx) = if !common_pairs.is_empty() {
+    if !common_pairs.is_empty() {
         common_pairs.sort_by_key(|(f, _)| {
             let is_lite = f.rel_path.to_ascii_lowercase().contains("lite");
             (if is_lite { 0 } else { 1 }, f.raw_size)
         });
-        *common_pairs.last()?
+        common_pairs.last().copied()
     } else {
         let best_from = *from_pmx_list.iter().max_by_key(|f| f.raw_size)?;
         let best_to = *to_pmx_list.iter().max_by_key(|f| f.raw_size)?;
-        (best_from, best_to)
-    };
+        Some((best_from, best_to))
+    }
+}
 
-    let from_bytes = engine.read_blob(&from_pmx.blake3_hash).ok()?;
-    let to_bytes = engine.read_blob(&to_pmx.blake3_hash).ok()?;
+fn compute_pmx_diff_from_handles(
+    from_rel: &str,
+    from_handle: &ArchivedFileHandle,
+    to_rel: &str,
+    to_handle: &ArchivedFileHandle,
+    from_files: &[VersionFile],
+    to_files: &[VersionFile],
+) -> Option<PmxDiffReport> {
+    let from_bytes = from_handle.read_all().ok()?;
+    let to_bytes = to_handle.read_all().ok()?;
 
     let from_doc = parse_pmx_bytes(&from_bytes).ok()?;
     let to_doc = parse_pmx_bytes(&to_bytes).ok()?;
 
-    let from_tex_hashes = build_pmx_texture_hash_map(&from_pmx.rel_path, from_files);
-    let to_tex_hashes = build_pmx_texture_hash_map(&to_pmx.rel_path, to_files);
+    let from_tex_hashes = build_pmx_texture_hash_map(from_rel, from_files);
+    let to_tex_hashes = build_pmx_texture_hash_map(to_rel, to_files);
 
     Some(diff_pmx_with_texture_hashes(
         &from_doc,
         &to_doc,
-        &from_pmx.rel_path,
-        &to_pmx.rel_path,
+        from_rel,
+        to_rel,
         Some(&from_tex_hashes),
         Some(&to_tex_hashes),
     ))

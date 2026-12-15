@@ -20,7 +20,7 @@ use crate::v2_m4l::CompatibilityPreviewRequest;
 use crate::v2_media::{PreviewAudioPairingsRequest, SaveMediaTracksRequest};
 use crate::v2_parts::{ExtractPartRequest, IndexPartsRequest, SearchPartsQuery};
 use crate::v2_preview3d::Preview3dQuery;
-use crate::v2_streaming::{body_from_blocking_reader, body_from_disk_file};
+use crate::v2_streaming::body_from_blocking_reader;
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
     ApplyShelfHttpRequest, BindOrFetchWorkspaceHttpRequest, CreateShelfHttpRequest,
@@ -907,7 +907,11 @@ async fn handle_v2_download_content(
         ParsedRange::Full => {
             // Bounded-memory streaming for multi-GB ZIP64 & raw downloads!
             let p = art.file_path.clone();
-            let body = body_from_disk_file(p).map_err(|e| ApiError::internal(e.to_string()))?;
+            let file = run_blocking(move || {
+                std::fs::File::open(p).map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .await?;
+            let body = body_from_blocking_reader(file);
             Ok((
                 StatusCode::OK,
                 [

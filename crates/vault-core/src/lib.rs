@@ -12,14 +12,22 @@ use std::path::{Path, PathBuf};
 
 pub use archive_reader::{
     is_archived_file_available, open_archived_file, ArchivedFileHandle, ArchivedStreamReader,
+    ResolvedChunkSlice,
 };
 pub use cas::{CasStore, StoredBlobInfo, StoredChunkInfo};
 pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
 pub use models::*;
-pub use v2_engine::{CommitEntrySource, SynthesizedCommitEntry};
+pub use storage_v2::{
+    commit_staged_m3_file, compute_storage_stats_db_part, finalize_storage_stats_disk_usage,
+    stage_file_default_chunked, stage_file_with_chunking, StagedM3File,
+};
+pub use v2_engine::{
+    stage_commit_v2_files, CommitEntrySource, StagedCommitV2File, SynthesizedCommitEntry,
+};
 pub use versioning::{
-    collect_directory_files, normalize_rel_path, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
+    collect_directory_files, execute_verify_targets, normalize_rel_path, snapshot_verify_targets,
+    stage_version_files, StagedVersionFile, VerifyTarget, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
 };
 pub use workspace::{
     BindOrFetchInput, CreateShelfInput, PlanWorkspaceActionInput, RemoteVerificationContext,
@@ -64,6 +72,14 @@ impl VaultEngine {
         input: CreateVersionInput,
     ) -> VaultResult<(Version, Vec<VersionFile>)> {
         versioning::create_version(&self.db, &self.cas, input, true)
+    }
+
+    pub fn commit_staged_version(
+        &self,
+        input: CreateVersionInput,
+        staged: Vec<StagedVersionFile>,
+    ) -> VaultResult<(Version, Vec<VersionFile>)> {
+        versioning::commit_staged_version(&self.db, input, staged, true)
     }
 
     pub fn create_version_from_dir(
@@ -114,6 +130,10 @@ impl VaultEngine {
 
     pub fn verify_vault(&self) -> VaultResult<VaultVerifyReport> {
         versioning::verify_vault(&self.db, &self.cas)
+    }
+
+    pub fn snapshot_verify_targets(&self) -> VaultResult<Vec<VerifyTarget>> {
+        versioning::snapshot_verify_targets(&self.db)
     }
 
     pub fn garbage_collect(&self) -> VaultResult<GcReport> {
@@ -170,6 +190,14 @@ impl VaultEngine {
 
     pub fn create_commit_v2(&self, input: CreateCommitV2Input) -> VaultResult<CreateCommitV2Result> {
         v2_engine::create_commit_v2(&self.db, &self.cas, input)
+    }
+
+    pub fn commit_staged_v2(
+        &self,
+        input: CreateCommitV2Input,
+        staged: Vec<StagedCommitV2File>,
+    ) -> VaultResult<CreateCommitV2Result> {
+        v2_engine::commit_staged_v2(&self.db, &self.cas, input, staged)
     }
 
     pub fn preview_merge(
@@ -273,6 +301,10 @@ impl VaultEngine {
 
     pub fn storage_stats_v2(&self) -> VaultResult<StorageStatsResponse> {
         storage_v2::compute_storage_stats(&self.db, &self.cas)
+    }
+
+    pub fn storage_stats_v2_db_part(&self) -> VaultResult<StorageStatsResponse> {
+        storage_v2::compute_storage_stats_db_part(&self.db)
     }
 
     pub fn estimate_storage_v2(
@@ -416,10 +448,47 @@ impl VaultEngine {
         Ok((info, existed))
     }
 
+    /// Locates all referenced blobs on disk completely lock-free before committing a synced version.
+    pub fn locate_synced_version_blobs(
+        cas: &CasStore,
+        files: Vec<SyncVersionFilePayload>,
+    ) -> VaultResult<Vec<(SyncVersionFilePayload, String, CompressionKind, u64)>> {
+        let mut resolved_blobs: Vec<(SyncVersionFilePayload, String, CompressionKind, u64)> =
+            Vec::with_capacity(files.len());
+        let mut missing_hashes = Vec::new();
+        for f in files {
+            let norm_rel = normalize_rel_path(&f.rel_path)?;
+            let h = f.blake3_hash.trim().to_ascii_lowercase();
+            match cas.locate_existing_blob(&h)? {
+                Some((_path, comp, stored_size)) => {
+                    resolved_blobs.push((
+                        SyncVersionFilePayload {
+                            rel_path: norm_rel,
+                            blake3_hash: h.clone(),
+                            ..f
+                        },
+                        h,
+                        comp,
+                        stored_size,
+                    ));
+                }
+                None => missing_hashes.push(h),
+            }
+        }
+        if !missing_hashes.is_empty() {
+            return Err(VaultError::InvalidArgument(format!(
+                "Missing {} blob(s) in CAS before sync receive: {}",
+                missing_hashes.len(),
+                missing_hashes.join(", ")
+            )));
+        }
+        Ok(resolved_blobs)
+    }
+
     /// Idempotently ingests a synced version manifest whose blobs are already present in CAS.
     pub fn receive_synced_version(
         &self,
-        payload: SyncReceiveVersionPayload,
+        mut payload: SyncReceiveVersionPayload,
     ) -> VaultResult<SyncReceiveVersionResult> {
         if payload.version_id.trim().is_empty() {
             return Err(VaultError::InvalidArgument(
@@ -437,35 +506,31 @@ impl VaultEngine {
             });
         }
 
-        // Validate every referenced blob exists in CAS and collect sizes/compression.
-        let mut resolved_blobs: Vec<(SyncVersionFilePayload, String, CompressionKind, u64)> =
-            Vec::with_capacity(payload.files.len());
-        let mut missing_hashes = Vec::new();
-        for f in payload.files {
-            let norm_rel = normalize_rel_path(&f.rel_path)?;
-            let h = f.blake3_hash.trim().to_ascii_lowercase();
-            match self.cas.locate_existing_blob(&h)? {
-                Some((_path, comp, stored_size)) => {
-                    resolved_blobs.push((
-                        SyncVersionFilePayload {
-                            rel_path: norm_rel,
-                            blake3_hash: h,
-                            ..f
-                        },
-                        f.blake3_hash.trim().to_ascii_lowercase(),
-                        comp,
-                        stored_size,
-                    ));
-                }
-                None => missing_hashes.push(h),
-            }
+        let files = std::mem::take(&mut payload.files);
+        let resolved_blobs = Self::locate_synced_version_blobs(&self.cas, files)?;
+        self.receive_synced_version_with_resolved(payload, resolved_blobs)
+    }
+
+    /// Commits a synced version manifest whose blobs were already located on disk lock-free.
+    pub fn receive_synced_version_with_resolved(
+        &self,
+        payload: SyncReceiveVersionPayload,
+        resolved_blobs: Vec<(SyncVersionFilePayload, String, CompressionKind, u64)>,
+    ) -> VaultResult<SyncReceiveVersionResult> {
+        if payload.version_id.trim().is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "versionId cannot be empty".to_string(),
+            ));
         }
-        if !missing_hashes.is_empty() {
-            return Err(VaultError::InvalidArgument(format!(
-                "Missing {} blob(s) in CAS before sync receive: {}",
-                missing_hashes.len(),
-                missing_hashes.join(", ")
-            )));
+
+        // Idempotency check: if version already exists in this vault, return cleanly.
+        if let Ok(existing_ver) = self.db.get_version(&payload.version_id) {
+            return Ok(SyncReceiveVersionResult {
+                version_id: existing_ver.id,
+                variant_id: existing_ver.variant_id,
+                synced: true,
+                already_existed: true,
+            });
         }
 
         let mut role_counts = FileRoleCounts::default();

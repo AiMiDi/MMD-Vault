@@ -14,7 +14,8 @@ import { PartsWardrobeView } from './PartsWardrobeView';
 import { Sidebar } from './Sidebar';
 import { VersionInspector } from './VersionInspector';
 import { Preview3DModal } from './modals/Preview3DModal';
-import type { AssemblySlotInput, JobStatusRecord } from '../types/models';
+import { SettingsModal } from './modals/SettingsModal';
+import type { AppSettings, AssemblySlotInput, JobStatusRecord } from '../types/models';
 
 describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
   it('M4 PartsWardrobeView filters parts, saves manual binding edits, and triggers L2 extraction', async () => {
@@ -435,5 +436,74 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
         '精修素体',
       );
     });
+  });
+
+  it('SettingsModal (#145): blocks saving when offline/unloaded and hides self-loop NAS client config on NAS server', () => {
+    const emptySettings: AppSettings = {
+      workspaceRoot: '',
+      vaultRoot: '',
+      blenderPath: '',
+      pmxEditorPath: '',
+      mdPath: '',
+      pythonPath: '',
+      autoSafetyBackup: true,
+      autoGenerateThumbnails: true,
+      remoteVaultUrl: '',
+      remoteApiToken: '',
+      autoPushToNas: false,
+    };
+
+    const { rerender } = render(
+      <SettingsModal
+        open={true}
+        onClose={vi.fn()}
+        settings={emptySettings}
+        stats={DEMO_LIBRARY.stats}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        offlineMode={true}
+        settingsLoaded={false}
+        isNasServer={false}
+        onSave={vi.fn().mockResolvedValue(undefined)}
+        onVerifyVault={vi.fn().mockResolvedValue(undefined)}
+        onTestNas={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    // Offline warning is visible, save button is disabled, and zero fake Windows paths appear in inputs
+    expect(screen.getByTestId('settings-offline-warning')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存设置' })).toBeDisabled();
+    expect(screen.queryByDisplayValue(/F:\\blender/i)).not.toBeInTheDocument();
+
+    // Online NAS Docker server mode: shows server notice & hides self-loop NAS test button
+    rerender(
+      <SettingsModal
+        open={true}
+        onClose={vi.fn()}
+        settings={{ ...emptySettings, workspaceRoot: '/data/models', vaultRoot: '/data/vault' }}
+        stats={DEMO_LIBRARY.stats}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        offlineMode={false}
+        settingsLoaded={true}
+        isNasServer={true}
+        onSave={vi.fn().mockResolvedValue(undefined)}
+        onVerifyVault={vi.fn().mockResolvedValue(undefined)}
+        onTestNas={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    expect(screen.queryByTestId('settings-offline-warning')).not.toBeInTheDocument();
+    expect(screen.getByTestId('settings-nas-server-notice')).toHaveTextContent(
+      '当前已是 NAS 服务端，无需填本机地址；该项仅供 Windows 桌面客户端连接本机使用',
+    );
+    expect(screen.queryByRole('button', { name: '测试 NAS 连接' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存设置' })).not.toBeDisabled();
   });
 });

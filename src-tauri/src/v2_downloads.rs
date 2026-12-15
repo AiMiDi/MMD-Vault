@@ -699,6 +699,23 @@ pub fn execute_download_plan(
     engine: &VaultEngine,
     plan: &FrozenDownloadPlan,
 ) -> Result<ReadyDownloadArtifact, ApiError> {
+    let mut handles = HashMap::new();
+    for entry in &plan.response.entries {
+        if !handles.contains_key(&entry.blake3_hash) {
+            let h = engine.open_archived_file(&entry.blake3_hash)?;
+            handles.insert(entry.blake3_hash.clone(), h);
+        }
+    }
+    execute_download_plan_with_handles(engine.vault_root(), plan, &handles)
+}
+
+/// Lock-free execution of a frozen download plan using pre-opened `ArchivedFileHandle`s.
+/// Streams all CAS objects into the ZIP64 / raw export and hashes the output completely WITHOUT holding `VaultEngine`.
+pub fn execute_download_plan_with_handles(
+    vault_root: &Path,
+    plan: &FrozenDownloadPlan,
+    handles: &HashMap<String, vault_core::ArchivedFileHandle>,
+) -> Result<ReadyDownloadArtifact, ApiError> {
     if !plan.response.collisions.is_empty() {
         return Err(ApiError::path_collision(plan.response.collisions.clone()));
     }
@@ -713,7 +730,7 @@ pub fn execute_download_plan(
         return Err(ApiError::missing_dependency(missing_blobs));
     }
 
-    let exports_dir = engine.vault_root().join("exports");
+    let exports_dir = vault_root.join("exports");
     fs::create_dir_all(&exports_dir).map_err(|e| ApiError::internal(e.to_string()))?;
     let download_id = Uuid::new_v4().to_string();
 
@@ -721,7 +738,12 @@ pub fn execute_download_plan(
         let entry = &plan.response.entries[0];
         let dest_path = exports_dir.join(format!("dl-{download_id}.raw"));
         let tmp_path = exports_dir.join(format!(".tmp-dl-{download_id}.raw"));
-        let handle = engine.open_archived_file(&entry.blake3_hash)?;
+        let handle = handles.get(&entry.blake3_hash).ok_or_else(|| {
+            ApiError::missing_dependency(vec![format!(
+                "{} ({})",
+                entry.source_rel_path, entry.blake3_hash
+            )])
+        })?;
         let (total_bytes, blake3_hash) = {
             let mut writer = BufWriter::new(
                 File::create(&tmp_path).map_err(|e| ApiError::internal(e.to_string()))?,
@@ -765,7 +787,12 @@ pub fn execute_download_plan(
             zip.start_file(&entry.archive_path, opts)
                 .map_err(|e| ApiError::internal(format!("ZIP start_file error: {e}")))?;
 
-            let handle = engine.open_archived_file(&entry.blake3_hash)?;
+            let handle = handles.get(&entry.blake3_hash).ok_or_else(|| {
+                ApiError::missing_dependency(vec![format!(
+                    "{} ({})",
+                    entry.source_rel_path, entry.blake3_hash
+                )])
+            })?;
             handle.stream_to_writer(&mut zip)?;
         }
 

@@ -2716,4 +2716,157 @@ mod tests {
         assert_eq!(body_after["versionCount"], 1);
         assert_eq!(body_after["categoryIds"], json!([cat_child_id]));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_large_blob_and_chunk_uploads_do_not_block_library() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let char_dir = workspace.join("安克雷奇").join("默认").join("测试版");
+        fs::create_dir_all(char_dir.join("TEX")).unwrap();
+        fs::write(
+            char_dir.join("model.pmx"),
+            build_synthetic_pmx("TEX/body.png", 1.0, false),
+        )
+        .unwrap();
+        fs::write(char_dir.join("TEX/body.png"), minimal_png_bytes(64, 64)).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        // Seed one scanned character + version so GET /api/library executes real SQLite tree queries
+        state
+            .scan_workspace(crate::api_types::ScanWorkspaceRequest::default())
+            .unwrap();
+        let tree = state.get_library_tree().unwrap();
+        assert_eq!(tree.characters.len(), 1);
+        let variant_id = tree.characters[0].skins[0].variants[0].id.clone();
+        state
+            .create_version(
+                &variant_id,
+                crate::api_types::CreateVersionHttpRequest {
+                    message: Some("seed snapshot".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let router = http_server::build_router(Arc::clone(&state), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap();
+
+        // Build 4 distinct 10 MiB payloads (semi-compressible so Zstd exercises real CPU + disk writes)
+        let make_payload = |seed: u8, len: usize| -> (Vec<u8>, String) {
+            let mut buf = vec![0u8; len];
+            let mut x: u64 = 0x9e37_79b9_7f4a_7c15 ^ (seed as u64);
+            for chunk in buf.chunks_mut(64) {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let pat = (x >> 32) as u32;
+                let bytes = pat.to_le_bytes();
+                for (i, b) in chunk.iter_mut().enumerate() {
+                    // Mix pseudo-random prefix with compressible tail so Zstd compresses hard
+                    *b = if i < 24 { bytes[i % 4] ^ (i as u8) } else { seed.wrapping_add((i % 7) as u8) };
+                }
+            }
+            let hash = vault_core::CasStore::hash_bytes(&buf);
+            (buf, hash)
+        };
+
+        let payloads: Vec<(bool, Vec<u8>, String)> = vec![
+            (false, make_payload(1, 10 * 1024 * 1024)),
+            (false, make_payload(2, 10 * 1024 * 1024)),
+            (true, make_payload(3, 8 * 1024 * 1024)),
+            (true, make_payload(4, 8 * 1024 * 1024)),
+        ]
+        .into_iter()
+        .map(|(is_chunk, (bytes, hash))| (is_chunk, bytes, hash))
+        .collect();
+
+        let upload_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut upload_handles = Vec::new();
+        for (is_chunk, bytes, hash) in payloads {
+            let c = client.clone();
+            let url = if is_chunk {
+                format!("{base_url}/api/v2/chunks/{hash}")
+            } else {
+                format!("{base_url}/api/blobs/{hash}")
+            };
+            let done_flag = Arc::clone(&upload_done);
+            upload_handles.push(tokio::spawn(async move {
+                let resp = c.put(&url).body(bytes).send().await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::OK,
+                    "Upload to {url} failed"
+                );
+                let body: Value = resp.json().await.unwrap();
+                if is_chunk {
+                    assert_eq!(body["chunkHash"], hash);
+                } else {
+                    assert_eq!(body["blake3Hash"], hash);
+                }
+                done_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+
+        // Concurrently fire a vault integrity verification too!
+        let verify_client = client.clone();
+        let verify_url = format!("{base_url}/api/vault/verify");
+        let verify_handle = tokio::spawn(async move {
+            let resp = verify_client.post(&verify_url).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["ok"], true);
+        });
+
+        // Poll GET /api/library repeatedly WHILE uploads & verify are running!
+        let lib_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let mut max_lib_ms: u128 = 0;
+        let mut completed_while_uploading: usize = 0;
+        for _ in 0..10 {
+            let t0 = std::time::Instant::now();
+            let resp = lib_client
+                .get(format!("{base_url}/api/library"))
+                .send()
+                .await
+                .expect("GET /api/library timed out under concurrent upload load!");
+            let elapsed_ms = t0.elapsed().as_millis();
+            max_lib_ms = max_lib_ms.max(elapsed_ms);
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let lib_json: Value = resp.json().await.unwrap();
+            assert_eq!(lib_json["characters"].as_array().unwrap().len(), 1);
+            if upload_done.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                completed_while_uploading += 1;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        for h in upload_handles {
+            h.await.unwrap();
+        }
+        verify_handle.await.unwrap();
+        server_task.abort();
+
+        assert!(
+            max_lib_ms < 500,
+            "GET /api/library took {max_lib_ms}ms under concurrent 10 MiB blob/chunk uploads (expected < 500ms)!"
+        );
+        assert!(
+            completed_while_uploading > 0,
+            "Expected GET /api/library calls to complete concurrently while uploads were in flight"
+        );
+    }
 }

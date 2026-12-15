@@ -1,13 +1,14 @@
-use crate::cas::CasStore;
+use crate::archive_reader::{ArchivedFileHandle, ResolvedChunkSlice};
+use crate::cas::{CasStore, StoredBlobInfo};
 use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    CorruptedBlob, CreateVersionInput, FileRole, FileRoleCounts, GcReport, ManifestDiff,
-    ModifiedFileDiff, RestoreOptions, RestoreReport, SnapshotFileInput, SourceType,
-    VaultVerifyReport, Version, VersionFile,
+    CompressionKind, CorruptedBlob, CreateVersionInput, FileRole, FileRoleCounts, GcReport,
+    LayoutKind, ManifestDiff, ModifiedFileDiff, RestoreOptions, RestoreReport, SnapshotFileInput,
+    SourceType, VaultVerifyReport, Version, VersionFile,
 };
 use chrono::Utc;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -162,11 +163,65 @@ fn is_ignored_entry(path: &Path, root: &Path) -> bool {
         || lower.starts_with(".savepoints")
 }
 
-/// Creates a version snapshot by ingesting all provided files into CAS and recording the manifest in SQLite.
-pub fn create_version(
-    db: &VaultDb,
+/// Pre-staged snapshot file written to CAS lock-free before acquiring SQLite locks.
+#[derive(Debug, Clone)]
+pub struct StagedVersionFile {
+    pub item: SnapshotFileInput,
+    pub stored: StoredBlobInfo,
+    pub mtime: i64,
+}
+
+/// Deduplicates relative paths and streams every file into CAS (BLAKE3 + Zstd + atomic rename)
+/// completely WITHOUT touching SQLite or holding any engine lock.
+pub fn stage_version_files(
     cas: &CasStore,
+    files: Vec<SnapshotFileInput>,
+) -> VaultResult<Vec<StagedVersionFile>> {
+    let mut normalized_inputs: BTreeMap<String, SnapshotFileInput> = BTreeMap::new();
+    for item in files {
+        let norm_rel = normalize_rel_path(&item.rel_path)?;
+        normalized_inputs.insert(
+            norm_rel.clone(),
+            SnapshotFileInput {
+                rel_path: norm_rel,
+                abs_source_path: item.abs_source_path,
+                role: item.role,
+            },
+        );
+    }
+
+    let mut staged = Vec::with_capacity(normalized_inputs.len());
+    for item in normalized_inputs.into_values() {
+        let src_path = Path::new(&item.abs_source_path);
+        if !src_path.is_file() {
+            return Err(VaultError::NotFound(format!(
+                "Snapshot source file not found: {}",
+                item.abs_source_path
+            )));
+        }
+
+        let mtime = fs::metadata(src_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let stored = cas.put_file(src_path)?;
+        staged.push(StagedVersionFile {
+            item,
+            stored,
+            mtime,
+        });
+    }
+    Ok(staged)
+}
+
+/// Commits pre-staged CAS files as a version snapshot inside a fast SQLite transaction (0 CAS disk I/O).
+pub fn commit_staged_version(
+    db: &VaultDb,
     input: CreateVersionInput,
+    staged: Vec<StagedVersionFile>,
     update_variant_active: bool,
 ) -> VaultResult<(Version, Vec<VersionFile>)> {
     let variant = db.get_variant(&input.variant_id)?;
@@ -218,72 +273,42 @@ pub fn create_version(
         }
     };
 
-    // Deduplicate input file paths (last entry wins if duplicate rel_path passed).
-    let mut normalized_inputs: BTreeMap<String, SnapshotFileInput> = BTreeMap::new();
-    for item in input.files {
-        let norm_rel = normalize_rel_path(&item.rel_path)?;
-        normalized_inputs.insert(
-            norm_rel.clone(),
-            SnapshotFileInput {
-                rel_path: norm_rel,
-                abs_source_path: item.abs_source_path,
-                role: item.role,
-            },
-        );
-    }
-
     let version_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
-    let mut prepared_files: Vec<(VersionFile, crate::cas::StoredBlobInfo)> =
-        Vec::with_capacity(normalized_inputs.len());
+    let mut prepared_files: Vec<(VersionFile, StoredBlobInfo)> = Vec::with_capacity(staged.len());
     let mut total_raw_size: u64 = 0;
     let mut total_stored_size: u64 = 0;
     let mut role_counts = FileRoleCounts::default();
     let mut seen_hashes_in_tx: HashSet<String> = HashSet::new();
 
-    // Step 1: Stream all files into CAS first (idempotent, atomic, crash-safe).
-    for item in normalized_inputs.into_values() {
-        let src_path = Path::new(&item.abs_source_path);
-        if !src_path.is_file() {
-            return Err(VaultError::NotFound(format!(
-                "Snapshot source file not found: {}",
-                item.abs_source_path
-            )));
-        }
+    for sf in staged {
+        let already_known = seen_hashes_in_tx.contains(&sf.stored.blake3_hash)
+            || db.get_blob(&sf.stored.blake3_hash)?.is_some();
+        seen_hashes_in_tx.insert(sf.stored.blake3_hash.clone());
 
-        let mtime = fs::metadata(src_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let incremental_stored = if already_known {
+            0
+        } else {
+            sf.stored.stored_size
+        };
 
-        let stored = cas.put_file(src_path)?;
-
-        // Check whether DB already knows about this blob to accurately compute incremental stored_size.
-        let already_known =
-            seen_hashes_in_tx.contains(&stored.blake3_hash) || db.get_blob(&stored.blake3_hash)?.is_some();
-        seen_hashes_in_tx.insert(stored.blake3_hash.clone());
-
-        let incremental_stored = if already_known { 0 } else { stored.stored_size };
-
-        total_raw_size += stored.raw_size;
+        total_raw_size += sf.stored.raw_size;
         total_stored_size += incremental_stored;
-        role_counts.increment(item.role);
+        role_counts.increment(sf.item.role);
 
         let vf = VersionFile {
             id: Uuid::new_v4().to_string(),
             version_id: version_id.clone(),
-            rel_path: item.rel_path,
-            abs_source_path: item.abs_source_path,
-            role: item.role,
-            blake3_hash: stored.blake3_hash.clone(),
-            raw_size: stored.raw_size,
+            rel_path: sf.item.rel_path,
+            abs_source_path: sf.item.abs_source_path,
+            role: sf.item.role,
+            blake3_hash: sf.stored.blake3_hash.clone(),
+            raw_size: sf.stored.raw_size,
             stored_size: incremental_stored,
-            mtime,
+            mtime: sf.mtime,
         };
-        prepared_files.push((vf, stored));
+        prepared_files.push((vf, sf.stored));
     }
 
     let version = Version {
@@ -304,7 +329,7 @@ pub fn create_version(
         created_at: now,
     };
 
-    // Step 2: Persist blobs + version + version_files atomically inside a SQLite transaction.
+    // Persist blobs + version + version_files atomically inside a SQLite transaction.
     let conn = db.connection();
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let db_res: VaultResult<Vec<VersionFile>> = (|| {
@@ -325,7 +350,8 @@ pub fn create_version(
         }
         if version.branch_name != SAFETY_BACKUP_BRANCH {
             if let Ok((asset_id, _)) = db.resolve_asset_ids(&variant.id) {
-                let _ = db.advance_branch_ref(&asset_id, &version.branch_name, &version.id, "v1_snapshot");
+                let _ =
+                    db.advance_branch_ref(&asset_id, &version.branch_name, &version.id, "v1_snapshot");
             }
         }
         if update_variant_active {
@@ -349,6 +375,19 @@ pub fn create_version(
             Err(err)
         }
     }
+}
+
+/// Creates a version snapshot by ingesting all provided files into CAS and recording the manifest in SQLite.
+pub fn create_version(
+    db: &VaultDb,
+    cas: &CasStore,
+    mut input: CreateVersionInput,
+    update_variant_active: bool,
+) -> VaultResult<(Version, Vec<VersionFile>)> {
+    let _ = db.get_variant(&input.variant_id)?;
+    let files = std::mem::take(&mut input.files);
+    let staged = stage_version_files(cas, files)?;
+    commit_staged_version(db, input, staged, update_variant_active)
 }
 
 /// Computes manifest diff between two versions by BLAKE3 hash & relative path.
@@ -543,20 +582,120 @@ pub fn restore_version(
     })
 }
 
-/// Verifies every archived file (both WholeBlob and Chunked layouts) recorded in SQLite
-/// by streaming & re-hashing its reconstructed payload from CAS.
-pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyReport> {
+/// Pure metadata descriptor for verifying one archived file completely lock-free on disk.
+#[derive(Debug, Clone)]
+pub enum VerifyTarget {
+    WholeBlob {
+        file_hash: String,
+        raw_size: u64,
+        blob_hash: String,
+        hint_compression: Option<CompressionKind>,
+    },
+    Chunked {
+        file_hash: String,
+        raw_size: u64,
+        chunks: Vec<(u32, u64, u64, String, Option<CompressionKind>)>,
+    },
+}
+
+/// Collects all verification targets purely from SQLite (0 disk I/O), so the caller can drop
+/// the DB/engine mutex before streaming and re-hashing every object on disk.
+pub fn snapshot_verify_targets(db: &VaultDb) -> VaultResult<Vec<VerifyTarget>> {
     let blobs = db.list_blobs()?;
+    let layouts: HashMap<String, crate::models::FileLayoutRecord> = db
+        .list_all_file_layouts()?
+        .into_iter()
+        .map(|l| (l.file_hash.clone(), l))
+        .collect();
+    let chunk_codecs: HashMap<String, CompressionKind> = db
+        .list_chunks()?
+        .into_iter()
+        .map(|c| (c.chunk_hash, c.codec))
+        .collect();
+
+    let mut targets = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        if let Some(layout) = layouts.get(&blob.blake3_hash) {
+            match layout.layout_kind {
+                LayoutKind::WholeBlob => {
+                    let blob_hash = layout
+                        .legacy_blob_hash
+                        .clone()
+                        .unwrap_or_else(|| layout.file_hash.clone());
+                    targets.push(VerifyTarget::WholeBlob {
+                        file_hash: blob.blake3_hash,
+                        raw_size: layout.raw_size,
+                        blob_hash,
+                        hint_compression: Some(blob.compression),
+                    });
+                }
+                LayoutKind::Chunked => {
+                    let chunk_refs = db.list_file_chunks(&blob.blake3_hash)?;
+                    let chunks = chunk_refs
+                        .into_iter()
+                        .map(|cr| {
+                            let hint = chunk_codecs.get(&cr.chunk_hash).copied();
+                            (cr.ordinal, cr.offset, cr.raw_size, cr.chunk_hash, hint)
+                        })
+                        .collect();
+                    targets.push(VerifyTarget::Chunked {
+                        file_hash: blob.blake3_hash,
+                        raw_size: layout.raw_size,
+                        chunks,
+                    });
+                }
+            }
+        } else {
+            let hash = blob.blake3_hash;
+            targets.push(VerifyTarget::WholeBlob {
+                file_hash: hash.clone(),
+                raw_size: blob.raw_size,
+                blob_hash: hash,
+                hint_compression: Some(blob.compression),
+            });
+        }
+    }
+    Ok(targets)
+}
+
+/// Streams and BLAKE3-verifies every `VerifyTarget` on disk completely lock-free.
+pub fn execute_verify_targets(cas: &CasStore, targets: Vec<VerifyTarget>) -> VaultVerifyReport {
     let mut checked_blobs: u64 = 0;
     let mut valid_blobs: u64 = 0;
     let mut missing_blobs = Vec::new();
     let mut corrupted_blobs = Vec::new();
     let mut total_bytes_verified: u64 = 0;
 
-    for blob in blobs {
+    for target in targets {
         checked_blobs += 1;
-        match crate::archive_reader::open_archived_file(db, cas, &blob.blake3_hash) {
-            Ok(handle) => {
+        match target {
+            VerifyTarget::WholeBlob {
+                file_hash,
+                raw_size,
+                blob_hash,
+                hint_compression,
+            } => {
+                let resolved = hint_compression
+                    .and_then(|comp| {
+                        cas.blob_path(&blob_hash, comp)
+                            .ok()
+                            .filter(|p| p.is_file())
+                            .map(|p| (p, comp))
+                    })
+                    .or_else(|| {
+                        cas.locate_existing_blob(&blob_hash)
+                            .ok()
+                            .flatten()
+                            .map(|(p, comp, _)| (p, comp))
+                    });
+
+                let Some((blob_path, compression)) = resolved else {
+                    missing_blobs.push(blob_hash);
+                    continue;
+                };
+
+                let handle =
+                    ArchivedFileHandle::from_whole_blob(file_hash.clone(), raw_size, blob_path, compression);
                 let mut sink = std::io::sink();
                 match handle.stream_to_writer(&mut sink) {
                     Ok((bytes, _)) => {
@@ -568,43 +707,117 @@ pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyRepo
                     }
                     Err(err) => {
                         corrupted_blobs.push(CorruptedBlob {
-                            blake3_hash: blob.blake3_hash,
+                            blake3_hash: file_hash,
                             reason: err.to_string(),
                         });
                     }
                 }
             }
-            Err(VaultError::BlobMissing { hash, .. }) => {
-                missing_blobs.push(hash);
-            }
-            Err(VaultError::CorruptChunk { hash, reason }) => {
-                if reason.to_ascii_lowercase().contains("missing") {
-                    missing_blobs.push(hash);
-                } else {
-                    corrupted_blobs.push(CorruptedBlob {
-                        blake3_hash: blob.blake3_hash,
-                        reason,
+            VerifyTarget::Chunked {
+                file_hash,
+                raw_size,
+                chunks,
+            } => {
+                let mut resolved_slices = Vec::with_capacity(chunks.len());
+                let mut expected_offset: u64 = 0;
+                let mut failed = false;
+
+                for (ordinal, offset, chunk_raw_size, chunk_hash, hint_codec) in chunks {
+                    if offset != expected_offset {
+                        corrupted_blobs.push(CorruptedBlob {
+                            blake3_hash: file_hash.clone(),
+                            reason: format!(
+                                "Non-contiguous chunk offset {offset} (expected {expected_offset}) in file {file_hash}"
+                            ),
+                        });
+                        failed = true;
+                        break;
+                    }
+                    let located = hint_codec
+                        .and_then(|codec| {
+                            cas.chunk_path(&chunk_hash, codec)
+                                .ok()
+                                .filter(|p| p.is_file())
+                                .map(|p| (p, codec))
+                        })
+                        .or_else(|| {
+                            cas.locate_existing_chunk(&chunk_hash)
+                                .ok()
+                                .flatten()
+                                .map(|(p, codec, _)| (p, codec))
+                        });
+
+                    let Some((path, codec)) = located else {
+                        missing_blobs.push(chunk_hash);
+                        failed = true;
+                        break;
+                    };
+
+                    resolved_slices.push(ResolvedChunkSlice {
+                        ordinal,
+                        offset,
+                        raw_size: chunk_raw_size,
+                        chunk_hash,
+                        path,
+                        codec,
                     });
+                    expected_offset += chunk_raw_size;
                 }
-            }
-            Err(err) => {
-                corrupted_blobs.push(CorruptedBlob {
-                    blake3_hash: blob.blake3_hash,
-                    reason: err.to_string(),
-                });
+
+                if failed {
+                    continue;
+                }
+                if expected_offset != raw_size {
+                    corrupted_blobs.push(CorruptedBlob {
+                        blake3_hash: file_hash,
+                        reason: format!(
+                            "Chunk layout total size {expected_offset} != file raw_size {raw_size}"
+                        ),
+                    });
+                    continue;
+                }
+
+                let handle = ArchivedFileHandle::from_resolved_chunks(
+                    file_hash.clone(),
+                    raw_size,
+                    resolved_slices,
+                );
+                let mut sink = std::io::sink();
+                match handle.stream_to_writer(&mut sink) {
+                    Ok((bytes, _)) => {
+                        valid_blobs += 1;
+                        total_bytes_verified += bytes;
+                    }
+                    Err(VaultError::BlobMissing { hash, .. }) => {
+                        missing_blobs.push(hash);
+                    }
+                    Err(err) => {
+                        corrupted_blobs.push(CorruptedBlob {
+                            blake3_hash: file_hash,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
 
     let ok = missing_blobs.is_empty() && corrupted_blobs.is_empty();
-    Ok(VaultVerifyReport {
+    VaultVerifyReport {
         ok,
         checked_blobs,
         valid_blobs,
         missing_blobs,
         corrupted_blobs,
         total_bytes_verified,
-    })
+    }
+}
+
+/// Verifies every archived file (both WholeBlob and Chunked layouts) recorded in SQLite
+/// by streaming & re-hashing its reconstructed payload from CAS.
+pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyReport> {
+    let targets = snapshot_verify_targets(db)?;
+    Ok(execute_verify_targets(cas, targets))
 }
 
 /// Recomputes ref_counts and deletes unreferenced blobs from CAS and SQLite.

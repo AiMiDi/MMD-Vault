@@ -59,6 +59,7 @@ import type {
   ExportReleaseResponse,
   ExternalApp,
   GraphCommitNode,
+  HealthInfo,
   JobStatusRecord,
   LibraryTreeResponse,
   MediaTracksResponse,
@@ -102,10 +103,29 @@ const EMPTY_LIBRARY: LibraryTreeResponse = {
   },
 };
 
+const EMPTY_SETTINGS: AppSettings = {
+  workspaceRoot: '',
+  vaultRoot: '',
+  blenderPath: '',
+  pmxEditorPath: '',
+  mdPath: '',
+  pythonPath: '',
+  autoSafetyBackup: true,
+  autoGenerateThumbnails: true,
+  remoteVaultUrl: '',
+  remoteApiToken: '',
+  autoPushToNas: false,
+  extra: {},
+};
+
 export function App() {
   // Core library & connection state
   const [library, setLibrary] = useState<LibraryTreeResponse>(EMPTY_LIBRARY);
-  const [settings, setSettings] = useState<AppSettings>(() => vaultApi.demo.settings());
+  const [settings, setSettings] = useState<AppSettings>(EMPTY_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
+  const [serverHealth, setServerHealth] = useState<HealthInfo | null>(null);
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [canLaunchDesktop, setCanLaunchDesktop] = useState(true);
@@ -320,7 +340,15 @@ export function App() {
   const activeAssetId =
     assetGraph?.asset.id ?? selectedVariant?.assetId ?? selectedVariant?.id ?? '';
 
-  const nasConfigured = Boolean(settings.remoteVaultUrl?.trim());
+  const isNasServer = useMemo(() => {
+    const mode = (serverHealth?.mode ?? capabilities.mode ?? '').toLowerCase();
+    if (mode === 'docker' || mode === 'nas') return true;
+    if (serverHealth && !serverHealth.canLaunchDesktop) return true;
+    if (capabilities.canLaunchDesktopApps === false) return true;
+    return !canLaunchDesktop;
+  }, [serverHealth, capabilities.mode, capabilities.canLaunchDesktopApps, canLaunchDesktop]);
+
+  const nasConfigured = !isNasServer && Boolean(settings.remoteVaultUrl?.trim());
 
   // Initial & manual reload
   const loadLibraryAndSettings = useCallback(
@@ -328,7 +356,7 @@ export function App() {
       try {
         const [lib, cfg, health, caps, catRes, assetsV2] = await Promise.all([
           vaultApi.getLibrary(),
-          vaultApi.getSettings().catch(() => vaultApi.demo.settings()),
+          vaultApi.getSettings().catch(() => null),
           vaultApi.getHealth().catch(() => null),
           vaultApi.getCapabilities().catch(() => ({ ...V1_FALLBACK_CAPABILITIES })),
           vaultApi.listCategories().catch(() => null),
@@ -336,7 +364,14 @@ export function App() {
         ]);
         setOfflineDemo(false);
         setLibrary(lib);
-        setSettings(cfg);
+        if (cfg) {
+          setSettings(cfg);
+          setSettingsLoaded(true);
+          setSettingsLoadError(null);
+        }
+        if (health) {
+          setServerHealth(health);
+        }
         setCapabilities(caps);
         const standaloneMedia = assetsV2.filter((a) =>
           ['motion', 'audio', 'scene'].includes(a.kind.toLowerCase()),
@@ -371,7 +406,7 @@ export function App() {
           setCanLaunchDesktop(health.canLaunchDesktop);
         } else if (typeof caps.canLaunchDesktopApps === 'boolean') {
           setCanLaunchDesktop(caps.canLaunchDesktopApps);
-        } else {
+        } else if (cfg) {
           setCanLaunchDesktop(!cfg.vaultRoot.startsWith('/'));
         }
 
@@ -389,7 +424,7 @@ export function App() {
           return firstId;
         });
         if (!silent) {
-          pushToast('success', '已连接本地模型仓库服务');
+          pushToast('success', '已连接模型仓库服务');
         }
       } catch (err) {
         if (err instanceof ApiUnavailableError) {
@@ -415,7 +450,7 @@ export function App() {
           const demoCats = vaultApi.demo.categories();
           const demoMedia = vaultApi.demo.mediaTracks();
           setLibrary(demoLib);
-          setSettings(vaultApi.demo.settings());
+          // Never overwrite settings with fake Windows DEMO_SETTINGS when offline (#145)
           setCategories(demoCats.categories);
           setAssetCategories(demoCats.assetCategories);
           setAssetKinds(demoCats.assetKinds ?? {});
@@ -1357,17 +1392,44 @@ export function App() {
     }
   };
 
+  const handleOpenSettings = useCallback(async () => {
+    setVerifyResult(null);
+    setNasTestResult(null);
+    setSettingsLoadError(null);
+    setSettingsOpen(true);
+    if (offlineDemo) return;
+    setSettingsLoading(true);
+    try {
+      const [freshSettings, freshHealth] = await Promise.all([
+        vaultApi.getSettings(),
+        vaultApi.getHealth().catch(() => null),
+      ]);
+      setSettings(freshSettings);
+      setSettingsLoaded(true);
+      if (freshHealth) {
+        setServerHealth(freshHealth);
+        setCanLaunchDesktop(freshHealth.canLaunchDesktop);
+      }
+    } catch (err) {
+      if (err instanceof ApiUnavailableError) {
+        setOfflineDemo(true);
+      }
+      setSettingsLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, [offlineDemo]);
+
   const handleSaveSettings = async (next: AppSettings) => {
+    if (offlineDemo || !settingsLoaded) {
+      pushToast('error', '当前处于离线或未加载配置状态', '为防止覆盖真实配置，请先重新连接服务端');
+      return;
+    }
     setSettingsSaving(true);
     try {
-      if (offlineDemo) {
-        setSettings(next);
-        setSettingsOpen(false);
-        pushToast('success', '离线预览：配置已暂存');
-        return;
-      }
       const saved = await vaultApi.updateSettings(next);
       setSettings(saved);
+      setSettingsLoaded(true);
       setSettingsOpen(false);
       await loadLibraryAndSettings(true);
       pushToast('success', '仓库与软件设置已保存');
@@ -2476,11 +2538,7 @@ export function App() {
         stats={library.stats}
         scanning={scanning}
         onScanWorkspace={handleScanWorkspace}
-        onOpenSettings={() => {
-          setVerifyResult(null);
-          setNasTestResult(null);
-          setSettingsOpen(true);
-        }}
+        onOpenSettings={() => void handleOpenSettings()}
         onOpenSnapshot={() => setSnapshotOpen(true)}
         canCreateSnapshot={Boolean(selectedVariant)}
       />
@@ -2562,11 +2620,7 @@ export function App() {
               stats={library.stats}
               selection={navSelection}
               onSelect={setNavSelection}
-              onOpenSettings={() => {
-                setVerifyResult(null);
-                setNasTestResult(null);
-                setSettingsOpen(true);
-              }}
+              onOpenSettings={() => void handleOpenSettings()}
               categories={categories}
               assetCategories={assetCategories}
               assetKinds={assetKinds}
@@ -2807,6 +2861,12 @@ export function App() {
         verifyResult={verifyResult}
         testingNas={testingNas}
         nasTestResult={nasTestResult}
+        offlineMode={offlineDemo}
+        settingsLoaded={settingsLoaded}
+        loadingSettings={settingsLoading}
+        loadError={settingsLoadError}
+        isNasServer={isNasServer}
+        onReconnect={handleReconnect}
         onSave={handleSaveSettings}
         onVerifyVault={handleVerifyVault}
         onTestNas={handleTestNasConnection}

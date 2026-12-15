@@ -874,12 +874,12 @@ export const vaultApi = {
       '/api/settings',
     );
     return {
-      workspaceRoot: String(data.workspaceRoot ?? 'F:\\blender'),
-      vaultRoot: String(data.vaultRoot ?? 'F:\\blender\\.model-vault'),
+      workspaceRoot: String(data.workspaceRoot ?? ''),
+      vaultRoot: String(data.vaultRoot ?? ''),
       blenderPath: String(data.blenderPath ?? ''),
       pmxEditorPath: String(data.pmxEditorPath ?? ''),
       mdPath: String(data.mdPath ?? ''),
-      pythonPath: String(data.pythonPath ?? 'python'),
+      pythonPath: String(data.pythonPath ?? ''),
       autoSafetyBackup: data.autoSafetyBackup !== false,
       autoGenerateThumbnails: data.autoGenerateThumbnails !== false,
       remoteVaultUrl: String(data.remoteVaultUrl ?? ''),
