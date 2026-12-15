@@ -11,7 +11,11 @@ import {
   Grid3X3,
   Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
   Palette,
+  PanelRightClose,
+  PanelRightOpen,
   PenTool,
   RotateCcw,
   Shield,
@@ -68,6 +72,8 @@ export function Preview3DModal({
   const [showBones, setShowBones] = useState(false);
   const [showRigidBodies, setShowRigidBodies] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(false);
+  const [showMaterialPanel, setShowMaterialPanel] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [hiddenMaterials, setHiddenMaterials] = useState<Record<string, boolean>>({});
   const [cameraPreset, setCameraPreset] = useState<CameraPresetCommand | null>(null);
   const [syncedCameraA, setSyncedCameraA] = useState<CameraSyncPose | null>(null);
@@ -85,6 +91,8 @@ export function Preview3DModal({
     setShowBones(false);
     setShowRigidBodies(false);
     setShowHeatmap(Boolean(data?.compare && data?.vertexDiff?.topologyMatched));
+    setShowMaterialPanel(true);
+    setIsFullscreen(false);
     setHiddenMaterials({});
     setCameraPreset(null);
   }, [open, data?.primary.commitId, data?.compare?.commitId, data?.vertexDiff?.topologyMatched]);
@@ -118,7 +126,47 @@ export function Preview3DModal({
           <Box className="w-4 h-4 text-[#5E9BFF]" />
         </div>
       }
-      maxWidthClass="max-w-6xl"
+      headerActions={
+        <>
+          <button
+            type="button"
+            onClick={() => setShowMaterialPanel((v) => !v)}
+            title={showMaterialPanel ? '收起右侧材质与统计栏，扩大 3D 视口' : '展开右侧材质与统计栏'}
+            className={`h-7.5 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              showMaterialPanel
+                ? 'bg-[#1D2535] border-[#334463] text-[#B7D0FF]'
+                : 'bg-[#141820] border-[#283042] text-[#9AA5B8] hover:text-white'
+            }`}
+          >
+            {showMaterialPanel ? (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            )}
+            <span>{showMaterialPanel ? '收起材质栏' : '材质栏'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((f) => !f)}
+            title={isFullscreen ? '退出全屏预览' : '切换全屏 3D 预览'}
+            className={`h-7.5 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              isFullscreen
+                ? 'bg-[#223250] border-[#4F8CFF]/60 text-[#A8CCFF]'
+                : 'bg-[#141820] border-[#283042] text-[#CBD3E1] hover:text-white hover:border-[#394560]'
+            }`}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+            <span>{isFullscreen ? '退出全屏' : '全屏'}</span>
+          </button>
+        </>
+      }
+      fullscreen={isFullscreen}
+      dialogClassName="w-[95vw] max-w-[1720px] h-[90vh] max-h-[92vh]"
+      bodyClassName="flex-1 min-h-0 flex flex-col overflow-hidden p-3.5"
       footer={
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
           <span
@@ -137,9 +185,9 @@ export function Preview3DModal({
         </div>
       }
     >
-      <div className="space-y-3">
+      <div className="flex-1 min-h-0 flex flex-col gap-2.5">
         {/* Control Toolbar Row 1: Layout + Shading Mode + Overlays */}
-        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[#0F1218] border border-[#242B39]">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[#0F1218] border border-[#242B39]">
           {/* View Mode Switch */}
           <div className="flex items-center gap-1 bg-[#161B24] p-1 rounded-lg border border-[#242B39]">
             <button
@@ -287,7 +335,7 @@ export function Preview3DModal({
         </div>
 
         {/* Control Toolbar Row 2: Camera Presets & Texture Status */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#10131A] border border-[#222836]">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#10131A] border border-[#222836]">
           <div aria-label="快捷视角切换" className="flex items-center gap-1.5">
             <span className="text-[11px] text-[#7D879B] flex items-center gap-1 mr-1">
               <Camera className="w-3.5 h-3.5 text-[#5E9BFF]" />
@@ -341,17 +389,17 @@ export function Preview3DModal({
         )}
 
         {loading ? (
-          <div className="py-20 flex flex-col items-center justify-center gap-2.5 text-[#8892A6]">
+          <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[#8892A6]">
             <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
             <span className="text-[12.5px]">正在提取 PMX 几何、材质贴图、骨架与刚体 3D 预览数据...</span>
           </div>
         ) : data ? (
-          <div className="flex flex-col lg:flex-row gap-3.5">
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 overflow-hidden">
             {/* Main 3D Viewport(s) */}
-            <div className="flex-1 min-w-0 flex flex-col sm:flex-row gap-3">
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col sm:flex-row gap-3">
               <Suspense
                 fallback={
-                  <div className="flex-1 min-h-[380px] rounded-xl bg-[#0D1016] border border-[#242B39] flex items-center justify-center text-[12.5px] text-[#8892A6] gap-2">
+                  <div className="flex-1 min-h-[320px] h-full rounded-xl bg-[#0D1016] border border-[#242B39] flex items-center justify-center text-[12.5px] text-[#8892A6] gap-2">
                     <Loader2 className="w-4 h-4 animate-spin text-[#5E9BFF]" />
                     <span>正在加载 Three.js 3D 渲染器...</span>
                   </div>
@@ -393,8 +441,12 @@ export function Preview3DModal({
               </Suspense>
             </div>
 
-            {/* Right Material Visibility & Telemetry Sidebar */}
-            <div className="w-full lg:w-[250px] shrink-0 rounded-xl bg-[#0F1218] border border-[#242B39] p-3 flex flex-col gap-3 max-h-[440px]">
+            {/* Right Material Visibility & Telemetry Sidebar (collapsible) */}
+            {showMaterialPanel && (
+              <div
+                data-testid="preview3d-material-panel"
+                className="w-full lg:w-[264px] shrink-0 rounded-xl bg-[#0F1218] border border-[#242B39] p-3 flex flex-col gap-3 min-h-0 max-h-[260px] lg:max-h-none"
+              >
               <div className="space-y-1">
                 <div className="text-[11.5px] font-semibold text-[#DDE4F0]">模型结构概览</div>
                 <div className="text-[11px] font-mono-num text-[#8C96A8] space-y-0.5">
@@ -471,10 +523,11 @@ export function Preview3DModal({
                   })}
                 </div>
               </div>
-            </div>
+              </div>
+            )}
           </div>
         ) : (
-          <div className="py-16 text-center text-[12.5px] text-[#7D879B]">
+          <div className="flex-1 flex items-center justify-center text-[12.5px] text-[#7D879B]">
             暂无可预览的 3D 几何数据
           </div>
         )}

@@ -7,7 +7,11 @@ interface ModalShellProps {
   title: string;
   subtitle?: string;
   icon?: ReactNode;
+  headerActions?: ReactNode;
   maxWidthClass?: string;
+  dialogClassName?: string;
+  bodyClassName?: string;
+  fullscreen?: boolean;
   children: ReactNode;
   footer?: ReactNode;
 }
@@ -18,7 +22,11 @@ export function ModalShell({
   title,
   subtitle,
   icon,
+  headerActions,
   maxWidthClass = 'max-w-2xl',
+  dialogClassName,
+  bodyClassName,
+  fullscreen = false,
   children,
   footer,
 }: ModalShellProps) {
@@ -33,9 +41,17 @@ export function ModalShell({
 
   if (!open) return null;
 
+  const dialogClasses = fullscreen
+    ? 'w-screen h-screen max-w-none max-h-none rounded-none border-0'
+    : dialogClassName
+      ? `${dialogClassName} rounded-2xl border border-[#2C3445]`
+      : `w-full ${maxWidthClass} max-h-[88vh] rounded-2xl border border-[#2C3445]`;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-[3px]"
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[3px] ${
+        fullscreen ? 'p-0' : 'p-4'
+      }`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -43,9 +59,9 @@ export function ModalShell({
       <div
         role="dialog"
         aria-modal="true"
-        className={`w-full ${maxWidthClass} max-h-[88vh] bg-[#151921] border border-[#2C3445] rounded-2xl shadow-[0_24px_72px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden animate-modal`}
+        className={`${dialogClasses} bg-[#151921] shadow-[0_24px_72px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden animate-modal`}
       >
-        <div className="px-5 py-3.5 border-b border-[#242A37] bg-[#181D26] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3 border-b border-[#242A37] bg-[#181D26] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             {icon && <div className="shrink-0">{icon}</div>}
             <div className="min-w-0">
@@ -55,20 +71,23 @@ export function ModalShell({
               )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭"
-            className="p-1.5 rounded-lg text-[#8A94A6] hover:text-white hover:bg-[#252C3B] transition cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {headerActions}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭"
+              className="p-1.5 rounded-lg text-[#8A94A6] hover:text-white hover:bg-[#252C3B] transition cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5">{children}</div>
+        <div className={bodyClassName ?? 'flex-1 overflow-y-auto p-5'}>{children}</div>
 
         {footer && (
-          <div className="px-5 py-3.5 border-t border-[#242A37] bg-[#12161D] flex items-center justify-end gap-2 shrink-0">
+          <div className="px-5 py-3 border-t border-[#242A37] bg-[#12161D] flex items-center justify-end gap-2 shrink-0">
             {footer}
           </div>
         )}

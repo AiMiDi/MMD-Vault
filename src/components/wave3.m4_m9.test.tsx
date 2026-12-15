@@ -639,5 +639,21 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(screen.getByRole('button', { name: '素模白模' }));
     expect(outlineBtn).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '正面' }));
+
+    // Large modal Fullscreen & Collapsible Material Panel toggles (#171)
+    expect(screen.getByTestId('preview3d-material-panel')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '收起材质栏' }));
+    expect(screen.queryByTestId('preview3d-material-panel')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '材质栏' }));
+    expect(screen.getByTestId('preview3d-material-panel')).toBeInTheDocument();
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.className).toContain('w-[95vw]');
+    expect(dialog.className).toContain('h-[90vh]');
+    fireEvent.click(screen.getByRole('button', { name: '全屏' }));
+    expect(dialog.className).toContain('w-screen');
+    expect(dialog.className).toContain('h-screen');
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }));
+    expect(dialog.className).toContain('w-[95vw]');
   });
 });

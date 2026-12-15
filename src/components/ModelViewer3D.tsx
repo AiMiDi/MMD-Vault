@@ -644,7 +644,10 @@ export default function ModelViewer3D({
     setWebglError(null);
     const width = Math.max(container.clientWidth, 320);
     const height = Math.max(container.clientHeight, 260);
-    renderer.setSize(width, height);
+    renderer.setSize(width, height, false);
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.display = 'block';
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setClearColor(0x0d1016, 1);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -765,17 +768,23 @@ export default function ModelViewer3D({
 
     const handleResize = () => {
       if (!container) return;
-      const w = Math.max(container.clientWidth, 240);
-      const h = Math.max(container.clientHeight, 220);
+      const w = Math.max(Math.floor(container.clientWidth), 200);
+      const h = Math.max(Math.floor(container.clientHeight), 200);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      renderer.setSize(w, h, false);
     };
     window.addEventListener('resize', handleResize);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => handleResize());
+      resizeObserver.observe(container);
+    }
 
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
+      if (resizeObserver) resizeObserver.disconnect();
       controls.removeEventListener('change', handleControlChange);
       controls.dispose();
       disposeObject3D(contentRoot);
@@ -825,7 +834,7 @@ export default function ModelViewer3D({
   }, [externalCamera]);
 
   return (
-    <div className="relative flex-1 min-h-[360px] rounded-xl bg-[#0D1016] border border-[#242B39] overflow-hidden flex flex-col">
+    <div className="relative flex-1 min-w-0 min-h-[320px] h-full rounded-xl bg-[#0D1016] border border-[#242B39] overflow-hidden flex flex-col">
       {label && (
         <div className="absolute top-2.5 left-2.5 z-10 px-2.5 py-1 rounded-lg bg-[#0D1016]/85 backdrop-blur-sm border border-white/10 text-[11px] font-mono-num text-[#DCE2EE]">
           {label}
@@ -848,7 +857,7 @@ export default function ModelViewer3D({
           <div className="text-[11px] text-[#6F798D]">{webglError}</div>
         </div>
       ) : (
-        <div ref={containerRef} className="flex-1 w-full h-full min-h-[360px]" />
+        <div ref={containerRef} className="flex-1 w-full h-full min-h-0" />
       )}
     </div>
   );
