@@ -345,3 +345,51 @@ pub struct CompatibilityReport {
     pub physics_verified: bool,
     pub disclaimer: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyBaselineDiff {
+    pub baseline_file_hash: String,
+    pub baseline_model_name: String,
+    pub vertex_delta: i64,
+    pub face_delta: i64,
+    pub material_delta: i64,
+    pub texture_delta: i64,
+    pub bone_delta: i64,
+    pub ik_delta: i64,
+    pub morph_delta: i64,
+    pub display_frame_delta: i64,
+    pub rigid_body_delta: i64,
+    pub joint_delta: i64,
+    pub soft_body_delta: i64,
+    pub added_bones: Vec<String>,
+    pub removed_bones: Vec<String>,
+    pub added_morphs: Vec<String>,
+    pub removed_morphs: Vec<String>,
+    pub added_textures: Vec<String>,
+    pub removed_textures: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyVerificationReport {
+    pub ok: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+    pub parser_build_id: String,
+    pub backend: String,
+    pub schema_version: u32,
+    pub generated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pmx_summary: Option<PmxAnalysis>,
+    pub missing_textures: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_diff: Option<AssemblyBaselineDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_compat: Option<CompatibilityReport>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+    pub physics_verified: bool,
+    pub disclaimer: String,
+}

@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use chrono::Utc;
 use libmmd_bridge::{
     analyze_bytes, analyze_pmx_bytes, analyze_vmd_bytes, blake3_hex, capabilities,
-    check_motion_compatibility, verify_blake3, BridgeError, CompatibilityReport, MmdFormat,
+    check_motion_compatibility, verify_blake3, verify_pmx_assembly, BridgeError,
+    CompatibilityReport, MmdFormat,
 };
 use serde::Serialize;
 
@@ -73,7 +74,7 @@ fn main() -> ExitCode {
     if args.is_empty() {
         return emit_error(
             "INVALID_ARGS",
-            "Usage: mmd-analyzer <capabilities | analyze --file <path> [--format pmx|vmd|pmd|vpd|auto] [--expected-blake3 <hash>] | compat --pmx <pmx_path> --vmd <vmd_path>>",
+            "Usage: mmd-analyzer <capabilities | analyze --file <path> [--format pmx|vmd|pmd|vpd|auto] [--expected-blake3 <hash>] | compat --pmx <pmx_path> --vmd <vmd_path> | verify-assembly --pmx <generated.pmx> [--baseline <orig.pmx>] [--vmd <test.vmd>] [--strict-textures]>",
             None,
         );
     }
@@ -85,9 +86,10 @@ fn main() -> ExitCode {
         }
         "analyze" => run_analyze(&args[1..]),
         "compat" => run_compat(&args[1..]),
+        "verify-assembly" => run_verify_assembly(&args[1..]),
         other => emit_error(
             "INVALID_ARGS",
-            format!("Unknown subcommand '{other}'. Expected: capabilities, analyze, compat"),
+            format!("Unknown subcommand '{other}'. Expected: capabilities, analyze, compat, verify-assembly"),
             None,
         ),
     }
@@ -288,4 +290,81 @@ fn run_compat(args: &[String]) -> ExitCode {
         report,
     });
     ExitCode::SUCCESS
+}
+
+fn run_verify_assembly(args: &[String]) -> ExitCode {
+    let mut pmx_path: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut vmd_path: Option<PathBuf> = None;
+    let mut strict_textures = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pmx" => {
+                i += 1;
+                if i >= args.len() {
+                    return emit_error("INVALID_ARGS", "--pmx requires a path", None);
+                }
+                pmx_path = Some(PathBuf::from(&args[i]));
+            }
+            "--baseline" => {
+                i += 1;
+                if i >= args.len() {
+                    return emit_error("INVALID_ARGS", "--baseline requires a path", None);
+                }
+                baseline_path = Some(PathBuf::from(&args[i]));
+            }
+            "--vmd" => {
+                i += 1;
+                if i >= args.len() {
+                    return emit_error("INVALID_ARGS", "--vmd requires a path", None);
+                }
+                vmd_path = Some(PathBuf::from(&args[i]));
+            }
+            "--strict-textures" => {
+                strict_textures = true;
+            }
+            unknown => {
+                return emit_error(
+                    "INVALID_ARGS",
+                    format!("Unknown verify-assembly flag: '{unknown}'"),
+                    None,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let Some(pmx_path) = pmx_path else {
+        return emit_error(
+            "INVALID_ARGS",
+            "verify-assembly requires --pmx <generated.pmx>",
+            None,
+        );
+    };
+
+    let mut report = verify_pmx_assembly(
+        &pmx_path,
+        baseline_path.as_deref(),
+        vmd_path.as_deref(),
+    );
+
+    if strict_textures && !report.missing_textures.is_empty() {
+        report.errors.push(format!(
+            "Strict texture check failed: {} missing texture(s): {:?}",
+            report.missing_textures.len(),
+            report.missing_textures
+        ));
+        report.ok = false;
+        report.status = "failed".to_string();
+    }
+
+    let ok = report.ok;
+    print_json(&report);
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
 }

@@ -26,6 +26,7 @@ interface BottomDockProps {
   onOpenDownload?: () => void;
   onOpenCreateBranch?: () => void;
   onOpenCompatibility?: () => void;
+  onOpenPreview3d?: () => void;
 }
 
 export function BottomDock({
@@ -41,6 +42,7 @@ export function BottomDock({
   onOpenDownload,
   onOpenCreateBranch,
   onOpenCompatibility,
+  onOpenPreview3d,
 }: BottomDockProps) {
   const blendFile = files.find((f) => f.role === 'blend');
   const pmxFile = files.find((f) => f.role === 'pmx');
@@ -88,6 +90,21 @@ export function BottomDock({
               ? `离线安全下载 ${selectedVersion.versionLabel}（单文件 / 依赖包 / ZIP64）`
               : '请先选择已归档版本',
             onClick: onOpenDownload,
+          },
+        ]
+      : []),
+    ...(v2Enabled && onOpenPreview3d
+      ? [
+          {
+            key: 'preview3d',
+            label: '3D 预览',
+            icon: Box,
+            accent: 'text-[#74A9FF]',
+            enabled: hasVariant && Boolean(selectedVersion) && hasPmx,
+            tooltip: hasPmx
+              ? '启动交互式 Three.js 3D 视口（材质开关 / 线框 / 骨架 / 刚体）'
+              : '当前变体未检测到 PMX 模型文件',
+            onClick: onOpenPreview3d,
           },
         ]
       : []),

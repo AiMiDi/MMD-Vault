@@ -16,11 +16,17 @@ import { buildRawFileUrl } from '../api/vaultApi';
 import type {
   AssetAvailability,
   CardSizeKey,
+  CategoryRecord,
   FileRole,
   SortKey,
   VariantSummary,
 } from '../types/models';
-import { FILE_ROLE_META, formatCompactCount, formatRelativeTime } from '../utils/format';
+import {
+  assetKindLabel,
+  FILE_ROLE_META,
+  formatCompactCount,
+  formatRelativeTime,
+} from '../utils/format';
 
 interface ModelGridProps {
   breadcrumb: string[];
@@ -38,6 +44,9 @@ interface ModelGridProps {
   onRefreshThumbnails: () => void;
   hasActiveSearchOrFilter: boolean;
   onResetFilters: () => void;
+  categories?: CategoryRecord[];
+  assetCategories?: Record<string, string[]>;
+  assetKinds?: Record<string, string>;
 }
 
 const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
@@ -153,7 +162,11 @@ export function ModelGrid({
   onRefreshThumbnails,
   hasActiveSearchOrFilter,
   onResetFilters,
+  categories = [],
+  assetCategories = {},
+  assetKinds = {},
 }: ModelGridProps) {
+  const categoryById = new Map(categories.map((c) => [c.id, c]));
   const sizeValue = cardSize === 'compact' ? 0 : cardSize === 'medium' ? 1 : 2;
 
   return (
@@ -403,6 +416,51 @@ export function ModelGrid({
                         <span className="text-[10.5px] text-[#667084]">尚未索引关联文件</span>
                       )}
                     </div>
+
+                    {/* Custom Group Chips & Custom Asset Type Badge (#109) */}
+                    {(() => {
+                      const keyId = variant.assetId ?? variant.id;
+                      const catIds =
+                        assetCategories[keyId] ??
+                        assetCategories[variant.id] ??
+                        variant.categoryIds ??
+                        [];
+                      const assignedCats = catIds
+                        .map((id) => categoryById.get(id))
+                        .filter((c): c is CategoryRecord => Boolean(c));
+                      const customKind =
+                        assetKinds[keyId] ?? assetKinds[variant.id] ?? variant.assetKind;
+                      const showKind = Boolean(customKind && customKind !== 'model');
+
+                      if (!showKind && assignedCats.length === 0) return null;
+
+                      return (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {showKind && (
+                            <span className="px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/35 text-purple-200 text-[10px] font-medium">
+                              {assetKindLabel(customKind)}
+                            </span>
+                          )}
+                          {assignedCats.slice(0, 2).map((cat) => (
+                            <span
+                              key={cat.id}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#101319] border border-[#283042] text-[#C5D0E4] text-[10px]"
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: cat.color || '#38bdf8' }}
+                              />
+                              <span className="truncate max-w-[82px]">{cat.name}</span>
+                            </span>
+                          ))}
+                          {assignedCats.length > 2 && (
+                            <span className="text-[10px] font-mono-num text-[#7E889C]">
+                              +{assignedCats.length - 2}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* PMX Mini-Telemetry Footer */}
                     {variant.pmxStats && (

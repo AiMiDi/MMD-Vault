@@ -140,6 +140,7 @@ def build_blender_command(
         "-b",
         str(Path(blend_path).resolve()),
         "--factory-startup",
+        "--disable-autoexec",
         "--python",
         str(Path(script_path).resolve()),
         "--",

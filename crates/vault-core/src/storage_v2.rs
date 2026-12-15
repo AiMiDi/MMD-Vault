@@ -417,6 +417,33 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
         ));
     }
 
+    // Root 6 (Wave 3): Active job leases + locked outfit/assembly/media referenced target commits!
+    let leases = db.list_active_leases()?;
+    let mut lease_count = 0usize;
+    for l in &leases {
+        if let Some(ref cid) = l.commit_id {
+            root_commits.insert(cid.clone());
+            lease_count += 1;
+        }
+        if let Some(ref fh) = l.file_hash {
+            direct_file_roots.insert(fh.clone());
+            lease_count += 1;
+        }
+    }
+    if lease_count > 0 {
+        retained_reasons.push(format!("活动任务租约保护: {} 项", lease_count));
+    }
+    let ref_targets = db.list_all_referenced_target_commits()?;
+    if !ref_targets.is_empty() {
+        retained_reasons.push(format!(
+            "搭配/依赖/演出轨道锁定版本保护: {} 个提交",
+            ref_targets.len()
+        ));
+        for cid in ref_targets {
+            root_commits.insert(cid);
+        }
+    }
+
     // BFS over commit_parents + legacy parent_version_id to collect ALL reachable commits
     let mut reachable_commits: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = root_commits.iter().cloned().collect();

@@ -5,6 +5,7 @@ edition = "2021"
 description = "Pure-Rust PMX 2.0/2.1 binary parser & diff engine, workspace scanner, SavePoints adapter, launcher, and release packager"
 
 [dependencies]
+blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 encoding_rs = "0.8"
 serde = { version = "1", features = ["derive"] }

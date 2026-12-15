@@ -14,19 +14,37 @@ import {
   DEMO_LIBRARY,
   DEMO_SETTINGS,
 } from '../data/demoData';
+import {
+  buildDemoAssemblyBuild,
+  buildDemoCategories,
+  buildDemoMediaTracks,
+  buildDemoParts,
+  buildDemoPreview3d,
+  buildDemoResolveAssembly,
+} from '../data/wave3DemoData';
 import type {
   AppSettings,
   AssetAvailability,
   AssetGraphResponse,
   AssetRecord,
   AssetRef,
+  AudioInfoResponse,
+  AudioPairingCandidate,
+  BatchAssignCategoryRequest,
   BindOrFetchWorkspaceRequest,
+  BuildAssemblyRequest,
+  BuildAssemblyResponse,
   CapabilitiesV2,
+  CategoriesListResponse,
+  CategoryRecord,
   CharacterNode,
   CommitManifestFile,
   CommitManifestResponse,
   CompatibilityPreviewRequest,
   CompatibilityPreviewResponse,
+  CreateAdaptationRequest,
+  CreateAdaptationResponse,
+  CreateCategoryRequest,
   CreateCommitV2Request,
   CreateRefRequest,
   CreateShelfRequest,
@@ -39,6 +57,8 @@ import type {
   ExportReleaseRequest,
   ExportReleaseResponse,
   ExternalApp,
+  ExtractPartRequest,
+  ExtractPartResponse,
   FileAnalysisResponse,
   FileCounts,
   FileRole,
@@ -46,7 +66,11 @@ import type {
   GraphCommitNode,
   HealthInfo,
   ImportSavePointsResponse,
+  IndexPartsRequest,
+  IndexPartsResponse,
+  JobStatusRecord,
   LibraryTreeResponse,
+  MediaTracksResponse,
   MergeCommitRequest,
   MergeCommitResponse,
   MergePreviewResponse,
@@ -55,20 +79,32 @@ import type {
   NasPushResponse,
   NasTestResponse,
   OutboxEntry,
+  PartItem,
   PmxDiffReport,
   PmxQuickStats,
+  Preview3dResponse,
   RefKind,
+  ResolveAssemblyRequest,
+  ResolveAssemblyResponse,
   RestorePlanRequest,
   RestorePlanResponse,
   RestoreVersionRequest,
   RestoreVersionResponse,
+  SaveAssemblyRequest,
+  SaveAssemblyResponse,
+  SaveMediaTracksRequest,
+  SaveMediaTracksResponse,
   SavePointEntry,
   ScanSummary,
+  SearchPartsQuery,
+  SetAssetCategoriesRequest,
   ShelfEntry,
   SkinNode,
   StorageEstimateResponse,
   StorageStatsResponse,
   TextureItem,
+  UpdateCategoryRequest,
+  UpdatePartBindingRequest,
   VariantDetailResponse,
   VariantSummary,
   VaultStats,
@@ -148,6 +184,11 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   chunkedRead: false,
   chunkedWrite: false,
   mmdAnalysis: 'none',
+  supportsPartsIndex: false,
+  supportsMediaStudio: false,
+  supports3dPreview: false,
+  supportsOutfitAssembly: false,
+  supportsBlendAssembly: false,
 };
 
 export function isTauriRuntime(): boolean {
@@ -1075,6 +1116,11 @@ export const vaultApi = {
         chunkedRead: Boolean(data.chunkedRead ?? false),
         chunkedWrite: Boolean(data.chunkedWrite ?? false),
         mmdAnalysis: data.mmdAnalysis ? String(data.mmdAnalysis) : 'rust-native',
+        supportsPartsIndex: Boolean(data.supportsPartsIndex ?? false),
+        supportsMediaStudio: Boolean(data.supportsMediaStudio ?? false),
+        supports3dPreview: Boolean(data.supports3dPreview ?? false),
+        supportsOutfitAssembly: Boolean(data.supportsOutfitAssembly ?? false),
+        supportsBlendAssembly: Boolean(data.supportsBlendAssembly ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1825,6 +1871,562 @@ export const vaultApi = {
     };
   },
 
+  // ===========================================================================
+  // M4: Parts Wardrobe Indexing, Bindings & L2 Extraction
+  // ===========================================================================
+
+  async indexParts(req: IndexPartsRequest): Promise<IndexPartsResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'index_parts_v2',
+      { request: req },
+      'POST',
+      '/api/v2/parts/index',
+      req,
+    );
+    const parts = Array.isArray(data.parts)
+      ? (data.parts as PartItem[])
+      : [];
+    return {
+      commitId: String(data.commitId ?? req.commitId),
+      indexedCount: Number(data.indexedCount ?? parts.length),
+      preservedBindings: Number(data.preservedBindings ?? 0),
+      needsRebindCount: Number(data.needsRebindCount ?? 0),
+      parts,
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+    };
+  },
+
+  async searchParts(query: SearchPartsQuery = {}): Promise<PartItem[]> {
+    const params = new URLSearchParams();
+    if (query.q?.trim()) params.set('q', query.q.trim());
+    if (query.slot && query.slot !== 'all') params.set('slot', query.slot);
+    if (query.character?.trim()) params.set('character', query.character.trim());
+    if (query.format) params.set('format', query.format);
+    if (query.level) params.set('level', query.level);
+    if (query.includeExcluded) params.set('includeExcluded', 'true');
+    const qs = params.toString();
+    const data = await callBackend<unknown>(
+      'search_parts_v2',
+      { query },
+      'GET',
+      `/api/v2/parts${qs ? `?${qs}` : ''}`,
+    );
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray((data as Record<string, unknown>)?.parts)
+        ? ((data as Record<string, unknown>).parts as unknown[])
+        : [];
+    return list as PartItem[];
+  },
+
+  async updatePartBinding(
+    partId: string,
+    req: UpdatePartBindingRequest,
+  ): Promise<PartItem> {
+    const data = await callBackend<Record<string, unknown>>(
+      'update_part_binding_v2',
+      { partId, request: req },
+      'PATCH',
+      `/api/v2/parts/${encodeURIComponent(partId)}/binding`,
+      req,
+    );
+    return ((data.part as unknown) ?? data) as PartItem;
+  },
+
+  async extractPart(
+    partId: string,
+    req: ExtractPartRequest = {},
+  ): Promise<ExtractPartResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'extract_part_v2',
+      { partId, request: req },
+      'POST',
+      `/api/v2/parts/${encodeURIComponent(partId)}/extract`,
+      req,
+    );
+    return {
+      partAssetId: String(data.partAssetId ?? data.assetId ?? ''),
+      commitId: String(data.commitId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'v1.0'),
+      partName: String(data.partName ?? req.partName ?? ''),
+      level: (String(data.level ?? 'L2') as ExtractPartResponse['level']) || 'L2',
+      fileCount: Number(data.fileCount ?? 0),
+      totalBytes: Number(data.totalBytes ?? 0),
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+    };
+  },
+
+  // ===========================================================================
+  // M5: Motion & Audio Studio
+  // ===========================================================================
+
+  async getMediaTracks(assetOrCommitId: string): Promise<MediaTracksResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_media_tracks_v2',
+      { assetId: assetOrCommitId },
+      'GET',
+      `/api/v2/media/${encodeURIComponent(assetOrCommitId)}/tracks`,
+    );
+    return {
+      assetId: String(data.assetId ?? assetOrCommitId),
+      assetName: String(data.assetName ?? ''),
+      commitId: String(data.commitId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'v1.0'),
+      tracks: Array.isArray(data.tracks)
+        ? (data.tracks as MediaTracksResponse['tracks'])
+        : [],
+      audioInfos: Array.isArray(data.audioInfos)
+        ? (data.audioInfos as AudioInfoResponse[])
+        : [],
+      pairings: Array.isArray(data.pairings)
+        ? (data.pairings as AudioPairingCandidate[])
+        : [],
+    };
+  },
+
+  async previewAudioPairings(commitId: string): Promise<AudioPairingCandidate[]> {
+    const data = await callBackend<unknown>(
+      'preview_audio_pairings_v2',
+      { commitId },
+      'POST',
+      '/api/v2/media/pairings/preview',
+      { commitId },
+    );
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray((data as Record<string, unknown>)?.pairings)
+        ? ((data as Record<string, unknown>).pairings as unknown[])
+        : [];
+    return list as AudioPairingCandidate[];
+  },
+
+  async saveMediaTracks(
+    assetId: string,
+    req: SaveMediaTracksRequest,
+  ): Promise<SaveMediaTracksResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'save_media_tracks_v2',
+      { assetId, request: req },
+      'POST',
+      `/api/v2/media/${encodeURIComponent(assetId)}/tracks`,
+      req,
+    );
+    return {
+      commitId: String(data.commitId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'v1.0'),
+      branchName: String(data.branchName ?? req.branchName ?? 'main'),
+      reusedAudioBlob: Boolean(data.reusedAudioBlob ?? true),
+      trackCount: Number(data.trackCount ?? req.tracks.length),
+    };
+  },
+
+  async getAudioInfo(commitId: string, fileId: string): Promise<AudioInfoResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_audio_info_v2',
+      { commitId, fileId },
+      'GET',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/files/${encodeURIComponent(fileId)}/audio-info`,
+    );
+    return data as unknown as AudioInfoResponse;
+  },
+
+  // ===========================================================================
+  // M6: Interactive 3D Preview Payload
+  // ===========================================================================
+
+  async getPreview3d(
+    commitId: string,
+    opts?: { fileId?: string; compareCommitId?: string; compareFileId?: string },
+  ): Promise<Preview3dResponse> {
+    const params = new URLSearchParams();
+    if (opts?.fileId) params.set('fileId', opts.fileId);
+    if (opts?.compareCommitId) params.set('compareCommitId', opts.compareCommitId);
+    if (opts?.compareFileId) params.set('compareFileId', opts.compareFileId);
+    const qs = params.toString();
+    const data = await callBackend<Record<string, unknown>>(
+      'get_preview_3d_v2',
+      { commitId, ...opts },
+      'GET',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/preview-3d${qs ? `?${qs}` : ''}`,
+    );
+    const rawPrimary = ((data.primary as Record<string, unknown>) ?? data) as Record<string, unknown>;
+    const rawCompare =
+      data.compare && typeof data.compare === 'object'
+        ? (data.compare as Record<string, unknown>)
+        : null;
+    const rawDiff =
+      data.vertexDiff && typeof data.vertexDiff === 'object'
+        ? (data.vertexDiff as Record<string, unknown>)
+        : null;
+    const rawMask = Array.isArray(rawDiff?.vertexMask)
+      ? (rawDiff!.vertexMask as number[])
+      : Array.isArray(rawDiff?.mask)
+        ? (rawDiff!.mask as number[])
+        : undefined;
+
+    const { payload: primary, expandedMask } = normalizePreview3dPayload(
+      rawPrimary,
+      commitId,
+      rawMask,
+    );
+    const compare = rawCompare
+      ? normalizePreview3dPayload(rawCompare, opts?.compareCommitId ?? '').payload
+      : null;
+
+    const vertexDiff: Preview3dResponse['vertexDiff'] = rawDiff
+      ? {
+          topologyMatched: Boolean(rawDiff.topologyMatched ?? false),
+          coveragePct: Number(rawDiff.coveragePct ?? 0),
+          reason: rawDiff.reason ? String(rawDiff.reason) : null,
+          changedVertexCount: Number(
+            rawDiff.changedVertexCount ??
+              Number(rawDiff.weightChangedCount ?? 0) + Number(rawDiff.positionChangedCount ?? 0),
+          ),
+          weightChangedCount: Number(rawDiff.weightChangedCount ?? 0),
+          positionChangedCount: Number(rawDiff.positionChangedCount ?? 0),
+          vertexMask: expandedMask ?? rawMask,
+        }
+      : null;
+
+    return {
+      primary,
+      compare,
+      vertexDiff,
+      disclaimer: String(
+        data.disclaimer ??
+          rawPrimary.disclaimer ??
+          '预览器仅展示几何、材质分区、骨架与刚体结构；未复现 MMD 专属着色器、驱动与物理模拟。',
+      ),
+    };
+  },
+
+  // ===========================================================================
+  // M7 + M8 + M9: Outfit Combiner, L3 Assembly, Adaptations & Jobs
+  // ===========================================================================
+
+  async resolveAssembly(req: ResolveAssemblyRequest): Promise<ResolveAssemblyResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'resolve_assembly_v2',
+      { request: req },
+      'POST',
+      '/api/v2/assemblies/resolve',
+      req,
+    );
+    return data as unknown as ResolveAssemblyResponse;
+  },
+
+  async saveAssembly(req: SaveAssemblyRequest): Promise<SaveAssemblyResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'save_assembly_v2',
+      { request: req },
+      'POST',
+      '/api/v2/assemblies/save',
+      req,
+    );
+    return {
+      assetId: String(data.assetId ?? ''),
+      commitId: String(data.commitId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'v1.0'),
+      kind: data.kind === 'scene' ? 'scene' : 'outfit',
+      slotCount: Number(data.slotCount ?? req.slots.length),
+    };
+  },
+
+  async buildAssembly(req: BuildAssemblyRequest): Promise<BuildAssemblyResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'build_assembly_v2',
+      { request: req },
+      'POST',
+      '/api/v2/assemblies/build',
+      req,
+    );
+    const rawUrl = data.downloadUrl ? String(data.downloadUrl) : null;
+    const rawReport =
+      data.verificationReport && typeof data.verificationReport === 'object'
+        ? (data.verificationReport as Record<string, unknown>)
+        : null;
+    const rawPmxSummary =
+      rawReport?.pmxSummary && typeof rawReport.pmxSummary === 'object'
+        ? (rawReport.pmxSummary as Record<string, unknown>)
+        : null;
+    const verificationReport: BuildAssemblyResponse['verificationReport'] = rawReport
+      ? {
+          ok: Boolean(rawReport.ok ?? rawReport.status === 'ok'),
+          engine: rawReport.engine
+            ? String(rawReport.engine)
+            : rawReport.parserBuildId
+              ? String(rawReport.parserBuildId)
+              : rawReport.backend
+                ? String(rawReport.backend)
+                : undefined,
+          vertexCount:
+            rawReport.vertexCount != null
+              ? Number(rawReport.vertexCount)
+              : rawPmxSummary?.vertexCount != null
+                ? Number(rawPmxSummary.vertexCount)
+                : undefined,
+          boneCount:
+            rawReport.boneCount != null
+              ? Number(rawReport.boneCount)
+              : rawPmxSummary?.boneCount != null
+                ? Number(rawPmxSummary.boneCount)
+                : undefined,
+          materialCount:
+            rawReport.materialCount != null
+              ? Number(rawReport.materialCount)
+              : rawPmxSummary?.materialCount != null
+                ? Number(rawPmxSummary.materialCount)
+                : undefined,
+          missingTextures: Array.isArray(rawReport.missingTextures)
+            ? rawReport.missingTextures.map(String)
+            : [],
+          warnings: Array.isArray(rawReport.warnings) ? rawReport.warnings.map(String) : [],
+          errors: Array.isArray(rawReport.errors) ? rawReport.errors.map(String) : [],
+          physicsVerified: Boolean(rawReport.physicsVerified ?? false),
+        }
+      : null;
+
+    return {
+      jobId: String(data.jobId ?? ''),
+      status: (String(data.status ?? 'queued') as BuildAssemblyResponse['status']) || 'queued',
+      targetFormat:
+        (String(data.targetFormat ?? req.targetFormat) as BuildAssemblyResponse['targetFormat']) ||
+        req.targetFormat,
+      downloadUrl: rawUrl ? buildDownloadContentUrl(rawUrl) : null,
+      outputAssetId: data.outputAssetId ? String(data.outputAssetId) : null,
+      outputCommitId: data.outputCommitId ? String(data.outputCommitId) : null,
+      verificationReport,
+    };
+  },
+
+  async createAdaptation(req: CreateAdaptationRequest): Promise<CreateAdaptationResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_adaptation_v2',
+      { request: req },
+      'POST',
+      '/api/v2/adaptations',
+      req,
+    );
+    return {
+      assetId: String(data.assetId ?? ''),
+      commitId: String(data.commitId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'v1.0'),
+      origin: String(data.origin ?? 'adaptation'),
+    };
+  },
+
+  async getJob(jobId: string): Promise<JobStatusRecord> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_job_v2',
+      { jobId },
+      'GET',
+      `/api/v2/jobs/${encodeURIComponent(jobId)}`,
+    );
+    const rawUrl = data.downloadUrl ? String(data.downloadUrl) : null;
+    return {
+      id: String(data.id ?? jobId),
+      kind: String(data.kind ?? 'assembly'),
+      status: (String(data.status ?? 'running') as JobStatusRecord['status']) || 'running',
+      progress: Number(data.progress ?? 0),
+      stage: String(data.stage ?? ''),
+      message: String(data.message ?? ''),
+      errorCode: data.errorCode ? String(data.errorCode) : null,
+      errorDetail: data.errorDetail ? String(data.errorDetail) : null,
+      result:
+        data.result && typeof data.result === 'object'
+          ? (data.result as Record<string, unknown>)
+          : null,
+      artifactPath: data.artifactPath ? String(data.artifactPath) : null,
+      downloadUrl: rawUrl ? buildDownloadContentUrl(rawUrl) : null,
+      createdAt: String(data.createdAt ?? new Date().toISOString()),
+      updatedAt: String(data.updatedAt ?? new Date().toISOString()),
+    };
+  },
+
+  async cancelJob(jobId: string): Promise<JobStatusRecord> {
+    const data = await callBackend<Record<string, unknown>>(
+      'cancel_job_v2',
+      { jobId },
+      'POST',
+      `/api/v2/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+    );
+    return {
+      id: String(data.id ?? jobId),
+      kind: String(data.kind ?? 'assembly'),
+      status: (String(data.status ?? 'cancelled') as JobStatusRecord['status']) || 'cancelled',
+      progress: Number(data.progress ?? 0),
+      stage: String(data.stage ?? 'cancelled'),
+      message: String(data.message ?? '任务已取消'),
+      errorCode: data.errorCode ? String(data.errorCode) : null,
+      errorDetail: data.errorDetail ? String(data.errorDetail) : null,
+      result: null,
+      artifactPath: null,
+      downloadUrl: null,
+      createdAt: String(data.createdAt ?? new Date().toISOString()),
+      updatedAt: String(data.updatedAt ?? new Date().toISOString()),
+    };
+  },
+
+  // ===========================================================================
+  // Custom Library Groups / Categories & Custom Asset Types (#108 / #109)
+  // ===========================================================================
+
+  async listAssetsV2(): Promise<AssetRecord[]> {
+    const data = await callBackend<unknown>(
+      'list_assets_v2',
+      undefined,
+      'GET',
+      '/api/v2/assets',
+    );
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray((data as Record<string, unknown>)?.assets)
+        ? ((data as Record<string, unknown>).assets as unknown[])
+        : [];
+    return list.map((item) => {
+      const a = item as Record<string, unknown>;
+      return {
+        id: String(a.id ?? ''),
+        kind: String(a.kind ?? 'model'),
+        name: String(a.name ?? ''),
+        legacyVariantId: a.legacyVariantId ? String(a.legacyVariantId) : null,
+        origin: String(a.origin ?? 'workspace_scan'),
+        status: String(a.status ?? 'active'),
+        workspaceId: a.workspaceId ? String(a.workspaceId) : null,
+        workDir: a.workDir ? String(a.workDir) : null,
+        availability: a.availability as AssetAvailability | undefined,
+        categoryIds: Array.isArray(a.categoryIds) ? a.categoryIds.map(String) : [],
+        createdAt: String(a.createdAt ?? ''),
+        updatedAt: String(a.updatedAt ?? ''),
+      };
+    });
+  },
+
+  async listCategories(): Promise<CategoriesListResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'list_categories_v2',
+      undefined,
+      'GET',
+      '/api/v2/categories',
+    );
+    const rawCats = Array.isArray(data.categories) ? data.categories : [];
+    const categories: CategoryRecord[] = rawCats.map((c) => {
+      const o = c as Record<string, unknown>;
+      return {
+        id: String(o.id ?? ''),
+        parentId: o.parentId ? String(o.parentId) : null,
+        name: String(o.name ?? ''),
+        kind: String(o.kind ?? 'custom'),
+        color: String(o.color ?? '#38bdf8'),
+        icon: String(o.icon ?? 'folder'),
+        sortOrder: Number(o.sortOrder ?? 0),
+        assetCount: Number(o.assetCount ?? 0),
+      };
+    });
+    const rawMap =
+      data.assetCategories && typeof data.assetCategories === 'object'
+        ? (data.assetCategories as Record<string, unknown>)
+        : {};
+    const assetCategories: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+      if (Array.isArray(v)) assetCategories[k] = v.map(String);
+    }
+    const rawKinds =
+      data.assetKinds && typeof data.assetKinds === 'object'
+        ? (data.assetKinds as Record<string, unknown>)
+        : undefined;
+    const assetKinds: Record<string, string> | undefined = rawKinds
+      ? Object.fromEntries(Object.entries(rawKinds).map(([k, v]) => [k, String(v)]))
+      : undefined;
+    return { categories, assetCategories, assetKinds };
+  },
+
+  async createCategory(req: CreateCategoryRequest): Promise<CategoryRecord> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_category_v2',
+      { request: req },
+      'POST',
+      '/api/v2/categories',
+      req,
+    );
+    const o = ((data.category as Record<string, unknown>) ?? data) as Record<string, unknown>;
+    return {
+      id: String(o.id ?? ''),
+      parentId: o.parentId ? String(o.parentId) : null,
+      name: String(o.name ?? req.name),
+      kind: String(o.kind ?? req.kind ?? 'custom'),
+      color: String(o.color ?? req.color ?? '#38bdf8'),
+      icon: String(o.icon ?? req.icon ?? 'folder'),
+      sortOrder: Number(o.sortOrder ?? req.sortOrder ?? 0),
+      assetCount: Number(o.assetCount ?? 0),
+    };
+  },
+
+  async updateCategory(categoryId: string, req: UpdateCategoryRequest): Promise<CategoryRecord> {
+    const data = await callBackend<Record<string, unknown>>(
+      'update_category_v2',
+      { categoryId, request: req },
+      'PATCH',
+      `/api/v2/categories/${encodeURIComponent(categoryId)}`,
+      req,
+    );
+    const o = ((data.category as Record<string, unknown>) ?? data) as Record<string, unknown>;
+    return {
+      id: String(o.id ?? categoryId),
+      parentId: o.parentId ? String(o.parentId) : null,
+      name: String(o.name ?? req.name ?? ''),
+      kind: String(o.kind ?? req.kind ?? 'custom'),
+      color: String(o.color ?? req.color ?? '#38bdf8'),
+      icon: String(o.icon ?? req.icon ?? 'folder'),
+      sortOrder: Number(o.sortOrder ?? req.sortOrder ?? 0),
+      assetCount: Number(o.assetCount ?? 0),
+    };
+  },
+
+  async deleteCategory(categoryId: string): Promise<{ deleted: boolean }> {
+    const data = await callBackend<Record<string, unknown> | undefined>(
+      'delete_category_v2',
+      { categoryId },
+      'DELETE',
+      `/api/v2/categories/${encodeURIComponent(categoryId)}`,
+    );
+    return { deleted: data?.deleted !== false };
+  },
+
+  async setAssetCategories(
+    assetId: string,
+    req: SetAssetCategoriesRequest,
+  ): Promise<{ assetId: string; categoryIds: string[]; assetKind?: string }> {
+    const data = await callBackend<Record<string, unknown>>(
+      'set_asset_categories_v2',
+      { assetId, request: req },
+      'PUT',
+      `/api/v2/assets/${encodeURIComponent(assetId)}/categories`,
+      req,
+    );
+    return {
+      assetId: String(data.assetId ?? assetId),
+      categoryIds: Array.isArray(data.categoryIds)
+        ? data.categoryIds.map(String)
+        : req.categoryIds,
+      assetKind: data.assetKind ? String(data.assetKind) : req.assetKind,
+    };
+  },
+
+  async batchAssignCategory(
+    req: BatchAssignCategoryRequest,
+  ): Promise<{ updatedCount: number }> {
+    const data = await callBackend<Record<string, unknown>>(
+      'batch_assign_category_v2',
+      { request: req },
+      'POST',
+      '/api/v2/categories/batch-assign',
+      req,
+    );
+    return { updatedCount: Number(data.updatedCount ?? req.assetIds.length) };
+  },
+
   // Offline demo helpers (ONLY invoked when backend is unreachable)
   demo: {
     library: () => structuredClone(DEMO_LIBRARY),
@@ -1843,6 +2445,13 @@ export const vaultApi = {
     storageStats: () => buildDemoStorageStats(),
     compatibilityPreview: (req: CompatibilityPreviewRequest) =>
       buildDemoCompatibilityPreview(req),
+    parts: () => buildDemoParts(),
+    mediaTracks: () => buildDemoMediaTracks(),
+    preview3d: (commitId: string, compareCommitId?: string) =>
+      buildDemoPreview3d(commitId, compareCommitId),
+    resolveAssembly: (req: ResolveAssemblyRequest) => buildDemoResolveAssembly(req),
+    buildAssembly: (req: BuildAssemblyRequest) => buildDemoAssemblyBuild(req),
+    categories: () => buildDemoCategories(),
     compare: (a: VersionRecord, b: VersionRecord) => buildDemoCompare(a, b),
     textures: () => buildDemoTextures(),
   },
@@ -1971,5 +2580,150 @@ function normalizeWorkspaceStatus(
     shelves: rawShelves.map((s) => normalizeShelf(s as Record<string, unknown>)),
     nasReachable: Boolean(data.nasReachable ?? false),
     lastVerifiedAt: data.lastVerifiedAt ? String(data.lastVerifiedAt) : null,
+  };
+}
+
+function normalizePreview3dPayload(
+  raw: Record<string, unknown>,
+  fallbackCommitId: string,
+  globalVertexMask?: number[],
+): { payload: Preview3dResponse['primary']; expandedMask?: number[] } {
+  const sharedPositions = Array.isArray(raw.positions) ? (raw.positions as number[]) : null;
+  const sharedNormals = Array.isArray(raw.normals) ? (raw.normals as number[]) : null;
+  const sharedUvs = Array.isArray(raw.uvs) ? (raw.uvs as number[]) : null;
+  const rawSubs = Array.isArray(raw.submeshes) ? raw.submeshes : [];
+
+  const expandedMask: number[] = [];
+  let usedSharedExpansion = false;
+
+  const submeshes = rawSubs.map((s, idx) => {
+    const so = s as Record<string, unknown>;
+    const materialName = String(so.materialName ?? so.name ?? `Material_${idx}`);
+    const diffuseArr = Array.isArray(so.diffuse) ? (so.diffuse as number[]) : [0.8, 0.85, 0.9, 1];
+    const diffuse: [number, number, number, number] = [
+      Number(diffuseArr[0] ?? 0.8),
+      Number(diffuseArr[1] ?? 0.85),
+      Number(diffuseArr[2] ?? 0.9),
+      Number(diffuseArr[3] ?? 1),
+    ];
+    const rawIndices = Array.isArray(so.indices) ? (so.indices as number[]) : [];
+    const ownPositions = Array.isArray(so.positions) ? (so.positions as number[]) : [];
+    const ownNormals = Array.isArray(so.normals) ? (so.normals as number[]) : [];
+    const ownUvs = Array.isArray(so.uvs) ? (so.uvs as number[]) : undefined;
+
+    if (ownPositions.length === 0 && sharedPositions && sharedPositions.length > 0 && rawIndices.length > 0) {
+      usedSharedExpansion = true;
+      const remap = new Map<number, number>();
+      const positions: number[] = [];
+      const normals: number[] = [];
+      const uvs: number[] = [];
+      const indices: number[] = [];
+      let nextLocal = 0;
+
+      for (const gi of rawIndices) {
+        let li = remap.get(gi);
+        if (li === undefined) {
+          li = nextLocal++;
+          remap.set(gi, li);
+          positions.push(
+            sharedPositions[gi * 3] ?? 0,
+            sharedPositions[gi * 3 + 1] ?? 0,
+            sharedPositions[gi * 3 + 2] ?? 0,
+          );
+          if (sharedNormals && sharedNormals.length > gi * 3 + 2) {
+            normals.push(sharedNormals[gi * 3], sharedNormals[gi * 3 + 1], sharedNormals[gi * 3 + 2]);
+          } else {
+            normals.push(0, 1, 0);
+          }
+          if (sharedUvs && sharedUvs.length > gi * 2 + 1) {
+            uvs.push(sharedUvs[gi * 2], sharedUvs[gi * 2 + 1]);
+          }
+          if (globalVertexMask) {
+            expandedMask.push(globalVertexMask[gi] ?? 0);
+          }
+        }
+        indices.push(li);
+      }
+
+      return {
+        materialIndex: Number(so.materialIndex ?? idx),
+        materialName,
+        diffuse,
+        texturePath: so.texturePath ? String(so.texturePath) : null,
+        positions,
+        normals,
+        uvs: uvs.length > 0 ? uvs : undefined,
+        indices,
+      };
+    }
+
+    return {
+      materialIndex: Number(so.materialIndex ?? idx),
+      materialName,
+      diffuse,
+      texturePath: so.texturePath ? String(so.texturePath) : null,
+      positions: ownPositions,
+      normals: ownNormals,
+      uvs: ownUvs,
+      indices: rawIndices,
+    };
+  });
+
+  const rawBones = Array.isArray(raw.bones)
+    ? raw.bones
+    : Array.isArray(raw.skeleton)
+      ? raw.skeleton
+      : [];
+  const bones = rawBones.map((b) => {
+    const bo = b as Record<string, unknown>;
+    const start = (Array.isArray(bo.parentPos)
+      ? bo.parentPos
+      : Array.isArray(bo.start)
+        ? bo.start
+        : [0, 0, 0]) as [number, number, number];
+    const end = (Array.isArray(bo.pos)
+      ? bo.pos
+      : Array.isArray(bo.end)
+        ? bo.end
+        : [0, 0, 0]) as [number, number, number];
+    return {
+      name: String(bo.name ?? ''),
+      parentPos: start,
+      pos: end,
+    };
+  });
+
+  const rawRbs = Array.isArray(raw.rigidBodies) ? raw.rigidBodies : [];
+  const rigidBodies = rawRbs.map((r) => {
+    const ro = r as Record<string, unknown>;
+    const shapeRaw = String(ro.shape ?? 'sphere').toLowerCase();
+    const shape: 'sphere' | 'box' | 'capsule' =
+      shapeRaw === 'box' || shapeRaw === 'capsule' ? shapeRaw : 'sphere';
+    return {
+      name: String(ro.name ?? ''),
+      shape,
+      size: (Array.isArray(ro.size) ? ro.size : [1, 1, 1]) as [number, number, number],
+      position: (Array.isArray(ro.position) ? ro.position : [0, 0, 0]) as [number, number, number],
+      rotation: (Array.isArray(ro.rotation) ? ro.rotation : [0, 0, 0]) as [number, number, number],
+      physicsMode: Number(ro.physicsMode ?? 0),
+    };
+  });
+
+  return {
+    payload: {
+      commitId: String(raw.commitId ?? fallbackCommitId),
+      versionLabel: raw.versionLabel ? String(raw.versionLabel) : undefined,
+      fileId: raw.fileId ? String(raw.fileId) : undefined,
+      fileName: String(raw.fileName ?? raw.modelName ?? 'model.pmx'),
+      format: raw.format === 'glb' ? 'glb' : 'pmx',
+      vertexCount: Number(raw.vertexCount ?? 0),
+      faceCount: Number(raw.faceCount ?? 0),
+      submeshes,
+      bones,
+      rigidBodies,
+      glbUrl: raw.glbUrl ? String(raw.glbUrl) : null,
+      unavailableReason: raw.unavailableReason ? String(raw.unavailableReason) : null,
+    },
+    expandedMask: usedSharedExpansion && globalVertexMask ? expandedMask : undefined,
   };
 }

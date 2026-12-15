@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, WifiOff } from 'lucide-react';
 import {
   ApiUnavailableError,
@@ -7,7 +7,10 @@ import {
   vaultApi,
 } from './api/vaultApi';
 import { BottomDock } from './components/BottomDock';
+import { MediaStudioView, type MediaDownloadCategory } from './components/MediaStudioView';
 import { ModelGrid } from './components/ModelGrid';
+import { OutfitBuilderView } from './components/OutfitBuilderView';
+import { PartsWardrobeView } from './components/PartsWardrobeView';
 import { Sidebar, type NavSelection } from './components/Sidebar';
 import { StorageStatsView } from './components/StorageStatsView';
 import { ToastHost, type ToastMessage } from './components/ToastHost';
@@ -24,6 +27,7 @@ import { CreateBranchModal } from './components/modals/CreateBranchModal';
 import { DownloadModal } from './components/modals/DownloadModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { MergeModal } from './components/modals/MergeModal';
+import { Preview3DModal } from './components/modals/Preview3DModal';
 import { RestoreModal, type RestoreSubmitPayload } from './components/modals/RestoreModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import {
@@ -32,14 +36,21 @@ import {
   type SnapshotSubmitOptions,
 } from './components/modals/SnapshotModal';
 import { TextureBrowserModal } from './components/modals/TextureBrowserModal';
-import { formatBytes } from './utils/format';
+import { assetKindLabel, formatBytes } from './utils/format';
 import type {
   AppSettings,
+  AssemblySlotInput,
   AssetGraphResponse,
+  AssetRecord,
+  BuildAssemblyRequest,
+  BuildAssemblyResponse,
   CapabilitiesV2,
   CardSizeKey,
+  CategoryRecord,
   CommitManifestFile,
   CompatibilityPreviewRequest,
+  CreateAdaptationRequest,
+  CreateCategoryRequest,
   CreateRefRequest,
   CreateShelfRequest,
   CreateVersionRequest,
@@ -48,15 +59,25 @@ import type {
   ExportReleaseResponse,
   ExternalApp,
   GraphCommitNode,
+  JobStatusRecord,
   LibraryTreeResponse,
+  MediaTracksResponse,
   MergeCommitRequest,
   NasTestResponse,
+  PartItem,
+  Preview3dResponse,
   QuickFilterKey,
   RefKind,
+  ResolveAssemblyRequest,
+  ResolveAssemblyResponse,
   RestorePlanRequest,
+  SaveAssemblyRequest,
+  SaveMediaTracksRequest,
   SortKey,
   StorageStatsResponse,
   TextureItem,
+  UpdateCategoryRequest,
+  UpdatePartBindingRequest,
   VariantDetailResponse,
   VariantSummary,
   VaultVerifyResponse,
@@ -102,6 +123,39 @@ export function App() {
   const [compatOpen, setCompatOpen] = useState(false);
   const [compatPmxChoices, setCompatPmxChoices] = useState<CompatFileChoice[]>([]);
   const [compatVmdChoices, setCompatVmdChoices] = useState<CompatFileChoice[]>([]);
+
+  // Custom Library Groups / Categories & Custom Asset Types (#108/#109)
+  const [categories, setCategories] = useState<CategoryRecord[]>([]);
+  const [assetCategories, setAssetCategories] = useState<Record<string, string[]>>({});
+  const [assetKinds, setAssetKinds] = useState<Record<string, string>>({});
+
+  // Wave 3: M4 Parts Wardrobe, M5 Media Studio, M6 3D Preview, M7-M9 Outfit Builder
+  const [parts, setParts] = useState<PartItem[]>([]);
+  const [partsLoading, setPartsLoading] = useState(false);
+  const [partsIndexing, setPartsIndexing] = useState(false);
+
+  const [mediaData, setMediaData] = useState<MediaTracksResponse | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaAssets, setMediaAssets] = useState<AssetRecord[]>([]);
+  const [selectedMediaAssetId, setSelectedMediaAssetId] = useState<string | null>(null);
+  const lastLoadedMediaKeyRef = useRef<string | null>(null);
+
+  const [preview3dOpen, setPreview3dOpen] = useState(false);
+  const [preview3dSubtitle, setPreview3dSubtitle] = useState('');
+  const [preview3dData, setPreview3dData] = useState<Preview3dResponse | null>(null);
+  const [preview3dLoading, setPreview3dLoading] = useState(false);
+  const [preview3dError, setPreview3dError] = useState<string | null>(null);
+
+  const [outfitSlots, setOutfitSlots] = useState<AssemblySlotInput[]>([]);
+  const [outfitResolved, setOutfitResolved] = useState<ResolveAssemblyResponse | null>(null);
+  const [outfitResolving, setOutfitResolving] = useState(false);
+  const [outfitBuilding, setOutfitBuilding] = useState(false);
+  const [outfitSaving, setOutfitSaving] = useState(false);
+  const [outfitAdapting, setOutfitAdapting] = useState(false);
+  const [activeJob, setActiveJob] = useState<JobStatusRecord | null>(null);
+  const [lastBuildResult, setLastBuildResult] = useState<BuildAssemblyResponse | null>(null);
+  const [outfitPreview3d, setOutfitPreview3d] = useState<Preview3dResponse | null>(null);
+  const jobPollTimerRef = useRef<number | null>(null);
 
   // Navigation, search, filter, sort
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
@@ -272,16 +326,47 @@ export function App() {
   const loadLibraryAndSettings = useCallback(
     async (silent = false) => {
       try {
-        const [lib, cfg, health, caps] = await Promise.all([
+        const [lib, cfg, health, caps, catRes, assetsV2] = await Promise.all([
           vaultApi.getLibrary(),
           vaultApi.getSettings().catch(() => vaultApi.demo.settings()),
           vaultApi.getHealth().catch(() => null),
           vaultApi.getCapabilities().catch(() => ({ ...V1_FALLBACK_CAPABILITIES })),
+          vaultApi.listCategories().catch(() => null),
+          vaultApi.listAssetsV2().catch(() => []),
         ]);
         setOfflineDemo(false);
         setLibrary(lib);
         setSettings(cfg);
         setCapabilities(caps);
+        const standaloneMedia = assetsV2.filter((a) =>
+          ['motion', 'audio', 'scene'].includes(a.kind.toLowerCase()),
+        );
+        setMediaAssets(standaloneMedia);
+        setSelectedMediaAssetId((prev) => {
+          if (prev && (standaloneMedia.some((a) => a.id === prev) || assetsV2.some((a) => a.id === prev))) {
+            return prev;
+          }
+          return standaloneMedia[0]?.id ?? prev;
+        });
+        if (catRes) {
+          setCategories(catRes.categories);
+          const mergedCats: Record<string, string[]> = { ...catRes.assetCategories };
+          const mergedKinds: Record<string, string> = { ...(catRes.assetKinds ?? {}) };
+          for (const a of assetsV2) {
+            if (a.kind) {
+              mergedKinds[a.id] = a.kind;
+              if (a.legacyVariantId) mergedKinds[a.legacyVariantId] = a.kind;
+            }
+            if (a.categoryIds && a.categoryIds.length > 0) {
+              mergedCats[a.id] = a.categoryIds;
+              if (a.legacyVariantId) mergedCats[a.legacyVariantId] = a.categoryIds;
+            } else if (a.legacyVariantId && mergedCats[a.id]) {
+              mergedCats[a.legacyVariantId] = mergedCats[a.id];
+            }
+          }
+          setAssetCategories(mergedCats);
+          setAssetKinds(mergedKinds);
+        }
         if (health) {
           setCanLaunchDesktop(health.canLaunchDesktop);
         } else if (typeof caps.canLaunchDesktopApps === 'boolean') {
@@ -320,10 +405,36 @@ export function App() {
             chunkedRead: true,
             chunkedWrite: true,
             mmdAnalysis: 'rust-native',
+            supportsPartsIndex: true,
+            supportsMediaStudio: true,
+            supports3dPreview: true,
+            supportsOutfitAssembly: true,
+            supportsBlendAssembly: true,
           });
           const demoLib = vaultApi.demo.library();
+          const demoCats = vaultApi.demo.categories();
+          const demoMedia = vaultApi.demo.mediaTracks();
           setLibrary(demoLib);
           setSettings(vaultApi.demo.settings());
+          setCategories(demoCats.categories);
+          setAssetCategories(demoCats.assetCategories);
+          setAssetKinds(demoCats.assetKinds ?? {});
+          setMediaAssets([
+            {
+              id: demoMedia.assetId,
+              kind: 'motion',
+              name: demoMedia.assetName,
+              legacyVariantId: null,
+              origin: 'workspace_scan',
+              status: 'active',
+              workspaceId: null,
+              workDir: 'F:\\blender\\演示动作与音频',
+              availability: 'archived',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          ]);
+          setSelectedMediaAssetId((prev) => prev ?? demoMedia.assetId);
           const firstDemo = demoLib.characters[0]?.skins[2]?.variants[0]?.id ??
             demoLib.characters[0]?.skins[0]?.variants[0]?.id ?? null;
           setSelectedVariantId((prev) => prev ?? firstDemo);
@@ -416,13 +527,43 @@ export function App() {
         crumbs = [ch.name];
         pool = ch.skins.flatMap((s) => s.variants);
       }
-    } else {
+    } else if (navSelection.type === 'skin') {
       const ch = library.characters.find((c) => c.id === navSelection.characterId);
       const sk = ch?.skins.find((s) => s.id === navSelection.skinId);
       if (ch && sk) {
         crumbs = [ch.name, sk.name];
         pool = sk.variants;
       }
+    } else if (navSelection.type === 'category') {
+      const targetCat = categories.find((c) => c.id === navSelection.categoryId);
+      crumbs = ['自定义分组', targetCat?.name ?? navSelection.categoryId];
+      // Include descendant custom categories
+      const allowedIds = new Set<string>([navSelection.categoryId]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const c of categories) {
+          if (c.parentId && allowedIds.has(c.parentId) && !allowedIds.has(c.id)) {
+            allowedIds.add(c.id);
+            changed = true;
+          }
+        }
+      }
+      pool = allVariants.filter((v) => {
+        const ids =
+          assetCategories[v.assetId ?? v.id] ??
+          assetCategories[v.id] ??
+          v.categoryIds ??
+          [];
+        return ids.some((id) => allowedIds.has(id));
+      });
+    } else if (navSelection.type === 'assetKind') {
+      crumbs = ['资产类型', assetKindLabel(navSelection.assetKind)];
+      pool = allVariants.filter((v) => {
+        const kind =
+          assetKinds[v.assetId ?? v.id] ?? assetKinds[v.id] ?? v.assetKind ?? 'model';
+        return kind === navSelection.assetKind;
+      });
     }
 
     // Apply quick filter
@@ -461,7 +602,17 @@ export function App() {
     });
 
     return { visibleVariants: sorted, breadcrumb: crumbs };
-  }, [allVariants, library.characters, navSelection, quickFilter, searchQuery, sortKey]);
+  }, [
+    allVariants,
+    library.characters,
+    categories,
+    assetCategories,
+    assetKinds,
+    navSelection,
+    quickFilter,
+    searchQuery,
+    sortKey,
+  ]);
 
   // ---------- Handlers ----------
 
@@ -1488,6 +1639,796 @@ export function App() {
     [offlineDemo],
   );
 
+  // ---------- Custom Library Groups & Asset Types Handlers (#108/#109) ----------
+
+  const reloadCategories = useCallback(async () => {
+    if (offlineDemo) return;
+    try {
+      const [catRes, assetsV2] = await Promise.all([
+        vaultApi.listCategories(),
+        vaultApi.listAssetsV2().catch(() => []),
+      ]);
+      setCategories(catRes.categories);
+      const mergedCats: Record<string, string[]> = { ...catRes.assetCategories };
+      const mergedKinds: Record<string, string> = { ...(catRes.assetKinds ?? {}) };
+      for (const a of assetsV2) {
+        if (a.kind) {
+          mergedKinds[a.id] = a.kind;
+          if (a.legacyVariantId) mergedKinds[a.legacyVariantId] = a.kind;
+        }
+        if (a.categoryIds && a.categoryIds.length > 0) {
+          mergedCats[a.id] = a.categoryIds;
+          if (a.legacyVariantId) mergedCats[a.legacyVariantId] = a.categoryIds;
+        } else if (a.legacyVariantId && mergedCats[a.id]) {
+          mergedCats[a.legacyVariantId] = mergedCats[a.id];
+        }
+      }
+      setAssetCategories(mergedCats);
+      setAssetKinds(mergedKinds);
+    } catch {
+      // Keep current state if category reload fails transiently
+    }
+  }, [offlineDemo]);
+
+  const handleCreateCategory = useCallback(
+    async (req: CreateCategoryRequest) => {
+      if (offlineDemo) {
+        const created: CategoryRecord = {
+          id: `cat-demo-${Date.now()}`,
+          parentId: req.parentId ?? null,
+          name: req.name.trim(),
+          kind: req.kind ?? 'custom',
+          color: req.color ?? '#38bdf8',
+          icon: req.icon ?? 'folder',
+          sortOrder: categories.length,
+          assetCount: 0,
+        };
+        setCategories((prev) => [...prev, created]);
+        pushToast('success', `已创建分组「${created.name}」`);
+        return;
+      }
+      try {
+        const created = await vaultApi.createCategory(req);
+        await reloadCategories();
+        pushToast('success', `已创建分组「${created.name}」`);
+      } catch (err) {
+        pushToast(
+          'error',
+          '创建自定义分组失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, categories.length, reloadCategories, pushToast],
+  );
+
+  const handleUpdateCategory = useCallback(
+    async (categoryId: string, req: UpdateCategoryRequest) => {
+      if (offlineDemo) {
+        setCategories((prev) =>
+          prev.map((c) =>
+            c.id === categoryId
+              ? {
+                  ...c,
+                  name: req.name ?? c.name,
+                  color: req.color ?? c.color,
+                  parentId: req.parentId !== undefined ? req.parentId : c.parentId,
+                }
+              : c,
+          ),
+        );
+        pushToast('success', '已更新自定义分组');
+        return;
+      }
+      try {
+        await vaultApi.updateCategory(categoryId, req);
+        await reloadCategories();
+        pushToast('success', '已更新自定义分组');
+      } catch (err) {
+        pushToast(
+          'error',
+          '更新分组失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, reloadCategories, pushToast],
+  );
+
+  const handleDeleteCategory = useCallback(
+    async (categoryId: string) => {
+      if (offlineDemo) {
+        setCategories((prev) =>
+          prev
+            .filter((c) => c.id !== categoryId)
+            .map((c) => (c.parentId === categoryId ? { ...c, parentId: null } : c)),
+        );
+        setAssetCategories((prev) => {
+          const next: Record<string, string[]> = {};
+          for (const [k, ids] of Object.entries(prev)) {
+            next[k] = ids.filter((id) => id !== categoryId);
+          }
+          return next;
+        });
+        pushToast('info', '已删除自定义分组', '模型资产与历史版本均已完整保留');
+        return;
+      }
+      try {
+        await vaultApi.deleteCategory(categoryId);
+        await reloadCategories();
+        pushToast('info', '已删除自定义分组', '仅移除分组标签，所有模型与版本均未删除');
+      } catch (err) {
+        pushToast(
+          'error',
+          '删除分组失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, reloadCategories, pushToast],
+  );
+
+  const handleSaveAssetCategories = useCallback(
+    async (categoryIds: string[], assetKind?: string) => {
+      if (!selectedVariant) return;
+      const targetId = activeAssetId || selectedVariant.id;
+      if (offlineDemo) {
+        setAssetCategories((prev) => ({
+          ...prev,
+          [targetId]: categoryIds,
+          [selectedVariant.id]: categoryIds,
+        }));
+        if (assetKind) {
+          setAssetKinds((prev) => ({
+            ...prev,
+            [targetId]: assetKind,
+            [selectedVariant.id]: assetKind,
+          }));
+        }
+        pushToast(
+          'success',
+          '已更新资产分组与类型',
+          `${selectedVariant.name} · ${assetKindLabel(assetKind)} (${categoryIds.length} 个分组)`,
+        );
+        return;
+      }
+      try {
+        await vaultApi.setAssetCategories(targetId, { categoryIds, assetKind });
+        await reloadCategories();
+        pushToast(
+          'success',
+          '已更新资产分组与类型',
+          `${selectedVariant.name} · ${assetKindLabel(assetKind)} (${categoryIds.length} 个分组)`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存分组与类型失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, selectedVariant, activeAssetId, reloadCategories, pushToast],
+  );
+
+  // ---------- Wave 3: M4 Parts Wardrobe Handlers ----------
+
+  const loadParts = useCallback(async () => {
+    if (offlineDemo) {
+      setParts(vaultApi.demo.parts());
+      return;
+    }
+    setPartsLoading(true);
+    try {
+      const list = await vaultApi.searchParts({ includeExcluded: true });
+      setParts(list);
+    } catch (err) {
+      pushToast(
+        'error',
+        '加载部件衣柜失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setPartsLoading(false);
+    }
+  }, [offlineDemo, pushToast]);
+
+  const handleIndexCurrentCommitParts = useCallback(async () => {
+    if (!selectedCommit) return;
+    if (offlineDemo) {
+      setParts(vaultApi.demo.parts());
+      pushToast('success', `离线演示：已索引 ${selectedCommit.versionLabel} 的部件清单`);
+      return;
+    }
+    setPartsIndexing(true);
+    try {
+      const res = await vaultApi.indexParts({
+        commitId: selectedCommit.id,
+        includeBlend: true,
+      });
+      await loadParts();
+      pushToast(
+        'success',
+        `部件索引完成（${res.indexedCount} 项）`,
+        `保留人工纠偏 ${res.preservedBindings} 项，待复核 ${res.needsRebindCount} 项`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '索引部件失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setPartsIndexing(false);
+    }
+  }, [offlineDemo, selectedCommit, loadParts, pushToast]);
+
+  const handleUpdatePartBinding = useCallback(
+    async (partId: string, req: UpdatePartBindingRequest) => {
+      if (offlineDemo) {
+        setParts((prev) =>
+          prev.map((p) =>
+            p.id === partId
+              ? {
+                  ...p,
+                  displayName: req.displayName ?? p.displayName,
+                  slot: req.slot ?? p.slot,
+                  groupKey: req.groupKey !== undefined ? req.groupKey : p.groupKey,
+                  excluded: req.excluded !== undefined ? req.excluded : p.excluded,
+                  reviewState: req.reviewState ?? (req.excluded ? 'excluded' : 'confirmed'),
+                  needsReview: false,
+                }
+              : p,
+          ),
+        );
+        pushToast('success', '已保存部件人工归类与纠偏');
+        return;
+      }
+      try {
+        const updated = await vaultApi.updatePartBinding(partId, req);
+        setParts((prev) => prev.map((p) => (p.id === partId ? updated : p)));
+        pushToast('success', '已保存部件人工绑定设置');
+      } catch (err) {
+        pushToast(
+          'error',
+          '更新部件绑定失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleExtractPart = useCallback(
+    async (part: PartItem) => {
+      if (offlineDemo) {
+        setParts((prev) =>
+          prev.map((p) =>
+            p.id === part.id
+              ? { ...p, level: 'L2', partAssetId: `part-demo-${p.id}`, partCommitId: `pc-${Date.now()}` }
+              : p,
+          ),
+        );
+        pushToast('success', `离线演示：已提取独立 L2 部件「${part.displayName || part.name}」`);
+        return;
+      }
+      try {
+        const res = await vaultApi.extractPart(part.id, {
+          partName: part.displayName || part.name,
+        });
+        await loadParts();
+        pushToast(
+          'success',
+          `已提取独立 ${res.level} 部件「${res.partName}」`,
+          `${res.fileCount} 个关联文件 (${formatBytes(res.totalBytes)})`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '提取 L2 部件失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, loadParts, pushToast],
+  );
+
+  // ---------- Wave 3: M5 Motion & Audio Studio Handlers ----------
+
+  const mediaSelectorAssets = useMemo<AssetRecord[]>(() => {
+    const list = [...mediaAssets];
+    if (selectedVariant) {
+      const modelId = activeAssetId || selectedVariant.id;
+      if (modelId && !list.some((a) => a.id === modelId)) {
+        list.push({
+          id: modelId,
+          kind: 'model',
+          name: `当前模型: ${selectedVariant.name}`,
+          legacyVariantId: selectedVariant.id,
+          origin: 'workspace_scan',
+          status: 'active',
+          workspaceId: null,
+          workDir: selectedVariant.workDir,
+          availability: selectedVariant.availability,
+          createdAt: selectedVariant.createdAt,
+          updatedAt: selectedVariant.updatedAt,
+        });
+      }
+    }
+    return list;
+  }, [mediaAssets, selectedVariant, activeAssetId]);
+
+  const loadMediaTracks = useCallback(
+    async (overrideAssetId?: string, refreshAssetList = false) => {
+      if (offlineDemo) {
+        setMediaData(vaultApi.demo.mediaTracks());
+        return;
+      }
+      let currentMediaAssets = mediaAssets;
+      if (refreshAssetList || currentMediaAssets.length === 0) {
+        const fetchedAssets = await vaultApi.listAssetsV2().catch(() => []);
+        const standalone = fetchedAssets.filter((a) =>
+          ['motion', 'audio', 'scene'].includes(a.kind.toLowerCase()),
+        );
+        if (standalone.length > 0 || refreshAssetList) {
+          currentMediaAssets = standalone;
+          setMediaAssets(standalone);
+        }
+      }
+
+      const targetId =
+        overrideAssetId ??
+        selectedMediaAssetId ??
+        currentMediaAssets[0]?.id ??
+        activeAssetId ??
+        selectedVariant?.id;
+
+      if (!targetId) {
+        setMediaData(null);
+        return;
+      }
+      if (!selectedMediaAssetId && targetId !== selectedMediaAssetId) {
+        setSelectedMediaAssetId(targetId);
+      }
+
+      setMediaLoading(true);
+      try {
+        const res = await vaultApi.getMediaTracks(targetId);
+        setMediaData(res);
+      } catch (err) {
+        pushToast(
+          'error',
+          '加载动作与音频轨道失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setMediaLoading(false);
+      }
+    },
+    [offlineDemo, mediaAssets, selectedMediaAssetId, activeAssetId, selectedVariant?.id, pushToast],
+  );
+
+  const handleSelectMediaAsset = useCallback(
+    (assetId: string) => {
+      lastLoadedMediaKeyRef.current = assetId;
+      setSelectedMediaAssetId(assetId);
+      void loadMediaTracks(assetId);
+    },
+    [loadMediaTracks],
+  );
+
+  const handleSaveMediaTracks = useCallback(
+    async (req: SaveMediaTracksRequest) => {
+      if (offlineDemo) {
+        setMediaData((prev) => (prev ? { ...prev, tracks: req.tracks } : prev));
+        pushToast('success', '离线演示：已保存多轨微秒偏移新版本（复用音频内容块）');
+        return;
+      }
+      const targetId =
+        selectedMediaAssetId || mediaData?.assetId || activeAssetId || selectedVariant?.id;
+      if (!targetId) return;
+      try {
+        const res = await vaultApi.saveMediaTracks(targetId, req);
+        await loadMediaTracks(targetId);
+        pushToast(
+          'success',
+          `已保存多轨新版本 ${res.versionLabel}`,
+          `${res.trackCount} 条轨道${res.reusedAudioBlob ? ' · 复用音频 BLAKE3 块 (0 字节重复)' : ''}`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存动作音频轨道失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [
+      offlineDemo,
+      selectedMediaAssetId,
+      mediaData?.assetId,
+      activeAssetId,
+      selectedVariant?.id,
+      loadMediaTracks,
+      pushToast,
+    ],
+  );
+
+  const handleDownloadMediaCategory = useCallback(
+    (category: MediaDownloadCategory) => {
+      const labels: Record<MediaDownloadCategory, string> = {
+        single_vmd: '单 VMD',
+        single_wav: '单 WAV',
+        motion_with_audio: '动作+音频',
+        full_motion_pack: '完整动作包',
+        full_performance: '完整演出工程',
+      };
+      if (selectedCommit) {
+        void handleOpenDownloadModal(selectedCommit);
+        pushToast('info', `已打开「${labels[category]}」下载规划`, '可按需微调文件清单后一键导出');
+      } else {
+        pushToast('info', `准备导出「${labels[category]}」`, '请先在资产库选择一个已归档版本');
+      }
+    },
+    [selectedCommit, pushToast],
+  );
+
+  // ---------- Wave 3: M6 Interactive 3D Preview Handlers ----------
+
+  const handleOpenPreview3d = useCallback(
+    async (commit: GraphCommitNode) => {
+      setPreview3dOpen(true);
+      setPreview3dError(null);
+      setPreview3dSubtitle(`${selectedVariant?.name ?? ''} · ${commit.versionLabel}`);
+      if (offlineDemo) {
+        setPreview3dData(vaultApi.demo.preview3d(commit.id));
+        return;
+      }
+      setPreview3dLoading(true);
+      try {
+        const res = await vaultApi.getPreview3d(commit.id);
+        setPreview3dData(res);
+      } catch (err) {
+        setPreview3dData(null);
+        setPreview3dError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setPreview3dLoading(false);
+      }
+    },
+    [offlineDemo, selectedVariant?.name],
+  );
+
+  const handleOpenPreview3dCompare = useCallback(
+    async (fromId: string, toId: string) => {
+      setCompareOpen(false);
+      setPreview3dOpen(true);
+      setPreview3dError(null);
+      const fromVer = variantDetail?.versions.find((v) => v.id === fromId);
+      const toVer = variantDetail?.versions.find((v) => v.id === toId);
+      setPreview3dSubtitle(
+        `${selectedVariant?.name ?? ''} · ${toVer?.versionLabel ?? 'B'} 对比 ${fromVer?.versionLabel ?? 'A'}`,
+      );
+      if (offlineDemo) {
+        setPreview3dData(vaultApi.demo.preview3d(toId, fromId));
+        return;
+      }
+      setPreview3dLoading(true);
+      try {
+        const res = await vaultApi.getPreview3d(toId, { compareCommitId: fromId });
+        setPreview3dData(res);
+      } catch (err) {
+        setPreview3dData(null);
+        setPreview3dError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setPreview3dLoading(false);
+      }
+    },
+    [offlineDemo, selectedVariant?.name, variantDetail?.versions],
+  );
+
+  // ---------- Wave 3: M7-M9 Outfit Combiner, L3 Assembly & Jobs ----------
+
+  const stopJobPolling = useCallback(() => {
+    if (jobPollTimerRef.current != null) {
+      window.clearInterval(jobPollTimerRef.current);
+      jobPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopJobPolling(), [stopJobPolling]);
+
+  const handleResolveAssembly = useCallback(
+    async (req: ResolveAssemblyRequest) => {
+      if (offlineDemo) {
+        setOutfitResolved(vaultApi.demo.resolveAssembly(req));
+        return;
+      }
+      setOutfitResolving(true);
+      try {
+        const res = await vaultApi.resolveAssembly(req);
+        setOutfitResolved(res);
+      } catch (err) {
+        pushToast(
+          'error',
+          '兼容性校验失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setOutfitResolving(false);
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleSendPartToOutfit = useCallback(
+    (part: PartItem) => {
+      const slotItem: AssemblySlotInput = {
+        slot: part.slot,
+        assetId: part.partAssetId || part.assetId,
+        commitId: part.partCommitId || part.commitId,
+        assetName: part.displayName || part.name,
+        versionLabel: part.versionLabel,
+        characterName: part.characterName,
+        level: part.level,
+      };
+      const nextSlots =
+        part.slot === 'accessory'
+          ? [...outfitSlots, slotItem]
+          : [...outfitSlots.filter((s) => s.slot !== part.slot), slotItem];
+      setOutfitSlots(nextSlots);
+      setActiveView('outfit');
+      void handleResolveAssembly({
+        name: '自定义换装搭配',
+        slots: nextSlots,
+        requestedOutputs: ['sources', 'pmx', 'blend'],
+      });
+      pushToast('info', `已将「${part.displayName || part.name}」加入换装搭配`);
+    },
+    [outfitSlots, handleResolveAssembly, pushToast],
+  );
+
+  const handleSaveAssembly = useCallback(
+    async (req: SaveAssemblyRequest) => {
+      if (offlineDemo) {
+        pushToast(
+          'success',
+          `离线演示：已保存${req.kind === 'scene' ? '演出工程' : '换装搭配'}「${req.name}」`,
+          `锁定 ${req.slots.length} 个不可变槽位版本`,
+        );
+        return;
+      }
+      setOutfitSaving(true);
+      try {
+        const res = await vaultApi.saveAssembly(req);
+        await loadLibraryAndSettings(true);
+        pushToast(
+          'success',
+          `已保存${res.kind === 'scene' ? '演出工程' : '换装搭配'} (${res.versionLabel})`,
+          `已锁定 ${res.slotCount} 个槽位`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存搭配失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setOutfitSaving(false);
+      }
+    },
+    [offlineDemo, loadLibraryAndSettings, pushToast],
+  );
+
+  const handleBuildAssembly = useCallback(
+    async (req: BuildAssemblyRequest) => {
+      stopJobPolling();
+      setLastBuildResult(null);
+      if (offlineDemo) {
+        const res = vaultApi.demo.buildAssembly(req);
+        setLastBuildResult(res);
+        setActiveJob({
+          id: res.jobId,
+          kind: `assembly_${req.targetFormat}`,
+          status: 'succeeded',
+          progress: 100,
+          stage: '校验完成',
+          message:
+            req.targetFormat === 'sources'
+              ? '离线演示：L2 原件包与依赖清单已打包完成'
+              : `离线演示：L3 ${req.targetFormat.toUpperCase()} 装配产物已完成独立结构校验`,
+          downloadUrl: res.downloadUrl,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        pushToast('success', '离线演示：装配构建完成');
+        return;
+      }
+      setOutfitBuilding(true);
+      try {
+        const res = await vaultApi.buildAssembly(req);
+        setLastBuildResult(res);
+        setActiveJob({
+          id: res.jobId,
+          kind: `assembly_${req.targetFormat}`,
+          status: res.status,
+          progress: res.status === 'succeeded' ? 100 : 15,
+          stage: res.status === 'succeeded' ? '已完成' : '正在构建装配任务',
+          message:
+            res.status === 'succeeded'
+              ? '装配构建与独立校验已完成'
+              : '后台正在执行装配与校验，可随时取消...',
+          downloadUrl: res.downloadUrl,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+
+        if (res.jobId && (res.status === 'queued' || res.status === 'running')) {
+          jobPollTimerRef.current = window.setInterval(async () => {
+            try {
+              const st = await vaultApi.getJob(res.jobId);
+              setActiveJob(st);
+              if (st.status === 'succeeded' || st.status === 'failed' || st.status === 'cancelled') {
+                stopJobPolling();
+                setOutfitBuilding(false);
+                if (st.status === 'succeeded') {
+                  pushToast('success', '装配构建任务已完成', st.message || undefined);
+                } else if (st.status === 'failed') {
+                  pushToast('error', '装配构建任务失败', st.errorDetail || st.message);
+                }
+              }
+            } catch {
+              stopJobPolling();
+              setOutfitBuilding(false);
+            }
+          }, 1200);
+        } else {
+          setOutfitBuilding(false);
+          if (res.status === 'succeeded') {
+            pushToast('success', '装配构建已完成');
+          }
+        }
+      } catch (err) {
+        setOutfitBuilding(false);
+        pushToast(
+          'error',
+          '发起装配构建失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, stopJobPolling, pushToast],
+  );
+
+  const handleCancelJob = useCallback(
+    async (jobId: string) => {
+      stopJobPolling();
+      setOutfitBuilding(false);
+      if (offlineDemo) {
+        setActiveJob((prev) =>
+          prev && prev.id === jobId
+            ? { ...prev, status: 'cancelled', stage: '已取消', message: '任务已被用户取消' }
+            : prev,
+        );
+        pushToast('info', '已取消构建任务');
+        return;
+      }
+      try {
+        const st = await vaultApi.cancelJob(jobId);
+        setActiveJob(st);
+        pushToast('info', '已取消装配构建任务', jobId);
+      } catch (err) {
+        pushToast(
+          'error',
+          '取消任务失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, stopJobPolling, pushToast],
+  );
+
+  const handleCreateAdaptation = useCallback(
+    async (req: CreateAdaptationRequest) => {
+      if (offlineDemo) {
+        pushToast(
+          'success',
+          `离线演示：已派生跨角色适配资产「${req.name || req.targetCharacter}」`,
+          'origin=adaptation，已关联原始服装 commit',
+        );
+        return;
+      }
+      setOutfitAdapting(true);
+      try {
+        const res = await vaultApi.createAdaptation(req);
+        await loadLibraryAndSettings(true);
+        pushToast(
+          'success',
+          `已创建跨角色适配版 (${res.versionLabel})`,
+          `资产 ${res.assetId} · 来源 ${res.origin}`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '创建跨角色适配版失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setOutfitAdapting(false);
+      }
+    },
+    [offlineDemo, loadLibraryAndSettings, pushToast],
+  );
+
+  const handleLoadOutfitPreview = useCallback(async () => {
+    const bodyCommitId = outfitSlots.find((s) => s.slot === 'body')?.commitId ?? selectedCommit?.id;
+    if (!bodyCommitId) return;
+    if (offlineDemo) {
+      setOutfitPreview3d(vaultApi.demo.preview3d(bodyCommitId));
+      return;
+    }
+    try {
+      const res = await vaultApi.getPreview3d(bodyCommitId);
+      setOutfitPreview3d(res);
+    } catch {
+      setOutfitPreview3d(null);
+    }
+  }, [offlineDemo, outfitSlots, selectedCommit?.id]);
+
+  // Lazy load Wave 3 tabs when activated
+  useEffect(() => {
+    if (activeView === 'parts' && parts.length === 0) {
+      void loadParts();
+    } else if (activeView === 'media') {
+      const preferredId = selectedMediaAssetId ?? mediaAssets[0]?.id;
+      const key = preferredId || '__auto__';
+      if (lastLoadedMediaKeyRef.current !== key) {
+        lastLoadedMediaKeyRef.current = key;
+        void loadMediaTracks(preferredId, mediaAssets.length === 0);
+      }
+    } else if (activeView === 'outfit') {
+      if (parts.length === 0) void loadParts();
+      if (!mediaData) {
+        const preferredId = selectedMediaAssetId ?? mediaAssets[0]?.id;
+        const key = preferredId || '__auto__';
+        if (lastLoadedMediaKeyRef.current !== key) {
+          lastLoadedMediaKeyRef.current = key;
+          void loadMediaTracks(preferredId, mediaAssets.length === 0);
+        }
+      }
+    }
+  }, [
+    activeView,
+    parts.length,
+    mediaData,
+    mediaAssets,
+    selectedMediaAssetId,
+    loadParts,
+    loadMediaTracks,
+  ]);
+
+  const selectedAssignedCategoryIds = useMemo(() => {
+    if (!selectedVariant) return [];
+    const keyId = activeAssetId || selectedVariant.id;
+    return (
+      assetCategories[keyId] ??
+      assetCategories[selectedVariant.id] ??
+      selectedVariant.categoryIds ??
+      []
+    );
+  }, [selectedVariant, activeAssetId, assetCategories]);
+
+  const selectedAssetKind = useMemo(() => {
+    if (!selectedVariant) return 'model';
+    const keyId = activeAssetId || selectedVariant.id;
+    return (
+      assetKinds[keyId] ??
+      assetKinds[selectedVariant.id] ??
+      assetGraph?.asset.kind ??
+      selectedVariant.assetKind ??
+      'model'
+    );
+  }, [selectedVariant, activeAssetId, assetKinds, assetGraph?.asset.kind]);
+
   const toggleCompareSelection = (versionId: string) => {
     setCompareSelection((prev) => {
       if (prev.includes(versionId)) return prev.filter((id) => id !== versionId);
@@ -1544,9 +2485,58 @@ export function App() {
         canCreateSnapshot={Boolean(selectedVariant)}
       />
 
-      {/* 2+3+4. Main Studio Workspace (资产库 | 个人工作区 | 存储统计) */}
+      {/* 2+3+4. Main Studio Workspace (资产库 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        {activeView === 'workspace' ? (
+        {activeView === 'parts' ? (
+          <PartsWardrobeView
+            parts={parts}
+            loading={partsLoading}
+            indexing={partsIndexing}
+            canIndexCurrent={Boolean(selectedCommit)}
+            currentCommitLabel={
+              selectedVariant && selectedCommit
+                ? `${selectedVariant.name} ${selectedCommit.versionLabel}`
+                : undefined
+            }
+            onRefresh={() => void loadParts()}
+            onIndexCurrentCommit={() => void handleIndexCurrentCommitParts()}
+            onUpdateBinding={handleUpdatePartBinding}
+            onExtractPart={handleExtractPart}
+            onSendToOutfit={handleSendPartToOutfit}
+          />
+        ) : activeView === 'media' ? (
+          <MediaStudioView
+            data={mediaData}
+            loading={mediaLoading}
+            mediaAssets={mediaSelectorAssets}
+            selectedMediaAssetId={selectedMediaAssetId ?? mediaData?.assetId ?? null}
+            onSelectMediaAsset={handleSelectMediaAsset}
+            onRefresh={() => void loadMediaTracks(selectedMediaAssetId ?? undefined, true)}
+            onSaveTracks={handleSaveMediaTracks}
+            onDownloadCategory={handleDownloadMediaCategory}
+          />
+        ) : activeView === 'outfit' ? (
+          <OutfitBuilderView
+            parts={parts}
+            initialSlots={outfitSlots}
+            resolved={outfitResolved}
+            resolving={outfitResolving}
+            building={outfitBuilding}
+            saving={outfitSaving}
+            adapting={outfitAdapting}
+            supportsBlendAssembly={offlineDemo || capabilities.supportsBlendAssembly !== false}
+            activeJob={activeJob}
+            lastBuildResult={lastBuildResult}
+            preview3d={outfitPreview3d}
+            availableTracks={mediaData?.tracks ?? []}
+            onResolve={handleResolveAssembly}
+            onSaveAssembly={handleSaveAssembly}
+            onBuildAssembly={handleBuildAssembly}
+            onCancelJob={handleCancelJob}
+            onCreateAdaptation={handleCreateAdaptation}
+            onLoadPreview={handleLoadOutfitPreview}
+          />
+        ) : activeView === 'workspace' ? (
           <WorkspacePanel
             status={workspaceStatus}
             loading={workspaceLoading}
@@ -1577,6 +2567,12 @@ export function App() {
                 setNasTestResult(null);
                 setSettingsOpen(true);
               }}
+              categories={categories}
+              assetCategories={assetCategories}
+              assetKinds={assetKinds}
+              onCreateCategory={v2Enabled ? handleCreateCategory : undefined}
+              onUpdateCategory={v2Enabled ? handleUpdateCategory : undefined}
+              onDeleteCategory={v2Enabled ? handleDeleteCategory : undefined}
             />
 
             <ModelGrid
@@ -1593,11 +2589,22 @@ export function App() {
               generatingThumbs={generatingThumbs}
               onScanWorkspace={handleScanWorkspace}
               onRefreshThumbnails={handleRefreshThumbnails}
-              hasActiveSearchOrFilter={searchQuery.trim().length > 0 || quickFilter !== 'all'}
+              hasActiveSearchOrFilter={
+                searchQuery.trim().length > 0 ||
+                quickFilter !== 'all' ||
+                navSelection.type === 'category' ||
+                navSelection.type === 'assetKind'
+              }
               onResetFilters={() => {
                 setSearchQuery('');
                 setQuickFilter('all');
+                if (navSelection.type === 'category' || navSelection.type === 'assetKind') {
+                  setNavSelection({ type: 'all' });
+                }
               }}
+              categories={categories}
+              assetCategories={assetCategories}
+              assetKinds={assetKinds}
             />
 
             <VersionInspector
@@ -1615,6 +2622,7 @@ export function App() {
               onOpenRestore={(ver) => setRestoreTarget(ver)}
               onOpenCreateBranch={(commit) => setBranchModalCommit(commit)}
               onOpenDownload={(commit) => void handleOpenDownloadModal(commit)}
+              onOpenPreview3d={(commit) => void handleOpenPreview3d(commit)}
               onOpenMerge={() => setMergeOpen(true)}
               onDeleteRef={(kind, name) => void handleDeleteRef(kind, name)}
               onToggleRelease={handleToggleRelease}
@@ -1629,6 +2637,10 @@ export function App() {
               }}
               onOpenFolder={(p) => handleLaunchApp('explorer', p)}
               onCopyPath={handleCopyPath}
+              categories={categories}
+              assignedCategoryIds={selectedAssignedCategoryIds}
+              assetKind={selectedAssetKind}
+              onSaveAssetCategories={v2Enabled ? handleSaveAssetCategories : undefined}
             />
           </>
         )}
@@ -1650,6 +2662,7 @@ export function App() {
         }}
         onOpenDownload={() => selectedCommit && void handleOpenDownloadModal(selectedCommit)}
         onOpenCreateBranch={() => selectedCommit && setBranchModalCommit(selectedCommit)}
+        onOpenPreview3d={() => selectedCommit && void handleOpenPreview3d(selectedCommit)}
         onOpenCompatibility={() => void handleOpenCompatibilityModal()}
       />
 
@@ -1732,6 +2745,18 @@ export function App() {
         compareResult={compareResult}
         loading={compareLoading}
         error={compareError}
+        onOpenPreview3dCompare={
+          v2Enabled ? (a, b) => void handleOpenPreview3dCompare(a, b) : undefined
+        }
+      />
+
+      <Preview3DModal
+        open={preview3dOpen}
+        onClose={() => setPreview3dOpen(false)}
+        titleSubtitle={preview3dSubtitle}
+        data={preview3dData}
+        loading={preview3dLoading}
+        error={preview3dError}
       />
 
       <RestoreModal

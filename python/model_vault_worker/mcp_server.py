@@ -876,6 +876,330 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "index_parts",
+        "description": (
+            "Trigger M4 read-only part indexing on a commit (PMX material/bone groups and optional "
+            "Blender .blend objects/collections/shape keys via background worker, excluding rigidbody/joint helpers) "
+            "(POST /api/v2/parts/index)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commitId": {
+                    "type": "string",
+                    "description": "Target commit/version ID to index (or provide assetId to auto-resolve head commit).",
+                },
+                "assetId": {
+                    "type": "string",
+                    "description": "Optional asset ID; if commitId is omitted, resolves its active/head commit automatically.",
+                },
+                "fileId": {
+                    "type": "string",
+                    "description": "Optional specific file ID or relPath inside the commit.",
+                },
+                "includeBlend": {
+                    "type": "boolean",
+                    "description": "Also invoke read-only Blender worker for .blend files when available (default: true).",
+                    "default": True,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_parts",
+        "description": (
+            "Search indexed M4 wardrobe parts across PMX and Blender projects by keyword (`q`), slot "
+            "(body/hair/top/bottom/outfit/shoes/accessory/other), format (`pmx`|`blend`), character, or level "
+            "(GET /api/v2/parts)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "q": {
+                    "type": "string",
+                    "description": "Optional keyword substring matching part name, display name, material, or tag.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Alias for `q`.",
+                },
+                "slot": {
+                    "type": "string",
+                    "enum": ["body", "hair", "top", "bottom", "outfit", "shoes", "accessory", "other"],
+                    "description": "Optional wardrobe slot filter.",
+                },
+                "character": {
+                    "type": "string",
+                    "description": "Optional character name filter.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["pmx", "blend"],
+                    "description": "Optional source format filter ('pmx' or 'blend').",
+                },
+                "sourceFormat": {
+                    "type": "string",
+                    "enum": ["pmx", "blend"],
+                    "description": "Alias for `format`.",
+                },
+                "level": {
+                    "type": "string",
+                    "enum": ["L1", "L2", "L3"],
+                    "description": "Optional extraction maturity level filter.",
+                },
+                "includeExcluded": {
+                    "type": "boolean",
+                    "description": "Include manually excluded parts (default: false).",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "extract_part_asset",
+        "description": (
+            "Promote an indexed M4/L1 part occurrence into a standalone M7/L2 reusable Part Asset "
+            "with preserved provenance and zero-copy CAS texture reuse "
+            "(POST /api/v2/parts/:id/extract)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "partId": {
+                    "type": "string",
+                    "description": "Indexed part occurrence or wardrobe item ID.",
+                },
+                "partName": {
+                    "type": "string",
+                    "description": "Optional display name for the extracted standalone part asset.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Alias for `partName`.",
+                },
+                "branchName": {
+                    "type": "string",
+                    "description": "Optional target branch name for the extracted part asset (default: 'main').",
+                },
+                "includeBlend": {
+                    "type": "boolean",
+                    "description": "Also extract isolated standalone .blend part via Blender worker when available (default: false).",
+                    "default": False,
+                },
+            },
+            "required": ["partId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preview_audio_pairings",
+        "description": (
+            "Preview M5 VMD motion + WAV audio pairing candidates with BLAKE3 identity, "
+            "durationDiffMs alignment, and sameNameConflict warnings "
+            "(POST /api/v2/media/pairings/preview)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commitId": {
+                    "type": "string",
+                    "description": "Target motion/media commit ID containing VMD/WAV files.",
+                },
+                "extraAudioCommitIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional additional audio commit IDs to match against.",
+                },
+                "projectCommitId": {
+                    "type": "string",
+                    "description": "Alias for `commitId`.",
+                },
+                "motionCommitId": {
+                    "type": "string",
+                    "description": "Alias for `commitId`.",
+                },
+                "audioCommitId": {
+                    "type": "string",
+                    "description": "Optional shorthand single audio commit ID appended to `extraAudioCommitIds`.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "resolve_outfit_assembly",
+        "description": (
+            "Resolve M7/M8 outfit assembly dependencies, 4D compatibility (rig/textures/geometry/motion), "
+            "slot conflicts, texture collisions, and allowed outputs before building "
+            "(POST /api/v2/assemblies/resolve)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Outfit/assembly display name (default: '未命名搭配').",
+                },
+                "baseAssetId": {
+                    "type": "string",
+                    "description": "Optional shorthand base body asset ID (prepended as 'body' slot with baseCommitId).",
+                },
+                "baseCommitId": {
+                    "type": "string",
+                    "description": "Optional shorthand base body commit ID.",
+                },
+                "slots": {
+                    "type": "array",
+                    "description": "Assembly slot inputs [{ slot, assetId, commitId, assetName?, versionLabel?, characterName?, level?, parameters? }].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "slot": {"type": "string"},
+                            "assetId": {"type": "string"},
+                            "commitId": {"type": "string"},
+                            "targetAssetId": {"type": "string"},
+                            "targetCommitId": {"type": "string"},
+                            "assetName": {"type": "string"},
+                            "versionLabel": {"type": "string"},
+                            "characterName": {"type": "string"},
+                            "level": {"type": "string"},
+                            "parameters": {"type": "object"},
+                        },
+                        "required": ["slot"],
+                    },
+                },
+                "requestedOutputs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Requested output formats ('sources', 'pmx', 'blend'; default: ['sources', 'pmx', 'blend']).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "build_outfit_assembly",
+        "description": (
+            "Build an M8 L3 assembled outfit (`sources` L2 ZIP, `pmx` L3 with libMMD verification, "
+            "or `blend` L3 with Blender Pass-2 re-open & pose sanity verification) without mutating "
+            "any source archive (POST /api/v2/assemblies/build)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "outfitCommitId": {
+                    "type": "string",
+                    "description": "Optional saved outfit commit ID (provide either outfitCommitId, resolveRequest, or slots).",
+                },
+                "resolveRequest": {
+                    "type": "object",
+                    "description": "Optional inline ResolveAssemblyRequest ({ name, slots, requestedOutputs }).",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Convenience shorthand outfit name (auto-wrapped into resolveRequest with slots).",
+                },
+                "baseAssetId": {
+                    "type": "string",
+                    "description": "Optional shorthand base body asset ID.",
+                },
+                "baseCommitId": {
+                    "type": "string",
+                    "description": "Optional shorthand base body commit ID.",
+                },
+                "slots": {
+                    "type": "array",
+                    "description": "Convenience shorthand slots [{ slot, assetId, commitId, ... }] (auto-wrapped into resolveRequest).",
+                    "items": {"type": "object"},
+                },
+                "targetFormat": {
+                    "type": "string",
+                    "enum": ["sources", "pmx", "blend", "source_bundle"],
+                    "description": "Build target format: 'sources', 'pmx', or 'blend' (default: 'sources').",
+                    "default": "sources",
+                },
+                "runTestMotionCommitId": {
+                    "type": "string",
+                    "description": "Optional VMD commit ID to include in verification/compatibility check.",
+                },
+                "vmdCommitId": {
+                    "type": "string",
+                    "description": "Alias for `runTestMotionCommitId`.",
+                },
+                "saveAsAssetName": {
+                    "type": "string",
+                    "description": "Optional asset name to archive the built output into the vault.",
+                },
+                "allowTextureRewrite": {
+                    "type": "boolean",
+                    "description": "Allow renaming colliding texture paths during PMX assembly (default: false).",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_categories",
+        "description": (
+            "List all custom library groups/categories (name, parentId, kind, color, icon, "
+            "assetCount) and multi-category asset memberships (GET /api/v2/categories)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "description": "Optional category kind filter (e.g. 'custom', 'character', 'part', 'motion', 'audio', 'scene', 'outfit').",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "assign_asset_categories",
+        "description": (
+            "Assign an asset to one or more custom library groups and/or update its custom "
+            "assetKind without touching files or changing asset ID (PUT /api/v2/assets/:id/categories); "
+            "also supports creating a new custom group (POST /api/v2/categories) via createCategory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target asset ID (required unless only creating a category via createCategory).",
+                },
+                "categoryIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Full list of custom category IDs to assign to this asset.",
+                },
+                "assetKind": {
+                    "type": "string",
+                    "description": "Optional custom asset kind/type (e.g. 'model', 'part', 'motion', 'audio', 'scene', 'outfit', or user custom type).",
+                },
+                "createCategory": {
+                    "type": "object",
+                    "description": "Optional new custom group to create via POST /api/v2/categories (if assetId is also provided, automatically appends the new group's ID to categoryIds).",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "parentId": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "color": {"type": "string"},
+                        "icon": {"type": "string"},
+                        "sortOrder": {"type": "integer"},
+                    },
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1211,7 +1535,250 @@ class ModelVaultMcpServer:
                 body["vmdFileId"] = str(args["vmdFileId"])
             return self.api.request_json("POST", "/api/v2/compatibility/preview", payload=body)
 
+        if name == "index_parts":
+            commit_id = args.get("commitId")
+            if (commit_id is None or str(commit_id).strip() == "") and args.get("assetId"):
+                encoded_aid = urllib.parse.quote(str(args["assetId"]).strip(), safe="")
+                graph = self.api.request_json("GET", f"/api/v2/assets/{encoded_aid}/graph")
+                if isinstance(graph, dict):
+                    refs = graph.get("refs") or []
+                    main_ref = next((r for r in refs if r.get("kind") == "branch" and r.get("name") == "main"), None)
+                    if main_ref and main_ref.get("targetVersionId"):
+                        commit_id = main_ref["targetVersionId"]
+                    elif refs and refs[0].get("targetVersionId"):
+                        commit_id = refs[0]["targetVersionId"]
+                    elif graph.get("commits"):
+                        commit_id = graph["commits"][0].get("id")
+            if commit_id is None or str(commit_id).strip() == "":
+                raise ValueError("Missing required argument: commitId (or assetId with existing commits)")
+            body = {
+                "commitId": str(commit_id).strip(),
+                "includeBlend": bool(args.get("includeBlend", True)),
+            }
+            if args.get("fileId") is not None and str(args["fileId"]).strip():
+                body["fileId"] = str(args["fileId"]).strip()
+            return self.api.request_json("POST", "/api/v2/parts/index", payload=body)
+
+        if name == "search_parts":
+            params: Dict[str, str] = {}
+            q_val = args.get("q") if args.get("q") is not None else args.get("query")
+            if q_val is not None and str(q_val).strip():
+                params["q"] = str(q_val).strip()
+            fmt_val = args.get("format") if args.get("format") is not None else args.get("sourceFormat")
+            if fmt_val is not None and str(fmt_val).strip():
+                params["format"] = str(fmt_val).strip()
+            for field in ("slot", "character", "level"):
+                val = args.get(field)
+                if val is not None and str(val).strip():
+                    params[field] = str(val).strip()
+            if args.get("includeExcluded"):
+                params["includeExcluded"] = "true"
+            qs = urllib.parse.urlencode(params)
+            path = f"/api/v2/parts?{qs}" if qs else "/api/v2/parts"
+            return self.api.request_json("GET", path)
+
+        if name == "extract_part_asset":
+            part_id = args.get("partId")
+            if part_id is None or str(part_id).strip() == "":
+                raise ValueError("Missing required argument: partId")
+            encoded_pid = urllib.parse.quote(str(part_id), safe="")
+            body = {}
+            pname = args.get("partName") if args.get("partName") is not None else args.get("name")
+            if pname is not None and str(pname).strip():
+                body["partName"] = str(pname).strip()
+            if args.get("branchName") is not None and str(args["branchName"]).strip():
+                body["branchName"] = str(args["branchName"]).strip()
+            if args.get("includeBlend") is not None:
+                body["includeBlend"] = bool(args["includeBlend"])
+            return self.api.request_json("POST", f"/api/v2/parts/{encoded_pid}/extract", payload=body)
+
+        if name == "preview_audio_pairings":
+            commit_id = args.get("commitId") or args.get("projectCommitId") or args.get("motionCommitId")
+            if commit_id is None or str(commit_id).strip() == "":
+                raise ValueError("Missing required argument: commitId")
+            extra_ids: List[str] = []
+            raw_extras = args.get("extraAudioCommitIds")
+            if raw_extras is not None:
+                if not isinstance(raw_extras, list):
+                    raise ValueError("'extraAudioCommitIds' must be a list of strings")
+                extra_ids.extend(str(c).strip() for c in raw_extras if str(c).strip())
+            if args.get("audioCommitId") and str(args["audioCommitId"]).strip():
+                aid = str(args["audioCommitId"]).strip()
+                if aid not in extra_ids:
+                    extra_ids.append(aid)
+            body = {
+                "commitId": str(commit_id).strip(),
+                "extraAudioCommitIds": extra_ids,
+            }
+            return self.api.request_json("POST", "/api/v2/media/pairings/preview", payload=body)
+
+        if name == "resolve_outfit_assembly":
+            asm_name = str(args.get("name") or "未命名搭配").strip() or "未命名搭配"
+            slots = self._normalize_assembly_slots(
+                args.get("slots") or [],
+                base_asset_id=args.get("baseAssetId"),
+                base_commit_id=args.get("baseCommitId"),
+            )
+            if not slots:
+                raise ValueError("Provide non-empty 'slots' (or 'baseAssetId' + 'baseCommitId')")
+            body = {
+                "name": asm_name,
+                "slots": slots,
+                "requestedOutputs": self._normalize_requested_outputs(args.get("requestedOutputs")),
+            }
+            return self.api.request_json("POST", "/api/v2/assemblies/resolve", payload=body)
+
+        if name == "build_outfit_assembly":
+            raw_fmt = str(args.get("targetFormat", "sources")).strip().lower()
+            target_format = "sources" if raw_fmt == "source_bundle" else raw_fmt
+            body = {"targetFormat": target_format}
+            if args.get("outfitCommitId") is not None and str(args["outfitCommitId"]).strip():
+                body["outfitCommitId"] = str(args["outfitCommitId"]).strip()
+            resolve_req = args.get("resolveRequest")
+            if resolve_req is not None:
+                if not isinstance(resolve_req, dict):
+                    raise ValueError("'resolveRequest' must be an object")
+                norm_req = dict(resolve_req)
+                norm_req["name"] = str(norm_req.get("name") or "未命名搭配").strip() or "未命名搭配"
+                if isinstance(norm_req.get("slots"), list):
+                    norm_req["slots"] = self._normalize_assembly_slots(norm_req["slots"])
+                if norm_req.get("requestedOutputs") is not None:
+                    norm_req["requestedOutputs"] = self._normalize_requested_outputs(norm_req["requestedOutputs"])
+                body["resolveRequest"] = norm_req
+            else:
+                shorthand_slots = self._normalize_assembly_slots(
+                    args.get("slots") or [],
+                    base_asset_id=args.get("baseAssetId"),
+                    base_commit_id=args.get("baseCommitId"),
+                )
+                if shorthand_slots:
+                    body["resolveRequest"] = {
+                        "name": str(args.get("name") or "未命名搭配").strip() or "未命名搭配",
+                        "slots": shorthand_slots,
+                        "requestedOutputs": [target_format],
+                    }
+            if not body.get("outfitCommitId") and not body.get("resolveRequest"):
+                raise ValueError("Provide 'outfitCommitId', 'resolveRequest', or 'slots'")
+            motion_cid = args.get("runTestMotionCommitId") or args.get("vmdCommitId")
+            if motion_cid is not None and str(motion_cid).strip():
+                body["runTestMotionCommitId"] = str(motion_cid).strip()
+            if args.get("saveAsAssetName") is not None and str(args["saveAsAssetName"]).strip():
+                body["saveAsAssetName"] = str(args["saveAsAssetName"]).strip()
+            if args.get("allowTextureRewrite") is not None:
+                body["allowTextureRewrite"] = bool(args["allowTextureRewrite"])
+            return self.api.request_json("POST", "/api/v2/assemblies/build", payload=body)
+
+        if name == "list_categories":
+            data = self.api.request_json("GET", "/api/v2/categories")
+            kind_filter = (args.get("kind") or "").strip().lower()
+            if kind_filter and isinstance(data, dict) and isinstance(data.get("categories"), list):
+                out = dict(data)
+                out["categories"] = [
+                    c for c in data["categories"] if str(c.get("kind", "")).lower() == kind_filter
+                ]
+                return out
+            return data
+
+        if name == "assign_asset_categories":
+            asset_id = args.get("assetId")
+            create_cat = args.get("createCategory")
+            if (asset_id is None or str(asset_id).strip() == "") and create_cat is None:
+                raise ValueError("Provide 'assetId' and/or 'createCategory'")
+
+            created_category = None
+            if create_cat is not None:
+                if not isinstance(create_cat, dict) or not str(create_cat.get("name", "")).strip():
+                    raise ValueError("'createCategory' must be an object with a non-empty 'name'")
+                cat_body: Dict[str, Any] = {"name": str(create_cat["name"]).strip()}
+                for cfield in ("parentId", "kind", "color", "icon"):
+                    if create_cat.get(cfield) is not None and str(create_cat[cfield]).strip():
+                        cat_body[cfield] = str(create_cat[cfield]).strip()
+                if create_cat.get("sortOrder") is not None:
+                    cat_body["sortOrder"] = int(create_cat["sortOrder"])
+                created_category = self.api.request_json("POST", "/api/v2/categories", payload=cat_body)
+
+            if asset_id is None or str(asset_id).strip() == "":
+                return created_category
+
+            raw_cat_ids = args.get("categoryIds")
+            if raw_cat_ids is not None and not isinstance(raw_cat_ids, list):
+                raise ValueError("'categoryIds' must be a list of strings")
+            cat_ids = [str(cid) for cid in (raw_cat_ids or [])]
+            if isinstance(created_category, dict) and created_category.get("id"):
+                new_id = str(created_category["id"])
+                if new_id not in cat_ids:
+                    cat_ids.append(new_id)
+
+            assign_body: Dict[str, Any] = {"categoryIds": cat_ids}
+            if args.get("assetKind") is not None and str(args["assetKind"]).strip():
+                assign_body["assetKind"] = str(args["assetKind"]).strip()
+
+            encoded_aid = urllib.parse.quote(str(asset_id), safe="")
+            assign_res = self.api.request_json(
+                "PUT", f"/api/v2/assets/{encoded_aid}/categories", payload=assign_body
+            )
+            if created_category is not None:
+                return {"createdCategory": created_category, "assignment": assign_res}
+            return assign_res
+
         raise KeyError(f"Unknown tool: {name}")
+
+    @staticmethod
+    def _normalize_assembly_slots(
+        slots: Sequence[Dict[str, Any]],
+        base_asset_id: Optional[str] = None,
+        base_commit_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        has_body = False
+        for raw in slots:
+            if not isinstance(raw, dict):
+                raise ValueError("Each slot entry must be an object")
+            slot_name = str(raw.get("slot") or "").strip()
+            asset_id = str(raw.get("assetId") or raw.get("targetAssetId") or "").strip()
+            commit_id = str(raw.get("commitId") or raw.get("targetCommitId") or "").strip()
+            if not slot_name or not asset_id or not commit_id:
+                raise ValueError("Each slot requires 'slot', 'assetId', and 'commitId'")
+            if slot_name.lower() == "body":
+                has_body = True
+            entry: Dict[str, Any] = {
+                "slot": slot_name,
+                "assetId": asset_id,
+                "commitId": commit_id,
+            }
+            for opt in ("assetName", "versionLabel", "characterName", "level"):
+                if raw.get(opt) is not None:
+                    entry[opt] = str(raw[opt])
+            if raw.get("parameters") is not None:
+                entry["parameters"] = raw["parameters"]
+            out.append(entry)
+        if base_asset_id and base_commit_id and not has_body:
+            out.insert(
+                0,
+                {
+                    "slot": "body",
+                    "assetId": str(base_asset_id).strip(),
+                    "commitId": str(base_commit_id).strip(),
+                },
+            )
+        return out
+
+    @staticmethod
+    def _normalize_requested_outputs(raw_outputs: Any) -> List[str]:
+        if not raw_outputs:
+            return ["sources", "pmx", "blend"]
+        out: List[str] = []
+        for item in raw_outputs:
+            val = str(item).strip().lower()
+            if val == "source_bundle":
+                val = "sources"
+            if val == "both":
+                for sub in ("pmx", "blend"):
+                    if sub not in out:
+                        out.append(sub)
+            elif val and val not in out:
+                out.append(val)
+        return out or ["sources", "pmx", "blend"]
 
     @staticmethod
     def _build_download_plan_payload(args: Dict[str, Any]) -> Dict[str, Any]:

@@ -9,11 +9,17 @@ use crate::api_types::{
 use crate::image_meta::content_type_for_path;
 use crate::service::{ApiError, AppState};
 use crate::sync_client;
+use crate::v2_assemblies::{
+    BuildAssemblyRequest, CreateAdaptationRequest, ResolveAssemblyRequest, SaveAssemblyRequest,
+};
 use crate::v2_downloads::{
     build_content_disposition, parse_http_byte_range, read_file_slice, DownloadPlanRequest,
     ExecuteDownloadRequest, ExecuteRestoreV2Request, ParsedRange, RestorePlanRequest,
 };
 use crate::v2_m4l::CompatibilityPreviewRequest;
+use crate::v2_media::{PreviewAudioPairingsRequest, SaveMediaTracksRequest};
+use crate::v2_parts::{ExtractPartRequest, IndexPartsRequest, SearchPartsQuery};
+use crate::v2_preview3d::Preview3dQuery;
 use crate::v2_streaming::{body_from_blocking_reader, body_from_disk_file};
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
@@ -48,6 +54,11 @@ struct RawFileQuery {
 struct DeleteVariantQuery {
     #[serde(default)]
     force: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct JobsListQuery {
+    limit: Option<usize>,
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, ApiError>
@@ -259,6 +270,54 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route(
             "/api/v2/compatibility/preview",
             post(handle_v2_compatibility_preview),
+        )
+        // Wave 3: M4 Parts Wardrobe Index, Bindings & L2 Extraction
+        .route("/api/v2/parts/index", post(handle_v2_index_parts))
+        .route("/api/v2/parts", get(handle_v2_search_parts))
+        .route("/api/v2/parts/:id/binding", patch(handle_v2_update_part_binding))
+        .route("/api/v2/parts/:id/extract", post(handle_v2_extract_part))
+        // Wave 3: M5 Motion, Audio & Performance Studio
+        .route(
+            "/api/v2/media/:id/tracks",
+            get(handle_v2_get_media_tracks).post(handle_v2_save_media_tracks),
+        )
+        .route(
+            "/api/v2/media/pairings/preview",
+            post(handle_v2_preview_audio_pairings),
+        )
+        .route(
+            "/api/v2/commits/:id/files/:file_id/audio-info",
+            get(handle_v2_get_audio_info),
+        )
+        // Wave 3: M6 Interactive 3D Preview & Dual-Viewport Diff
+        .route(
+            "/api/v2/commits/:id/preview-3d",
+            get(handle_v2_get_preview_3d),
+        )
+        // Wave 3: M7 + M8 + M9 Outfits, Verified L3 Assembly, Adaptations & Jobs
+        .route("/api/v2/assemblies/resolve", post(handle_v2_resolve_assembly))
+        .route("/api/v2/assemblies/save", post(handle_v2_save_assembly))
+        .route("/api/v2/assemblies/build", post(handle_v2_build_assembly))
+        .route("/api/v2/adaptations", post(handle_v2_create_adaptation))
+        .route("/api/v2/jobs", get(handle_v2_list_jobs))
+        .route("/api/v2/jobs/:id", get(handle_v2_get_job))
+        .route("/api/v2/jobs/:id/cancel", post(handle_v2_cancel_job))
+        // Custom Library Groups / Categories & Asset Types (#108)
+        .route(
+            "/api/v2/categories",
+            get(handle_v2_list_categories).post(handle_v2_create_category),
+        )
+        .route(
+            "/api/v2/categories/batch-assign",
+            post(handle_v2_batch_assign_category),
+        )
+        .route(
+            "/api/v2/categories/:id",
+            patch(handle_v2_update_category).delete(handle_v2_delete_category),
+        )
+        .route(
+            "/api/v2/assets/:id/categories",
+            put(handle_v2_set_asset_categories),
         )
         .merge(blob_routes)
         .layer(middleware::from_fn_with_state(
@@ -1241,5 +1300,195 @@ async fn handle_v2_compatibility_preview(
     Json(req): Json<CompatibilityPreviewRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.preview_compatibility_v2(req)).await?;
+    Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// Wave 3 Handlers (M4 Parts, M5 Media, M6 3D Preview, M7-M9 Assemblies & Jobs)
+// -----------------------------------------------------------------------------
+
+async fn handle_v2_index_parts(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<IndexPartsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.index_parts_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_search_parts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchPartsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.search_parts_v2(query)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_update_part_binding(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<vault_core::UpdatePartBindingInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.update_part_binding_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_extract_part(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<ExtractPartRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.extract_part_v2(&id, req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_get_media_tracks(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_media_tracks_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_preview_audio_pairings(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PreviewAudioPairingsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.preview_audio_pairings_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_save_media_tracks(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SaveMediaTracksRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.save_media_tracks_v2(&id, req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_get_audio_info(
+    State(state): State<Arc<AppState>>,
+    AxumPath((commit_id, file_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_audio_info_v2(&commit_id, &file_id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_get_preview_3d(
+    State(state): State<Arc<AppState>>,
+    AxumPath(commit_id): AxumPath<String>,
+    Query(query): Query<Preview3dQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_preview_3d_v2(&commit_id, query)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_resolve_assembly(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ResolveAssemblyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.resolve_assembly_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_save_assembly(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SaveAssemblyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.save_assembly_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_build_assembly(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BuildAssemblyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.build_assembly_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_create_adaptation(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateAdaptationRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_adaptation_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_list_jobs(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<JobsListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_jobs_v2(query.limit)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_get_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_job_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_cancel_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.cancel_job_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// Custom Library Groups / Categories Handlers (#108)
+// -----------------------------------------------------------------------------
+
+async fn handle_v2_list_categories(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_categories_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_create_category(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<vault_core::CreateCategoryInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_category_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_update_category(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<vault_core::UpdateCategoryInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.update_category_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_delete_category(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.delete_category_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_set_asset_categories(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<vault_core::SetAssetCategoriesInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.set_asset_categories_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_batch_assign_category(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<vault_core::BatchAssignCategoryInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.batch_assign_category_v2(req)).await?;
     Ok(Json(res))
 }

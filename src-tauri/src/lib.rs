@@ -6,8 +6,13 @@ pub mod python_bridge;
 pub mod security;
 pub mod service;
 pub mod sync_client;
+pub mod v2_assemblies;
 pub mod v2_downloads;
+pub mod v2_jobs;
 pub mod v2_m4l;
+pub mod v2_media;
+pub mod v2_parts;
+pub mod v2_preview3d;
 pub mod v2_streaming;
 pub mod v2_workspace_service;
 
@@ -135,6 +140,28 @@ pub fn run_tauri_desktop(
             tauri_commands::gc_vault_v2,
             tauri_commands::preview_compatibility_v2,
             tauri_commands::get_file_analysis_v2,
+            tauri_commands::index_parts_v2,
+            tauri_commands::search_parts_v2,
+            tauri_commands::update_part_binding_v2,
+            tauri_commands::extract_part_v2,
+            tauri_commands::get_media_tracks_v2,
+            tauri_commands::preview_audio_pairings_v2,
+            tauri_commands::save_media_tracks_v2,
+            tauri_commands::get_audio_info_v2,
+            tauri_commands::get_preview_3d_v2,
+            tauri_commands::resolve_assembly_v2,
+            tauri_commands::save_assembly_v2,
+            tauri_commands::build_assembly_v2,
+            tauri_commands::create_adaptation_v2,
+            tauri_commands::list_jobs_v2,
+            tauri_commands::get_job_v2,
+            tauri_commands::cancel_job_v2,
+            tauri_commands::list_categories_v2,
+            tauri_commands::create_category_v2,
+            tauri_commands::update_category_v2,
+            tauri_commands::delete_category_v2,
+            tauri_commands::set_asset_categories_v2,
+            tauri_commands::batch_assign_category_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1825,5 +1852,868 @@ mod tests {
         assert_eq!(cam_compat["isCameraOnly"], true);
         assert_eq!(cam_compat["notApplicable"], true);
         assert_eq!(cam_compat["physicsVerified"], false);
+    }
+
+    /// Builds a valid multi-material PMX 2.0 binary (UTF-8) with configurable materials,
+    /// optional vertex offset (for topology-matched heatmap tests), and optional extra vertex.
+    fn build_multi_material_pmx(
+        mat_names: &[(&str, &str)],
+        pos_offset_x: f32,
+        extra_vertex: bool,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PMX ");
+        buf.extend_from_slice(&2.0f32.to_le_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&[1, 0, 2, 1, 1, 1, 1, 1]);
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            b.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+
+        write_str(&mut buf, "MultiMatModel");
+        write_str(&mut buf, "MultiMatModelEn");
+        write_str(&mut buf, "Test");
+        write_str(&mut buf, "Test");
+
+        let mut vert_count = (mat_names.len() * 3) as i32;
+        if extra_vertex {
+            vert_count += 3;
+        }
+        buf.extend_from_slice(&vert_count.to_le_bytes());
+        for mi in 0..mat_names.len() {
+            let base_y = (mi as f32) * 2.0;
+            let pts = [
+                [pos_offset_x, base_y, 0.0f32],
+                [pos_offset_x + 1.0, base_y, 0.0],
+                [pos_offset_x, base_y + 1.0, 0.0],
+            ];
+            for p in pts {
+                for v in p {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                for n in [0.0f32, 0.0, 1.0] {
+                    buf.extend_from_slice(&n.to_le_bytes());
+                }
+                for uv in [0.0f32, 0.0] {
+                    buf.extend_from_slice(&uv.to_le_bytes());
+                }
+                buf.push(0); // BDEF1
+                buf.push(0); // bone 0
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+        }
+        if extra_vertex {
+            for p in [[5.0f32, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]] {
+                for v in p {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                for n in [0.0f32, 0.0, 1.0] {
+                    buf.extend_from_slice(&n.to_le_bytes());
+                }
+                for uv in [0.0f32, 0.0] {
+                    buf.extend_from_slice(&uv.to_le_bytes());
+                }
+                buf.push(0);
+                buf.push(0);
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+        }
+
+        buf.extend_from_slice(&vert_count.to_le_bytes());
+        for i in 0..(vert_count as u16) {
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+
+        // Textures: 1 per material
+        buf.extend_from_slice(&(mat_names.len() as i32).to_le_bytes());
+        for (_, tex) in mat_names {
+            write_str(&mut buf, tex);
+        }
+
+        // Materials
+        buf.extend_from_slice(&(mat_names.len() as i32).to_le_bytes());
+        for (idx, (mname, _)) in mat_names.iter().enumerate() {
+            write_str(&mut buf, mname);
+            write_str(&mut buf, mname);
+            for _ in 0..4 {
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.5f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&5.0f32.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.2f32.to_le_bytes());
+            }
+            buf.push(0);
+            for _ in 0..4 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.push(idx as u8);
+            buf.push(0xFF);
+            buf.push(0);
+            buf.push(1);
+            buf.push(0);
+            write_str(&mut buf, "");
+            let fcnt = if extra_vertex && idx + 1 == mat_names.len() {
+                6i32
+            } else {
+                3i32
+            };
+            buf.extend_from_slice(&fcnt.to_le_bytes());
+        }
+
+        // 2 bones: センター + 上半身
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        for (bi, (jp, en, y)) in [
+            ("センター", "Center", 0.0f32),
+            ("上半身", "UpperBody", 1.0f32),
+        ]
+        .iter()
+        .enumerate()
+        {
+            write_str(&mut buf, jp);
+            write_str(&mut buf, en);
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&y.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.push(if bi == 0 { 0xFF } else { 0 });
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+        }
+
+        // 0 morphs, 0 display frames, 1 rigid body, 0 joints
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        write_str(&mut buf, "体RB");
+        write_str(&mut buf, "BodyRB");
+        buf.push(0);
+        buf.push(1);
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        buf.push(0);
+        for v in [0.5f32, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1.0f32, 0.5, 0.5, 0.0, 0.5] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.push(0);
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf
+    }
+
+    fn build_synthetic_wav(sample_rate: u32, duration_ms: u32, freq_amp: i16, list_tag: &str) -> Vec<u8> {
+        let num_samples = (sample_rate as u64 * duration_ms as u64 / 1000) as usize;
+        let data_bytes_len = (num_samples * 2) as u32;
+        let list_payload = list_tag.as_bytes();
+        let list_padded = list_payload.len() + (list_payload.len() & 1);
+        let riff_size = 4 + (8 + 16) + (8 + list_padded as u32) + (8 + data_bytes_len);
+
+        let mut buf = Vec::with_capacity((riff_size + 8) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        // fmt chunk (PCM 16-bit mono)
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        // LIST metadata chunk
+        buf.extend_from_slice(b"LIST");
+        buf.extend_from_slice(&(list_payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(list_payload);
+        if list_payload.len() & 1 == 1 {
+            buf.push(0);
+        }
+        // data chunk
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes_len.to_le_bytes());
+        for i in 0..num_samples {
+            let s: i16 = if (i / 10) % 2 == 0 { freq_amp } else { -freq_amp };
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf
+    }
+
+    #[tokio::test]
+    async fn wave3_m4_parts_index_binding_preservation_l2_extract_and_m6_preview3d_diff() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let model_dir = workspace.join("安克雷奇").join("睡衣").join("套装");
+        fs::create_dir_all(model_dir.join("TEX")).unwrap();
+
+        let mats = [("BodySkin", "TEX/body.png"), ("DressTop", "TEX/dress.png")];
+        fs::write(model_dir.join("TEX/body.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(model_dir.join("TEX/dress.png"), minimal_png_bytes(128, 128)).unwrap();
+        fs::write(
+            model_dir.join("AC_Outfit.pmx"),
+            build_multi_material_pmx(&mats, 0.0, false),
+        )
+        .unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // Capabilities must advertise all Wave 3 features
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(caps["supportsPartsIndex"], true);
+        assert_eq!(caps["supportsMediaStudio"], true);
+        assert_eq!(caps["supports3dPreview"], true);
+        assert_eq!(caps["supportsOutfitAssembly"], true);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let asset_id = assets[0]["id"].as_str().unwrap().to_string();
+
+        // Commit v1.0, v1.1 (same topology, shifted X), v1.2 (different topology +3 verts)
+        let (st, c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": "", "message": "v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let c1_id = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        fs::write(
+            model_dir.join("AC_Outfit.pmx"),
+            build_multi_material_pmx(&mats, 0.25, false),
+        )
+        .unwrap();
+        let (st, c2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": c1_id, "message": "v1.1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let c2_id = c2["commit"]["id"].as_str().unwrap().to_string();
+
+        fs::write(
+            model_dir.join("AC_Outfit.pmx"),
+            build_multi_material_pmx(&mats, 0.25, true),
+        )
+        .unwrap();
+        let (st, c3) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": c2_id, "message": "v1.2" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let c3_id = c3["commit"]["id"].as_str().unwrap().to_string();
+
+        // 1. M4 Index Parts on v1.0
+        let (st, idx1) = json_request(
+            &app,
+            "POST",
+            "/api/v2/parts/index",
+            Some(json!({ "commitId": c1_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "parts index failed: {idx1}");
+        assert_eq!(idx1["indexedCount"], 2);
+        let dress_part = idx1["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "DressTop")
+            .expect("DressTop candidate must exist");
+        let dress_part_id = dress_part["id"].as_str().unwrap().to_string();
+
+        // 2. Manual binding override
+        let (st, bound) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/parts/{dress_part_id}/binding"),
+            Some(json!({
+                "displayName": "安克雷奇睡衣上衣",
+                "slot": "top",
+                "tags": ["手工确认", "核心部件"],
+                "reviewState": "confirmed"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "binding failed: {bound}");
+        assert_eq!(bound["displayName"], "安克雷奇睡衣上衣");
+        assert_eq!(bound["reviewState"], "confirmed");
+
+        // 3. Re-index on v1.1 -> manual binding MUST be preserved!
+        let (st, idx2) = json_request(
+            &app,
+            "POST",
+            "/api/v2/parts/index",
+            Some(json!({ "commitId": c2_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(idx2["preservedBindings"].as_u64().unwrap() >= 1);
+
+        let (st, found) = json_request(&app, "GET", "/api/v2/parts?q=安克雷奇睡衣上衣&slot=top", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!found.as_array().unwrap().is_empty());
+
+        // 4. L2 Part Extraction -> creates standalone `part` asset without polluting `/api/library`, readable offline!
+        let (st, ext) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/parts/{dress_part_id}/extract"),
+            Some(json!({ "partName": "睡衣上衣_L2" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "extract failed: {ext}");
+        assert_eq!(ext["level"], "L2");
+        let part_commit_id = ext["commitId"].as_str().unwrap().to_string();
+
+        // Delete original workspace dir to prove 100% offline durability!
+        fs::remove_dir_all(&workspace).unwrap();
+
+        let (st, lib_tree) = json_request(&app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            lib_tree["characters"].as_array().unwrap().len(),
+            1,
+            "Extracted L2 part must NOT create a fake character in /api/library"
+        );
+
+        let (st, part_manifest) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{part_commit_id}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(part_manifest["allAvailableInVault"], true);
+        let pfiles = part_manifest["files"].as_array().unwrap();
+        assert!(pfiles.iter().any(|f| f["relPath"] == "睡衣上衣_L2.pmx"));
+        assert!(pfiles.iter().any(|f| f["relPath"] == "TEX/dress.png"));
+
+        // 5. M6 3D Preview + Topology-Matched Vertex Diff Mask (v1.0 vs v1.1)
+        let (st, p3d_match) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{c1_id}/preview-3d?compareCommitId={c2_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "preview-3d matched failed: {p3d_match}");
+        assert_eq!(p3d_match["primary"]["format"], "pmx");
+        assert_eq!(p3d_match["primary"]["submeshes"].as_array().unwrap().len(), 2);
+        assert!(!p3d_match["primary"]["bones"].as_array().unwrap().is_empty());
+        assert_eq!(p3d_match["primary"]["rigidBodies"].as_array().unwrap().len(), 1);
+        assert_eq!(p3d_match["vertexDiff"]["topologyMatched"], true);
+        assert!(p3d_match["vertexDiff"]["positionChangedCount"].as_u64().unwrap() > 0);
+        let total_sub_verts: usize = p3d_match["primary"]["submeshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["positions"].as_array().unwrap().len() / 3)
+            .sum();
+        assert_eq!(
+            p3d_match["vertexDiff"]["vertexMask"].as_array().unwrap().len(),
+            total_sub_verts
+        );
+
+        // 6. M6 3D Preview + Topology-Mismatched Guard (v1.0 vs v1.2)
+        let (st, p3d_mismatch) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{c1_id}/preview-3d?compareCommitId={c3_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(p3d_mismatch["vertexDiff"]["topologyMatched"], false);
+        assert!(p3d_mismatch["vertexDiff"]["vertexMask"].as_array().unwrap().is_empty());
+        assert!(p3d_mismatch["vertexDiff"]["reason"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn wave3_m5_media_wav_pairing_zero_reupload_and_standalone_media_scan() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let motion_dir = workspace.join("极乐净土_动作包");
+        let audio_dir = workspace.join("极乐净土_重制音源");
+        fs::create_dir_all(&motion_dir).unwrap();
+        fs::create_dir_all(&audio_dir).unwrap();
+
+        fs::write(
+            motion_dir.join("dance.vmd"),
+            build_synthetic_vmd(&["センター", "上半身"], 0),
+        )
+        .unwrap();
+        // Two WAVs with the EXACT SAME filename (`bgm.wav`) in separate motion & audio dirs with DIFFERENT bytes!
+        fs::write(
+            motion_dir.join("bgm.wav"),
+            build_synthetic_wav(44100, 1000, 12000, "INFO_VER_A"),
+        )
+        .unwrap();
+        fs::write(
+            audio_dir.join("bgm.wav"),
+            build_synthetic_wav(44100, 1500, 22000, "INFO_VER_B"),
+        )
+        .unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // 1. Scan workspace -> standalone motion/audio dirs MUST NOT invent fake characters in `/api/library`!
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, lib_tree) = json_request(&app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            lib_tree["characters"].as_array().unwrap().len(),
+            0,
+            "Standalone motion/audio dirs must not create fake characters"
+        );
+
+        let (st, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let media_asset = assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "motion")
+            .expect("Standalone motion asset must be registered");
+        let media_asset_id = media_asset["id"].as_str().unwrap().to_string();
+
+        let audio_asset = assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "audio")
+            .expect("Standalone audio asset must be registered");
+        let audio_asset_id = audio_asset["id"].as_str().unwrap().to_string();
+
+        // Commit BOTH standalone media assets
+        let (st, c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{media_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": "", "message": "初版动作包" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "motion commit failed: {c1}");
+        let c1_id = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        let (st, c_aud) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{audio_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": "", "message": "重制音源" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "audio commit failed: {c_aud}");
+        let c_aud_id = c_aud["commit"]["id"].as_str().unwrap().to_string();
+
+        let (_, manifest) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{c1_id}/manifest"),
+            None,
+        )
+        .await;
+        let wav_a = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relPath"] == "bgm.wav")
+            .unwrap();
+        let wav_a_id = wav_a["fileId"].as_str().unwrap().to_string();
+
+        // 2. WAV Audio Info endpoint
+        let (st, ainfo) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{c1_id}/files/{wav_a_id}/audio-info"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "audio-info failed: {ainfo}");
+        assert_eq!(ainfo["sampleRate"], 44100);
+        assert_eq!(ainfo["channels"], 1);
+        assert_eq!(ainfo["durationUs"], 1_000_000);
+        assert_eq!(ainfo["waveformPeaks"].as_array().unwrap().len(), 128);
+        assert!(ainfo["riffChunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "LIST"));
+
+        // 3. Pairing preview distinguishes same-name different-content WAVs across commits by blake3Hash!
+        let (st, pairings) = json_request(
+            &app,
+            "POST",
+            "/api/v2/media/pairings/preview",
+            Some(json!({ "commitId": c1_id, "extraAudioCommitIds": [c_aud_id] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pairings failed: {pairings}");
+        let parr = pairings.as_array().unwrap();
+        assert_eq!(parr.len(), 2, "Expected both bgm.wav candidates: {parr:?}");
+        assert_ne!(parr[0]["wavBlake3Hash"], parr[1]["wavBlake3Hash"]);
+        assert_eq!(parr[0]["sameNameConflict"], true);
+
+        // 4. Save Media Tracks with integer microsecond offsetUs -> 0 WAV blob re-upload!
+        let (_, stats_before) = json_request(&app, "GET", "/api/library", None).await;
+        let blobs_before = stats_before["stats"]["totalBlobs"].as_u64().unwrap();
+
+        let (st, saved) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/media/{media_asset_id}/tracks"),
+            Some(json!({
+                "baseCommitId": c1_id,
+                "message": "调整音画偏移 -125ms",
+                "tracks": [
+                    {
+                        "id": "t-audio",
+                        "trackKind": "audio",
+                        "trackName": "BGM A",
+                        "targetAssetId": media_asset_id,
+                        "targetCommitId": c1_id,
+                        "fileId": wav_a_id,
+                        "offsetUs": -125000,
+                        "fpsNum": 30,
+                        "fpsDen": 1,
+                        "speed": 1.0,
+                        "loopFlag": false
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "save tracks failed: {saved}");
+        assert_eq!(saved["reusedAudioBlob"], true);
+
+        let (_, stats_after) = json_request(&app, "GET", "/api/library", None).await;
+        let blobs_after = stats_after["stats"]["totalBlobs"].as_u64().unwrap();
+        assert_eq!(
+            blobs_after,
+            blobs_before + 1,
+            "Only media_tracks.json should add a blob; WAV must be zero-copy reused"
+        );
+
+        let (st, tracks_resp) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/media/{media_asset_id}/tracks"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(tracks_resp["tracks"][0]["offsetUs"], -125000);
+    }
+
+    #[tokio::test]
+    async fn wave3_m7_m8_m9_outfit_non_drift_l3_pmx_verify_jobs_adaptations_and_categories() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+
+        let body_dir = workspace.join("安克雷奇").join("素体").join("原头素体");
+        let dress_dir = workspace.join("纳西莫夫").join("礼服").join("礼服上衣");
+        fs::create_dir_all(body_dir.join("TEX")).unwrap();
+        fs::create_dir_all(dress_dir.join("TEX")).unwrap();
+
+        // Both use TEX/shared.png with DIFFERENT content bytes -> tests PATH_COLLISION detection & safe rewrite!
+        fs::write(body_dir.join("TEX/shared.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(
+            body_dir.join("Body.pmx"),
+            build_multi_material_pmx(&[("BodyMat", "TEX/shared.png")], 0.0, false),
+        )
+        .unwrap();
+
+        fs::write(dress_dir.join("TEX/shared.png"), minimal_png_bytes(256, 256)).unwrap();
+        fs::write(
+            dress_dir.join("Dress.pmx"),
+            build_multi_material_pmx(&[("DressMat", "TEX/shared.png")], 2.0, false),
+        )
+        .unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let arr = assets.as_array().unwrap();
+        let body_asset = arr
+            .iter()
+            .find(|a| a["characterName"] == "安克雷奇")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dress_asset = arr
+            .iter()
+            .find(|a| a["characterName"] == "纳西莫夫")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_, c_body) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{body_asset}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": "", "message": "body v1" })),
+        )
+        .await;
+        let c_body_id = c_body["commit"]["id"].as_str().unwrap().to_string();
+
+        let (_, c_dress_v1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{dress_asset}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": "", "message": "dress v1" })),
+        )
+        .await;
+        let c_dress_v1_id = c_dress_v1["commit"]["id"].as_str().unwrap().to_string();
+
+        // 1. M7 Resolve Assembly -> detects CROSS_CHARACTER_PARTS + PATH_COLLISION!
+        let (st, resolved) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/resolve",
+            Some(json!({
+                "name": "跨角色混搭方案",
+                "slots": [
+                    { "slot": "body", "assetId": body_asset, "commitId": c_body_id },
+                    { "slot": "outfit", "assetId": dress_asset, "commitId": c_dress_v1_id }
+                ],
+                "requestedOutputs": ["sources", "pmx"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resolve failed: {resolved}");
+        let issue_codes: Vec<&str> = resolved["compatibility"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["code"].as_str())
+            .collect();
+        assert!(issue_codes.contains(&"CROSS_CHARACTER_PARTS"));
+        assert!(issue_codes.contains(&"PATH_COLLISION"));
+        assert!(resolved["allowedOutputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o == "pmx"));
+
+        // 2. Save Locked Outfit -> then upgrade dress to v1.1 (6 verts!) -> saved outfit MUST NOT drift!
+        let (st, saved_outfit) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/save",
+            Some(json!({
+                "kind": "outfit",
+                "name": "安克雷奇混搭礼服",
+                "slots": [
+                    { "slot": "body", "assetId": body_asset, "commitId": c_body_id },
+                    { "slot": "outfit", "assetId": dress_asset, "commitId": c_dress_v1_id }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "save outfit failed: {saved_outfit}");
+        let outfit_commit_id = saved_outfit["commitId"].as_str().unwrap().to_string();
+
+        // Upgrade dress to v1.1 with extra vertices
+        fs::write(
+            dress_dir.join("Dress.pmx"),
+            build_multi_material_pmx(&[("DressMat", "TEX/shared.png")], 2.0, true),
+        )
+        .unwrap();
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{dress_asset}/commits"),
+            Some(json!({ "branchName": "main", "expectedHeadId": c_dress_v1_id, "message": "dress v1.1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // 3. Build L2 Sources ZIP from saved outfit
+        let (st, src_build) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/build",
+            Some(json!({
+                "outfitCommitId": outfit_commit_id,
+                "targetFormat": "sources"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "sources build failed: {src_build}");
+        assert_eq!(src_build["status"], "succeeded");
+        let src_dl_url = src_build["downloadUrl"].as_str().unwrap();
+        let dl_resp = app
+            .clone()
+            .oneshot(Request::builder().uri(src_dl_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+
+        // 4. Build L3 Verified PMX from saved outfit -> vertexCount MUST be 3 + 3 = 6 (NOT 3 + 6 = 9 -> zero drift!)
+        let (st, pmx_build) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/build",
+            Some(json!({
+                "outfitCommitId": outfit_commit_id,
+                "targetFormat": "pmx",
+                "saveAsAssetName": "安克雷奇礼服_L3成品"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "pmx build failed: {pmx_build}");
+        assert_eq!(pmx_build["status"], "succeeded");
+        assert_eq!(pmx_build["verificationReport"]["ok"], true);
+        assert_eq!(
+            pmx_build["verificationReport"]["vertexCount"], 6,
+            "Saved outfit must stay locked to dress v1.0 (3+3=6 verts) after dress upgrades to v1.1!"
+        );
+        assert!(pmx_build["outputCommitId"].as_str().is_some());
+
+        let job_id = pmx_build["jobId"].as_str().unwrap().to_string();
+        let (st, job_rec) = json_request(&app, "GET", &format!("/api/v2/jobs/{job_id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(job_rec["status"], "succeeded");
+        let (st, jobs_list) = json_request(&app, "GET", "/api/v2/jobs", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(jobs_list.as_array().unwrap().len() >= 2);
+
+        // 5. M9 Create Cross-Character Adaptation Branch
+        let (st, adapt) = json_request(
+            &app,
+            "POST",
+            "/api/v2/adaptations",
+            Some(json!({
+                "sourceAssetId": dress_asset,
+                "sourceCommitId": c_dress_v1_id,
+                "targetCharacter": "安克雷奇",
+                "notes": "胸围与肩宽体型适配"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "adaptation failed: {adapt}");
+        assert_eq!(adapt["origin"], "adaptation");
+
+        // 6. Custom Library Groups / Categories (#108) full HTTP E2E!
+        let (st, cat_parent) = json_request(
+            &app,
+            "POST",
+            "/api/v2/categories",
+            Some(json!({ "name": "精选礼服库", "kind": "custom", "color": "#f472b6", "icon": "sparkles" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create parent cat failed: {cat_parent}");
+        let cat_parent_id = cat_parent["id"].as_str().unwrap().to_string();
+
+        let (st, cat_child) = json_request(
+            &app,
+            "POST",
+            "/api/v2/categories",
+            Some(json!({ "name": "碧蓝晚礼服", "parentId": cat_parent_id, "color": "#38bdf8" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let cat_child_id = cat_child["id"].as_str().unwrap().to_string();
+
+        // Cycle prevention -> 400
+        let (st, _) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/categories/{cat_parent_id}"),
+            Some(json!({ "parentId": cat_child_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Assign multi-category + custom asset kind
+        let (st, assigned) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{body_asset}/categories"),
+            Some(json!({
+                "categoryIds": [cat_parent_id, cat_child_id],
+                "assetKind": "精修素体"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "assign categories failed: {assigned}");
+        assert_eq!(assigned["assetKind"], "精修素体");
+        assert_eq!(assigned["categoryIds"].as_array().unwrap().len(), 2);
+
+        // Batch assign dress_asset into cat_child
+        let (st, batch) = json_request(
+            &app,
+            "POST",
+            "/api/v2/categories/batch-assign",
+            Some(json!({
+                "assetIds": [dress_asset],
+                "categoryId": cat_child_id,
+                "mode": "add"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(batch["updatedCount"], 1);
+
+        // Delete parent category -> child reparents to root, ZERO assets or versions deleted!
+        let (st, del_cat) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v2/categories/{cat_parent_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_cat["deleted"], true);
+
+        let (st, cats_after) = json_request(&app, "GET", "/api/v2/categories", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cats_after["categories"].as_array().unwrap().len(), 1);
+        assert_eq!(cats_after["categories"][0]["id"], cat_child_id);
+        assert!(cats_after["categories"][0]["parentId"].is_null());
+        assert_eq!(cats_after["categories"][0]["assetCount"], 2);
+        assert_eq!(cats_after["assetKinds"][&body_asset], "精修素体");
+
+        // Verify assets & versions still 100% intact
+        let (st, body_after) = json_request(&app, "GET", &format!("/api/v2/assets/{body_asset}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body_after["versionCount"], 1);
+        assert_eq!(body_after["categoryIds"], json!([cat_child_id]));
     }
 }

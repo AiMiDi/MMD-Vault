@@ -614,6 +614,8 @@ pub struct AssetRecord {
     pub branch_count: u64,
     pub tag_count: u64,
     pub availability: String,
+    #[serde(default)]
+    pub category_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -624,8 +626,73 @@ pub struct CategoryRecord {
     pub id: String,
     pub parent_id: Option<String>,
     pub name: String,
+    pub kind: String,
+    pub color: String,
+    pub icon: String,
     pub sort_order: i64,
+    pub asset_count: u64,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCategoryInput {
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub icon: Option<String>,
+    pub sort_order: Option<i64>,
+}
+
+fn deserialize_optional_nullable<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCategoryInput {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub parent_id: Option<Option<String>>,
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub icon: Option<String>,
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoriesListResponse {
+    pub categories: Vec<CategoryRecord>,
+    pub asset_categories: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub asset_kinds: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAssetCategoriesInput {
+    #[serde(default)]
+    pub category_ids: Vec<String>,
+    pub asset_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAssignCategoryInput {
+    pub asset_ids: Vec<String>,
+    pub category_id: String,
+    pub mode: String, // "add" | "remove"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAssignCategoryResponse {
+    pub updated_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1203,5 +1270,179 @@ pub struct CachedCompatibilityRecord {
     pub parser_build: String,
     pub schema_version: u32,
     pub result_json: String,
+    pub created_at: String,
+}
+
+// -----------------------------------------------------------------------------
+// Wave 3 (M4–M9): Parts Wardrobe, Dependencies, Assembly Slots, Media Tracks, Jobs & Leases
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartOccurrenceRecord {
+    pub id: String,
+    pub asset_id: String,
+    pub commit_id: String,
+    pub file_id: String,
+    pub file_hash: String,
+    pub source_format: String, // "pmx" | "blend"
+    pub name: String,
+    pub slot: String, // "body" | "hair" | "top" | "bottom" | "outfit" | "shoes" | "accessory" | "other"
+    pub locator_json: String,
+    pub fingerprint: String,
+    pub vertex_count: u64,
+    pub face_count: u64,
+    pub materials: Vec<String>,
+    pub textures: Vec<String>,
+    pub bones: Vec<String>,
+    pub dependencies: Vec<String>,
+    pub confidence: f64,
+    pub needs_review: bool,
+    pub warnings: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartBindingRecord {
+    pub id: String,
+    pub occurrence_id: String,
+    pub part_asset_id: Option<String>,
+    pub display_name: Option<String>,
+    pub slot: Option<String>,
+    pub group_key: Option<String>,
+    pub excluded: bool,
+    pub review_state: String, // "auto" | "confirmed" | "excluded" | "needs_rebind"
+    pub compatible_chars: Vec<String>,
+    pub tags: Vec<String>,
+    pub notes: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePartBindingInput {
+    pub part_asset_id: Option<String>,
+    pub display_name: Option<String>,
+    pub slot: Option<String>,
+    pub group_key: Option<String>,
+    pub excluded: Option<bool>,
+    pub review_state: Option<String>,
+    pub compatible_chars: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartWardrobeItem {
+    pub id: String,
+    pub occurrence_id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub character_name: Option<String>,
+    pub commit_id: String,
+    pub version_label: String,
+    pub file_id: String,
+    pub file_hash: String,
+    pub source_format: String,
+    pub name: String,
+    pub display_name: String,
+    pub slot: String,
+    pub level: String, // "L1" | "L2" | "L3"
+    pub part_asset_id: Option<String>,
+    pub part_commit_id: Option<String>,
+    pub group_key: Option<String>,
+    pub excluded: bool,
+    pub review_state: String,
+    pub locator: serde_json::Value,
+    pub fingerprint: String,
+    pub vertex_count: u64,
+    pub face_count: u64,
+    pub materials: Vec<String>,
+    pub textures: Vec<String>,
+    pub bones: Vec<String>,
+    pub dependencies: Vec<String>,
+    pub compatible_chars: Vec<String>,
+    pub tags: Vec<String>,
+    pub notes: String,
+    pub confidence: f64,
+    pub needs_review: bool,
+    pub warnings: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyRecord {
+    pub id: String,
+    pub owner_commit_id: String,
+    pub target_asset_id: String,
+    pub target_commit_id: String,
+    pub role: String,
+    pub required: bool,
+    pub rel_path_override: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblySlotRecord {
+    pub id: String,
+    pub owner_commit_id: String,
+    pub slot: String,
+    pub ordinal: i64,
+    pub target_asset_id: String,
+    pub target_commit_id: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTrackRecord {
+    pub id: String,
+    pub project_commit_id: String,
+    pub track_kind: String, // "motion" | "camera" | "morph" | "light" | "audio" | "dancer"
+    pub track_name: String,
+    pub target_asset_id: Option<String>,
+    pub target_commit_id: Option<String>,
+    pub file_id: Option<String>,
+    pub offset_us: i64,
+    pub fps_num: i64,
+    pub fps_den: i64,
+    pub in_us: i64,
+    pub out_us: Option<i64>,
+    pub speed: f64,
+    pub loop_flag: bool,
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRecord {
+    pub id: String,
+    pub kind: String,
+    pub input_hash: String,
+    pub status: String, // "queued" | "running" | "succeeded" | "failed" | "cancelled"
+    pub progress: f64,
+    pub stage: String,
+    pub message: String,
+    pub error_code: Option<String>,
+    pub error_detail: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub artifact_path: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseRecord {
+    pub id: String,
+    pub job_id: String,
+    pub commit_id: Option<String>,
+    pub file_hash: Option<String>,
+    pub expires_at: String,
     pub created_at: String,
 }

@@ -17,6 +17,7 @@ pub use cas::{CasStore, StoredBlobInfo, StoredChunkInfo};
 pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
 pub use models::*;
+pub use v2_engine::{CommitEntrySource, SynthesizedCommitEntry};
 pub use versioning::{
     collect_directory_files, normalize_rel_path, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
 };
@@ -186,6 +187,32 @@ impl VaultEngine {
 
     pub fn get_commit_manifest(&self, commit_id: &str) -> VaultResult<CommitManifestResponse> {
         v2_engine::get_commit_manifest(&self.db, &self.cas, commit_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_commit_from_entries(
+        &self,
+        asset_id_or_variant: &str,
+        branch_name: &str,
+        parent_commit_ids: &[String],
+        version_label: Option<&str>,
+        message: &str,
+        is_release: bool,
+        source_ref: Option<&str>,
+        entries: Vec<SynthesizedCommitEntry>,
+    ) -> VaultResult<CreateCommitV2Result> {
+        v2_engine::create_commit_from_entries(
+            &self.db,
+            &self.cas,
+            asset_id_or_variant,
+            branch_name,
+            parent_commit_ids,
+            version_label,
+            message,
+            is_release,
+            source_ref,
+            entries,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1683,5 +1710,336 @@ mod tests {
             fs::read(managed_dir.join("model.blend")).unwrap(),
             b"BLEND_V1_ORIGINAL"
         );
+    }
+
+    #[test]
+    fn wave3_parts_bindings_preservation_standalone_assets_and_gc_roots() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("models").join("纳西莫夫_睡衣");
+        write_test_file(&work_dir, "model.pmx", b"PMX_MODEL_V1_BYTES");
+        write_test_file(&work_dir, "TEX/body.png", b"SHARED_PNG_BYTES_123456");
+
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("纳西莫夫", Some(1), None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "睡衣", None, Some(1)).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "睡衣标准版",
+                &work_dir.to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (v1, v1_files) = engine
+            .create_version_from_dir(
+                &var.id,
+                &work_dir,
+                None,
+                None,
+                "v1".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let pmx_file = v1_files.iter().find(|f| f.role == FileRole::Pmx).unwrap();
+        let tex_file = v1_files.iter().find(|f| f.role == FileRole::Texture).unwrap();
+        let (asset_id, _) = engine.db().resolve_asset_ids(&var.id).unwrap();
+
+        // 1. Index a part occurrence and apply manual binding override
+        let now = chrono::Utc::now().to_rfc3339();
+        let occ1 = PartOccurrenceRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            asset_id: asset_id.clone(),
+            commit_id: v1.id.clone(),
+            file_id: pmx_file.id.clone(),
+            file_hash: pmx_file.blake3_hash.clone(),
+            source_format: "pmx".to_string(),
+            name: "DressMat".to_string(),
+            slot: "top".to_string(),
+            locator_json: serde_json::json!({ "materialNames": ["DressMat"] }).to_string(),
+            fingerprint: "fp-dress-mat-001".to_string(),
+            vertex_count: 1200,
+            face_count: 600,
+            materials: vec!["DressMat".to_string()],
+            textures: vec!["TEX/body.png".to_string()],
+            bones: vec!["上半身".to_string()],
+            dependencies: vec!["TEX/body.png".to_string()],
+            confidence: 0.72,
+            needs_review: true,
+            warnings: vec![],
+            created_at: now.clone(),
+        };
+        let (occ_rec_1, preserved_1) = engine
+            .db()
+            .upsert_part_occurrence_preserving_bindings(&occ1)
+            .unwrap();
+        assert!(!preserved_1);
+
+        let updated = engine
+            .db()
+            .update_part_binding(
+                &occ_rec_1.id,
+                UpdatePartBindingInput {
+                    part_asset_id: None,
+                    display_name: Some("睡衣上衣（精修）".to_string()),
+                    slot: Some("outfit".to_string()),
+                    group_key: Some("pajama-set".to_string()),
+                    excluded: Some(false),
+                    review_state: Some("confirmed".to_string()),
+                    compatible_chars: Some(vec!["纳西莫夫".to_string(), "安克雷奇".to_string()]),
+                    tags: Some(vec!["手工确认".to_string()]),
+                    notes: Some("核心服装部件".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.display_name, "睡衣上衣（精修）");
+        assert_eq!(updated.slot, "outfit");
+        assert_eq!(updated.review_state, "confirmed");
+
+        // 2. Rescan on a new commit v2 -> manual binding MUST be preserved!
+        write_test_file(&work_dir, "model.pmx", b"PMX_MODEL_V2_BYTES");
+        let (v2, v2_files) = engine
+            .create_version_from_dir(&var.id, &work_dir, None, None, "v2".to_string(), false, None)
+            .unwrap();
+        let pmx_v2 = v2_files.iter().find(|f| f.role == FileRole::Pmx).unwrap();
+        let occ2 = PartOccurrenceRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            commit_id: v2.id.clone(),
+            file_id: pmx_v2.id.clone(),
+            file_hash: pmx_v2.blake3_hash.clone(),
+            ..occ1.clone()
+        };
+        let (_occ_rec_2, preserved_2) = engine
+            .db()
+            .upsert_part_occurrence_preserving_bindings(&occ2)
+            .unwrap();
+        assert!(preserved_2, "Manual binding must be inherited across rescans!");
+
+        let wardrobe = engine
+            .db()
+            .list_parts_wardrobe(
+                Some("睡衣上衣"),
+                Some("outfit"),
+                Some("纳西莫夫"),
+                Some("pmx"),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(!wardrobe.is_empty());
+        assert_eq!(wardrobe[0].display_name, "睡衣上衣（精修）");
+        assert_eq!(wardrobe[0].review_state, "confirmed");
+
+        // Marking stale locator keys sets `needs_rebind`
+        let stale = engine
+            .db()
+            .mark_stale_part_occurrences_needs_rebind(&v2.id, &pmx_v2.id, &["non-existent-id".to_string()])
+            .unwrap();
+        assert_eq!(stale, 1);
+
+        // 3. Standalone asset creation (`part`, `outfit`) MUST NOT clutter `get_library_tree()`
+        let (part_asset_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "睡衣部件_L2",
+                "part://test/pajama",
+                "part_extract",
+                &["L2".to_string()],
+            )
+            .unwrap();
+
+        let lib_tree = engine.get_library_tree().unwrap();
+        assert_eq!(
+            lib_tree.characters.len(),
+            1,
+            "Standalone _部件库 must be hidden from character sidebar"
+        );
+        assert_eq!(lib_tree.characters[0].name, "纳西莫夫");
+
+        let all_assets = engine.list_assets().unwrap();
+        assert!(all_assets
+            .iter()
+            .any(|a| a.id == part_asset_id && a.kind == "part"));
+
+        // 4. `create_commit_from_entries` reuses existing texture blob with 0 new blob writes
+        let before_blobs = engine.get_vault_stats().unwrap().total_blobs;
+        let part_commit = engine
+            .create_commit_from_entries(
+                &part_asset_id,
+                "main",
+                &[],
+                Some("v1.0"),
+                "提取 L2 部件",
+                false,
+                Some("part_extract"),
+                vec![
+                    SynthesizedCommitEntry {
+                        rel_path: "part.pmx".to_string(),
+                        role: FileRole::Pmx,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"EXTRACTED_PART_PMX_BYTES".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "TEX/body.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::ExistingHash {
+                            blake3_hash: tex_file.blake3_hash.clone(),
+                            raw_size: tex_file.raw_size,
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+        let after_blobs = engine.get_vault_stats().unwrap().total_blobs;
+        assert_eq!(
+            after_blobs,
+            before_blobs + 1,
+            "Only newly synthesized part.pmx should add a blob; texture must be reused"
+        );
+
+        // 5. Create an outfit asset locking `part_commit` via `assembly_slots` and verify GC protects it
+        let (outfit_asset_id, _) = engine
+            .db()
+            .upsert_standalone_asset("outfit", "纳西莫夫睡衣套组", "outfit://test/1", "assembly", &[])
+            .unwrap();
+        let outfit_commit = engine
+            .create_commit_from_entries(
+                &outfit_asset_id,
+                "main",
+                &[],
+                Some("v1.0"),
+                "保存换装",
+                false,
+                Some("outfit"),
+                vec![SynthesizedCommitEntry {
+                    rel_path: "outfit_manifest.json".to_string(),
+                    role: FileRole::Other,
+                    source: CommitEntrySource::RawBytes {
+                        bytes: b"{}".to_vec(),
+                    },
+                }],
+            )
+            .unwrap();
+
+        engine
+            .db()
+            .replace_assembly_slots(
+                &outfit_commit.commit.id,
+                &[AssemblySlotRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: outfit_commit.commit.id.clone(),
+                    slot: "outfit".to_string(),
+                    ordinal: 0,
+                    target_asset_id: part_asset_id.clone(),
+                    target_commit_id: part_commit.commit.id.clone(),
+                    parameters: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+
+        // Also test active job lease protection
+        let job = JobRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: "assembly_build".to_string(),
+            input_hash: "abc".to_string(),
+            status: "running".to_string(),
+            progress: 0.5,
+            stage: "building".to_string(),
+            message: "test".to_string(),
+            error_code: None,
+            error_detail: None,
+            result: None,
+            artifact_path: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        engine.db().insert_job(&job).unwrap();
+        engine
+            .db()
+            .insert_lease(&LeaseRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                job_id: job.id.clone(),
+                commit_id: Some(v1.id.clone()),
+                file_hash: None,
+                expires_at: (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+
+        let gc_res = engine.gc_v2(false).unwrap();
+        assert_eq!(
+            gc_res.removed_blobs, 0,
+            "Active lease + assembly_slots must protect referenced commits from GC"
+        );
+        assert!(engine.read_blob(&pmx_file.blake3_hash).is_ok());
+
+        // 6. Custom Library Groups (#108): nested categories, cycle prevention, multi-category & custom kind, safe delete
+        let root_cat = engine
+            .db()
+            .create_category(CreateCategoryInput {
+                name: "碧蓝航线".to_string(),
+                parent_id: None,
+                kind: Some("custom".to_string()),
+                color: Some("#38bdf8".to_string()),
+                icon: Some("folder".to_string()),
+                sort_order: Some(1),
+            })
+            .unwrap();
+        let child_cat = engine
+            .db()
+            .create_category(CreateCategoryInput {
+                name: "睡衣系列".to_string(),
+                parent_id: Some(root_cat.id.clone()),
+                kind: Some("outfit".to_string()),
+                color: Some("#f472b6".to_string()),
+                icon: Some("tag".to_string()),
+                sort_order: Some(2),
+            })
+            .unwrap();
+        // Cycle guard: root_cat cannot become child of child_cat
+        assert!(engine
+            .db()
+            .update_category(
+                &root_cat.id,
+                UpdateCategoryInput {
+                    parent_id: Some(Some(child_cat.id.clone())),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+
+        // Assign asset to BOTH categories and change custom kind
+        let updated_asset = engine
+            .db()
+            .set_asset_categories(
+                &asset_id,
+                &[root_cat.id.clone(), child_cat.id.clone()],
+                Some("睡衣定制"),
+            )
+            .unwrap();
+        assert_eq!(updated_asset.id, asset_id);
+        assert_eq!(updated_asset.kind, "睡衣定制");
+        assert_eq!(updated_asset.category_ids.len(), 2);
+
+        // Delete root_cat -> child_cat is reparented to None (root), asset & its versions stay 100% intact!
+        engine.db().delete_category(&root_cat.id).unwrap();
+        let cat_list = engine.db().list_categories_with_memberships().unwrap();
+        assert_eq!(cat_list.categories.len(), 1);
+        assert_eq!(cat_list.categories[0].id, child_cat.id);
+        assert_eq!(cat_list.categories[0].parent_id, None);
+        assert_eq!(cat_list.categories[0].asset_count, 1);
+
+        let asset_after = engine.get_asset(&asset_id).unwrap();
+        assert_eq!(asset_after.category_ids, vec![child_cat.id.clone()]);
+        assert_eq!(asset_after.version_count, 2);
     }
 }

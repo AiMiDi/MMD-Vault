@@ -1,15 +1,22 @@
 use crate::api_types::{
     CapabilitiesV2Response, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
-    CreateVersionHttpRequest, DeleteRefV2Response, DeleteVariantResponse, ExportReleaseHttpRequest,
-    ExportReleaseResponse, GcV2HttpRequest, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
-    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
+    CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
+    DeleteVariantResponse, ExportReleaseHttpRequest, ExportReleaseResponse, GcV2HttpRequest,
+    GenerateThumbnailsRequest, GenerateThumbnailsResponse, ImportSavePointsResponse,
+    LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
     RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
-    StorageEstimateHttpRequest, StorageEstimateHttpResponse, StorageStatsHttpResponse,
-    SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest,
-    SyncTestResponse, TextureItemDto, UpdateVariantHttpRequest, VaultVerifyResponse,
+    SetAssetCategoriesHttpResponse, StorageEstimateHttpRequest, StorageEstimateHttpResponse,
+    StorageStatsHttpResponse, SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse,
+    SyncTestRequest, SyncTestResponse, TextureItemDto, UpdateVariantHttpRequest,
+    VaultVerifyResponse,
 };
 use crate::service::{AppState, VariantDetailResponse, VersionCompareResponse};
 use crate::sync_client;
+use crate::v2_assemblies::{
+    BuildAssemblyRequest, BuildAssemblyResponse, CreateAdaptationRequest, CreateAdaptationResponse,
+    JobStatusDto, ResolveAssemblyRequest, ResolveAssemblyResponse, SaveAssemblyRequest,
+    SaveAssemblyResponse,
+};
 use crate::v2_downloads::{
     DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest, ExecuteDownloadResponse,
     ExecuteRestoreV2Request, ExecuteRestoreV2Response, RestorePlanRequest, RestorePlanResponse,
@@ -17,6 +24,15 @@ use crate::v2_downloads::{
 use crate::v2_m4l::{
     CompatibilityPreviewRequest, CompatibilityPreviewResponse, FileAnalysisResponse,
 };
+use crate::v2_media::{
+    AudioInfoResponse, AudioPairingCandidateDto, MediaTracksResponse, PreviewAudioPairingsRequest,
+    SaveMediaTracksRequest, SaveMediaTracksResponse,
+};
+use crate::v2_parts::{
+    ExtractPartRequest, ExtractPartResponse, IndexPartsRequest, IndexPartsResponse,
+    SearchPartsQuery,
+};
+use crate::v2_preview3d::{Preview3dQuery, Preview3dResponse};
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
     ApplyShelfHttpRequest, ApplyShelfHttpResponse, BindOrFetchWorkspaceHttpRequest,
@@ -680,4 +696,230 @@ pub async fn get_file_analysis_v2(
 ) -> Result<FileAnalysisResponse, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.analyze_commit_file_v2(&commit_id, &file_id)).await
+}
+
+// -----------------------------------------------------------------------------
+// Wave 3 Tauri v2 Commands (M4–M9 + Custom Categories #108)
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn index_parts_v2(
+    state: State<'_, Arc<AppState>>,
+    request: IndexPartsRequest,
+) -> Result<IndexPartsResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.index_parts_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn search_parts_v2(
+    state: State<'_, Arc<AppState>>,
+    query: Option<SearchPartsQuery>,
+) -> Result<Vec<vault_core::PartWardrobeItem>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.search_parts_v2(query.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn update_part_binding_v2(
+    state: State<'_, Arc<AppState>>,
+    part_id: String,
+    request: vault_core::UpdatePartBindingInput,
+) -> Result<vault_core::PartWardrobeItem, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.update_part_binding_v2(&part_id, request)).await
+}
+
+#[tauri::command]
+pub async fn extract_part_v2(
+    state: State<'_, Arc<AppState>>,
+    part_id: String,
+    request: Option<ExtractPartRequest>,
+) -> Result<ExtractPartResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.extract_part_v2(&part_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn get_media_tracks_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<MediaTracksResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_media_tracks_v2(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn preview_audio_pairings_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+) -> Result<Vec<AudioPairingCandidateDto>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        s.preview_audio_pairings_v2(PreviewAudioPairingsRequest {
+            commit_id,
+            extra_audio_commit_ids: Vec::new(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_media_tracks_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: SaveMediaTracksRequest,
+) -> Result<SaveMediaTracksResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.save_media_tracks_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn get_audio_info_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+    file_id: String,
+) -> Result<AudioInfoResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_audio_info_v2(&commit_id, &file_id)).await
+}
+
+#[tauri::command]
+pub async fn get_preview_3d_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+    file_id: Option<String>,
+    compare_commit_id: Option<String>,
+    compare_file_id: Option<String>,
+) -> Result<Preview3dResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        s.get_preview_3d_v2(
+            &commit_id,
+            Preview3dQuery {
+                file_id,
+                compare_commit_id,
+                compare_file_id,
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_assembly_v2(
+    state: State<'_, Arc<AppState>>,
+    request: ResolveAssemblyRequest,
+) -> Result<ResolveAssemblyResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.resolve_assembly_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn save_assembly_v2(
+    state: State<'_, Arc<AppState>>,
+    request: SaveAssemblyRequest,
+) -> Result<SaveAssemblyResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.save_assembly_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn build_assembly_v2(
+    state: State<'_, Arc<AppState>>,
+    request: BuildAssemblyRequest,
+) -> Result<BuildAssemblyResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.build_assembly_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn create_adaptation_v2(
+    state: State<'_, Arc<AppState>>,
+    request: CreateAdaptationRequest,
+) -> Result<CreateAdaptationResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_adaptation_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn list_jobs_v2(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+) -> Result<Vec<JobStatusDto>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_jobs_v2(limit)).await
+}
+
+#[tauri::command]
+pub async fn get_job_v2(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<JobStatusDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_job_v2(&job_id)).await
+}
+
+#[tauri::command]
+pub async fn cancel_job_v2(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<JobStatusDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.cancel_job_v2(&job_id)).await
+}
+
+#[tauri::command]
+pub async fn list_categories_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<vault_core::CategoriesListResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_categories_v2()).await
+}
+
+#[tauri::command]
+pub async fn create_category_v2(
+    state: State<'_, Arc<AppState>>,
+    request: vault_core::CreateCategoryInput,
+) -> Result<vault_core::CategoryRecord, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_category_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn update_category_v2(
+    state: State<'_, Arc<AppState>>,
+    category_id: String,
+    request: vault_core::UpdateCategoryInput,
+) -> Result<vault_core::CategoryRecord, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.update_category_v2(&category_id, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_category_v2(
+    state: State<'_, Arc<AppState>>,
+    category_id: String,
+) -> Result<DeleteCategoryHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_category_v2(&category_id)).await
+}
+
+#[tauri::command]
+pub async fn set_asset_categories_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: vault_core::SetAssetCategoriesInput,
+) -> Result<SetAssetCategoriesHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.set_asset_categories_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn batch_assign_category_v2(
+    state: State<'_, Arc<AppState>>,
+    request: vault_core::BatchAssignCategoryInput,
+) -> Result<vault_core::BatchAssignCategoryResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.batch_assign_category_v2(request)).await
 }

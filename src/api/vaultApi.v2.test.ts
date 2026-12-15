@@ -144,4 +144,83 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
       '/api/v2/downloads/dl-123/content?token=nas-secret',
     );
   });
+
+  it('normalizes scanner-pmx shared-buffer preview-3d payload & vertexDiff.mask cleanly', async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        primary: {
+          modelName: 'Anchorage_Body_v1.pmx',
+          vertexCount: 3,
+          faceCount: 1,
+          positions: [0, 0, 0, 1, 0, 0, 0, 1, 0],
+          normals: [0, 0, 1, 0, 0, 1, 0, 0, 1],
+          uvs: [0, 0, 1, 0, 0, 1],
+          submeshes: [
+            {
+              materialIndex: 0,
+              name: 'Body_Skin',
+              diffuse: [0.95, 0.85, 0.78, 1],
+              indices: [0, 1, 2],
+            },
+          ],
+          skeleton: [{ boneIndex: 0, name: 'センター', parentIndex: -1, start: [0, 0, 0], end: [0, 8, 0] }],
+          rigidBodies: [],
+        },
+        vertexDiff: {
+          topologyMatched: true,
+          coveragePct: 100,
+          weightChangedCount: 1,
+          positionChangedCount: 1,
+          mask: [0, 1, 2],
+        },
+      }),
+    );
+
+    const preview = await vaultApi.getPreview3d('c-100', { compareCommitId: 'c-099' });
+    expect(preview.primary.fileName).toBe('Anchorage_Body_v1.pmx');
+    expect(preview.primary.submeshes[0].materialName).toBe('Body_Skin');
+    expect(preview.primary.submeshes[0].positions).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    expect(preview.primary.bones[0]).toEqual({
+      name: 'センター',
+      parentPos: [0, 0, 0],
+      pos: [0, 8, 0],
+    });
+    expect(preview.vertexDiff?.topologyMatched).toBe(true);
+    expect(preview.vertexDiff?.changedVertexCount).toBe(2);
+    expect(preview.vertexDiff?.vertexMask).toEqual([0, 1, 2]);
+  });
+
+  it('calls /api/v2/categories and PUT /api/v2/assets/:id/categories contracts cleanly (#108)', async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: 'cat-1',
+        parentId: null,
+        name: '舞台精选',
+        kind: 'custom',
+        color: '#f59e0b',
+        icon: 'folder',
+        sortOrder: 0,
+        assetCount: 0,
+      }, 201),
+    );
+    const created = await vaultApi.createCategory({ name: '舞台精选', color: '#f59e0b' });
+    expect(created.id).toBe('cat-1');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v2/categories');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        assetId: 'asset-ac',
+        categoryIds: ['cat-1', 'cat-2'],
+        assetKind: '精修素体',
+      }),
+    );
+    const assigned = await vaultApi.setAssetCategories('asset-ac', {
+      categoryIds: ['cat-1', 'cat-2'],
+      assetKind: '精修素体',
+    });
+    expect(assigned.categoryIds).toEqual(['cat-1', 'cat-2']);
+    expect(assigned.assetKind).toBe('精修素体');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v2/assets/asset-ac/categories');
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('PUT');
+  });
 });

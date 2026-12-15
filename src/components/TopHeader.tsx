@@ -4,16 +4,19 @@ import {
   Database,
   FolderGit2,
   Layers,
+  Music2,
   Plus,
   RefreshCw,
   Search,
+  Shirt,
   Sparkles,
+  Wand2,
   X,
 } from 'lucide-react';
 import type { QuickFilterKey, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
 
-export type MainViewKey = 'library' | 'workspace' | 'storage';
+export type MainViewKey = 'library' | 'parts' | 'media' | 'outfit' | 'workspace' | 'storage';
 
 interface TopHeaderProps {
   activeView: MainViewKey;
@@ -116,7 +119,7 @@ export function TopHeader({
         </div>
       </div>
 
-      {/* Primary View Switcher: 资产库 | 个人工作区 | 存储统计 */}
+      {/* Primary View Switcher: 资产库 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计 */}
       <nav
         aria-label="主视图切换"
         className="flex items-center gap-0.5 bg-[#0F1115] p-1 rounded-lg border border-[#232833] shrink-0"
@@ -124,14 +127,59 @@ export function TopHeader({
         <button
           type="button"
           onClick={() => onChangeView('library')}
-          className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer ${
             activeView === 'library'
               ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
               : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
           }`}
         >
-          <Layers className="w-3.5 h-3.5" />
+          <Layers className="w-3.5 h-3.5 shrink-0" />
           <span>资产库</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('parts')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? 'M4 部件衣柜：按槽位检索、人工纠偏分组与 L2 独立提取' : '需要后端 /api/v2 支持'}
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'parts'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <Shirt className="w-3.5 h-3.5 shrink-0" />
+          <span>部件衣柜</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('media')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? 'M5 动作与音频工作室：多轨 VMD/WAV 配对、整数微秒对齐与波形预览' : '需要后端 /api/v2 支持'}
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'media'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <Music2 className="w-3.5 h-3.5 shrink-0" />
+          <span>动作音频</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('outfit')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? 'M7-M9 换装搭配、兼容性校验、L2 原件包与 L3 装配台' : '需要后端 /api/v2 支持'}
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'outfit'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <Wand2 className="w-3.5 h-3.5 shrink-0" />
+          <span>换装搭配</span>
         </button>
 
         <button
@@ -139,14 +187,14 @@ export function TopHeader({
           onClick={() => onChangeView('workspace')}
           disabled={!v2Enabled}
           title={v2Enabled ? '切换至 M2W 个人工作区（待提交修改、暂存、释放本地空间）' : '需要后端 /api/v2 支持'}
-          className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
             activeView === 'workspace'
               ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
               : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
           }`}
         >
-          <FolderGit2 className="w-3.5 h-3.5" />
-          <span>个人工作区</span>
+          <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+          <span>工作区</span>
           {workspacePendingCount > 0 && (
             <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-300 font-mono-num text-[10px]">
               {workspacePendingCount}
@@ -159,20 +207,20 @@ export function TopHeader({
           onClick={() => onChangeView('storage')}
           disabled={!v2Enabled}
           title={v2Enabled ? '查看 M3G 全局分块去重与跨角色存储统计' : '需要后端 /api/v2 支持'}
-          className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
             activeView === 'storage'
               ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
               : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
           }`}
         >
-          <BarChart3 className="w-3.5 h-3.5" />
+          <BarChart3 className="w-3.5 h-3.5 shrink-0" />
           <span>存储统计</span>
         </button>
       </nav>
 
       {/* Instant Search (only on Library view to keep header uncluttered) */}
       {activeView === 'library' && (
-        <div className="relative flex-1 max-w-[320px] min-w-[170px]">
+        <div className="relative flex-1 max-w-[240px] min-w-[140px]">
         <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           ref={searchInputRef}

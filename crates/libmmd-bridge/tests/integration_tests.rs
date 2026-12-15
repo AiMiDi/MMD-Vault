@@ -2,11 +2,12 @@ use std::process::Command;
 
 use libmmd_bridge::encoding::{encode_hex, encode_sjis};
 use libmmd_bridge::{
-    capabilities, check_motion_compatibility, PmxAnalysis, PmxBoneEntry, PmxMorphEntry,
-    VmdAnalysis, VmdTrackNameEntry, SCHEMA_VERSION,
+    capabilities, check_motion_compatibility, compute_assembly_baseline_diff,
+    validate_pmx_assembly_invariants, PmxAnalysis, PmxBoneEntry, PmxMaterialSummary,
+    PmxMorphEntry, VmdAnalysis, VmdTrackNameEntry, SCHEMA_VERSION,
 };
 #[cfg(not(feature = "native-libmmd"))]
-use libmmd_bridge::{analyze_pmx_bytes, analyze_vmd_bytes, BridgeError};
+use libmmd_bridge::{analyze_pmx_bytes, analyze_vmd_bytes, verify_pmx_assembly, BridgeError};
 
 fn make_pmx_stub(bones: &[(&str, &str)], morphs: &[(&str, &str)]) -> PmxAnalysis {
     let bone_entries: Vec<PmxBoneEntry> = bones
@@ -113,6 +114,75 @@ fn test_stub_backend_returns_clean_unavailable_error() {
 
     let err_vmd = analyze_vmd_bytes(b"Vocaloid Motion Data 0002").unwrap_err();
     assert!(matches!(err_vmd, BridgeError::BackendUnavailable(_)));
+
+    let tmp = tempfile::Builder::new().suffix(".pmx").tempfile().unwrap();
+    std::fs::write(tmp.path(), b"PMX \x00\x00\x00\x40").unwrap();
+    let report = verify_pmx_assembly(tmp.path(), None, None);
+    assert!(!report.ok);
+    assert_eq!(report.status, "error");
+    assert!(!report.physics_verified);
+    assert!(report.errors.iter().any(|e| e.contains("BACKEND_UNAVAILABLE")));
+
+    let exe = env!("CARGO_BIN_EXE_mmd-analyzer");
+    let out = Command::new(exe)
+        .args(["verify-assembly", "--pmx", tmp.path().to_str().unwrap()])
+        .output()
+        .expect("run mmd-analyzer verify-assembly in stub mode");
+    assert!(!out.status.success());
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stub verify-assembly stdout must be JSON");
+    assert_eq!(json["ok"].as_bool(), Some(false));
+    assert_eq!(json["status"].as_str(), Some("error"));
+    assert_eq!(json["physicsVerified"].as_bool(), Some(false));
+}
+
+#[test]
+fn test_assembly_invariants_and_baseline_diff_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("tex")).unwrap();
+    std::fs::write(dir.path().join("tex").join("body.png"), b"png").unwrap();
+
+    let mut base = make_pmx_stub(&[("全ての親", "root"), ("センター", "center")], &[("まばたき", "blink")]);
+    base.texture_paths = vec!["tex/body.png".to_string()];
+
+    let mut gen = make_pmx_stub(
+        &[("全ての親", "root"), ("センター", "center"), ("追加骨", "extra")],
+        &[("まばたき", "blink"), ("笑い", "smile")],
+    );
+    gen.vertex_count = 150;
+    gen.face_count = 70;
+    gen.texture_paths = vec!["tex\\body.png".to_string(), "tex/missing.png".to_string()];
+    gen.materials = vec![PmxMaterialSummary {
+        index: 0,
+        name_jp: "body".to_string(),
+        name_en: "body".to_string(),
+        face_count: 70,
+        texture_index: 0,
+        sphere_texture_index: -1,
+        toon_mode: 1,
+        toon_texture_index: 0,
+    }];
+
+    let (missing, warnings, errors) = validate_pmx_assembly_invariants(&gen, Some(dir.path()));
+    assert!(errors.is_empty(), "expected no hard errors, got {errors:?}");
+    assert_eq!(missing, vec!["tex/missing.png".to_string()]);
+    assert!(!warnings.is_empty());
+
+    let diff = compute_assembly_baseline_diff(&gen, &base, "abc123".to_string());
+    assert_eq!(diff.vertex_delta, 50);
+    assert_eq!(diff.face_delta, 20);
+    assert_eq!(diff.bone_delta, 1);
+    assert_eq!(diff.morph_delta, 1);
+    assert_eq!(diff.added_bones, vec!["追加骨".to_string()]);
+    assert!(diff.removed_bones.is_empty());
+    assert_eq!(diff.added_morphs, vec!["笑い".to_string()]);
+
+    // Verify out-of-bounds texture index & self-parent bone produce hard errors
+    gen.materials[0].texture_index = 99;
+    gen.bones[0].parent_index = 0;
+    let (_, _, bad_errors) = validate_pmx_assembly_invariants(&gen, Some(dir.path()));
+    assert!(bad_errors.iter().any(|e| e.contains("textureIndex")));
+    assert!(bad_errors.iter().any(|e| e.contains("references itself")));
 }
 
 #[test]
@@ -295,7 +365,8 @@ mod native_tests {
     use std::path::{Path, PathBuf};
 
     use libmmd_bridge::{
-        analyze_bytes, analyze_pmx_bytes, analyze_vmd_bytes, blake3_hex, BridgeError, MmdFormat,
+        analyze_bytes, analyze_pmx_bytes, analyze_vmd_bytes, blake3_hex, verify_pmx_assembly,
+        BridgeError, MmdFormat,
     };
 
     fn collect_files_with_ext(root: &Path, ext: &str) -> Vec<PathBuf> {
@@ -609,5 +680,95 @@ mod native_tests {
         assert_eq!(compat_json["report"]["totalVmdUniqueMorphs"].as_u64(), Some(5));
         assert_eq!(compat_json["report"]["missingBones"].as_array().unwrap().len(), 0);
         assert_eq!(compat_json["report"]["missingMorphs"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_verify_assembly_real_anchorage_body_baseline_and_steptest_vmd() {
+        let body_pmx = Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\01_Body\Anchorage_Body_v1.pmx");
+        let full_pmx = Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\02_Full\Anchorage_Full_v1.pmx");
+        let step_vmd = Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\07_Moon\check\StepTest.vmd");
+        if !body_pmx.is_file() || !full_pmx.is_file() || !step_vmd.is_file() {
+            return;
+        }
+
+        // 1. Direct Rust API check on real Anchorage_Body_v1.pmx + baseline + StepTest.vmd
+        let report = verify_pmx_assembly(body_pmx, Some(full_pmx), Some(step_vmd));
+        assert!(report.ok, "errors: {:?}", report.errors);
+        assert_eq!(report.status, "ok");
+        assert!(!report.physics_verified);
+        assert!(report.missing_textures.is_empty(), "missing: {:?}", report.missing_textures);
+        let summary = report.pmx_summary.as_ref().expect("pmxSummary present");
+        assert_eq!(summary.vertex_count, 39409);
+        assert_eq!(summary.face_count, 65617);
+        assert_eq!(summary.bone_count, 199);
+        assert_eq!(summary.material_count, 22);
+        let diff = report.baseline_diff.as_ref().expect("baselineDiff present");
+        assert_eq!(diff.vertex_delta, 39409i64 - 48384i64);
+        assert_eq!(diff.material_delta, 22i64 - 25i64);
+        assert_eq!(diff.morph_delta, 115i64 - 116i64);
+        let compat = report.motion_compat.as_ref().expect("motionCompat present");
+        assert!(!compat.not_applicable);
+        assert!(!compat.physics_verified);
+        assert_eq!(compat.total_vmd_unique_bones, 31);
+        assert_eq!(compat.total_vmd_unique_morphs, 5);
+
+        // 2. CLI `mmd-analyzer verify-assembly` end-to-end
+        let exe = env!("CARGO_BIN_EXE_mmd-analyzer");
+        let out = Command::new(exe)
+            .args([
+                "verify-assembly",
+                "--pmx",
+                body_pmx.to_str().unwrap(),
+                "--baseline",
+                full_pmx.to_str().unwrap(),
+                "--vmd",
+                step_vmd.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run mmd-analyzer verify-assembly");
+        assert!(out.status.success(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("verify-assembly stdout must be JSON");
+        assert_eq!(json["ok"].as_bool(), Some(true));
+        assert_eq!(json["status"].as_str(), Some("ok"));
+        assert_eq!(json["physicsVerified"].as_bool(), Some(false));
+        assert_eq!(json["missingTextures"].as_array().unwrap().len(), 0);
+        assert_eq!(json["pmxSummary"]["vertexCount"].as_u64(), Some(39409));
+        assert_eq!(json["baselineDiff"]["vertexDelta"].as_i64(), Some(-8975));
+        assert_eq!(json["motionCompat"]["totalVmdUniqueBones"].as_u64(), Some(31));
+
+        // 3. Isolated copy without textures -> missingTextures reported; --strict-textures fails cleanly
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let orphan_pmx = tmp_dir.path().join("Anchorage_Body_v1.pmx");
+        fs::copy(body_pmx, &orphan_pmx).unwrap();
+        let strict_out = Command::new(exe)
+            .args([
+                "verify-assembly",
+                "--pmx",
+                orphan_pmx.to_str().unwrap(),
+                "--strict-textures",
+            ])
+            .output()
+            .expect("run mmd-analyzer verify-assembly --strict-textures");
+        assert!(!strict_out.status.success());
+        let strict_json: serde_json::Value =
+            serde_json::from_slice(&strict_out.stdout).expect("strict json");
+        assert_eq!(strict_json["ok"].as_bool(), Some(false));
+        assert_eq!(strict_json["status"].as_str(), Some("failed"));
+        assert_eq!(strict_json["missingTextures"].as_array().unwrap().len(), 21);
+
+        // 4. Corrupt PMX -> ok: false, status: "error", zero crash
+        let corrupt_pmx = tmp_dir.path().join("corrupt.pmx");
+        fs::write(&corrupt_pmx, b"PMX \x00\x00\x00\x40\x08\x00\x00\x02\x02\x02\x02\x02\x02BAD").unwrap();
+        let corrupt_out = Command::new(exe)
+            .args(["verify-assembly", "--pmx", corrupt_pmx.to_str().unwrap()])
+            .output()
+            .expect("run mmd-analyzer verify-assembly on corrupt pmx");
+        assert!(!corrupt_out.status.success());
+        let corrupt_json: serde_json::Value =
+            serde_json::from_slice(&corrupt_out.stdout).expect("corrupt verify-assembly json");
+        assert_eq!(corrupt_json["ok"].as_bool(), Some(false));
+        assert_eq!(corrupt_json["status"].as_str(), Some("error"));
+        assert_eq!(corrupt_json["physicsVerified"].as_bool(), Some(false));
     }
 }

@@ -353,6 +353,11 @@ pub struct CapabilitiesV2Response {
     pub chunked_read: bool,
     pub chunked_write: bool,
     pub mmd_analysis: String,
+    pub supports_parts_index: bool,
+    pub supports_media_studio: bool,
+    pub supports_3d_preview: bool,
+    pub supports_outfit_assembly: bool,
+    pub supports_blend_assembly: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
@@ -517,4 +522,24 @@ pub struct StorageEstimateHttpResponse {
     pub missing_files: u64,
     pub already_existing_chunks: u64,
     pub missing_chunks: u64,
+}
+
+// -----------------------------------------------------------------------------
+// Custom Library Groups / Categories (#108)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteCategoryHttpResponse {
+    pub deleted: bool,
+    pub category_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAssetCategoriesHttpResponse {
+    pub asset_id: String,
+    pub category_ids: Vec<String>,
+    pub asset_kind: String,
+    pub asset: vault_core::AssetRecord,
 }

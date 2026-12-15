@@ -96,6 +96,9 @@ pub struct ScannedFile {
     pub mtime: i64,
     /// True if this texture is explicitly referenced by a `.pmx` file in this variant.
     pub referenced_by_pmx: bool,
+    /// Optional fine-grained media kind (`"audio"` | `"motion"` | `"pose"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +106,8 @@ pub struct ScannedFile {
 pub struct ScannedVariant {
     /// Deterministic key derived from the relative `work_dir` path under workspace root.
     pub key: String,
+    /// `"model"` for character/skin models, `"motion"` for standalone VMD/VPD projects, `"audio"` for standalone WAV/audio projects.
+    pub asset_kind: String,
     pub character_name: String,
     pub skin_name: String,
     pub name: String,
@@ -124,8 +129,10 @@ pub struct ScannedVariant {
     pub has_pmx: bool,
     pub has_md: bool,
     pub has_vmd: bool,
+    pub has_audio: bool,
     pub has_savepoints: bool,
     pub texture_count: usize,
+    pub audio_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,10 +163,14 @@ pub struct IgnoredDirInfo {
 pub struct WorkspaceScanResult {
     pub root: PathBuf,
     pub characters: Vec<ScannedCharacter>,
+    /// Standalone motion/audio project directories (containing only VMD/VPD/WAV without models),
+    /// kept cleanly out of character trees so they are never forced into a fake character.
+    pub media_assets: Vec<ScannedVariant>,
     pub ignored_dirs: Vec<IgnoredDirInfo>,
     pub total_characters: usize,
     pub total_skins: usize,
     pub total_variants: usize,
+    pub total_media_assets: usize,
     pub total_files: usize,
     pub total_bytes: u64,
     pub total_savepoints: usize,
@@ -320,8 +331,9 @@ pub fn scan_workspace(root: &Path, config: &ScanConfig) -> Result<WorkspaceScanR
         all_variants.extend(discovered);
     }
 
-    // Group into Character -> Skin -> Variants (deterministic BTreeMap ordering)
+    // Separate character model variants from standalone motion/audio projects
     let mut tree: BTreeMap<String, BTreeMap<String, Vec<ScannedVariant>>> = BTreeMap::new();
+    let mut media_assets: Vec<ScannedVariant> = Vec::new();
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     let mut total_savepoints = 0usize;
@@ -330,12 +342,17 @@ pub fn scan_workspace(root: &Path, config: &ScanConfig) -> Result<WorkspaceScanR
         total_files += v.files.len();
         total_bytes += v.total_size_bytes;
         total_savepoints += v.savepoints.len();
-        tree.entry(v.character_name.clone())
-            .or_default()
-            .entry(v.skin_name.clone())
-            .or_default()
-            .push(v);
+        if v.asset_kind == "model" {
+            tree.entry(v.character_name.clone())
+                .or_default()
+                .entry(v.skin_name.clone())
+                .or_default()
+                .push(v);
+        } else {
+            media_assets.push(v);
+        }
     }
+    media_assets.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut characters = Vec::with_capacity(tree.len());
     let mut total_skins = 0usize;
@@ -362,14 +379,17 @@ pub fn scan_workspace(root: &Path, config: &ScanConfig) -> Result<WorkspaceScanR
     }
 
     let total_characters = characters.len();
+    let total_media_assets = media_assets.len();
 
     Ok(WorkspaceScanResult {
         root: root.to_path_buf(),
         characters,
+        media_assets,
         ignored_dirs,
         total_characters,
         total_skins,
         total_variants,
+        total_media_assets,
         total_files,
         total_bytes,
         total_savepoints,
@@ -457,7 +477,9 @@ fn discover_variants_in_subtree(
     }
 
     // Check whether this directory itself directly holds primary model assets (.blend, .pmx, .zprj, .zpac)
+    // OR standalone motion/audio media assets (.vmd, .vpd, .wav, .mp3, .flac, .ogg, .m4a).
     let has_own_primary = own_file_paths.iter().any(|p| is_primary_model_file(p));
+    let has_own_media = own_file_paths.iter().any(|p| is_standalone_media_file(p));
 
     if child_variants.is_empty() {
         if has_own_primary {
@@ -467,10 +489,24 @@ fn discover_variants_in_subtree(
                 top_dir_name,
                 own_file_paths,
                 false,
+                false,
                 config,
                 warnings,
             ) {
                 return vec![variant];
+            }
+        } else if has_own_media {
+            if let Some(media_variant) = build_variant(
+                workspace_root,
+                dir,
+                top_dir_name,
+                own_file_paths,
+                false,
+                true,
+                config,
+                warnings,
+            ) {
+                return vec![media_variant];
             }
         }
         return Vec::new();
@@ -485,6 +521,7 @@ fn discover_variants_in_subtree(
             top_dir_name,
             own_file_paths,
             true,
+            false,
             config,
             warnings,
         ) {
@@ -500,6 +537,7 @@ fn build_variant(
     top_dir_name: &str,
     raw_file_paths: Vec<PathBuf>,
     is_container_root: bool,
+    is_standalone_media: bool,
     config: &ScanConfig,
     warnings: &mut Vec<String>,
 ) -> Option<ScannedVariant> {
@@ -509,8 +547,12 @@ fn build_variant(
         .map(|p| normalize_pmx_rel_path(&p.to_string_lossy()))
         .unwrap_or_else(|| top_dir_name.to_string());
 
-    let (character_name, skin_name, mut variant_name) =
-        classify_variant_identity(top_dir_name, &rel_from_workspace);
+    let (character_name, skin_name, mut variant_name) = if is_standalone_media {
+        let display = rel_from_workspace.replace('/', " / ");
+        (String::new(), String::new(), display)
+    } else {
+        classify_variant_identity(top_dir_name, &rel_from_workspace)
+    };
     if is_container_root {
         variant_name = format!("{variant_name} (主工程)");
     }
@@ -603,7 +645,9 @@ fn build_variant(
     let mut has_pmx = false;
     let mut has_md = false;
     let mut has_vmd = false;
+    let mut has_audio = false;
     let mut texture_count = 0usize;
+    let mut audio_count = 0usize;
 
     for abs_path in kept_paths {
         let meta = match fs::metadata(&abs_path) {
@@ -632,6 +676,7 @@ fn build_variant(
         let referenced_by_pmx =
             pmx_referenced_abs.contains(&abs_path.to_string_lossy().to_lowercase());
         let role = classify_file_role(&abs_path, &rel_path, referenced_by_pmx);
+        let media_kind = classify_media_kind(&abs_path);
 
         match role {
             FileRole::Blend => has_blend = true,
@@ -640,6 +685,10 @@ fn build_variant(
             FileRole::Vmd => has_vmd = true,
             FileRole::Texture => texture_count += 1,
             FileRole::Thumbnail | FileRole::Other => {}
+        }
+        if media_kind.as_deref() == Some("audio") {
+            has_audio = true;
+            audio_count += 1;
         }
 
         total_size_bytes += size_bytes;
@@ -654,6 +703,7 @@ fn build_variant(
             size_bytes,
             mtime,
             referenced_by_pmx,
+            media_kind,
         });
     }
 
@@ -670,6 +720,16 @@ fn build_variant(
     };
     let has_savepoints = !savepoints.is_empty();
 
+    let asset_kind = if is_standalone_media {
+        if has_vmd {
+            "motion".to_string()
+        } else {
+            "audio".to_string()
+        }
+    } else {
+        "model".to_string()
+    };
+
     let mut tags = Vec::new();
     if rel_from_workspace.contains("正式版") || variant_name.contains("正式版") {
         tags.push("正式版".to_string());
@@ -685,6 +745,9 @@ fn build_variant(
     }
     if has_vmd {
         tags.push("VMD".to_string());
+    }
+    if has_audio {
+        tags.push("WAV".to_string());
     }
     if has_savepoints {
         tags.push("SavePoints".to_string());
@@ -704,6 +767,7 @@ fn build_variant(
 
     Some(ScannedVariant {
         key,
+        asset_kind,
         character_name,
         skin_name,
         name: variant_name,
@@ -721,8 +785,10 @@ fn build_variant(
         has_pmx,
         has_md,
         has_vmd,
+        has_audio,
         has_savepoints,
         texture_count,
+        audio_count,
     })
 }
 
@@ -878,6 +944,22 @@ fn is_primary_model_file(path: &Path) -> bool {
         lowercase_ext(path).as_str(),
         "blend" | "pmx" | "zprj" | "zpac"
     )
+}
+
+fn is_standalone_media_file(path: &Path) -> bool {
+    matches!(
+        lowercase_ext(path).as_str(),
+        "vmd" | "vpd" | "wav" | "mp3" | "flac" | "ogg" | "m4a"
+    )
+}
+
+fn classify_media_kind(path: &Path) -> Option<String> {
+    match lowercase_ext(path).as_str() {
+        "wav" | "mp3" | "flac" | "ogg" | "m4a" => Some("audio".to_string()),
+        "vmd" => Some("motion".to_string()),
+        "vpd" => Some("pose".to_string()),
+        _ => None,
+    }
 }
 
 fn should_skip_file(path: &Path, config: &ScanConfig) -> bool {
@@ -1324,6 +1406,35 @@ mod tests {
             .unwrap();
         assert_eq!(body_tex.role, FileRole::Texture);
         assert!(body_tex.referenced_by_pmx);
+    }
+
+    #[test]
+    fn scans_standalone_vmd_and_wav_directories_as_media_assets_without_fake_character() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let dance_dir = root.join("Dance_01");
+        fs::create_dir_all(&dance_dir).unwrap();
+        fs::write(dance_dir.join("charA.vmd"), b"VMD").unwrap();
+        fs::write(dance_dir.join("camera.vmd"), b"VMD").unwrap();
+        fs::write(dance_dir.join("song.wav"), b"RIFF").unwrap();
+
+        let audio_dir = root.join("BGM_Pack");
+        fs::create_dir_all(&audio_dir).unwrap();
+        fs::write(audio_dir.join("theme.wav"), b"RIFF").unwrap();
+
+        let res = scan_workspace(root, &ScanConfig::default()).unwrap();
+        assert_eq!(res.total_characters, 0, "Standalone media must never create fake characters");
+        assert_eq!(res.total_media_assets, 2);
+
+        let dance = res.media_assets.iter().find(|m| m.name == "Dance_01").unwrap();
+        assert_eq!(dance.asset_kind, "motion");
+        assert!(dance.has_vmd && dance.has_audio);
+        assert_eq!(dance.audio_count, 1);
+
+        let bgm = res.media_assets.iter().find(|m| m.name == "BGM_Pack").unwrap();
+        assert_eq!(bgm.asset_kind, "audio");
+        assert!(!bgm.has_vmd && bgm.has_audio);
     }
 
     #[test]

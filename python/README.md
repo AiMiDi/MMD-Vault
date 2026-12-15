@@ -102,11 +102,35 @@ Output JSON:
 }
 ```
 
+### 4. Blender M4–M8 Read-Only Worker Commands (`--factory-startup --disable-autoexec`)
+
+All Blender background operations run with `--factory-startup --disable-autoexec` and **never** overwrite or mutate any source `.blend` file.
+
+```powershell
+# M4: Read-only .blend part & dependency indexer (excludes MMD rigidbody/joint proxies)
+python -m model_vault_worker index-blend --blend "F:\blender\...\model.blend"
+
+# M6: Display-only GLB exporter for Three.js preview (hides physics proxies)
+python -m model_vault_worker export-glb --blend "F:\blender\...\model.blend" --out "C:\temp\preview.glb"
+
+# M7: L2 standalone part extraction + independent Pass-2 re-open verification
+python -m model_vault_worker extract-blend-part `
+  --blend "F:\blender\...\outfit.blend" `
+  --objects "AC_T_01_偏肩长上衣" `
+  --out "C:\temp\part_shirt.blend"
+
+# M8: L3 outfit assembly + independent Pass-2 re-open & pose sanity verification
+python -m model_vault_worker assemble-blend `
+  --base "F:\blender\...\body.blend" `
+  --part "C:\temp\part_shirt.blend" `
+  --out "C:\temp\assembled.blend"
+```
+
 ---
 
 ## MCP Server Configuration (`mcp_server.py`)
 
-Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server bridging AI agents to the local Model Manager HTTP API (`http://127.0.0.1:17420`).
+Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**26 tools**) bridging AI agents to the Model Manager HTTP API (`http://127.0.0.1:17420`).
 
 ### Exposed MCP Tools
 | Tool | Backend Endpoint | Purpose |
@@ -129,6 +153,14 @@ Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server bridging AI agents to th
 | `submit_workspace_changes` | `POST /api/v2/workspaces/:id/submit` | Synthesize partial or full commit from baseline and push via outbox |
 | `get_storage_stats` | `GET /api/v2/storage/stats` | Report M3/M3G global cross-character dedup and chunked storage metrics |
 | `check_mmd_compatibility` | `POST /api/v2/compatibility/preview` | Preview PMX + VMD bone/morph name compatibility and truncation/missing warnings |
+| `index_parts` | `POST /api/v2/parts/index` | Trigger M4 read-only PMX & Blender part indexing (excluding rigidbody helpers) |
+| `search_parts` | `GET /api/v2/parts` | Search indexed M4 wardrobe parts by keyword, slot, format, character, or asset |
+| `extract_part_asset` | `POST /api/v2/parts/:id/extract` | Promote an indexed L1 part occurrence into a standalone L2 reusable Part Asset |
+| `preview_audio_pairings` | `POST /api/v2/media/pairings/preview` | Preview M5 VMD motion + WAV audio pairings, duration alignment & sync offsets |
+| `resolve_outfit_assembly` | `POST /api/v2/assemblies/resolve` | Resolve M7/M8 outfit dependency closure, slot conflicts & bone/texture warnings |
+| `build_outfit_assembly` | `POST /api/v2/assemblies/build` | Build M8 L3 assembled outfit (BL Pass-2 verify and/or PMX `libMMD` round-trip check) |
+| `list_categories` | `GET /api/v2/categories` | List custom library groups/categories and multi-category asset memberships |
+| `assign_asset_categories` | `PUT /api/v2/assets/:id/categories` (+ optional `POST /api/v2/categories`) | Create custom groups and/or assign an asset to groups & custom `assetKind` |
 
 ### Optional Native MMD Cross-Check Adapter (`mmd_analyzer_client.py`)
 

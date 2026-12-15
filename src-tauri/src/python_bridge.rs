@@ -1,5 +1,6 @@
 use crate::defaults::discover_python_worker_dir;
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
@@ -18,19 +19,9 @@ pub struct PythonThumbOutput {
     pub error: Option<String>,
 }
 
-pub fn run_python_thumbnail(
-    python_exe: &str,
-    work_dir: &Path,
-    out_png: &Path,
-    blender_exe: Option<&str>,
-    mode: &str,
-) -> Result<PythonThumbOutput, String> {
+fn run_python_worker_json(python_exe: &str, args: &[String]) -> Result<Value, String> {
     let py_dir = discover_python_worker_dir()
         .ok_or_else(|| "Python sidecar directory `python/model_vault_worker` not found".to_string())?;
-
-    if let Some(parent) = out_png.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
 
     let exe = if python_exe.trim().is_empty() {
         "python"
@@ -43,25 +34,8 @@ pub fn run_python_thumbnail(
         .env("PYTHONUTF8", "1")
         .env("PYTHONPATH", &py_dir)
         .current_dir(&py_dir)
-        .args([
-            "-m",
-            "model_vault_worker",
-            "thumb",
-            "--work-dir",
-            &work_dir.to_string_lossy(),
-            "--out",
-            &out_png.to_string_lossy(),
-            "--mode",
-            mode,
-            "--width",
-            "512",
-            "--height",
-            "512",
-        ]);
-
-    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.args(["--blender-exe", b]);
-    }
+        .args(["-m", "model_vault_worker"])
+        .args(args);
 
     #[cfg(windows)]
     {
@@ -85,16 +59,158 @@ pub fn run_python_thumbnail(
         ));
     }
 
-    // Parse last JSON line in case anything noisy printed earlier
     let json_line = stdout
         .lines()
         .rev()
         .find(|line| line.trim().starts_with('{'))
         .unwrap_or(&stdout);
 
-    serde_json::from_str::<PythonThumbOutput>(json_line).map_err(|e| {
+    serde_json::from_str::<Value>(json_line).map_err(|e| {
         format!(
             "Failed to parse Python worker JSON ({e}): stdout={stdout}, stderr={stderr}"
         )
     })
+}
+
+pub fn run_python_thumbnail(
+    python_exe: &str,
+    work_dir: &Path,
+    out_png: &Path,
+    blender_exe: Option<&str>,
+    mode: &str,
+) -> Result<PythonThumbOutput, String> {
+    if let Some(parent) = out_png.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut args = vec![
+        "thumb".to_string(),
+        "--work-dir".to_string(),
+        work_dir.to_string_lossy().to_string(),
+        "--out".to_string(),
+        out_png.to_string_lossy().to_string(),
+        "--mode".to_string(),
+        mode.to_string(),
+        "--width".to_string(),
+        "512".to_string(),
+        "--height".to_string(),
+        "512".to_string(),
+    ];
+
+    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--blender-exe".to_string());
+        args.push(b.to_string());
+    }
+
+    let val = run_python_worker_json(python_exe, &args)?;
+    serde_json::from_value::<PythonThumbOutput>(val)
+        .map_err(|e| format!("Failed to decode PythonThumbOutput: {e}"))
+}
+
+/// M4: Read-only Blender `.blend` part & dependency indexer (`--factory-startup --disable-autoexec`).
+pub fn run_python_index_blend(
+    python_exe: &str,
+    blend_path: &Path,
+    blender_exe: Option<&str>,
+) -> Result<Value, String> {
+    let mut args = vec![
+        "index-blend".to_string(),
+        "--blend".to_string(),
+        blend_path.to_string_lossy().to_string(),
+    ];
+    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--blender-exe".to_string());
+        args.push(b.to_string());
+    }
+    run_python_worker_json(python_exe, &args)
+}
+
+/// M6: Read-only display-only GLB preview exporter for `.blend` files.
+pub fn run_python_export_glb(
+    python_exe: &str,
+    blend_path: &Path,
+    out_glb: &Path,
+    objects: &[String],
+    blender_exe: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(parent) = out_glb.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut args = vec![
+        "export-glb".to_string(),
+        "--blend".to_string(),
+        blend_path.to_string_lossy().to_string(),
+        "--out".to_string(),
+        out_glb.to_string_lossy().to_string(),
+    ];
+    if !objects.is_empty() {
+        args.push("--objects".to_string());
+        args.push(objects.join(","));
+    }
+    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--blender-exe".to_string());
+        args.push(b.to_string());
+    }
+    run_python_worker_json(python_exe, &args)
+}
+
+/// M4/M7: Pass-1 extract + Pass-2 independent Blender re-open verification for L2 `.blend` parts.
+pub fn run_python_extract_blend_part(
+    python_exe: &str,
+    blend_path: &Path,
+    out_blend: &Path,
+    objects: &[String],
+    blender_exe: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(parent) = out_blend.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut args = vec![
+        "extract-blend-part".to_string(),
+        "--blend".to_string(),
+        blend_path.to_string_lossy().to_string(),
+        "--out".to_string(),
+        out_blend.to_string_lossy().to_string(),
+        "--objects".to_string(),
+        objects.join(","),
+    ];
+    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--blender-exe".to_string());
+        args.push(b.to_string());
+    }
+    run_python_worker_json(python_exe, &args)
+}
+
+/// M8: Pass-1 assemble + Pass-2 independent Blender re-open & pose sanity verification for L3 `.blend` outfits.
+pub fn run_python_assemble_blend(
+    python_exe: &str,
+    base_blend: &Path,
+    part_blends: &[std::path::PathBuf],
+    out_blend: &Path,
+    hide_base_objects: &[String],
+    blender_exe: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(parent) = out_blend.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut args = vec![
+        "assemble-blend".to_string(),
+        "--base".to_string(),
+        base_blend.to_string_lossy().to_string(),
+    ];
+    for p in part_blends {
+        args.push("--part".to_string());
+        args.push(p.to_string_lossy().to_string());
+    }
+    args.push("--out".to_string());
+    args.push(out_blend.to_string_lossy().to_string());
+    if !hide_base_objects.is_empty() {
+        args.push("--hide-base-objects".to_string());
+        args.push(hide_base_objects.join(","));
+    }
+    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--blender-exe".to_string());
+        args.push(b.to_string());
+    }
+    run_python_worker_json(python_exe, &args)
 }

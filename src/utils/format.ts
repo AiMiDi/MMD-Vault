@@ -157,3 +157,29 @@ export function getBaseName(path: string): string {
   const idx = normalized.lastIndexOf('/');
   return idx === -1 ? normalized : normalized.slice(idx + 1);
 }
+
+export const PRESET_ASSET_KINDS: Array<{ key: string; label: string }> = [
+  { key: 'model', label: '模型' },
+  { key: 'part', label: '部件' },
+  { key: 'motion', label: '动作' },
+  { key: 'audio', label: '音频' },
+  { key: 'scene', label: '场景' },
+  { key: 'outfit', label: '搭配' },
+];
+
+export function assetKindLabel(kind: string | null | undefined): string {
+  const k = (kind || 'model').trim();
+  const preset = PRESET_ASSET_KINDS.find((p) => p.key === k);
+  return preset ? preset.label : k;
+}
+
+export const CATEGORY_COLOR_PRESETS = [
+  '#38bdf8',
+  '#34d399',
+  '#f59e0b',
+  '#a78bfa',
+  '#f472b6',
+  '#fb7185',
+  '#60a5fa',
+  '#2dd4bf',
+];

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
+  Box,
   FileDiff,
   GitCompareArrows,
   Layers,
@@ -27,6 +28,7 @@ interface CompareModalProps {
   compareResult: VersionCompareResponse | null;
   loading: boolean;
   error: string | null;
+  onOpenPreview3dCompare?: (fromId: string, toId: string) => void;
 }
 
 function DeltaPill({ metric }: { metric: DiffMetric }) {
@@ -62,6 +64,7 @@ export function CompareModal({
   compareResult,
   loading,
   error,
+  onOpenPreview3dCompare,
 }: CompareModalProps) {
   const [activeTab, setActiveTab] = useState<'pmx' | 'files'>('pmx');
   const [onlyChangedFiles, setOnlyChangedFiles] = useState(true);
@@ -99,13 +102,25 @@ export function CompareModal({
       }
       maxWidthClass="max-w-4xl"
       footer={
-        <button
-          type="button"
-          onClick={onClose}
-          className="h-8.5 px-4 rounded-lg bg-[#232A38] hover:bg-[#2B3446] text-[12.5px] font-medium text-white transition cursor-pointer"
-        >
-          关闭
-        </button>
+        <div className="flex items-center gap-2">
+          {onOpenPreview3dCompare && fromVersionId && toVersionId && fromVersionId !== toVersionId && (
+            <button
+              type="button"
+              onClick={() => onOpenPreview3dCompare(fromVersionId, toVersionId)}
+              className="h-8.5 px-3.5 rounded-lg bg-[#1A2842] hover:bg-[#233659] border border-[#3B5E99] text-[12.5px] font-medium text-[#A9CCFF] flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Box className="w-3.5 h-3.5 text-[#6AA3FF]" />
+              <span>3D 同步对比</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-8.5 px-4 rounded-lg bg-[#232A38] hover:bg-[#2B3446] text-[12.5px] font-medium text-white transition cursor-pointer"
+          >
+            关闭
+          </button>
+        </div>
       }
     >
       <div className="space-y-4">

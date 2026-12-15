@@ -28,6 +28,15 @@ pub enum ScannerPmxError {
     #[error("Unsupported PMX feature: {0}")]
     UnsupportedPmx(String),
 
+    #[error("Unsupported format (cannot safely write/assemble without data loss): {0}")]
+    UnsupportedFormat(String),
+
+    #[error("Invalid WAV audio file: {0}")]
+    InvalidWav(String),
+
+    #[error("PMX assembly error: {0}")]
+    Assembly(String),
+
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
 

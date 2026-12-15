@@ -1,12 +1,14 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, AssetRecord, BlobRecord, CachedAnalysisRecord, CachedCompatibilityRecord,
-    CategoryRecord, Character, CharacterNode, CharacterStorageBreakdown, ChunkRecord,
-    CompressionKind, FileChunkRef, FileLayoutRecord, FileRole, FileRoleCounts, LayoutKind,
-    LibraryTree, OutboxRecord, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
-    ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun, UpdateVariantInput, Variant,
-    VariantSummary, VaultStats, Version, VersionFile, WorkingCopyRecord, WorkspaceFileRecord,
-    WorkspaceRecord,
+    AppSettings, AssemblySlotRecord, AssetRecord, BlobRecord, CachedAnalysisRecord,
+    CachedCompatibilityRecord, CategoriesListResponse, CategoryRecord, Character, CharacterNode,
+    CharacterStorageBreakdown, ChunkRecord, CompressionKind, CreateCategoryInput, DependencyRecord,
+    FileChunkRef, FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord,
+    LibraryTree, MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord,
+    PartWardrobeItem, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
+    ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun, UpdateCategoryInput,
+    UpdatePartBindingInput, UpdateVariantInput, Variant, VariantSummary, VaultStats, Version,
+    VersionFile, WorkingCopyRecord, WorkspaceFileRecord, WorkspaceRecord,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -198,6 +200,9 @@ impl VaultDb {
                 id TEXT PRIMARY KEY,
                 parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
                 name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'custom',
+                color TEXT NOT NULL DEFAULT '#38bdf8',
+                icon TEXT NOT NULL DEFAULT 'folder',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
@@ -370,10 +375,146 @@ impl VaultDb {
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (pmx_hash, vmd_hash, parser_build, schema_version)
             );
+
+            -- Wave 3 (M4–M9) Additive Schema: Parts, Bindings, Dependencies, Assembly Slots, Media Tracks, Jobs & Leases
+            CREATE TABLE IF NOT EXISTS part_occurrences (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                file_id TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                source_format TEXT NOT NULL,
+                name TEXT NOT NULL,
+                slot TEXT NOT NULL DEFAULT 'other',
+                locator_json TEXT NOT NULL DEFAULT '{}',
+                fingerprint TEXT NOT NULL DEFAULT '',
+                vertex_count INTEGER NOT NULL DEFAULT 0,
+                face_count INTEGER NOT NULL DEFAULT 0,
+                materials_json TEXT NOT NULL DEFAULT '[]',
+                textures_json TEXT NOT NULL DEFAULT '[]',
+                bones_json TEXT NOT NULL DEFAULT '[]',
+                dependencies_json TEXT NOT NULL DEFAULT '[]',
+                confidence REAL NOT NULL DEFAULT 0.5,
+                needs_review INTEGER NOT NULL DEFAULT 0,
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_part_occ_commit ON part_occurrences(commit_id);
+            CREATE INDEX IF NOT EXISTS idx_part_occ_asset ON part_occurrences(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_part_occ_fp ON part_occurrences(asset_id, fingerprint);
+
+            CREATE TABLE IF NOT EXISTS part_bindings (
+                id TEXT PRIMARY KEY,
+                occurrence_id TEXT NOT NULL UNIQUE REFERENCES part_occurrences(id) ON DELETE CASCADE,
+                part_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+                display_name TEXT,
+                slot TEXT,
+                group_key TEXT,
+                excluded INTEGER NOT NULL DEFAULT 0,
+                review_state TEXT NOT NULL DEFAULT 'auto',
+                compatible_chars_json TEXT NOT NULL DEFAULT '[]',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS dependencies (
+                id TEXT PRIMARY KEY,
+                owner_commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                target_asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
+                target_commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE RESTRICT,
+                role TEXT NOT NULL DEFAULT 'required',
+                required INTEGER NOT NULL DEFAULT 1,
+                rel_path_override TEXT,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_deps_owner ON dependencies(owner_commit_id);
+            CREATE INDEX IF NOT EXISTS idx_deps_target ON dependencies(target_commit_id);
+
+            CREATE TABLE IF NOT EXISTS assembly_slots (
+                id TEXT PRIMARY KEY,
+                owner_commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                slot TEXT NOT NULL,
+                ordinal INTEGER NOT NULL DEFAULT 0,
+                target_asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
+                target_commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE RESTRICT,
+                parameters_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_asm_slots_owner ON assembly_slots(owner_commit_id);
+
+            CREATE TABLE IF NOT EXISTS media_tracks (
+                id TEXT PRIMARY KEY,
+                project_commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                track_kind TEXT NOT NULL,
+                track_name TEXT NOT NULL,
+                target_asset_id TEXT,
+                target_commit_id TEXT,
+                file_id TEXT,
+                offset_us INTEGER NOT NULL DEFAULT 0,
+                fps_num INTEGER NOT NULL DEFAULT 30,
+                fps_den INTEGER NOT NULL DEFAULT 1,
+                in_us INTEGER NOT NULL DEFAULT 0,
+                out_us INTEGER,
+                speed REAL NOT NULL DEFAULT 1.0,
+                loop_flag INTEGER NOT NULL DEFAULT 0,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_tracks_commit ON media_tracks(project_commit_id);
+
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                input_hash TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress REAL NOT NULL DEFAULT 0.0,
+                stage TEXT NOT NULL DEFAULT '',
+                message TEXT NOT NULL DEFAULT '',
+                error_code TEXT,
+                error_detail TEXT,
+                result_json TEXT,
+                artifact_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jobs_kind_hash ON jobs(kind, input_hash);
+
+            CREATE TABLE IF NOT EXISTS leases (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                commit_id TEXT,
+                file_hash TEXT,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
             ",
         )?;
 
+        self.ensure_column("categories", "kind", "TEXT NOT NULL DEFAULT 'custom'")?;
+        self.ensure_column("categories", "color", "TEXT NOT NULL DEFAULT '#38bdf8'")?;
+        self.ensure_column("categories", "icon", "TEXT NOT NULL DEFAULT 'folder'")?;
+
         self.run_v2_idempotent_backfills()?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, col: &str, col_def: &str) -> VaultResult<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&pragma)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}");
+            self.conn.execute(&alter, [])?;
+        }
         Ok(())
     }
 
@@ -1022,6 +1163,11 @@ impl VaultDb {
 
         let mut character_nodes = Vec::with_capacity(characters.len());
         for ch in characters {
+            // Keep internal standalone asset containers (`_部件库`, `_动作与音频`, `_换装搭配`, `_演出工程`)
+            // out of the character tree so non-character assets are never forced into fake characters!
+            if ch.name.starts_with('_') {
+                continue;
+            }
             let ch_skins = skins_by_char.remove(&ch.id).unwrap_or_default();
             let mut skin_nodes = Vec::with_capacity(ch_skins.len());
             for sk in ch_skins {
@@ -1604,6 +1750,14 @@ impl VaultDb {
             "scanned_only".to_string()
         };
 
+        let mut cat_stmt = self.conn.prepare(
+            "SELECT category_id FROM asset_categories WHERE asset_id = ?1 ORDER BY category_id ASC",
+        )?;
+        let category_ids: Vec<String> = cat_stmt
+            .query_map(params![asset_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        drop(cat_stmt);
+
         Ok(AssetRecord {
             id: asset_id,
             kind,
@@ -1622,6 +1776,7 @@ impl VaultDb {
             branch_count: branch_count.max(0) as u64,
             tag_count: tag_count.max(0) as u64,
             availability,
+            category_ids,
             created_at,
             updated_at,
         })
@@ -1648,8 +1803,30 @@ impl VaultDb {
         parent_id: Option<&str>,
         sort_order: i64,
     ) -> VaultResult<CategoryRecord> {
-        // Cycle guard when parent_id is given
-        if let Some(pid) = parent_id {
+        self.create_category(CreateCategoryInput {
+            name: name.to_string(),
+            parent_id: parent_id.map(ToOwned::to_owned),
+            kind: None,
+            color: None,
+            icon: None,
+            sort_order: Some(sort_order),
+        })
+    }
+
+    pub fn create_category(&self, input: CreateCategoryInput) -> VaultResult<CategoryRecord> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "Category name cannot be empty".to_string(),
+            ));
+        }
+        let parent_id = input
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref pid) = parent_id {
             let exists: bool = self
                 .conn
                 .query_row("SELECT 1 FROM categories WHERE id = ?1", params![pid], |_| {
@@ -1658,45 +1835,249 @@ impl VaultDb {
                 .optional()?
                 .unwrap_or(false);
             if !exists {
-                return Err(VaultError::NotFound(format!("Parent category not found: {pid}")));
+                return Err(VaultError::NotFound(format!(
+                    "Parent category not found: {pid}"
+                )));
             }
         }
+        let kind = input
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("custom")
+            .to_string();
+        let color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("#38bdf8")
+            .to_string();
+        let icon = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("folder")
+            .to_string();
+        let sort_order = input.sort_order.unwrap_or(0);
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO categories (id, parent_id, name, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, parent_id, name, sort_order, now],
+            "INSERT INTO categories (id, parent_id, name, kind, color, icon, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, parent_id, name, kind, color, icon, sort_order, now],
         )?;
         Ok(CategoryRecord {
             id,
-            parent_id: parent_id.map(ToOwned::to_owned),
+            parent_id,
             name: name.to_string(),
+            kind,
+            color,
+            icon,
             sort_order,
+            asset_count: 0,
             created_at: now,
         })
     }
 
-    pub fn move_category(&self, category_id: &str, new_parent_id: Option<&str>) -> VaultResult<()> {
-        if let Some(mut cur) = new_parent_id.map(ToOwned::to_owned) {
-            loop {
-                if cur == category_id {
+    pub fn get_category(&self, category_id: &str) -> VaultResult<CategoryRecord> {
+        self.conn
+            .query_row(
+                "SELECT c.id, c.parent_id, c.name, c.kind, c.color, c.icon, c.sort_order,
+                        (SELECT COUNT(*) FROM asset_categories ac WHERE ac.category_id = c.id) AS asset_count,
+                        c.created_at
+                 FROM categories c
+                 WHERE c.id = ?1",
+                params![category_id],
+                |row| {
+                    Ok(CategoryRecord {
+                        id: row.get(0)?,
+                        parent_id: row.get(1)?,
+                        name: row.get(2)?,
+                        kind: row.get(3)?,
+                        color: row.get(4)?,
+                        icon: row.get(5)?,
+                        sort_order: row.get(6)?,
+                        asset_count: row.get::<_, i64>(7)?.max(0) as u64,
+                        created_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Category not found: {category_id}")))
+    }
+
+    pub fn list_categories_with_memberships(&self) -> VaultResult<CategoriesListResponse> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.parent_id, c.name, c.kind, c.color, c.icon, c.sort_order,
+                    (SELECT COUNT(*) FROM asset_categories ac WHERE ac.category_id = c.id) AS asset_count,
+                    c.created_at
+             FROM categories c
+             ORDER BY c.sort_order ASC, c.name ASC, c.created_at ASC",
+        )?;
+        let categories: Vec<CategoryRecord> = stmt
+            .query_map([], |row| {
+                Ok(CategoryRecord {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    name: row.get(2)?,
+                    kind: row.get(3)?,
+                    color: row.get(4)?,
+                    icon: row.get(5)?,
+                    sort_order: row.get(6)?,
+                    asset_count: row.get::<_, i64>(7)?.max(0) as u64,
+                    created_at: row.get(8)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let mut map_stmt = self.conn.prepare(
+            "SELECT asset_id, category_id FROM asset_categories ORDER BY asset_id ASC, category_id ASC",
+        )?;
+        let pairs: Vec<(String, String)> = map_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(map_stmt);
+
+        let mut asset_categories: HashMap<String, Vec<String>> = HashMap::new();
+        for (aid, cid) in pairs {
+            asset_categories.entry(aid).or_default().push(cid);
+        }
+
+        let mut kind_stmt = self.conn.prepare("SELECT id, kind FROM assets")?;
+        let kind_rows: Vec<(String, String)> = kind_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(kind_stmt);
+        let mut asset_kinds: HashMap<String, String> = HashMap::new();
+        for (aid, k) in kind_rows {
+            asset_kinds.insert(aid, k);
+        }
+
+        Ok(CategoriesListResponse {
+            categories,
+            asset_categories,
+            asset_kinds,
+        })
+    }
+
+    pub fn update_category(
+        &self,
+        category_id: &str,
+        input: UpdateCategoryInput,
+    ) -> VaultResult<CategoryRecord> {
+        let cur = self.get_category(category_id)?;
+
+        let new_name = match input.name {
+            Some(n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
                     return Err(VaultError::InvalidArgument(
-                        "Category cycle detected".to_string(),
+                        "Category name cannot be empty".to_string(),
                     ));
                 }
-                let next: Option<Option<String>> = self
+                trimmed.to_string()
+            }
+            None => cur.name,
+        };
+
+        let new_parent = match input.parent_id {
+            Some(Some(pid)) if !pid.trim().is_empty() => {
+                let pid_clean = pid.trim().to_string();
+                // Verify target parent exists and does not form a cycle
+                let exists: bool = self
                     .conn
                     .query_row(
-                        "SELECT parent_id FROM categories WHERE id = ?1",
-                        params![cur],
-                        |row| row.get(0),
+                        "SELECT 1 FROM categories WHERE id = ?1",
+                        params![pid_clean],
+                        |_| Ok(true),
                     )
-                    .optional()?;
-                match next.flatten() {
-                    Some(p) => cur = p,
-                    None => break,
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists {
+                    return Err(VaultError::NotFound(format!(
+                        "Parent category not found: {pid_clean}"
+                    )));
                 }
+                self.check_category_cycle(category_id, &pid_clean)?;
+                Some(pid_clean)
             }
+            Some(_) => None, // explicit null or empty string clears parent to root
+            None => cur.parent_id,
+        };
+
+        let new_kind = input
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cur.kind);
+        let new_color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cur.color);
+        let new_icon = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cur.icon);
+        let new_sort_order = input.sort_order.unwrap_or(cur.sort_order);
+
+        self.conn.execute(
+            "UPDATE categories
+             SET name = ?1, parent_id = ?2, kind = ?3, color = ?4, icon = ?5, sort_order = ?6
+             WHERE id = ?7",
+            params![
+                new_name,
+                new_parent,
+                new_kind,
+                new_color,
+                new_icon,
+                new_sort_order,
+                category_id
+            ],
+        )?;
+
+        self.get_category(category_id)
+    }
+
+    fn check_category_cycle(&self, category_id: &str, candidate_parent_id: &str) -> VaultResult<()> {
+        let mut cur = candidate_parent_id.to_string();
+        let mut visited = std::collections::HashSet::new();
+        loop {
+            if cur == category_id || !visited.insert(cur.clone()) {
+                return Err(VaultError::InvalidArgument(
+                    "Category cycle detected: cannot set parent to self or descendant".to_string(),
+                ));
+            }
+            let next: Option<Option<String>> = self
+                .conn
+                .query_row(
+                    "SELECT parent_id FROM categories WHERE id = ?1",
+                    params![cur],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match next.flatten() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn move_category(&self, category_id: &str, new_parent_id: Option<&str>) -> VaultResult<()> {
+        if let Some(pid) = new_parent_id {
+            self.check_category_cycle(category_id, pid)?;
         }
         self.conn.execute(
             "UPDATE categories SET parent_id = ?1 WHERE id = ?2",
@@ -1705,12 +2086,168 @@ impl VaultDb {
         Ok(())
     }
 
+    /// Safely deletes ONLY the category & its `asset_categories` rows, reparenting child categories
+    /// to the deleted category's parent (or root). NEVER deletes any asset, variant, or version!
+    pub fn delete_category(&self, category_id: &str) -> VaultResult<()> {
+        let cur = self.get_category(category_id)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: VaultResult<()> = (|| {
+            // Reparent direct children to the deleted category's parent so child groups survive cleanly
+            self.conn.execute(
+                "UPDATE categories SET parent_id = ?1 WHERE parent_id = ?2",
+                params![cur.parent_id, category_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM asset_categories WHERE category_id = ?1",
+                params![category_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM categories WHERE id = ?1",
+                params![category_id],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     pub fn assign_asset_category(&self, asset_id: &str, category_id: &str) -> VaultResult<()> {
+        let (resolved_asset_id, _) = self.resolve_asset_ids(asset_id)?;
         self.conn.execute(
             "INSERT OR IGNORE INTO asset_categories (asset_id, category_id) VALUES (?1, ?2)",
-            params![asset_id, category_id],
+            params![resolved_asset_id, category_id],
         )?;
         Ok(())
+    }
+
+    pub fn set_asset_categories(
+        &self,
+        asset_id_or_variant: &str,
+        category_ids: &[String],
+        asset_kind: Option<&str>,
+    ) -> VaultResult<AssetRecord> {
+        let (asset_id, _) = self.resolve_asset_ids(asset_id_or_variant)?;
+
+        // Validate every category exists
+        let mut unique_cats: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for cid in category_ids {
+            let trimmed = cid.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                continue;
+            }
+            let exists: bool = self
+                .conn
+                .query_row("SELECT 1 FROM categories WHERE id = ?1", params![trimmed], |_| {
+                    Ok(true)
+                })
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(VaultError::NotFound(format!(
+                    "Category not found: {trimmed}"
+                )));
+            }
+            unique_cats.push(trimmed.to_string());
+        }
+
+        let clean_kind = asset_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: VaultResult<()> = (|| {
+            self.conn.execute(
+                "DELETE FROM asset_categories WHERE asset_id = ?1",
+                params![asset_id],
+            )?;
+            for cid in &unique_cats {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO asset_categories (asset_id, category_id) VALUES (?1, ?2)",
+                    params![asset_id, cid],
+                )?;
+            }
+            if let Some(ref k) = clean_kind {
+                let now = Utc::now().to_rfc3339();
+                self.conn.execute(
+                    "UPDATE assets SET kind = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![k, now, asset_id],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                self.get_asset_record(&asset_id)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn batch_assign_category(
+        &self,
+        asset_ids: &[String],
+        category_id: &str,
+        mode: &str,
+    ) -> VaultResult<u64> {
+        let _ = self.get_category(category_id)?;
+        let mode_low = mode.trim().to_ascii_lowercase();
+        if mode_low != "add" && mode_low != "remove" {
+            return Err(VaultError::InvalidArgument(format!(
+                "Invalid batch-assign mode '{mode}'; expected 'add' or 'remove'"
+            )));
+        }
+
+        let mut updated = 0u64;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: VaultResult<()> = (|| {
+            for raw_id in asset_ids {
+                let Ok((aid, _)) = self.resolve_asset_ids(raw_id) else {
+                    continue;
+                };
+                if mode_low == "add" {
+                    let changed = self.conn.execute(
+                        "INSERT OR IGNORE INTO asset_categories (asset_id, category_id) VALUES (?1, ?2)",
+                        params![aid, category_id],
+                    )?;
+                    if changed > 0 {
+                        updated += 1;
+                    }
+                } else {
+                    let changed = self.conn.execute(
+                        "DELETE FROM asset_categories WHERE asset_id = ?1 AND category_id = ?2",
+                        params![aid, category_id],
+                    )?;
+                    if changed > 0 {
+                        updated += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(updated)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn list_refs(&self, asset_id: &str) -> VaultResult<Vec<RefRecord>> {
@@ -3005,6 +3542,875 @@ impl VaultDb {
             ],
         )?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3 (M4–M9): Standalone Assets, Parts, Bindings, Dependencies, Slots, Media Tracks, Jobs & Leases
+    // -------------------------------------------------------------------------
+
+    /// Creates or retrieves a standalone non-character asset (`part`, `motion`, `audio`, `outfit`, `scene`)
+    /// backed by an internal variant so all v2 commits, refs, manifests, downloads, and GC work seamlessly!
+    pub fn upsert_standalone_asset(
+        &self,
+        kind: &str,
+        name: &str,
+        work_dir: &str,
+        origin: &str,
+        tags: &[String],
+    ) -> VaultResult<(String, String)> {
+        let bucket_char = match kind {
+            "part" => "_部件库",
+            "motion" | "audio" => "_动作与音频",
+            "outfit" => "_换装搭配",
+            "scene" => "_演出工程",
+            _ => "_独立资产",
+        };
+        let bucket_skin = match kind {
+            "part" => "独立部件",
+            "motion" => "动作",
+            "audio" => "音频",
+            "outfit" => "搭配组合",
+            "scene" => "舞台演出",
+            _ => "默认",
+        };
+        let ch = self.upsert_character(bucket_char, Some(900), Some("系统独立资产容器"), None)?;
+        let sk = self.upsert_skin(&ch.id, bucket_skin, Some(kind), Some(0))?;
+        let var = self.upsert_variant(
+            &sk.id,
+            name,
+            work_dir,
+            None,
+            Some(tags),
+            None,
+            Some(&FileRoleCounts::default()),
+            Some(0),
+        )?;
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO assets (id, kind, name, legacy_variant_id, origin, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?1, ?4, 'active', ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, name = excluded.name, origin = excluded.origin, updated_at = excluded.updated_at",
+            params![var.id, kind, name, origin, now],
+        )?;
+        Ok((var.id.clone(), var.id))
+    }
+
+    /// Upserts a `part_occurrences` row and ensures a `part_bindings` row exists WITHOUT overwriting
+    /// manual user customizations (display_name, slot, group_key, excluded, review_state, tags, notes)!
+    /// If a manual binding existed for a previous commit on the same `(asset_id, fingerprint)` or `(asset_id, name)`,
+    /// carries that manual binding forward cleanly!
+    pub fn upsert_part_occurrence_preserving_bindings(
+        &self,
+        occ: &PartOccurrenceRecord,
+    ) -> VaultResult<(PartOccurrenceRecord, bool)> {
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM part_occurrences
+                 WHERE commit_id = ?1 AND file_id = ?2 AND (fingerprint = ?3 OR name = ?4)
+                 LIMIT 1",
+                params![occ.commit_id, occ.file_id, occ.fingerprint, occ.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let mats_json = serde_json::to_string(&occ.materials)?;
+        let tex_json = serde_json::to_string(&occ.textures)?;
+        let bones_json = serde_json::to_string(&occ.bones)?;
+        let deps_json = serde_json::to_string(&occ.dependencies)?;
+        let warn_json = serde_json::to_string(&occ.warnings)?;
+
+        let final_id = if let Some(eid) = existing_id {
+            self.conn.execute(
+                "UPDATE part_occurrences
+                 SET file_hash = ?1, source_format = ?2, name = ?3, slot = ?4, locator_json = ?5,
+                     fingerprint = ?6, vertex_count = ?7, face_count = ?8, materials_json = ?9,
+                     textures_json = ?10, bones_json = ?11, dependencies_json = ?12,
+                     confidence = ?13, needs_review = ?14, warnings_json = ?15
+                 WHERE id = ?16",
+                params![
+                    occ.file_hash,
+                    occ.source_format,
+                    occ.name,
+                    occ.slot,
+                    occ.locator_json,
+                    occ.fingerprint,
+                    occ.vertex_count as i64,
+                    occ.face_count as i64,
+                    mats_json,
+                    tex_json,
+                    bones_json,
+                    deps_json,
+                    occ.confidence,
+                    if occ.needs_review { 1 } else { 0 },
+                    warn_json,
+                    eid
+                ],
+            )?;
+            eid
+        } else {
+            self.conn.execute(
+                "INSERT INTO part_occurrences (
+                    id, asset_id, commit_id, file_id, file_hash, source_format, name, slot,
+                    locator_json, fingerprint, vertex_count, face_count, materials_json,
+                    textures_json, bones_json, dependencies_json, confidence, needs_review,
+                    warnings_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                params![
+                    occ.id,
+                    occ.asset_id,
+                    occ.commit_id,
+                    occ.file_id,
+                    occ.file_hash,
+                    occ.source_format,
+                    occ.name,
+                    occ.slot,
+                    occ.locator_json,
+                    occ.fingerprint,
+                    occ.vertex_count as i64,
+                    occ.face_count as i64,
+                    mats_json,
+                    tex_json,
+                    bones_json,
+                    deps_json,
+                    occ.confidence,
+                    if occ.needs_review { 1 } else { 0 },
+                    warn_json,
+                    occ.created_at
+                ],
+            )?;
+            occ.id.clone()
+        };
+
+        // Ensure binding exists; if new, carry over any manual binding from same asset + fingerprint/name!
+        let existing_binding_state: Option<(String, i64, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT review_state, excluded, group_key, display_name FROM part_bindings WHERE occurrence_id = ?1",
+                params![final_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        let mut preserved_manual = false;
+        if let Some((rstate, excl, gkey, dname)) = existing_binding_state {
+            if rstate != "auto" || excl != 0 || gkey.is_some() || dname.is_some() {
+                preserved_manual = true;
+            }
+        } else {
+            let inherited: Option<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                i64,
+                String,
+                String,
+                String,
+                String,
+            )> = self
+                .conn
+                .query_row(
+                    "SELECT pb.part_asset_id, pb.display_name, pb.slot, pb.group_key, pb.excluded,
+                            pb.review_state, pb.compatible_chars_json, pb.tags_json, pb.notes
+                     FROM part_bindings pb
+                     JOIN part_occurrences po ON po.id = pb.occurrence_id
+                     WHERE po.asset_id = ?1 AND (po.fingerprint = ?2 OR po.name = ?3)
+                       AND (pb.review_state != 'auto' OR pb.excluded != 0 OR pb.group_key IS NOT NULL OR pb.display_name IS NOT NULL)
+                     ORDER BY pb.updated_at DESC
+                     LIMIT 1",
+                    params![occ.asset_id, occ.fingerprint, occ.name],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let now = Utc::now().to_rfc3339();
+            let bid = Uuid::new_v4().to_string();
+            if let Some((paid, dname, slot, gkey, excl, rstate, cchars, tags, notes)) = inherited {
+                preserved_manual = true;
+                self.conn.execute(
+                    "INSERT INTO part_bindings (
+                        id, occurrence_id, part_asset_id, display_name, slot, group_key,
+                        excluded, review_state, compatible_chars_json, tags_json, notes, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![bid, final_id, paid, dname, slot, gkey, excl, rstate, cchars, tags, notes, now],
+                )?;
+            } else {
+                self.conn.execute(
+                    "INSERT INTO part_bindings (
+                        id, occurrence_id, part_asset_id, display_name, slot, group_key,
+                        excluded, review_state, compatible_chars_json, tags_json, notes, updated_at
+                     ) VALUES (?1, ?2, NULL, NULL, NULL, NULL, 0, 'auto', '[]', '[]', '', ?3)",
+                    params![bid, final_id, now],
+                )?;
+            }
+        }
+
+        let mut out = occ.clone();
+        out.id = final_id;
+        Ok((out, preserved_manual))
+    }
+
+    /// Marks stale occurrences in a commit (whose locator vanished on rescan) as `needs_rebind`
+    /// without deleting historical manual bindings!
+    pub fn mark_stale_part_occurrences_needs_rebind(
+        &self,
+        commit_id: &str,
+        file_id: &str,
+        active_occurrence_ids: &[String],
+    ) -> VaultResult<u64> {
+        let active_set: std::collections::HashSet<&str> =
+            active_occurrence_ids.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM part_occurrences WHERE commit_id = ?1 AND file_id = ?2",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![commit_id, file_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let now = Utc::now().to_rfc3339();
+        let mut marked = 0u64;
+        for oid in ids {
+            if !active_set.contains(oid.as_str()) {
+                self.conn.execute(
+                    "UPDATE part_bindings SET review_state = 'needs_rebind', updated_at = ?1 WHERE occurrence_id = ?2",
+                    params![now, oid],
+                )?;
+                marked += 1;
+            }
+        }
+        Ok(marked)
+    }
+
+    pub fn update_part_binding(
+        &self,
+        part_or_occurrence_id: &str,
+        input: UpdatePartBindingInput,
+    ) -> VaultResult<PartWardrobeItem> {
+        // Resolve by occurrence_id OR part_bindings.id
+        let occ_id: String = self
+            .conn
+            .query_row(
+                "SELECT po.id FROM part_occurrences po
+                 LEFT JOIN part_bindings pb ON pb.occurrence_id = po.id
+                 WHERE po.id = ?1 OR pb.id = ?1
+                 LIMIT 1",
+                params![part_or_occurrence_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VaultError::NotFound(format!("Part occurrence not found: {part_or_occurrence_id}"))
+            })?;
+
+        let existing: PartBindingRecord = self
+            .conn
+            .query_row(
+                "SELECT id, occurrence_id, part_asset_id, display_name, slot, group_key,
+                        excluded, review_state, compatible_chars_json, tags_json, notes, updated_at
+                 FROM part_bindings WHERE occurrence_id = ?1",
+                params![occ_id],
+                Self::map_part_binding,
+            )
+            .optional()?
+            .unwrap_or_else(|| PartBindingRecord {
+                id: Uuid::new_v4().to_string(),
+                occurrence_id: occ_id.clone(),
+                part_asset_id: None,
+                display_name: None,
+                slot: None,
+                group_key: None,
+                excluded: false,
+                review_state: "auto".to_string(),
+                compatible_chars: Vec::new(),
+                tags: Vec::new(),
+                notes: String::new(),
+                updated_at: Utc::now().to_rfc3339(),
+            });
+
+        let part_asset_id = input.part_asset_id.or(existing.part_asset_id);
+        let display_name = input.display_name.or(existing.display_name);
+        let slot = input.slot.or(existing.slot);
+        let group_key = input.group_key.or(existing.group_key);
+        let excluded = input.excluded.unwrap_or(existing.excluded);
+        let review_state = input.review_state.unwrap_or_else(|| {
+            if excluded {
+                "excluded".to_string()
+            } else if existing.review_state == "auto" {
+                "confirmed".to_string()
+            } else {
+                existing.review_state
+            }
+        });
+        let compatible_chars = input.compatible_chars.unwrap_or(existing.compatible_chars);
+        let tags = input.tags.unwrap_or(existing.tags);
+        let notes = input.notes.unwrap_or(existing.notes);
+        let now = Utc::now().to_rfc3339();
+
+        self.conn.execute(
+            "INSERT INTO part_bindings (
+                id, occurrence_id, part_asset_id, display_name, slot, group_key,
+                excluded, review_state, compatible_chars_json, tags_json, notes, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(occurrence_id) DO UPDATE SET
+                part_asset_id = excluded.part_asset_id,
+                display_name = excluded.display_name,
+                slot = excluded.slot,
+                group_key = excluded.group_key,
+                excluded = excluded.excluded,
+                review_state = excluded.review_state,
+                compatible_chars_json = excluded.compatible_chars_json,
+                tags_json = excluded.tags_json,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at",
+            params![
+                existing.id,
+                occ_id,
+                part_asset_id,
+                display_name,
+                slot,
+                group_key,
+                if excluded { 1 } else { 0 },
+                review_state,
+                serde_json::to_string(&compatible_chars)?,
+                serde_json::to_string(&tags)?,
+                notes,
+                now
+            ],
+        )?;
+
+        self.get_part_wardrobe_item(&occ_id)
+    }
+
+    pub fn get_part_wardrobe_item(&self, part_or_occ_id: &str) -> VaultResult<PartWardrobeItem> {
+        let list = self.list_parts_wardrobe(None, None, None, None, None, true)?;
+        list.into_iter()
+            .find(|p| p.id == part_or_occ_id || p.occurrence_id == part_or_occ_id)
+            .ok_or_else(|| VaultError::NotFound(format!("Part not found: {part_or_occ_id}")))
+    }
+
+    pub fn list_parts_wardrobe(
+        &self,
+        query: Option<&str>,
+        slot_filter: Option<&str>,
+        character_filter: Option<&str>,
+        format_filter: Option<&str>,
+        level_filter: Option<&str>,
+        include_excluded: bool,
+    ) -> VaultResult<Vec<PartWardrobeItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                po.id, po.asset_id, a.name, c.name, po.commit_id, ver.version_label,
+                po.file_id, po.file_hash, po.source_format, po.name, po.slot,
+                po.locator_json, po.fingerprint, po.vertex_count, po.face_count,
+                po.materials_json, po.textures_json, po.bones_json, po.dependencies_json,
+                po.confidence, po.needs_review, po.warnings_json, po.created_at,
+                pb.part_asset_id, pb.display_name, pb.slot, pb.group_key, pb.excluded,
+                pb.review_state, pb.compatible_chars_json, pb.tags_json, pb.notes, pb.updated_at,
+                pv.active_version_id
+             FROM part_occurrences po
+             JOIN assets a ON a.id = po.asset_id
+             JOIN versions ver ON ver.id = po.commit_id
+             LEFT JOIN variants v ON v.id = a.legacy_variant_id
+             LEFT JOIN skins s ON s.id = v.skin_id
+             LEFT JOIN characters c ON c.id = s.character_id
+             LEFT JOIN part_bindings pb ON pb.occurrence_id = po.id
+             LEFT JOIN variants pv ON pv.id = pb.part_asset_id
+             ORDER BY po.created_at DESC, po.name ASC",
+        )?;
+
+        let q_low = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let slot_low = slot_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "all");
+        let char_low = character_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let fmt_low = format_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "all");
+        let lvl_low = level_filter.map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty() && s != "ALL");
+
+        let rows = stmt.query_map([], |row| {
+            let occ_id: String = row.get(0)?;
+            let raw_name: String = row.get(9)?;
+            let raw_slot: String = row.get(10)?;
+            let locator_str: String = row.get(11)?;
+            let mats_str: String = row.get(15)?;
+            let tex_str: String = row.get(16)?;
+            let bones_str: String = row.get(17)?;
+            let deps_str: String = row.get(18)?;
+            let needs_rev_i: i64 = row.get(20)?;
+            let warn_str: String = row.get(21)?;
+            let created_at: String = row.get(22)?;
+
+            let part_asset_id: Option<String> = row.get(23)?;
+            let disp_opt: Option<String> = row.get(24)?;
+            let slot_opt: Option<String> = row.get(25)?;
+            let group_key: Option<String> = row.get(26)?;
+            let excl_i: Option<i64> = row.get(27)?;
+            let rstate_opt: Option<String> = row.get(28)?;
+            let cchars_str: Option<String> = row.get(29)?;
+            let tags_str: Option<String> = row.get(30)?;
+            let notes_opt: Option<String> = row.get(31)?;
+            let upd_opt: Option<String> = row.get(32)?;
+            let part_commit_id: Option<String> = row.get(33)?;
+
+            let level = if part_asset_id.is_some() {
+                "L2".to_string()
+            } else {
+                "L1".to_string()
+            };
+            let display_name = disp_opt
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| raw_name.clone());
+            let slot = slot_opt
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(raw_slot);
+            let excluded = excl_i.unwrap_or(0) != 0;
+
+            Ok(PartWardrobeItem {
+                id: occ_id.clone(),
+                occurrence_id: occ_id,
+                asset_id: row.get(1)?,
+                asset_name: row.get(2)?,
+                character_name: row.get(3)?,
+                commit_id: row.get(4)?,
+                version_label: row.get(5)?,
+                file_id: row.get(6)?,
+                file_hash: row.get(7)?,
+                source_format: row.get(8)?,
+                name: raw_name,
+                display_name,
+                slot,
+                level,
+                part_asset_id,
+                part_commit_id,
+                group_key,
+                excluded,
+                review_state: rstate_opt.unwrap_or_else(|| "auto".to_string()),
+                locator: serde_json::from_str(&locator_str).unwrap_or_else(|_| serde_json::json!({})),
+                fingerprint: row.get(12)?,
+                vertex_count: row.get::<_, i64>(13)?.max(0) as u64,
+                face_count: row.get::<_, i64>(14)?.max(0) as u64,
+                materials: serde_json::from_str(&mats_str).unwrap_or_default(),
+                textures: serde_json::from_str(&tex_str).unwrap_or_default(),
+                bones: serde_json::from_str(&bones_str).unwrap_or_default(),
+                dependencies: serde_json::from_str(&deps_str).unwrap_or_default(),
+                compatible_chars: cchars_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default(),
+                tags: tags_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default(),
+                notes: notes_opt.unwrap_or_default(),
+                confidence: row.get(19)?,
+                needs_review: needs_rev_i != 0,
+                warnings: serde_json::from_str(&warn_str).unwrap_or_default(),
+                created_at: created_at.clone(),
+                updated_at: upd_opt.unwrap_or(created_at),
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for item_res in rows {
+            let item = item_res?;
+            if !include_excluded && item.excluded {
+                continue;
+            }
+            if let Some(ref sl) = slot_low {
+                if item.slot.to_ascii_lowercase() != *sl {
+                    continue;
+                }
+            }
+            if let Some(ref fm) = fmt_low {
+                if item.source_format.to_ascii_lowercase() != *fm {
+                    continue;
+                }
+            }
+            if let Some(ref lv) = lvl_low {
+                if item.level != *lv {
+                    continue;
+                }
+            }
+            if let Some(ref ch) = char_low {
+                let char_hit = item
+                    .character_name
+                    .as_deref()
+                    .map(|c| c.to_ascii_lowercase().contains(ch))
+                    .unwrap_or(false)
+                    || item
+                        .compatible_chars
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(ch));
+                if !char_hit {
+                    continue;
+                }
+            }
+            if let Some(ref q) = q_low {
+                let hit = item.display_name.to_ascii_lowercase().contains(q)
+                    || item.name.to_ascii_lowercase().contains(q)
+                    || item.asset_name.to_ascii_lowercase().contains(q)
+                    || item
+                        .group_key
+                        .as_deref()
+                        .map(|g| g.to_ascii_lowercase().contains(q))
+                        .unwrap_or(false)
+                    || item
+                        .materials
+                        .iter()
+                        .any(|m| m.to_ascii_lowercase().contains(q))
+                    || item
+                        .tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(q));
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_commit_dependencies(
+        &self,
+        owner_commit_id: &str,
+        deps: &[DependencyRecord],
+    ) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM dependencies WHERE owner_commit_id = ?1",
+            params![owner_commit_id],
+        )?;
+        for d in deps {
+            self.conn.execute(
+                "INSERT INTO dependencies (
+                    id, owner_commit_id, target_asset_id, target_commit_id, role, required, rel_path_override, notes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    d.id,
+                    owner_commit_id,
+                    d.target_asset_id,
+                    d.target_commit_id,
+                    d.role,
+                    if d.required { 1 } else { 0 },
+                    d.rel_path_override,
+                    d.notes
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_commit_dependencies(&self, owner_commit_id: &str) -> VaultResult<Vec<DependencyRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner_commit_id, target_asset_id, target_commit_id, role, required, rel_path_override, notes
+             FROM dependencies WHERE owner_commit_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![owner_commit_id], |row| {
+            Ok(DependencyRecord {
+                id: row.get(0)?,
+                owner_commit_id: row.get(1)?,
+                target_asset_id: row.get(2)?,
+                target_commit_id: row.get(3)?,
+                role: row.get(4)?,
+                required: row.get::<_, i64>(5)? != 0,
+                rel_path_override: row.get(6)?,
+                notes: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn replace_assembly_slots(
+        &self,
+        owner_commit_id: &str,
+        slots: &[AssemblySlotRecord],
+    ) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM assembly_slots WHERE owner_commit_id = ?1",
+            params![owner_commit_id],
+        )?;
+        for s in slots {
+            self.conn.execute(
+                "INSERT INTO assembly_slots (
+                    id, owner_commit_id, slot, ordinal, target_asset_id, target_commit_id, parameters_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    s.id,
+                    owner_commit_id,
+                    s.slot,
+                    s.ordinal,
+                    s.target_asset_id,
+                    s.target_commit_id,
+                    serde_json::to_string(&s.parameters)?
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_assembly_slots(&self, owner_commit_id: &str) -> VaultResult<Vec<AssemblySlotRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner_commit_id, slot, ordinal, target_asset_id, target_commit_id, parameters_json
+             FROM assembly_slots WHERE owner_commit_id = ?1 ORDER BY ordinal ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_commit_id], |row| {
+            let p_str: String = row.get(6)?;
+            Ok(AssemblySlotRecord {
+                id: row.get(0)?,
+                owner_commit_id: row.get(1)?,
+                slot: row.get(2)?,
+                ordinal: row.get(3)?,
+                target_asset_id: row.get(4)?,
+                target_commit_id: row.get(5)?,
+                parameters: serde_json::from_str(&p_str).unwrap_or_else(|_| serde_json::json!({})),
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn replace_media_tracks(
+        &self,
+        project_commit_id: &str,
+        tracks: &[MediaTrackRecord],
+    ) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM media_tracks WHERE project_commit_id = ?1",
+            params![project_commit_id],
+        )?;
+        for t in tracks {
+            self.conn.execute(
+                "INSERT INTO media_tracks (
+                    id, project_commit_id, track_kind, track_name, target_asset_id, target_commit_id,
+                    file_id, offset_us, fps_num, fps_den, in_us, out_us, speed, loop_flag, metadata_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    t.id,
+                    project_commit_id,
+                    t.track_kind,
+                    t.track_name,
+                    t.target_asset_id,
+                    t.target_commit_id,
+                    t.file_id,
+                    t.offset_us,
+                    t.fps_num,
+                    t.fps_den,
+                    t.in_us,
+                    t.out_us,
+                    t.speed,
+                    if t.loop_flag { 1 } else { 0 },
+                    serde_json::to_string(&t.metadata)?
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_media_tracks(&self, project_commit_id: &str) -> VaultResult<Vec<MediaTrackRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_commit_id, track_kind, track_name, target_asset_id, target_commit_id,
+                    file_id, offset_us, fps_num, fps_den, in_us, out_us, speed, loop_flag, metadata_json
+             FROM media_tracks WHERE project_commit_id = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![project_commit_id], |row| {
+            let m_str: String = row.get(14)?;
+            Ok(MediaTrackRecord {
+                id: row.get(0)?,
+                project_commit_id: row.get(1)?,
+                track_kind: row.get(2)?,
+                track_name: row.get(3)?,
+                target_asset_id: row.get(4)?,
+                target_commit_id: row.get(5)?,
+                file_id: row.get(6)?,
+                offset_us: row.get(7)?,
+                fps_num: row.get(8)?,
+                fps_den: row.get(9)?,
+                in_us: row.get(10)?,
+                out_us: row.get(11)?,
+                speed: row.get(12)?,
+                loop_flag: row.get::<_, i64>(13)? != 0,
+                metadata: serde_json::from_str(&m_str).unwrap_or_else(|_| serde_json::json!({})),
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn insert_job(&self, job: &JobRecord) -> VaultResult<()> {
+        let res_str = job.result.as_ref().map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "INSERT INTO jobs (
+                id, kind, input_hash, status, progress, stage, message,
+                error_code, error_detail, result_json, artifact_path, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                job.id,
+                job.kind,
+                job.input_hash,
+                job.status,
+                job.progress,
+                job.stage,
+                job.message,
+                job.error_code,
+                job.error_detail,
+                res_str,
+                job.artifact_path,
+                job.created_at,
+                job.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_job(&self, job: &JobRecord) -> VaultResult<()> {
+        let res_str = job.result.as_ref().map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE jobs SET
+                status = ?1, progress = ?2, stage = ?3, message = ?4,
+                error_code = ?5, error_detail = ?6, result_json = ?7,
+                artifact_path = ?8, updated_at = ?9
+             WHERE id = ?10",
+            params![
+                job.status,
+                job.progress,
+                job.stage,
+                job.message,
+                job.error_code,
+                job.error_detail,
+                res_str,
+                job.artifact_path,
+                job.updated_at,
+                job.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_job(&self, job_id: &str) -> VaultResult<JobRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, input_hash, status, progress, stage, message,
+                        error_code, error_detail, result_json, artifact_path, created_at, updated_at
+                 FROM jobs WHERE id = ?1",
+                params![job_id],
+                Self::map_job,
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Job not found: {job_id}")))
+    }
+
+    pub fn list_jobs(&self, limit: usize) -> VaultResult<Vec<JobRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, input_hash, status, progress, stage, message,
+                    error_code, error_detail, result_json, artifact_path, created_at, updated_at
+             FROM jobs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_job)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn insert_lease(&self, lease: &LeaseRecord) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT INTO leases (id, job_id, commit_id, file_hash, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                lease.id,
+                lease.job_id,
+                lease.commit_id,
+                lease.file_hash,
+                lease.expires_at,
+                lease.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_active_leases(&self) -> VaultResult<Vec<LeaseRecord>> {
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job_id, commit_id, file_hash, expires_at, created_at
+             FROM leases WHERE expires_at > ?1",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            Ok(LeaseRecord {
+                id: row.get(0)?,
+                job_id: row.get(1)?,
+                commit_id: row.get(2)?,
+                file_hash: row.get(3)?,
+                expires_at: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_leases_for_job(&self, job_id: &str) -> VaultResult<()> {
+        self.conn
+            .execute("DELETE FROM leases WHERE job_id = ?1", params![job_id])?;
+        Ok(())
+    }
+
+    /// Lists all referenced commit IDs across `dependencies`, `assembly_slots`, and `media_tracks` for GC protection!
+    pub fn list_all_referenced_target_commits(&self) -> VaultResult<Vec<String>> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT DISTINCT target_commit_id FROM dependencies WHERE target_commit_id IS NOT NULL",
+            "SELECT DISTINCT target_commit_id FROM assembly_slots WHERE target_commit_id IS NOT NULL",
+            "SELECT DISTINCT target_commit_id FROM media_tracks WHERE target_commit_id IS NOT NULL",
+        ] {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_part_binding(row: &rusqlite::Row<'_>) -> rusqlite::Result<PartBindingRecord> {
+        let excl: i64 = row.get(6)?;
+        let cc_str: String = row.get(8)?;
+        let tg_str: String = row.get(9)?;
+        Ok(PartBindingRecord {
+            id: row.get(0)?,
+            occurrence_id: row.get(1)?,
+            part_asset_id: row.get(2)?,
+            display_name: row.get(3)?,
+            slot: row.get(4)?,
+            group_key: row.get(5)?,
+            excluded: excl != 0,
+            review_state: row.get(7)?,
+            compatible_chars: serde_json::from_str(&cc_str).unwrap_or_default(),
+            tags: serde_json::from_str(&tg_str).unwrap_or_default(),
+            notes: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    }
+
+    fn map_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
+        let res_str: Option<String> = row.get(9)?;
+        Ok(JobRecord {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            input_hash: row.get(2)?,
+            status: row.get(3)?,
+            progress: row.get(4)?,
+            stage: row.get(5)?,
+            message: row.get(6)?,
+            error_code: row.get(7)?,
+            error_detail: row.get(8)?,
+            result: res_str.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+            artifact_path: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
     }
 
     // -------------------------------------------------------------------------

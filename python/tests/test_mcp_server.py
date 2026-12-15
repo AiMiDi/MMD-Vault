@@ -512,6 +512,210 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
+            # --- Wave 3 M4-M9 & Custom Categories endpoints (exact #115 vault-engine DTOs) ---
+            if method == "POST" and self.path == "/api/v2/parts/index":
+                assert body.get("commitId"), "IndexPartsRequest requires commitId"
+                self._send_json(
+                    200,
+                    {
+                        "commitId": body["commitId"],
+                        "indexedCount": 2,
+                        "preservedBindings": 1,
+                        "needsRebindCount": 0,
+                        "parts": [
+                            {
+                                "id": "part-occ-1",
+                                "name": "AC_T_01_偏肩长上衣",
+                                "displayName": "偏肩长上衣",
+                                "slot": "top",
+                                "sourceFormat": "blend",
+                                "vertexCount": 41052,
+                            },
+                            {
+                                "id": "part-occ-2",
+                                "name": "AC_Full",
+                                "displayName": "原服装完整版",
+                                "slot": "outfit",
+                                "sourceFormat": "pmx",
+                                "vertexCount": 43731,
+                            },
+                        ],
+                        "warnings": [],
+                    },
+                )
+                return
+
+            if method == "GET" and self.path.startswith("/api/v2/parts"):
+                self._send_json(
+                    200,
+                    {
+                        "parts": [
+                            {
+                                "id": "part-occ-1",
+                                "occurrenceId": "part-occ-1",
+                                "assetId": "asset-1",
+                                "assetName": "安克雷奇_睡衣",
+                                "slot": "top",
+                                "level": "L1",
+                                "sourceFormat": "blend",
+                                "name": "AC_T_01_偏肩长上衣",
+                                "displayName": "偏肩长上衣",
+                                "vertexCount": 41052,
+                                "needsReview": False,
+                            }
+                        ],
+                        "total": 1,
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/parts/part-occ-1/extract":
+                self._send_json(
+                    201,
+                    {
+                        "partAssetId": "part-asset-1",
+                        "commitId": "part-commit-1",
+                        "versionLabel": "v1.0",
+                        "partName": body.get("partName", "偏肩长上衣"),
+                        "level": "L2",
+                        "fileCount": 4,
+                        "totalBytes": 14_108_513,
+                        "warnings": [],
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/media/pairings/preview":
+                assert body.get("commitId"), "PreviewAudioPairingsRequest requires commitId"
+                self._send_json(
+                    200,
+                    [
+                        {
+                            "vmdFileId": "vmd-1",
+                            "vmdRelPath": "StepTest.vmd",
+                            "wavFileId": "wav-1",
+                            "wavRelPath": "StepTest.wav",
+                            "wavBlake3Hash": "ab" * 32,
+                            "confidence": 0.96,
+                            "durationDiffMs": 12,
+                            "reasons": ["same_directory", "stem_match"],
+                            "sameNameConflict": False,
+                        }
+                    ],
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/assemblies/resolve":
+                assert body.get("name"), "ResolveAssemblyRequest requires name"
+                assert isinstance(body.get("slots"), list) and body["slots"]
+                for s in body["slots"]:
+                    assert s.get("slot") and s.get("assetId") and s.get("commitId")
+                self._send_json(
+                    200,
+                    {
+                        "name": body["name"],
+                        "slots": body["slots"],
+                        "dependencies": [],
+                        "totalBytes": 63_400_000,
+                        "compatibility": {
+                            "overall": "compatible",
+                            "rig": "compatible",
+                            "textures": "compatible",
+                            "geometry": "compatible",
+                            "motion": "unverified",
+                            "issues": [],
+                        },
+                        "allowedOutputs": ["sources", "pmx", "blend"],
+                        "manifestHash": "cd" * 32,
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/assemblies/build":
+                assert body.get("targetFormat") in ("sources", "pmx", "blend")
+                assert body.get("outfitCommitId") or body.get("resolveRequest")
+                self._send_json(
+                    200,
+                    {
+                        "jobId": "job-asm-1",
+                        "status": "succeeded",
+                        "targetFormat": body["targetFormat"],
+                        "downloadUrl": "/api/v2/downloads/dl-asm-1/content",
+                        "outputAssetId": None,
+                        "outputCommitId": None,
+                        "verificationReport": {
+                            "ok": True,
+                            "engine": "blender-5.3.1",
+                            "vertexCount": 78850,
+                            "boneCount": 267,
+                            "materialCount": 27,
+                            "missingTextures": [],
+                            "warnings": [],
+                            "errors": [],
+                            "physicsVerified": False,
+                        },
+                    },
+                )
+                return
+
+            if method == "GET" and self.path == "/api/v2/categories":
+                self._send_json(
+                    200,
+                    {
+                        "categories": [
+                            {
+                                "id": "cat-1",
+                                "parentId": None,
+                                "name": "碧蓝航线",
+                                "kind": "custom",
+                                "color": "#38bdf8",
+                                "icon": "folder",
+                                "sortOrder": 0,
+                                "assetCount": 4,
+                            },
+                            {
+                                "id": "cat-2",
+                                "parentId": "cat-1",
+                                "name": "动作音频",
+                                "kind": "motion",
+                                "color": "#a855f7",
+                                "icon": "music",
+                                "sortOrder": 1,
+                                "assetCount": 2,
+                            },
+                        ],
+                        "assetCategories": {"asset-1": ["cat-1"]},
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/categories":
+                self._send_json(
+                    201,
+                    {
+                        "id": "cat-new",
+                        "parentId": body.get("parentId"),
+                        "name": body["name"],
+                        "kind": body.get("kind", "custom"),
+                        "color": body.get("color", "#38bdf8"),
+                        "icon": body.get("icon", "folder"),
+                        "sortOrder": body.get("sortOrder", 0),
+                        "assetCount": 0,
+                    },
+                )
+                return
+
+            if method == "PUT" and self.path == "/api/v2/assets/asset-1/categories":
+                self._send_json(
+                    200,
+                    {
+                        "assetId": "asset-1",
+                        "categoryIds": body.get("categoryIds", []),
+                        "assetKind": body.get("assetKind", "model"),
+                    },
+                )
+                return
+
             self._send_json(404, {"error": f"Unknown route {method} {self.path}"})
 
         def _send_json(self, status: int, obj: Any) -> None:
@@ -597,6 +801,14 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "submit_workspace_changes",
         "get_storage_stats",
         "check_mmd_compatibility",
+        "index_parts",
+        "search_parts",
+        "extract_part_asset",
+        "preview_audio_pairings",
+        "resolve_outfit_assembly",
+        "build_outfit_assembly",
+        "list_categories",
+        "assign_asset_categories",
     }
 
 
@@ -736,7 +948,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 18
+    assert len(json.loads(lines[1])["result"]["tools"]) == 26
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -1114,6 +1326,55 @@ def test_mvault_cli_v2_subcommands_against_mock_api(mock_api, tmp_path: Path):
     assert "骨骼覆盖率: 100.0%" in p_cp.stdout
     assert "ウィンク２" in p_cp.stdout
 
+    # Wave 3 M4-M9 + Custom Categories mvault subcommands (exact #115 DTOs)
+    p_pi = run_mv("parts-index", "--commit", "c-1")
+    assert "偏肩长上衣" in p_pi.stdout
+
+    p_ps = run_mv("parts-search", "--slot", "top", "--q", "上衣", "--format", "blend")
+    assert "AC_T_01_偏肩长上衣" in p_ps.stdout or "偏肩长上衣" in p_ps.stdout
+
+    p_pe = run_mv("part-extract", "part-occ-1", "--name", "偏肩长上衣", "--include-blend", "--json")
+    assert json.loads(p_pe.stdout)["partAssetId"] == "part-asset-1"
+
+    p_ap = run_mv("audio-pairings", "--commit", "c-vmd", "--extra-audio-commit", "c-wav")
+    assert "StepTest.wav" in p_ap.stdout
+
+    p_or = run_mv(
+        "outfit-resolve",
+        "--name",
+        "睡衣搭配",
+        "--slot",
+        "body:asset-body:c-body",
+        "--slot",
+        "top:part-asset-1:part-commit-1",
+    )
+    assert "compatible" in p_or.stdout
+
+    p_ob = run_mv(
+        "outfit-build",
+        "--name",
+        "睡衣搭配",
+        "--slot",
+        "body:asset-body:c-body",
+        "--slot",
+        "top:part-asset-1:part-commit-1",
+        "--format",
+        "blend",
+        "--json",
+    )
+    assert json.loads(p_ob.stdout)["jobId"] == "job-asm-1"
+
+    p_cats = run_mv("categories")
+    assert "碧蓝航线" in p_cats.stdout
+
+    p_cat_new = run_mv("categories", "--create", "精修合集", "--color", "#f43f5e", "--json")
+    assert json.loads(p_cat_new.stdout)["id"] == "cat-new"
+
+    p_ag = run_mv("assign-group", "asset-1", "--category-ids", "cat-1,cat-new", "--kind", "outfit", "--json")
+    ag_obj = json.loads(p_ag.stdout)
+    assert ag_obj["categoryIds"] == ["cat-1", "cat-new"]
+    assert ag_obj["assetKind"] == "outfit"
+
 
 def test_mcp_wave2_workspace_storage_and_compat_tools(mock_api):
     url, state = mock_api
@@ -1209,3 +1470,150 @@ def test_mcp_wave2_workspace_storage_and_compat_tools(mock_api):
     assert ("POST", "/api/v2/workspaces/ws-1/submit") in seen
     assert ("GET", "/api/v2/storage/stats") in seen
     assert ("POST", "/api/v2/compatibility/preview") in seen
+
+
+def test_mcp_wave3_parts_media_assembly_and_custom_categories_tools(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_tool(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is False, resp["result"]["content"][0]["text"]
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 19. index_parts (direct commitId + auto-resolving assetId -> head commit)
+    idx = call_tool(401, "index_parts", {"commitId": "c-1", "includeBlend": True})
+    assert idx["indexedCount"] == 2
+    assert idx["preservedBindings"] == 1
+    idx_from_asset = call_tool(4011, "index_parts", {"assetId": "asset-1"})
+    assert idx_from_asset["commitId"] == "c-2"
+
+    # 20. search_parts (verifies exact ?q=...&format=... query params for both primary & alias keys)
+    found = call_tool(402, "search_parts", {"slot": "top", "q": "上衣", "format": "blend"})
+    assert found["total"] == 1
+    assert found["parts"][0]["name"] == "AC_T_01_偏肩长上衣"
+    search_reqs = [p for m, p, _ in state.requests if m == "GET" and p.startswith("/api/v2/parts?")]
+    assert search_reqs and "q=" in search_reqs[-1] and "format=blend" in search_reqs[-1]
+    call_tool(4021, "search_parts", {"query": "旗袍", "sourceFormat": "pmx"})
+    search_reqs2 = [p for m, p, _ in state.requests if m == "GET" and p.startswith("/api/v2/parts?")]
+    assert "q=" in search_reqs2[-1] and "format=pmx" in search_reqs2[-1]
+
+    # 21. extract_part_asset
+    ext = call_tool(
+        403,
+        "extract_part_asset",
+        {"partId": "part-occ-1", "partName": "偏肩长上衣", "includeBlend": True},
+    )
+    assert ext["partAssetId"] == "part-asset-1"
+    assert ext["level"] == "L2"
+
+    # 22. preview_audio_pairings
+    pair = call_tool(
+        404,
+        "preview_audio_pairings",
+        {"commitId": "c-vmd", "extraAudioCommitIds": ["c-wav"]},
+    )
+    assert isinstance(pair, list) and len(pair) == 1
+    assert pair[0]["wavRelPath"] == "StepTest.wav"
+
+    # 23. resolve_outfit_assembly (explicit slots + baseAssetId/source_bundle/both normalization)
+    slots = [
+        {"slot": "body", "assetId": "asset-body", "commitId": "c-body"},
+        {"slot": "top", "assetId": "part-asset-1", "commitId": "part-commit-1"},
+    ]
+    res = call_tool(
+        405,
+        "resolve_outfit_assembly",
+        {"name": "安克雷奇_睡衣组合", "slots": slots, "requestedOutputs": ["sources", "pmx", "blend"]},
+    )
+    assert res["compatibility"]["overall"] == "compatible"
+    assert "blend" in res["allowedOutputs"]
+
+    res_norm = call_tool(
+        4051,
+        "resolve_outfit_assembly",
+        {
+            "baseAssetId": "asset-body",
+            "baseCommitId": "c-body",
+            "slots": [{"slot": "top", "targetAssetId": "part-asset-1", "targetCommitId": "part-commit-1"}],
+            "requestedOutputs": ["source_bundle", "both"],
+        },
+    )
+    assert res_norm["name"] == "未命名搭配"
+    assert [s["slot"] for s in res_norm["slots"]] == ["body", "top"]
+
+    # 24. build_outfit_assembly (shorthand slots auto-wrapped into resolveRequest + source_bundle normalization)
+    built = call_tool(
+        406,
+        "build_outfit_assembly",
+        {
+            "name": "安克雷奇_睡衣组合",
+            "slots": slots,
+            "targetFormat": "blend",
+            "runTestMotionCommitId": "c-vmd",
+        },
+    )
+    assert built["jobId"] == "job-asm-1"
+    assert built["verificationReport"]["ok"] is True
+    assert built["verificationReport"]["physicsVerified"] is False
+
+    built_src = call_tool(
+        4061,
+        "build_outfit_assembly",
+        {"outfitCommitId": "c-outfit-1", "targetFormat": "source_bundle", "vmdCommitId": "c-vmd"},
+    )
+    assert built_src["targetFormat"] == "sources"
+
+    # 25. list_categories (all + kind filter)
+    cats_all = call_tool(407, "list_categories", {})
+    assert len(cats_all["categories"]) == 2
+    cats_motion = call_tool(408, "list_categories", {"kind": "motion"})
+    assert len(cats_motion["categories"]) == 1
+    assert cats_motion["categories"][0]["id"] == "cat-2"
+
+    # 26. assign_asset_categories (standalone create + direct assign + create-and-assign)
+    created_only = call_tool(
+        409,
+        "assign_asset_categories",
+        {"createCategory": {"name": "精修收藏", "kind": "custom", "color": "#f43f5e"}},
+    )
+    assert created_only["id"] == "cat-new"
+
+    assigned = call_tool(
+        410,
+        "assign_asset_categories",
+        {"assetId": "asset-1", "categoryIds": ["cat-1"], "assetKind": "outfit"},
+    )
+    assert assigned["categoryIds"] == ["cat-1"]
+    assert assigned["assetKind"] == "outfit"
+
+    combo = call_tool(
+        411,
+        "assign_asset_categories",
+        {
+            "assetId": "asset-1",
+            "categoryIds": ["cat-1"],
+            "createCategory": {"name": "新建并归组", "color": "#22c55e"},
+        },
+    )
+    assert combo["createdCategory"]["id"] == "cat-new"
+    assert combo["assignment"]["categoryIds"] == ["cat-1", "cat-new"]
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("POST", "/api/v2/parts/index") in seen
+    assert any(m == "GET" and p.startswith("/api/v2/parts?") for m, p in seen)
+    assert ("POST", "/api/v2/parts/part-occ-1/extract") in seen
+    assert ("POST", "/api/v2/media/pairings/preview") in seen
+    assert ("POST", "/api/v2/assemblies/resolve") in seen
+    assert ("POST", "/api/v2/assemblies/build") in seen
+    assert ("GET", "/api/v2/categories") in seen
+    assert ("POST", "/api/v2/categories") in seen
+    assert ("PUT", "/api/v2/assets/asset-1/categories") in seen

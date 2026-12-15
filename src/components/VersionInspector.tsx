@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Box,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -18,10 +19,12 @@ import {
   RotateCcw,
   ScanLine,
   Star,
+  Tag,
 } from 'lucide-react';
 import type {
   AssetAvailability,
   AssetGraphResponse,
+  CategoryRecord,
   FileRole,
   GraphCommitNode,
   RefKind,
@@ -30,7 +33,13 @@ import type {
   VersionFile,
   VersionRecord,
 } from '../types/models';
-import { FILE_ROLE_META, formatBytes, shortHash } from '../utils/format';
+import {
+  assetKindLabel,
+  FILE_ROLE_META,
+  formatBytes,
+  PRESET_ASSET_KINDS,
+  shortHash,
+} from '../utils/format';
 import { BranchGraph } from './BranchGraph';
 
 interface VersionInspectorProps {
@@ -48,6 +57,7 @@ interface VersionInspectorProps {
   onOpenRestore: (version: VersionRecord) => void;
   onOpenCreateBranch: (commit: GraphCommitNode) => void;
   onOpenDownload: (commit: GraphCommitNode) => void;
+  onOpenPreview3d?: (commit: GraphCommitNode) => void;
   onOpenMerge: () => void;
   onDeleteRef?: (kind: RefKind, name: string) => void;
   onToggleRelease: (version: VersionRecord) => void;
@@ -59,6 +69,10 @@ interface VersionInspectorProps {
   onOpenSnapshot: () => void;
   onOpenFolder: (path: string) => void;
   onCopyPath: (path: string) => void;
+  categories?: CategoryRecord[];
+  assignedCategoryIds?: string[];
+  assetKind?: string;
+  onSaveAssetCategories?: (categoryIds: string[], assetKind?: string) => Promise<void>;
 }
 
 const FILE_GROUP_ORDER: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd', 'thumbnail', 'other'];
@@ -103,6 +117,7 @@ export function VersionInspector({
   onOpenRestore,
   onOpenCreateBranch,
   onOpenDownload,
+  onOpenPreview3d,
   onOpenMerge,
   onDeleteRef,
   onToggleRelease,
@@ -114,10 +129,18 @@ export function VersionInspector({
   onOpenSnapshot,
   onOpenFolder,
   onCopyPath,
+  categories = [],
+  assignedCategoryIds = [],
+  assetKind = 'model',
+  onSaveAssetCategories,
 }: VersionInspectorProps) {
   const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [compareMode, setCompareMode] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [groupPopoverOpen, setGroupPopoverOpen] = useState(false);
+  const [draftCategoryIds, setDraftCategoryIds] = useState<string[]>([]);
+  const [draftAssetKind, setDraftAssetKind] = useState<string>('model');
+  const [savingCategories, setSavingCategories] = useState(false);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     blend: true,
     pmx: true,
@@ -307,6 +330,150 @@ export function VersionInspector({
               </span>
             )}
           </div>
+        </div>
+
+        {/* Custom Groups & Asset Type Row (#109) */}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/35 text-purple-200 text-[10.5px] font-medium">
+              <Tag className="w-2.5 h-2.5" />
+              <span>{assetKindLabel(assetKind)}</span>
+            </span>
+            {assignedCategoryIds.map((cid) => {
+              const cat = categories.find((c) => c.id === cid);
+              if (!cat) return null;
+              return (
+                <span
+                  key={cat.id}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#101319] border border-[#2A3346] text-[#CBD6E8] text-[10.5px]"
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: cat.color || '#38bdf8' }}
+                  />
+                  <span>{cat.name}</span>
+                </span>
+              );
+            })}
+            {onSaveAssetCategories && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!groupPopoverOpen) {
+                    setDraftCategoryIds([...assignedCategoryIds]);
+                    setDraftAssetKind(assetKind || 'model');
+                  }
+                  setGroupPopoverOpen((v) => !v);
+                }}
+                className="px-2 py-0.5 rounded bg-[#1B2435] hover:bg-[#24324A] border border-[#324975] text-[10.5px] font-medium text-[#9CC0FF] transition cursor-pointer"
+              >
+                + 归入分组 / 改类型
+              </button>
+            )}
+          </div>
+
+          {groupPopoverOpen && onSaveAssetCategories && (
+            <div
+              data-testid="asset-group-popover"
+              className="p-2.5 rounded-xl bg-[#0F1218] border border-[#344C7A] space-y-2.5 shadow-lg"
+            >
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-[#CBD5E8]">所属自定义分组（可多选）</div>
+                {categories.length === 0 ? (
+                  <div className="text-[11px] text-[#788296]">
+                    请先在左侧「自定义分组与类型」新建分组
+                  </div>
+                ) : (
+                  <div className="max-h-32 overflow-y-auto space-y-1">
+                    {categories.map((cat) => {
+                      const checked = draftCategoryIds.includes(cat.id);
+                      return (
+                        <label
+                          key={cat.id}
+                          className="flex items-center gap-2 px-2 py-1 rounded hover:bg-[#171C26] text-[11.5px] text-[#DCE3F0] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setDraftCategoryIds((prev) =>
+                                prev.includes(cat.id)
+                                  ? prev.filter((id) => id !== cat.id)
+                                  : [...prev, cat.id],
+                              )
+                            }
+                            className="accent-[#4F8CFF] cursor-pointer"
+                          />
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: cat.color || '#38bdf8' }}
+                          />
+                          <span className="truncate">{cat.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5 pt-1 border-t border-[#1F2533]">
+                <div className="text-[11px] font-semibold text-[#CBD5E8]">资产类型（支持自定义）</div>
+                <div className="flex flex-wrap gap-1">
+                  {PRESET_ASSET_KINDS.map((pk) => (
+                    <button
+                      key={pk.key}
+                      type="button"
+                      onClick={() => setDraftAssetKind(pk.key)}
+                      className={`px-2 py-0.5 rounded border text-[10.5px] cursor-pointer ${
+                        draftAssetKind === pk.key
+                          ? 'bg-[#253046] border-[#4F8CFF]/50 text-[#9CC0FF]'
+                          : 'bg-[#171B24] border-[#262D3B] text-[#98A3B8] hover:text-white'
+                      }`}
+                    >
+                      {pk.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={draftAssetKind}
+                  onChange={(e) => setDraftAssetKind(e.target.value)}
+                  placeholder="输入自定义类型（如：精修素体、二创换装）"
+                  aria-label="自定义资产类型"
+                  className="w-full h-7 px-2 rounded-lg bg-[#171B24] border border-[#2A3244] text-[11.5px] text-white placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setGroupPopoverOpen(false)}
+                  className="h-7 px-2.5 rounded-lg bg-[#1B202C] text-[11px] text-[#A2ACC0] hover:text-white cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={savingCategories}
+                  onClick={async () => {
+                    setSavingCategories(true);
+                    try {
+                      await onSaveAssetCategories(
+                        draftCategoryIds,
+                        draftAssetKind.trim() || 'model',
+                      );
+                      setGroupPopoverOpen(false);
+                    } finally {
+                      setSavingCategories(false);
+                    }
+                  }}
+                  className="h-7 px-3 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-45 text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  保存分组与类型
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Work Directory Row */}
@@ -632,8 +799,21 @@ export function VersionInspector({
           </button>
         </div>
 
-        {/* Secondary Compact Row: Compare / Release / SavePoints / NAS Push */}
-        <div className="grid grid-cols-3 gap-1.5">
+        {/* Secondary Compact Row: 3D Preview / Compare / Release / SavePoints */}
+        <div className="grid grid-cols-2 gap-1.5">
+          {onOpenPreview3d && (
+            <button
+              type="button"
+              disabled={!v2Enabled || !selectedCommit}
+              onClick={() => selectedCommit && onOpenPreview3d(selectedCommit)}
+              title="打开交互式 Three.js 3D 视口，检视材质分区、线框、骨架与刚体"
+              className="h-7 px-2 rounded-lg bg-[#162236] hover:bg-[#1E2E4A] disabled:opacity-35 disabled:cursor-not-allowed border border-[#2F4A75] text-[11px] font-medium text-[#A9CCFF] flex items-center justify-center gap-1 transition cursor-pointer"
+            >
+              <Box className="w-3 h-3 text-[#6AA3FF]" />
+              <span>3D 预览</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={graphCommits.length < 2 && compareSelection.length < 2}

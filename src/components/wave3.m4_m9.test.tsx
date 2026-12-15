@@ -1,0 +1,439 @@
+import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  buildDemoCategories,
+  buildDemoMediaTracks,
+  buildDemoParts,
+  buildDemoPreview3d,
+  buildDemoResolveAssembly,
+} from '../data/wave3DemoData';
+import { DEMO_LIBRARY, buildDemoVariantDetail, buildDemoAssetGraph } from '../data/demoData';
+import { MediaStudioView } from './MediaStudioView';
+import { OutfitBuilderView } from './OutfitBuilderView';
+import { PartsWardrobeView } from './PartsWardrobeView';
+import { Sidebar } from './Sidebar';
+import { VersionInspector } from './VersionInspector';
+import { Preview3DModal } from './modals/Preview3DModal';
+import type { AssemblySlotInput, JobStatusRecord } from '../types/models';
+
+describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
+  it('M4 PartsWardrobeView filters parts, saves manual binding edits, and triggers L2 extraction', async () => {
+    const parts = buildDemoParts();
+    const onUpdateBinding = vi.fn().mockResolvedValue(undefined);
+    const onExtractPart = vi.fn().mockResolvedValue(undefined);
+    const onSendToOutfit = vi.fn();
+
+    render(
+      <PartsWardrobeView
+        parts={parts}
+        loading={false}
+        indexing={false}
+        canIndexCurrent={true}
+        currentCommitLabel="睡衣 v1.4"
+        onRefresh={vi.fn()}
+        onIndexCurrentCommit={vi.fn()}
+        onUpdateBinding={onUpdateBinding}
+        onExtractPart={onExtractPart}
+        onSendToOutfit={onSendToOutfit}
+      />,
+    );
+
+    // Filter to 发型 slot
+    fireEvent.click(screen.getByRole('button', { name: '发型' }));
+    const hairPart = parts.find((p) => p.slot === 'hair')!;
+    expect(screen.getByText(hairPart.displayName)).toBeInTheDocument();
+
+    // Open inline manual binding editor and update name + groupKey
+    const editBtn = screen.getByTitle('重命名、改槽位或手动分组（重扫保留人工绑定）');
+    fireEvent.click(editBtn);
+
+    const editor = screen.getByTestId(`part-editor-${hairPart.id}`);
+    fireEvent.change(within(editor).getByPlaceholderText('显示名称'), {
+      target: { value: '双辫长发-人工纠偏版' },
+    });
+    fireEvent.change(within(editor).getByPlaceholderText('分组键 (groupKey)'), {
+      target: { value: 'anchorage-hair-v2' },
+    });
+    fireEvent.click(within(editor).getByRole('button', { name: '保存绑定' }));
+
+    await waitFor(() => {
+      expect(onUpdateBinding).toHaveBeenCalledWith(hairPart.id, {
+        displayName: '双辫长发-人工纠偏版',
+        slot: 'hair',
+        groupKey: 'anchorage-hair-v2',
+        reviewState: 'confirmed',
+      });
+    });
+
+    // Trigger L2 part extraction
+    fireEvent.click(screen.getByRole('button', { name: '提取为独立部件 (L2)' }));
+    await waitFor(() => {
+      expect(onExtractPart).toHaveBeenCalledWith(hairPart);
+    });
+  });
+
+  it('M5 MediaStudioView switches standalone VMD/WAV projects, surfaces same-name BLAKE3 conflict, adjusts integer offsetUs, and saves tracks', async () => {
+    const media = buildDemoMediaTracks();
+    const onSaveTracks = vi.fn().mockResolvedValue(undefined);
+    const onDownloadCategory = vi.fn();
+    const onSelectMediaAsset = vi.fn();
+    const standaloneMediaAssets = [
+      {
+        id: media.assetId,
+        kind: 'motion',
+        name: '演示动作与音频',
+        legacyVariantId: null,
+        origin: 'workspace_scan',
+        status: 'active',
+        workspaceId: null,
+        workDir: 'F:\\blender\\演示动作与音频',
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+      },
+      {
+        id: 'asset-audio-ost',
+        kind: 'audio',
+        name: '港区配乐原曲集',
+        legacyVariantId: null,
+        origin: 'workspace_scan',
+        status: 'active',
+        workspaceId: null,
+        workDir: 'F:\\blender\\港区配乐原曲集',
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+      },
+    ];
+
+    render(
+      <MediaStudioView
+        data={media}
+        loading={false}
+        mediaAssets={standaloneMediaAssets}
+        selectedMediaAssetId={media.assetId}
+        onSelectMediaAsset={onSelectMediaAsset}
+        onRefresh={vi.fn()}
+        onSaveTracks={onSaveTracks}
+        onDownloadCategory={onDownloadCategory}
+      />,
+    );
+
+    // Standalone VMD/WAV project selector renders both projects and switches cleanly (#119)
+    const selector = screen.getByTestId('media-asset-selector');
+    expect(within(selector).getByText('演示动作与音频')).toBeInTheDocument();
+    fireEvent.click(within(selector).getByRole('button', { name: /港区配乐原曲集/ }));
+    expect(onSelectMediaAsset).toHaveBeenCalledWith('asset-audio-ost');
+
+    // Same-name-conflict warning must be visible
+    expect(screen.getByText('同名异内容')).toBeInTheDocument();
+
+    // Adjust first motion track offset by +2 frames (0 -> 33,333 -> 66,666 µs)
+    const firstTrack = screen.getByTestId('media-track-trk-dancer-a');
+    fireEvent.click(within(firstTrack).getByRole('button', { name: '+1帧' }));
+    fireEvent.click(within(firstTrack).getByRole('button', { name: '+1帧' }));
+
+    // Adopt the second pairing candidate explicitly
+    const pairingList = screen.getByTestId('audio-pairing-list');
+    const adoptButtons = within(pairingList).getAllByRole('button', { name: /采纳此配对|已选定此音频/ });
+    fireEvent.click(adoptButtons[1]);
+
+    // Save new commit with integer offsetUs
+    fireEvent.change(
+      screen.getByPlaceholderText(/填写新版本备注/),
+      { target: { value: '校准人声起始偏移 +1 帧' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: '保存配对与偏移为新版本' }));
+
+    await waitFor(() => {
+      expect(onSaveTracks).toHaveBeenCalledTimes(1);
+    });
+    const req = onSaveTracks.mock.calls[0][0];
+    expect(req.audioFileId).toBe('f-wav-2');
+    const savedMotion = req.tracks.find((t: { id: string }) => t.id === 'trk-dancer-a');
+    expect(Number.isInteger(savedMotion.offsetUs)).toBe(true);
+    expect(savedMotion.offsetUs).toBe(66_666);
+  });
+
+  it('M6 Preview3DModal disables heatmap on topology mismatch and toggles viewer overlays safely in jsdom', async () => {
+    const demo3d = buildDemoPreview3d('ver-ac-14', 'ver-ac-12');
+    const mismatched = {
+      ...demo3d,
+      vertexDiff: {
+        topologyMatched: false,
+        coveragePct: 42,
+        reason: '顶点数从 82,400 变更为 85,240，拓扑不一致',
+        changedVertexCount: 0,
+        weightChangedCount: 0,
+        positionChangedCount: 0,
+      },
+    };
+
+    const { rerender } = render(
+      <Preview3DModal
+        open={true}
+        onClose={vi.fn()}
+        titleSubtitle="睡衣 · v1.4 对比 v1.2"
+        data={mismatched}
+        loading={false}
+        error={null}
+      />,
+    );
+
+    // Topology mismatch banner is shown & heatmap toggle strictly disabled
+    expect(screen.getByTestId('preview3d-topology-mismatch')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '差异热力图' })).toBeDisabled();
+    expect(screen.getByTestId('preview3d-disclaimer')).toBeInTheDocument();
+
+    // Toggling wireframe / bones / rigid bodies works cleanly without WebGL crash
+    fireEvent.click(screen.getByRole('button', { name: '线框' }));
+    fireEvent.click(screen.getByRole('button', { name: '骨骼' }));
+    fireEvent.click(screen.getByRole('button', { name: '刚体' }));
+
+    // Re-render with matched topology -> heatmap button becomes enabled
+    rerender(
+      <Preview3DModal
+        open={true}
+        onClose={vi.fn()}
+        titleSubtitle="睡衣 · v1.4 对比 v1.2"
+        data={demo3d}
+        loading={false}
+        error={null}
+      />,
+    );
+
+    expect(screen.queryByTestId('preview3d-topology-mismatch')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '差异热力图' })).not.toBeDisabled();
+  });
+
+  it('M7/M8/M9 OutfitBuilderView blocks L3 build when incompatible while keeping L2 sources enabled, and supports cancelling active jobs', async () => {
+    const parts = buildDemoParts();
+    const l1OnlySlots: AssemblySlotInput[] = [
+      {
+        slot: 'outfit',
+        assetId: 'asset-merged-l1',
+        commitId: 'commit-l1',
+        assetName: '未拆分整套合并网格',
+        versionLabel: 'v1.0',
+        characterName: '安克雷奇',
+        level: 'L1',
+      },
+    ];
+    const incompatibleResolved = buildDemoResolveAssembly({
+      name: '冲突测试搭配',
+      slots: l1OnlySlots,
+      requestedOutputs: ['sources', 'pmx', 'blend'],
+    });
+
+    const onBuildAssembly = vi.fn().mockResolvedValue(undefined);
+    const onCancelJob = vi.fn().mockResolvedValue(undefined);
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+
+    const runningJob: JobStatusRecord = {
+      id: 'job-assembly-001',
+      kind: 'assembly_pmx',
+      status: 'running',
+      progress: 45,
+      stage: 'libMMD 结构校验中',
+      message: '正在验证材质贴图索引与骨骼层级...',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const { rerender } = render(
+      <OutfitBuilderView
+        parts={parts}
+        initialSlots={l1OnlySlots}
+        resolved={incompatibleResolved}
+        resolving={false}
+        building={false}
+        saving={false}
+        activeJob={runningJob}
+        lastBuildResult={null}
+        onResolve={onResolve}
+        onSaveAssembly={vi.fn()}
+        onBuildAssembly={onBuildAssembly}
+        onCancelJob={onCancelJob}
+      />,
+    );
+
+    // Conflict notice visible; L3 PMX & BL buttons strictly disabled; L2 source pack enabled!
+    expect(screen.getByTestId('outfit-l3-blocked-notice')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '生成 L3 装配模型 (PMX)' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '生成 L3 装配模型 (BL)' })).toBeDisabled();
+
+    const l2Btn = screen.getByRole('button', { name: '下载 L2 原件包' });
+    expect(l2Btn).not.toBeDisabled();
+    fireEvent.click(l2Btn);
+    await waitFor(() => {
+      expect(onBuildAssembly).toHaveBeenCalledWith(
+        expect.objectContaining({ targetFormat: 'sources' }),
+      );
+    });
+
+    // Cancel running job button invokes onCancelJob
+    fireEvent.click(screen.getByRole('button', { name: '取消任务' }));
+    await waitFor(() => {
+      expect(onCancelJob).toHaveBeenCalledWith('job-assembly-001');
+    });
+
+    // Compatible combination unlocks L3 PMX & BL buttons
+    const compatibleSlots: AssemblySlotInput[] = [
+      {
+        slot: 'body',
+        assetId: 'asset-body-ac',
+        commitId: 'commit-body-1',
+        assetName: '安克雷奇高模素体',
+        versionLabel: 'v2.0',
+        characterName: '安克雷奇',
+        level: 'L3',
+      },
+      {
+        slot: 'hair',
+        assetId: 'asset-hair-ac',
+        commitId: 'commit-hair-1',
+        assetName: '安克雷奇双辫长发',
+        versionLabel: 'v1.4',
+        characterName: '安克雷奇',
+        level: 'L2',
+      },
+    ];
+    const compatibleResolved = buildDemoResolveAssembly({
+      name: '兼容测试搭配',
+      slots: compatibleSlots,
+      requestedOutputs: ['sources', 'pmx', 'blend'],
+    });
+
+    rerender(
+      <OutfitBuilderView
+        parts={parts}
+        initialSlots={compatibleSlots}
+        resolved={compatibleResolved}
+        resolving={false}
+        building={false}
+        saving={false}
+        activeJob={null}
+        lastBuildResult={null}
+        onResolve={onResolve}
+        onSaveAssembly={vi.fn()}
+        onBuildAssembly={onBuildAssembly}
+        onCancelJob={onCancelJob}
+      />,
+    );
+
+    const l3PmxBtn = screen.getByRole('button', { name: '生成 L3 装配模型 (PMX)' });
+    expect(l3PmxBtn).not.toBeDisabled();
+    fireEvent.click(l3PmxBtn);
+    await waitFor(() => {
+      expect(onBuildAssembly).toHaveBeenCalledWith(
+        expect.objectContaining({ targetFormat: 'pmx' }),
+      );
+    });
+  });
+
+  it('Custom Library Groups (#109): creates group, filters by group/type, assigns multi-group + custom asset kind, and safely deletes group', async () => {
+    const demoCats = buildDemoCategories();
+    const onSelect = vi.fn();
+    const onCreateCategory = vi.fn().mockResolvedValue(undefined);
+    const onDeleteCategory = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <Sidebar
+        characters={DEMO_LIBRARY.characters}
+        stats={DEMO_LIBRARY.stats}
+        selection={{ type: 'all' }}
+        onSelect={onSelect}
+        onOpenSettings={vi.fn()}
+        categories={demoCats.categories}
+        assetCategories={demoCats.assetCategories}
+        assetKinds={demoCats.assetKinds}
+        onCreateCategory={onCreateCategory}
+        onDeleteCategory={onDeleteCategory}
+      />,
+    );
+
+    // 1. Create a new custom group
+    fireEvent.click(screen.getByRole('button', { name: '新建分组' }));
+    fireEvent.change(screen.getByLabelText('新分组名称'), {
+      target: { value: '舞台精选' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+
+    await waitFor(() => {
+      expect(onCreateCategory).toHaveBeenCalledWith(
+        expect.objectContaining({ name: '舞台精选', kind: 'custom' }),
+      );
+    });
+
+    // 2. Click custom group to filter grid immediately
+    fireEvent.click(screen.getByRole('button', { name: /^重点精修/ }));
+    expect(onSelect).toHaveBeenCalledWith({ type: 'category', categoryId: 'cat-wip' });
+
+    // 3. Click asset-type pill to filter by kind immediately
+    fireEvent.click(screen.getByRole('button', { name: /搭配/ }));
+    expect(onSelect).toHaveBeenCalledWith({ type: 'assetKind', assetKind: 'outfit' });
+
+    // 4. Delete group shows explicit safety confirmation ("仅移除分组，不会删除任何模型或版本")
+    fireEvent.click(screen.getByLabelText('删除分组 重点精修'));
+    const confirmBox = screen.getByTestId('confirm-delete-cat-cat-wip');
+    expect(confirmBox).toHaveTextContent('仅移除分组，不会删除任何模型或版本');
+    fireEvent.click(within(confirmBox).getByRole('button', { name: '确认删除分组' }));
+    await waitFor(() => {
+      expect(onDeleteCategory).toHaveBeenCalledWith('cat-wip');
+    });
+
+    // 5. Multi-group assignment + custom asset type inside VersionInspector
+    const variant = DEMO_LIBRARY.characters[0].skins[2].variants[0];
+    const detail = buildDemoVariantDetail(variant.id)!;
+    const graph = buildDemoAssetGraph(variant.id)!;
+    const onSaveAssetCategories = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <VersionInspector
+        variant={variant}
+        detail={detail}
+        graph={graph}
+        v2Enabled={true}
+        loading={false}
+        selectedVersionId={detail.versions[0].id}
+        onSelectVersion={vi.fn()}
+        compareSelection={[]}
+        onToggleCompareSelection={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onOpenCompare={vi.fn()}
+        onOpenRestore={vi.fn()}
+        onOpenCreateBranch={vi.fn()}
+        onOpenDownload={vi.fn()}
+        onOpenMerge={vi.fn()}
+        onToggleRelease={vi.fn()}
+        onImportSavePoints={vi.fn()}
+        importingSavePoints={false}
+        nasConfigured={false}
+        pushingToNas={false}
+        onPushToNas={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onCopyPath={vi.fn()}
+        categories={demoCats.categories}
+        assignedCategoryIds={['cat-wip']}
+        assetKind="model"
+        onSaveAssetCategories={onSaveAssetCategories}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '+ 归入分组 / 改类型' }));
+    const popover = screen.getByTestId('asset-group-popover');
+    // Check a second group (multi-group membership)
+    fireEvent.click(within(popover).getByLabelText('可发布成品'));
+    // Enter custom asset type
+    fireEvent.change(within(popover).getByLabelText('自定义资产类型'), {
+      target: { value: '精修素体' },
+    });
+    fireEvent.click(within(popover).getByRole('button', { name: '保存分组与类型' }));
+
+    await waitFor(() => {
+      expect(onSaveAssetCategories).toHaveBeenCalledWith(
+        ['cat-wip', 'cat-release'],
+        '精修素体',
+      );
+    });
+  });
+});

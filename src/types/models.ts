@@ -66,6 +66,8 @@ export interface VariantSummary {
   latestMessage: string | null;
   availability?: AssetAvailability;
   sourceExists?: boolean;
+  assetKind?: string;
+  categoryIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -301,6 +303,11 @@ export interface CapabilitiesV2 {
   chunkedRead?: boolean;
   chunkedWrite?: boolean;
   mmdAnalysis?: string;
+  supportsPartsIndex?: boolean;
+  supportsMediaStudio?: boolean;
+  supports3dPreview?: boolean;
+  supportsOutfitAssembly?: boolean;
+  supportsBlendAssembly?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -317,6 +324,7 @@ export interface AssetRecord {
   workspaceId: string | null;
   workDir?: string | null;
   availability?: AssetAvailability;
+  categoryIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -853,6 +861,444 @@ export interface FileAnalysisResponse {
   summary: Record<string, unknown>;
   warnings: string[];
   cachedAt?: string | null;
+}
+
+// =============================================================================
+// M4: Parts Wardrobe Index & L2 Part Extraction
+// =============================================================================
+
+export type PartSlot =
+  | 'body'
+  | 'hair'
+  | 'top'
+  | 'bottom'
+  | 'outfit'
+  | 'shoes'
+  | 'accessory'
+  | 'material'
+  | 'physics'
+  | 'other';
+
+export type PartCapabilityLevel = 'L1' | 'L2' | 'L3';
+export type PartReviewState = 'auto' | 'confirmed' | 'excluded' | 'needs_rebind';
+
+export interface PartItem {
+  id: string;
+  occurrenceId?: string;
+  assetId: string;
+  assetName: string;
+  characterName?: string;
+  commitId: string;
+  versionLabel: string;
+  fileId: string;
+  fileHash?: string | null;
+  sourceFormat: 'pmx' | 'blend';
+  name: string;
+  displayName: string;
+  slot: PartSlot;
+  groupKey?: string | null;
+  level: PartCapabilityLevel;
+  partAssetId?: string | null;
+  partCommitId?: string | null;
+  vertexCount: number;
+  faceCount: number;
+  materials: string[];
+  textures: string[];
+  bones: string[];
+  dependencies: string[];
+  confidence: number;
+  needsReview: boolean;
+  excluded: boolean;
+  reviewState: PartReviewState;
+  compatibleChars: string[];
+  tags: string[];
+  warnings: string[];
+  notes?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface IndexPartsRequest {
+  commitId: string;
+  fileId?: string;
+  includeBlend?: boolean;
+}
+
+export interface IndexPartsResponse {
+  commitId: string;
+  indexedCount: number;
+  preservedBindings: number;
+  needsRebindCount: number;
+  parts: PartItem[];
+  warnings: string[];
+}
+
+export interface SearchPartsQuery {
+  q?: string;
+  slot?: string;
+  character?: string;
+  format?: 'pmx' | 'blend' | '';
+  level?: PartCapabilityLevel | '';
+  includeExcluded?: boolean;
+}
+
+export interface UpdatePartBindingRequest {
+  displayName?: string;
+  slot?: PartSlot;
+  groupKey?: string | null;
+  excluded?: boolean;
+  reviewState?: PartReviewState;
+  compatibleChars?: string[];
+  tags?: string[];
+  notes?: string;
+}
+
+export interface ExtractPartRequest {
+  partName?: string;
+  branchName?: string;
+  includeBlend?: boolean;
+}
+
+export interface ExtractPartResponse {
+  partAssetId: string;
+  commitId: string;
+  versionLabel: string;
+  partName: string;
+  level: PartCapabilityLevel;
+  fileCount: number;
+  totalBytes: number;
+  warnings: string[];
+}
+
+// =============================================================================
+// M5: Motion, Audio & Performance Studio
+// =============================================================================
+
+export type MediaTrackKind = 'motion' | 'camera' | 'morph' | 'light' | 'audio' | 'dancer';
+
+export interface AudioInfoResponse {
+  fileId: string;
+  commitId: string;
+  fileName: string;
+  blake3Hash: string;
+  formatTag: string;
+  sampleRate: number;
+  bitsPerSample: number;
+  channels: number;
+  sampleCount: number;
+  durationUs: number;
+  waveformPeaks: number[];
+  riffChunks: string[];
+  warnings: string[];
+}
+
+export interface MediaTrackItem {
+  id: string;
+  trackKind: MediaTrackKind;
+  trackName: string;
+  targetAssetId?: string | null;
+  targetCommitId?: string | null;
+  fileId?: string | null;
+  relPath?: string | null;
+  blake3Hash?: string | null;
+  offsetUs: number;
+  fpsNum: number;
+  fpsDen: number;
+  inUs?: number | null;
+  outUs?: number | null;
+  speed: number;
+  loopFlag: boolean;
+  frameMax?: number | null;
+  keyframeCount?: number | null;
+  isCameraOnly?: boolean;
+  isPose?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AudioPairingCandidate {
+  vmdFileId: string;
+  vmdRelPath: string;
+  wavFileId: string;
+  wavRelPath: string;
+  wavBlake3Hash: string;
+  confidence: number;
+  durationDiffMs?: number | null;
+  reasons: string[];
+  sameNameConflict?: boolean;
+}
+
+export interface MediaTracksResponse {
+  assetId: string;
+  assetName: string;
+  commitId: string;
+  versionLabel: string;
+  tracks: MediaTrackItem[];
+  audioInfos: AudioInfoResponse[];
+  pairings: AudioPairingCandidate[];
+}
+
+export interface SaveMediaTracksRequest {
+  baseCommitId?: string;
+  branchName?: string;
+  message: string;
+  tracks: MediaTrackItem[];
+  audioCommitId?: string | null;
+  audioFileId?: string | null;
+}
+
+export interface SaveMediaTracksResponse {
+  commitId: string;
+  versionLabel: string;
+  branchName: string;
+  reusedAudioBlob: boolean;
+  trackCount: number;
+}
+
+// =============================================================================
+// M6: Interactive Three.js 3D Preview & Dual-Viewport Diff
+// =============================================================================
+
+export interface Preview3dSubmesh {
+  materialIndex: number;
+  materialName: string;
+  diffuse: [number, number, number, number];
+  texturePath?: string | null;
+  positions: number[];
+  normals: number[];
+  uvs?: number[];
+  indices: number[];
+}
+
+export interface Preview3dBoneSegment {
+  name: string;
+  parentPos: [number, number, number];
+  pos: [number, number, number];
+}
+
+export interface Preview3dRigidBody {
+  name: string;
+  shape: 'sphere' | 'box' | 'capsule';
+  size: [number, number, number];
+  position: [number, number, number];
+  rotation: [number, number, number];
+  physicsMode: number;
+}
+
+export interface Preview3dVertexDiff {
+  topologyMatched: boolean;
+  coveragePct: number;
+  reason?: string | null;
+  changedVertexCount: number;
+  weightChangedCount: number;
+  positionChangedCount: number;
+  vertexMask?: number[];
+}
+
+export interface Preview3dMeshPayload {
+  commitId: string;
+  versionLabel?: string;
+  fileId?: string;
+  fileName: string;
+  format: 'pmx' | 'glb';
+  vertexCount: number;
+  faceCount: number;
+  submeshes: Preview3dSubmesh[];
+  bones: Preview3dBoneSegment[];
+  rigidBodies: Preview3dRigidBody[];
+  glbUrl?: string | null;
+  unavailableReason?: string | null;
+}
+
+export interface Preview3dResponse {
+  primary: Preview3dMeshPayload;
+  compare?: Preview3dMeshPayload | null;
+  vertexDiff?: Preview3dVertexDiff | null;
+  disclaimer: string;
+}
+
+// =============================================================================
+// M7 + M8 + M9: Outfit Combiner, L3 Verified Assembly, Adaptations & Jobs
+// =============================================================================
+
+export type CompatStatusLevel = 'compatible' | 'needs_adaptation' | 'incompatible' | 'unverified';
+
+export interface AssemblySlotInput {
+  slot: PartSlot;
+  assetId: string;
+  commitId: string;
+  assetName?: string;
+  versionLabel?: string;
+  characterName?: string;
+  level?: PartCapabilityLevel;
+  parameters?: Record<string, unknown>;
+}
+
+export interface AssemblyIssue {
+  severity: 'error' | 'warning' | 'info';
+  code: string;
+  slot?: string | null;
+  message: string;
+  fixHint?: string | null;
+}
+
+export interface AssemblyDependencyItem {
+  assetId: string;
+  assetName: string;
+  commitId: string;
+  versionLabel?: string;
+  role: string;
+  requiredBy?: string | null;
+  rawSize: number;
+}
+
+export interface ResolveAssemblyRequest {
+  name: string;
+  slots: AssemblySlotInput[];
+  requestedOutputs: Array<'sources' | 'pmx' | 'blend'>;
+}
+
+export interface ResolveAssemblyResponse {
+  name: string;
+  slots: AssemblySlotInput[];
+  dependencies: AssemblyDependencyItem[];
+  totalBytes: number;
+  compatibility: {
+    overall: CompatStatusLevel;
+    rig: CompatStatusLevel;
+    textures: CompatStatusLevel;
+    geometry: CompatStatusLevel;
+    motion: CompatStatusLevel;
+    issues: AssemblyIssue[];
+  };
+  allowedOutputs: Array<'sources' | 'pmx' | 'blend'>;
+  manifestHash?: string | null;
+}
+
+export interface SaveAssemblyRequest {
+  kind: 'outfit' | 'scene';
+  name: string;
+  message?: string;
+  slots: AssemblySlotInput[];
+  tracks?: MediaTrackItem[];
+  audioCommitId?: string | null;
+  audioFileId?: string | null;
+}
+
+export interface SaveAssemblyResponse {
+  assetId: string;
+  commitId: string;
+  versionLabel: string;
+  kind: 'outfit' | 'scene';
+  slotCount: number;
+}
+
+export interface BuildAssemblyRequest {
+  outfitCommitId?: string;
+  resolveRequest?: ResolveAssemblyRequest;
+  targetFormat: 'sources' | 'pmx' | 'blend';
+  runTestMotionCommitId?: string;
+  saveAsAssetName?: string;
+}
+
+export interface JobStatusRecord {
+  id: string;
+  kind: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  progress: number;
+  stage: string;
+  message: string;
+  errorCode?: string | null;
+  errorDetail?: string | null;
+  result?: Record<string, unknown> | null;
+  artifactPath?: string | null;
+  downloadUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BuildAssemblyResponse {
+  jobId: string;
+  status: JobStatusRecord['status'];
+  targetFormat: 'sources' | 'pmx' | 'blend';
+  downloadUrl?: string | null;
+  outputAssetId?: string | null;
+  outputCommitId?: string | null;
+  verificationReport?: {
+    ok: boolean;
+    engine?: string;
+    vertexCount?: number;
+    boneCount?: number;
+    materialCount?: number;
+    missingTextures?: string[];
+    warnings?: string[];
+    errors?: string[];
+    physicsVerified?: boolean;
+  } | null;
+}
+
+export interface CreateAdaptationRequest {
+  sourceAssetId: string;
+  sourceCommitId: string;
+  targetCharacter: string;
+  name?: string;
+  notes?: string;
+}
+
+export interface CreateAdaptationResponse {
+  assetId: string;
+  commitId: string;
+  versionLabel: string;
+  origin: string;
+}
+
+// =============================================================================
+// Custom Library Groups / Categories & Custom Asset Types (#108 / #109)
+// =============================================================================
+
+export interface CategoryRecord {
+  id: string;
+  parentId: string | null;
+  name: string;
+  kind: string;
+  color: string;
+  icon: string;
+  sortOrder: number;
+  assetCount: number;
+}
+
+export interface CategoriesListResponse {
+  categories: CategoryRecord[];
+  assetCategories: Record<string, string[]>;
+  assetKinds?: Record<string, string>;
+}
+
+export interface CreateCategoryRequest {
+  name: string;
+  parentId?: string | null;
+  kind?: string;
+  color?: string;
+  icon?: string;
+  sortOrder?: number;
+}
+
+export interface UpdateCategoryRequest {
+  name?: string;
+  parentId?: string | null;
+  kind?: string;
+  color?: string;
+  icon?: string;
+  sortOrder?: number;
+}
+
+export interface SetAssetCategoriesRequest {
+  categoryIds: string[];
+  assetKind?: string;
+}
+
+export interface BatchAssignCategoryRequest {
+  assetIds: string[];
+  categoryId: string;
+  mode: 'add' | 'remove';
 }
 
 export interface ScanSummary {

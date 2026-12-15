@@ -1,12 +1,13 @@
 use crate::api_types::{
     BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, ChunkCheckRequest,
     ChunkCheckResponse, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
-    CreateVersionHttpRequest, DeleteRefV2Response, DeleteVariantResponse, ExportReleaseHttpRequest,
-    ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto, FileEntryDto, GcV2HttpRequest,
-    GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
-    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
-    MergePreviewV2Request, PutBlobResponse, PutChunkResponse, RestoreVersionHttpRequest,
-    ScanSummaryResponse, ScanWorkspaceRequest, StorageCharacterBreakdownDto,
+    CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
+    DeleteVariantResponse, ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto,
+    FileDiffSummaryDto, FileEntryDto, GcV2HttpRequest, GenerateThumbnailsRequest,
+    GenerateThumbnailsResponse, HealthResponse, ImportSavePointsResponse, LaunchExternalRequest,
+    LaunchExternalResponse, MergePreviewV2Request, PutBlobResponse, PutChunkResponse,
+    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
+    SetAssetCategoriesHttpResponse, StorageCharacterBreakdownDto,
     StorageEstimateHttpRequest, StorageEstimateHttpResponse, StorageStatsHttpResponse,
     TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse, VaultVerifyResponse,
     VersionBundleResponse,
@@ -15,16 +16,33 @@ use crate::defaults::{discover_default_settings, resolve_api_token};
 use crate::image_meta::{content_type_for_path, probe_image_bytes, probe_image_file, sniff_content_type};
 use crate::python_bridge::run_python_thumbnail;
 use crate::security::validate_allowed_file_path;
+use crate::v2_assemblies::{
+    build_assembly_v2, cancel_job_v2, create_adaptation_v2, get_job_v2, list_jobs_v2,
+    resolve_assembly_v2, save_assembly_v2, BuildAssemblyRequest, BuildAssemblyResponse,
+    CreateAdaptationRequest, CreateAdaptationResponse, JobStatusDto, ResolveAssemblyRequest,
+    ResolveAssemblyResponse, SaveAssemblyRequest, SaveAssemblyResponse,
+};
 use crate::v2_downloads::{
     build_download_plan, build_restore_plan, execute_download_plan, execute_safe_restore,
     DownloadAndRestoreRegistry, DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest,
     ExecuteDownloadResponse, ExecuteRestoreV2Request, ExecuteRestoreV2Response,
     ReadyDownloadArtifact, RestorePlanRequest, RestorePlanResponse,
 };
+use crate::v2_jobs::JobCancelRegistry;
 use crate::v2_m4l::{
     analyze_commit_file_v2, preview_compatibility_v2, probe_mmd_analyzer_capabilities,
     CompatibilityPreviewRequest, CompatibilityPreviewResponse, FileAnalysisResponse,
 };
+use crate::v2_media::{
+    get_audio_info_v2, get_media_tracks_v2, preview_audio_pairings_v2, save_media_tracks_v2,
+    AudioInfoResponse, AudioPairingCandidateDto, MediaTracksResponse, PreviewAudioPairingsRequest,
+    SaveMediaTracksRequest, SaveMediaTracksResponse,
+};
+use crate::v2_parts::{
+    extract_part_v2, index_parts_v2, search_parts_v2, update_part_binding_v2, ExtractPartRequest,
+    ExtractPartResponse, IndexPartsRequest, IndexPartsResponse, SearchPartsQuery,
+};
+use crate::v2_preview3d::{get_commit_preview_3d_v2, Preview3dQuery, Preview3dResponse};
 use crate::v2_workspace_service::{
     build_workspace_summary_dto, ensure_workspace_writable, handle_sync_finalize_core,
     handle_sync_prepare_core, is_workspace_write_enabled, map_copy_status_dto, map_shelf_dto,
@@ -273,8 +291,16 @@ impl From<scanner_pmx::ScannerPmxError> for ApiError {
             scanner_pmx::ScannerPmxError::NotFound(p) => {
                 Self::not_found(format!("Not found: {}", p.display()))
             }
+            scanner_pmx::ScannerPmxError::UnsupportedFormat(m) => Self {
+                status: StatusCode::BAD_REQUEST,
+                message: m,
+                error_code: Some("UNSUPPORTED_FORMAT"),
+                extra: None,
+            },
             scanner_pmx::ScannerPmxError::InvalidPmx(m)
             | scanner_pmx::ScannerPmxError::UnsupportedPmx(m)
+            | scanner_pmx::ScannerPmxError::InvalidWav(m)
+            | scanner_pmx::ScannerPmxError::Assembly(m)
             | scanner_pmx::ScannerPmxError::Launch(m)
             | scanner_pmx::ScannerPmxError::Package(m) => Self::bad_request(m),
             other => Self::internal(other.to_string()),
@@ -321,6 +347,7 @@ pub struct AppState {
     runtime_mode: String,
     v2_registry: DownloadAndRestoreRegistry,
     workspace_plans: WorkspacePlanRegistry,
+    job_cancel: JobCancelRegistry,
 }
 
 impl AppState {
@@ -373,6 +400,7 @@ impl AppState {
             runtime_mode: runtime_mode.to_string(),
             v2_registry: DownloadAndRestoreRegistry::default(),
             workspace_plans: WorkspacePlanRegistry::default(),
+            job_cancel: JobCancelRegistry::default(),
         })
     }
 
@@ -483,6 +511,17 @@ impl AppState {
                     )?;
                 }
             }
+        }
+
+        // Register standalone motion/audio project directories cleanly without forcing fake characters!
+        for ma in &scan_res.media_assets {
+            let work_dir_str = ma.work_dir.to_string_lossy().to_string();
+            let kind = if ma.asset_kind.eq_ignore_ascii_case("audio") {
+                "audio"
+            } else {
+                "motion"
+            };
+            let _ = db.upsert_standalone_asset(kind, &ma.name, &work_dir_str, "workspace_scan", &ma.tags);
         }
 
         Ok(ScanSummaryResponse {
@@ -1261,6 +1300,11 @@ impl AppState {
 
     pub fn capabilities_v2(&self) -> Result<CapabilitiesV2Response, ApiError> {
         let mmd_cap = probe_mmd_analyzer_capabilities();
+        let settings = self.lock_settings()?;
+        let has_blender = {
+            let p = settings.blender_path.trim();
+            !p.is_empty() && (Path::new(p).is_file() || cfg!(windows))
+        };
         Ok(CapabilitiesV2Response {
             api_version: 2,
             storage_layouts: vec!["whole_blob".to_string(), "chunked".to_string()],
@@ -1272,6 +1316,11 @@ impl AppState {
             chunked_read: true,
             chunked_write: true,
             mmd_analysis: mmd_cap.engine,
+            supports_parts_index: true,
+            supports_media_studio: true,
+            supports_3d_preview: true,
+            supports_outfit_assembly: true,
+            supports_blend_assembly: has_blender,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -2216,6 +2265,218 @@ impl AppState {
     ) -> Result<CompatibilityPreviewResponse, ApiError> {
         let engine = self.lock_engine()?;
         preview_compatibility_v2(&engine, req)
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3: M4 Parts Index & L2 Extraction
+    // -------------------------------------------------------------------------
+
+    pub fn index_parts_v2(&self, req: IndexPartsRequest) -> Result<IndexPartsResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        index_parts_v2(&engine, &settings, req)
+    }
+
+    pub fn search_parts_v2(
+        &self,
+        query: SearchPartsQuery,
+    ) -> Result<Vec<vault_core::PartWardrobeItem>, ApiError> {
+        let engine = self.lock_engine()?;
+        search_parts_v2(&engine, query)
+    }
+
+    pub fn update_part_binding_v2(
+        &self,
+        part_id: &str,
+        input: vault_core::UpdatePartBindingInput,
+    ) -> Result<vault_core::PartWardrobeItem, ApiError> {
+        let engine = self.lock_engine()?;
+        update_part_binding_v2(&engine, part_id, input)
+    }
+
+    pub fn extract_part_v2(
+        &self,
+        part_id: &str,
+        req: ExtractPartRequest,
+    ) -> Result<ExtractPartResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        extract_part_v2(&engine, &settings, part_id, req)
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3: M5 Motion, Audio & Performance Studio
+    // -------------------------------------------------------------------------
+
+    pub fn get_media_tracks_v2(
+        &self,
+        asset_or_commit_id: &str,
+    ) -> Result<MediaTracksResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        get_media_tracks_v2(&engine, asset_or_commit_id)
+    }
+
+    pub fn preview_audio_pairings_v2(
+        &self,
+        req: PreviewAudioPairingsRequest,
+    ) -> Result<Vec<AudioPairingCandidateDto>, ApiError> {
+        let engine = self.lock_engine()?;
+        preview_audio_pairings_v2(&engine, req)
+    }
+
+    pub fn save_media_tracks_v2(
+        &self,
+        asset_or_commit_id: &str,
+        req: SaveMediaTracksRequest,
+    ) -> Result<SaveMediaTracksResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        save_media_tracks_v2(&engine, asset_or_commit_id, req)
+    }
+
+    pub fn get_audio_info_v2(
+        &self,
+        commit_id: &str,
+        file_id: &str,
+    ) -> Result<AudioInfoResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        get_audio_info_v2(&engine, commit_id, file_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3: M6 Interactive 3D Preview & Diff
+    // -------------------------------------------------------------------------
+
+    pub fn get_preview_3d_v2(
+        &self,
+        commit_id: &str,
+        query: Preview3dQuery,
+    ) -> Result<Preview3dResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        get_commit_preview_3d_v2(&engine, &settings, commit_id, query)
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3: M7 + M8 + M9 Outfit Assembly, Adaptations & Jobs
+    // -------------------------------------------------------------------------
+
+    pub fn resolve_assembly_v2(
+        &self,
+        req: ResolveAssemblyRequest,
+    ) -> Result<ResolveAssemblyResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        resolve_assembly_v2(&engine, &settings, req)
+    }
+
+    pub fn save_assembly_v2(
+        &self,
+        req: SaveAssemblyRequest,
+    ) -> Result<SaveAssemblyResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        save_assembly_v2(&engine, req)
+    }
+
+    pub fn build_assembly_v2(
+        &self,
+        req: BuildAssemblyRequest,
+    ) -> Result<BuildAssemblyResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        build_assembly_v2(&engine, &settings, &self.v2_registry, &self.job_cancel, req)
+    }
+
+    pub fn create_adaptation_v2(
+        &self,
+        req: CreateAdaptationRequest,
+    ) -> Result<CreateAdaptationResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        create_adaptation_v2(&engine, req)
+    }
+
+    pub fn list_jobs_v2(&self, limit: Option<usize>) -> Result<Vec<JobStatusDto>, ApiError> {
+        let engine = self.lock_engine()?;
+        list_jobs_v2(&engine, limit.unwrap_or(50))
+    }
+
+    pub fn get_job_v2(&self, job_id: &str) -> Result<JobStatusDto, ApiError> {
+        let engine = self.lock_engine()?;
+        get_job_v2(&engine, job_id)
+    }
+
+    pub fn cancel_job_v2(&self, job_id: &str) -> Result<JobStatusDto, ApiError> {
+        let engine = self.lock_engine()?;
+        cancel_job_v2(&engine, &self.job_cancel, job_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Custom Library Groups / Categories & Asset Kinds (#108)
+    // -------------------------------------------------------------------------
+
+    pub fn list_categories_v2(&self) -> Result<vault_core::CategoriesListResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.db().list_categories_with_memberships()?)
+    }
+
+    pub fn create_category_v2(
+        &self,
+        input: vault_core::CreateCategoryInput,
+    ) -> Result<vault_core::CategoryRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.db().create_category(input)?)
+    }
+
+    pub fn update_category_v2(
+        &self,
+        category_id: &str,
+        input: vault_core::UpdateCategoryInput,
+    ) -> Result<vault_core::CategoryRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.db().update_category(category_id, input)?)
+    }
+
+    pub fn delete_category_v2(
+        &self,
+        category_id: &str,
+    ) -> Result<DeleteCategoryHttpResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        engine.db().delete_category(category_id)?;
+        Ok(DeleteCategoryHttpResponse {
+            deleted: true,
+            category_id: category_id.to_string(),
+        })
+    }
+
+    pub fn set_asset_categories_v2(
+        &self,
+        asset_id: &str,
+        input: vault_core::SetAssetCategoriesInput,
+    ) -> Result<SetAssetCategoriesHttpResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let asset = engine.db().set_asset_categories(
+            asset_id,
+            &input.category_ids,
+            input.asset_kind.as_deref(),
+        )?;
+        Ok(SetAssetCategoriesHttpResponse {
+            asset_id: asset.id.clone(),
+            category_ids: asset.category_ids.clone(),
+            asset_kind: asset.kind.clone(),
+            asset,
+        })
+    }
+
+    pub fn batch_assign_category_v2(
+        &self,
+        input: vault_core::BatchAssignCategoryInput,
+    ) -> Result<vault_core::BatchAssignCategoryResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let updated_count = engine.db().batch_assign_category(
+            &input.asset_ids,
+            &input.category_id,
+            &input.mode,
+        )?;
+        Ok(vault_core::BatchAssignCategoryResponse { updated_count })
     }
 
     fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {

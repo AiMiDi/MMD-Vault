@@ -1,8 +1,12 @@
-"""Smart Thumbnail Pipeline CLI (`python -m model_vault_worker`).
+"""Smart Thumbnail Pipeline, Blender M4/M6/M7/M8 Worker & MCP CLI (`python -m model_vault_worker`).
 
 Subcommands:
 - `thumb`: Extract/find/render a variant thumbnail PNG and emit structured JSON to stdout.
 - `texture-info`: Inspect image dimensions, format, mode, and file size as JSON.
+- `index-blend`: Read-only Blender background indexing of collections, meshes, shape keys & deps (M4).
+- `export-glb`: Read-only Blender background export of display-only `.glb` preview (M6).
+- `extract-blend-part`: Extract object(s) + armature + deps into isolated `.blend` + Pass-2 verify (M7).
+- `assemble-blend`: Assemble base `.blend` + part `.blend`s into new `.blend` + Pass-2 verify (M8).
 - `health`: Report Python, Pillow, Zstandard, MCP SDK, and Blender availability as JSON.
 - `mcp`: Launch the stdio MCP server targeting the local Model Manager HTTP API.
 """
@@ -770,6 +774,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_tex = sub.add_parser("texture-info", help="Inspect image dimensions, format, mode, and file size")
     p_tex.add_argument("--path", required=True, help="Path to image/texture file")
 
+    # index-blend (M4)
+    p_idx = sub.add_parser(
+        "index-blend",
+        help="Read-only Blender part & dependency indexer (collections, meshes, shape keys, armature, images)",
+    )
+    p_idx.add_argument("--blend", required=True, help="Path to source .blend file (read-only)")
+    p_idx.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
+    p_idx.add_argument("--timeout", type=float, default=90.0, help="Blender indexing timeout in seconds")
+
+    # export-glb (M6)
+    p_glb = sub.add_parser(
+        "export-glb",
+        help="Read-only Blender display-only GLB preview exporter (hides MMD physics helpers)",
+    )
+    p_glb.add_argument("--blend", required=True, help="Path to source .blend file (read-only)")
+    p_glb.add_argument("--out", required=True, help="Output .glb file path")
+    p_glb.add_argument("--objects", default=None, help="Optional comma-separated mesh object names to export")
+    p_glb.add_argument("--object", dest="object_list", action="append", default=[], help="Optional repeatable mesh object name")
+    p_glb.add_argument("--draco", action="store_true", help="Enable Draco mesh compression if supported")
+    p_glb.add_argument("--no-apply-modifiers", action="store_true", help="Do not apply modifiers during export")
+    p_glb.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
+    p_glb.add_argument("--timeout", type=float, default=120.0, help="Blender export timeout in seconds")
+
+    # extract-blend-part (M7)
+    p_ext = sub.add_parser(
+        "extract-blend-part",
+        help="Extract mesh object(s) + armature + deps into a standalone .blend with Pass-2 re-open verification",
+    )
+    p_ext.add_argument("--blend", required=True, help="Path to source .blend file (read-only)")
+    p_ext.add_argument("--out", required=True, help="Output standalone part .blend path")
+    p_ext.add_argument("--objects", default=None, help="Comma-separated mesh object names to extract")
+    p_ext.add_argument("--object", dest="object_list", action="append", default=[], help="Repeatable mesh object name to extract")
+    p_ext.add_argument("--no-armature", action="store_true", help="Exclude parent/modifier armature from extracted part")
+    p_ext.add_argument("--no-pack-images", action="store_true", help="Absolutize instead of packing external image textures")
+    p_ext.add_argument("--no-verify", action="store_true", help="Skip Pass-2 re-open verification")
+    p_ext.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
+    p_ext.add_argument("--timeout", type=float, default=120.0, help="Per-pass Blender timeout in seconds")
+
+    # assemble-blend (M8)
+    p_asm = sub.add_parser(
+        "assemble-blend",
+        help="Assemble base body .blend + selected part .blend files into a new .blend with Pass-2 verification",
+    )
+    p_asm.add_argument("--base", required=True, help="Path to base body .blend file (read-only)")
+    p_asm.add_argument("--part", dest="parts", action="append", default=[], help="Part .blend file path (repeatable)")
+    p_asm.add_argument("--parts", dest="parts_csv", default=None, help="Optional comma-separated part .blend paths")
+    p_asm.add_argument("--out", required=True, help="Output assembled .blend file path")
+    p_asm.add_argument("--hide-base-objects", default=None, help="Optional comma-separated base object names to hide")
+    p_asm.add_argument("--no-pack-images", action="store_true", help="Absolutize instead of packing external image textures")
+    p_asm.add_argument("--no-verify", action="store_true", help="Skip Pass-2 re-open verification")
+    p_asm.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
+    p_asm.add_argument("--timeout", type=float, default=180.0, help="Per-pass Blender timeout in seconds")
+
     # health
     p_health = sub.add_parser("health", help="Check Python, Pillow, Zstandard, and Blender availability")
     p_health.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
@@ -789,6 +846,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional API token for NAS Docker auth (default: env MODEL_VAULT_API_TOKEN)",
     )
     return parser
+
+
+def _collect_csv_and_list(csv_val: Optional[str], list_val: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    if csv_val:
+        out.extend(s.strip() for s in csv_val.split(",") if s.strip())
+    for item in list_val:
+        if item and str(item).strip():
+            out.append(str(item).strip())
+    # Deduplicate preserving order
+    deduped: List[str] = []
+    seen = set()
+    for s in out:
+        if s not in seen:
+            seen.add(s)
+            deduped.append(s)
+    return deduped
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -814,6 +888,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "texture-info":
         result = get_texture_info(args.path)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "index-blend":
+        from .blend_parts import index_blend_parts
+
+        result = index_blend_parts(
+            blend_path=args.blend,
+            blender_exe=args.blender_exe,
+            timeout=args.timeout,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "export-glb":
+        from .glb_preview import export_blend_to_glb
+
+        objs = _collect_csv_and_list(args.objects, args.object_list)
+        result = export_blend_to_glb(
+            blend_path=args.blend,
+            out_path=args.out,
+            blender_exe=args.blender_exe,
+            objects=objs or None,
+            draco=bool(args.draco),
+            apply_modifiers=not bool(args.no_apply_modifiers),
+            timeout=args.timeout,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "extract-blend-part":
+        from .blend_assembly import extract_blend_part
+
+        objs = _collect_csv_and_list(args.objects, args.object_list)
+        result = extract_blend_part(
+            blend_path=args.blend,
+            out_path=args.out,
+            objects=objs,
+            include_armature=not bool(args.no_armature),
+            pack_images=not bool(args.no_pack_images),
+            verify=not bool(args.no_verify),
+            blender_exe=args.blender_exe,
+            timeout=args.timeout,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "assemble-blend":
+        from .blend_assembly import assemble_blend
+
+        parts = _collect_csv_and_list(args.parts_csv, args.parts)
+        hide_base = _collect_csv_and_list(args.hide_base_objects, [])
+        result = assemble_blend(
+            base_blend=args.base,
+            part_blends=parts,
+            out_path=args.out,
+            hide_base_objects=hide_base or None,
+            pack_images=not bool(args.no_pack_images),
+            verify=not bool(args.no_verify),
+            blender_exe=args.blender_exe,
+            timeout=args.timeout,
+        )
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 1
 

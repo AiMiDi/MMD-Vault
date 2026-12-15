@@ -78,6 +78,10 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def _is_helper_mesh(obj: "bpy.types.Object") -> bool:
+    if getattr(obj, "rigid_body", None) is not None:
+        return True
+    if getattr(obj, "rigid_body_constraint", None) is not None:
+        return True
     name_l = obj.name.lower()
     if any(kw in name_l for kw in HELPER_NAME_KEYWORDS):
         return True
@@ -85,10 +89,23 @@ def _is_helper_mesh(obj: "bpy.types.Object") -> bool:
         col_l = col.name.lower()
         if any(kw in col_l for kw in ("rigid", "joint", "physics", "widget", "wgt", "boneshape", "collider")):
             return True
-    # MMD Tools tags rigidbody / joint meshes via custom mmd_type property
+    # MMD Tools tags rigidbody / joint meshes via custom mmd_type property or parent Empty
     mmd_type = getattr(obj, "mmd_type", None)
+    if not mmd_type:
+        try:
+            mmd_type = obj.get("mmd_type")
+        except Exception:
+            mmd_type = None
     if mmd_type in ("RIGID_BODY", "JOINT", "ROOT", "TRACK_TARGET"):
         return True
+    anc = obj.parent
+    seen = set()
+    while anc is not None and anc.name not in seen:
+        seen.add(anc.name)
+        anc_l = anc.name.lower()
+        if any(kw in anc_l for kw in ("rigid", "joint", "physics", "widget", "boneshape", "collider")):
+            return True
+        anc = anc.parent
     return False
 
 
