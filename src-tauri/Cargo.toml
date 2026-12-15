@@ -29,7 +29,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 vault-core = { path = "../crates/vault-core" }
+vault-chunks = { path = "../crates/vault-chunks" }
 scanner-pmx = { path = "../crates/scanner-pmx" }
+futures-core = "0.3"
 tauri = { version = "2", features = [], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 axum = { version = "0.7", features = ["json", "query"] }

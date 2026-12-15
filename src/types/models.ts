@@ -297,6 +297,10 @@ export interface CapabilitiesV2 {
   supportsMerge: boolean;
   supportsRangeDownload: boolean;
   supportsZip64: boolean;
+  workspaceWrite?: boolean;
+  chunkedRead?: boolean;
+  chunkedWrite?: boolean;
+  mmdAnalysis?: string;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -533,6 +537,322 @@ export interface ExecuteRestoreV2Request {
   mode?: 'new_dir' | 'in_place';
   inPlace?: boolean;
   createSafetyBackup: boolean;
+}
+
+// =============================================================================
+// M2W: Personal P4-Style Workspace, Partial Commit, Shelves, Outbox & Release
+// =============================================================================
+
+export type WorkspaceVisibleStatus =
+  | 'nas_only'
+  | 'local_only'
+  | 'synced'
+  | 'modified'
+  | 'nas_ahead'
+  | 'conflict'
+  | 'offline';
+
+export type WorkspaceFileStatusKind =
+  | 'synced'
+  | 'added'
+  | 'modified'
+  | 'missing_confirm'
+  | 'renamed'
+  | 'untracked'
+  | 'mtime_only'
+  | 'not_fetched'
+  | 'released';
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  localRoot: string;
+  vaultId?: string | null;
+  copyCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceFileEntry {
+  relPath: string;
+  role: FileRole;
+  status: WorkspaceFileStatusKind;
+  materializedState?: 'materialized' | 'not_fetched' | 'released' | 'missing_confirm';
+  baseHash?: string | null;
+  observedHash?: string | null;
+  baseSize?: number | null;
+  observedSize?: number | null;
+  renameFrom?: string | null;
+  locked?: boolean;
+  warnings?: string[];
+}
+
+export interface WorkingCopyStatus {
+  id: string;
+  workspaceId: string;
+  assetId: string;
+  assetName: string;
+  characterName?: string;
+  skinName?: string;
+  branchName: string;
+  baseCommitId: string | null;
+  baseVersionLabel?: string | null;
+  lastRemoteHead?: string | null;
+  localDir: string;
+  managed: boolean;
+  status: WorkspaceVisibleStatus;
+  lastVerifiedAt?: string | null;
+  files: WorkspaceFileEntry[];
+  modifiedCount: number;
+  addedCount: number;
+  missingCount: number;
+  untrackedCount: number;
+  pendingOutboxCount: number;
+  shelfCount: number;
+  localBytes: number;
+}
+
+export type OutboxStatusKind = 'pending' | 'pushing' | 'confirmed' | 'conflict' | 'failed';
+
+export interface OutboxEntry {
+  id: string;
+  copyId: string;
+  assetId: string;
+  assetName?: string;
+  commitId: string;
+  branchName: string;
+  expectedHeadId?: string | null;
+  idempotencyKey?: string | null;
+  status: OutboxStatusKind;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ShelfEntry {
+  id: string;
+  copyId: string;
+  assetId: string;
+  baseCommitId: string | null;
+  branchName: string;
+  name: string;
+  message: string;
+  fileCount: number;
+  totalBytes: number;
+  syncedToNas: boolean;
+  files: Array<{ relPath: string; role: FileRole; rawSize: number; blake3Hash?: string | null }>;
+  createdAt: string;
+}
+
+export interface WorkspaceStatusResponse {
+  workspace: WorkspaceSummary;
+  copies: WorkingCopyStatus[];
+  outbox: OutboxEntry[];
+  shelves: ShelfEntry[];
+  nasReachable: boolean;
+  lastVerifiedAt?: string | null;
+}
+
+export interface BindOrFetchWorkspaceRequest {
+  workspaceId?: string;
+  assetId: string;
+  branchName?: string;
+  commitId?: string;
+  localDir: string;
+  managed: boolean;
+  scope?: 'full' | 'pmx_only' | 'custom';
+  includePaths?: string[];
+}
+
+export type WorkspaceActionKind = 'fetch' | 'switch' | 'revert' | 'release';
+
+export interface WorkspaceActionPlanRequest {
+  copyId: string;
+  action: WorkspaceActionKind;
+  targetBranch?: string;
+  targetCommitId?: string;
+  selectedPaths?: string[];
+}
+
+export interface WorkspacePlanFileEntry {
+  relPath: string;
+  role: FileRole;
+  blake3Hash?: string | null;
+  rawSize: number;
+  action: string;
+  eligible: boolean;
+  nasVerified?: boolean;
+  referencedByOtherCopies?: number;
+  skipReason?: string | null;
+}
+
+export interface WorkspaceActionPlanResponse {
+  planId: string;
+  copyId: string;
+  action: WorkspaceActionKind;
+  managed: boolean;
+  nasReachable: boolean;
+  nasCommitVerified: boolean;
+  baseCommitId?: string | null;
+  baseVersionLabel?: string | null;
+  canExecute: boolean;
+  eligibleFiles: number;
+  skippedFiles: number;
+  netBytesToFree: number;
+  estimatedDownloadBytes: number;
+  estimatedDiskBytes: number;
+  blockingReasons: string[];
+  warnings: string[];
+  entries: WorkspacePlanFileEntry[];
+}
+
+export interface WorkspaceApplyPlanResponse {
+  planId: string;
+  action: WorkspaceActionKind;
+  appliedFiles: number;
+  skippedFiles: number;
+  netBytesFreed: number;
+  warnings: string[];
+}
+
+export interface WorkspaceSubmitRequest {
+  copyId: string;
+  branchName: string;
+  message: string;
+  versionLabel?: string;
+  selectedPaths: string[];
+  explicitDeletes?: string[];
+  pushToNas?: boolean;
+  idempotencyKey?: string;
+}
+
+export interface WorkspaceSubmitResponse {
+  commitId: string;
+  versionLabel: string;
+  branchName: string;
+  outboxId?: string | null;
+  outboxStatus: OutboxStatusKind;
+  totalFiles: number;
+  baselineReusedCount: number;
+  modifiedCommittedCount: number;
+  uploadedBytes?: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface CreateShelfRequest {
+  copyId: string;
+  name: string;
+  message?: string;
+  selectedPaths?: string[];
+  revertAfterShelf?: boolean;
+}
+
+// =============================================================================
+// M3G: Global Cross-Character Dedup Storage Statistics
+// =============================================================================
+
+export interface StorageCharacterBreakdown {
+  characterName: string;
+  variantCount: number;
+  fileCount: number;
+  logicalBytes: number;
+  uniqueBytes: number;
+  storedBytes: number;
+}
+
+export interface StorageStatsResponse {
+  totalLogicalBytes: number;
+  perCharacterUniqueSumBytes: number;
+  globalUniqueFileBytes: number;
+  crossCharacterSavedBytes: number;
+  globalUniqueChunkBytes: number;
+  compressedPayloadBytes: number;
+  dbAndIndexBytes: number;
+  cacheBytes: number;
+  workspaceCopiesBytes: number;
+  totalFiles: number;
+  uniqueFiles: number;
+  totalChunks: number;
+  uniqueChunks: number;
+  chunkedFiles: number;
+  wholeBlobFiles: number;
+  perCharacter: StorageCharacterBreakdown[];
+  measuredAt?: string | null;
+}
+
+export interface StorageEstimateResponse {
+  fileCount: number;
+  logicalBytes: number;
+  estimatedNewBytes: number;
+  dedupRatio: number;
+}
+
+// =============================================================================
+// M4L: PMX + VMD Read-Only Structural Analysis & Compatibility Preview
+// =============================================================================
+
+export interface CompatTrackMatch {
+  name: string;
+  matchedBy: 'exact' | 'normalized' | 'alias' | 'truncated_sjis';
+  targetName?: string | null;
+  frameCount?: number | null;
+  warnings?: string[];
+}
+
+export interface CompatWarningItem {
+  kind: 'sjis_truncation' | 'duplicate_name' | 'alias_candidate' | 'encoding' | 'other';
+  track: 'bone' | 'morph' | 'general';
+  name: string;
+  detail: string;
+}
+
+export interface CompatibilityPreviewRequest {
+  pmxCommitId: string;
+  pmxFileId: string;
+  vmdCommitId: string;
+  vmdFileId: string;
+}
+
+export interface CompatibilityPreviewResponse {
+  pmxFileName: string;
+  vmdFileName: string;
+  analyzerEngine: string;
+  parserBuild?: string | null;
+  isCameraOnly: boolean;
+  isPose: boolean;
+  notApplicable: boolean;
+  notApplicableReason?: string | null;
+  boneCoveragePct: number;
+  morphCoveragePct: number;
+  totalVmdBones: number;
+  matchedBonesCount: number;
+  totalVmdMorphs: number;
+  matchedMorphsCount: number;
+  totalBoneKeyframes: number;
+  totalMorphKeyframes: number;
+  maxFrame: number;
+  matchedBones: CompatTrackMatch[];
+  missingBones: string[];
+  matchedMorphs: CompatTrackMatch[];
+  missingMorphs: string[];
+  warnings: CompatWarningItem[];
+  physicsVerified: boolean;
+  discrepancyNotes: string[];
+}
+
+export interface FileAnalysisResponse {
+  fileId: string;
+  commitId: string;
+  fileHash: string;
+  role: FileRole;
+  engine: string;
+  parserBuild?: string | null;
+  summary: Record<string, unknown>;
+  warnings: string[];
+  cachedAt?: string | null;
 }
 
 export interface ScanSummary {

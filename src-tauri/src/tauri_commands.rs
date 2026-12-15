@@ -1,17 +1,30 @@
 use crate::api_types::{
     CapabilitiesV2Response, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
     CreateVersionHttpRequest, DeleteRefV2Response, DeleteVariantResponse, ExportReleaseHttpRequest,
-    ExportReleaseResponse, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
+    ExportReleaseResponse, GcV2HttpRequest, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
     ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
-    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest, SyncPullRequest,
-    SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest, SyncTestResponse,
-    TextureItemDto, UpdateVariantHttpRequest, VaultVerifyResponse,
+    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
+    StorageEstimateHttpRequest, StorageEstimateHttpResponse, StorageStatsHttpResponse,
+    SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest,
+    SyncTestResponse, TextureItemDto, UpdateVariantHttpRequest, VaultVerifyResponse,
 };
 use crate::service::{AppState, VariantDetailResponse, VersionCompareResponse};
 use crate::sync_client;
 use crate::v2_downloads::{
     DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest, ExecuteDownloadResponse,
     ExecuteRestoreV2Request, ExecuteRestoreV2Response, RestorePlanRequest, RestorePlanResponse,
+};
+use crate::v2_m4l::{
+    CompatibilityPreviewRequest, CompatibilityPreviewResponse, FileAnalysisResponse,
+};
+use crate::v2_workspace_service::{
+    drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
+    ApplyShelfHttpRequest, ApplyShelfHttpResponse, BindOrFetchWorkspaceHttpRequest,
+    BindOrFetchWorkspaceHttpResponse, CreateShelfHttpRequest, OutboxSyncHttpRequest,
+    OutboxSyncHttpResponse, ShelfEntryDto, WorkspaceActionPlanHttpRequest,
+    WorkspaceApplyHttpRequest, WorkspaceApplyHttpResponse, WorkspacePlanHttpResponse,
+    WorkspaceStatusHttpResponse, WorkspaceSubmitHttpRequest, WorkspaceSubmitHttpResponse,
+    WorkspaceSummaryDto,
 };
 use std::sync::Arc;
 use tauri::State;
@@ -400,4 +413,271 @@ pub async fn execute_restore_v2(
 ) -> Result<ExecuteRestoreV2Response, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.execute_restore_v2(request)).await
+}
+
+// -----------------------------------------------------------------------------
+// Wave 2 Tauri v2 Commands (M2W Workspace, M3G Storage Stats, M4L Compat)
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn list_workspaces_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<WorkspaceSummaryDto>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_workspaces_v2()).await
+}
+
+#[tauri::command]
+pub async fn bind_or_fetch_workspace_v2(
+    state: State<'_, Arc<AppState>>,
+    request: BindOrFetchWorkspaceHttpRequest,
+) -> Result<BindOrFetchWorkspaceHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let ctx = vault_core::RemoteVerificationContext::default();
+    run_cmd(move || s.bind_or_fetch_workspace_v2(request, &ctx)).await
+}
+
+async fn resolve_tauri_remote_ctx(
+    state: &Arc<AppState>,
+    ws_or_copy_id: &str,
+    explicit_copy_id: Option<&str>,
+) -> vault_core::RemoteVerificationContext {
+    let s = Arc::clone(state);
+    let wid = ws_or_copy_id.to_string();
+    let cid = explicit_copy_id.map(ToOwned::to_owned);
+    let meta = tokio::task::spawn_blocking(move || {
+        let settings = s.get_settings().ok()?;
+        let copy = s.resolve_working_copy_meta(&wid, cid.as_deref()).ok();
+        Some((settings, copy))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some((settings, Some(copy))) = meta {
+        probe_remote_verification_context(
+            &settings.remote_vault_url,
+            &settings.remote_api_token,
+            &copy.asset_id,
+            &copy.branch_name,
+            copy.base_commit_id.as_deref(),
+        )
+        .await
+    } else {
+        vault_core::RemoteVerificationContext::default()
+    }
+}
+
+#[tauri::command]
+pub async fn get_workspace_status_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<WorkspaceStatusHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let (remote_configured, remote_reachable, per_copy_ctxs) =
+        probe_workspace_remote_contexts(&s, &workspace_id, None, None).await;
+    run_cmd(move || {
+        s.get_workspace_status_v2(
+            &workspace_id,
+            false,
+            remote_configured,
+            remote_reachable,
+            &per_copy_ctxs,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn refresh_workspace_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<WorkspaceStatusHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let (remote_configured, remote_reachable, per_copy_ctxs) =
+        probe_workspace_remote_contexts(&s, &workspace_id, None, None).await;
+    run_cmd(move || {
+        s.get_workspace_status_v2(
+            &workspace_id,
+            true,
+            remote_configured,
+            remote_reachable,
+            &per_copy_ctxs,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn plan_workspace_action_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    request: WorkspaceActionPlanHttpRequest,
+) -> Result<WorkspacePlanHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let ctx = resolve_tauri_remote_ctx(&s, &workspace_id, request.copy_id.as_deref()).await;
+    run_cmd(move || s.plan_workspace_action_v2(&workspace_id, request, &ctx)).await
+}
+
+#[tauri::command]
+pub async fn apply_workspace_plan_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    plan_id: String,
+) -> Result<WorkspaceApplyHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let copy_id = s
+        .get_frozen_workspace_plan(&plan_id)
+        .ok()
+        .map(|p| p.core_plan.copy_id);
+    let ctx = resolve_tauri_remote_ctx(&s, &workspace_id, copy_id.as_deref()).await;
+    run_cmd(move || {
+        s.apply_workspace_plan_v2(
+            WorkspaceApplyHttpRequest {
+                plan_id,
+                remote_url: None,
+                api_token: None,
+            },
+            &ctx,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn submit_workspace_changes_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    request: WorkspaceSubmitHttpRequest,
+) -> Result<WorkspaceSubmitHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let push_to_nas = request.push_to_nas;
+    let rurl = request.remote_url.clone();
+    let rtok = request.api_token.clone();
+    let ctx = vault_core::RemoteVerificationContext::default();
+    let s_bg = Arc::clone(&s);
+    let (copy_id, mut resp) =
+        run_cmd(move || s_bg.submit_workspace_changes_local_v2(&workspace_id, request, &ctx))
+            .await?;
+    if push_to_nas {
+        if let Ok(sync_res) = drain_outbox_to_remote(s, copy_id, rurl, rtok).await {
+            resp.uploaded_bytes = sync_res.uploaded_bytes;
+            if let Some(entry) = sync_res.outbox.iter().find(|o| o.id == resp.outbox_id) {
+                resp.outbox_status = entry.status.clone();
+                resp.error_code = entry.error_code.clone();
+                resp.error_message = entry.error_message.clone();
+            }
+        }
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn sync_workspace_outbox_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    request: Option<OutboxSyncHttpRequest>,
+) -> Result<OutboxSyncHttpResponse, String> {
+    let req = request.unwrap_or_default();
+    let target = req
+        .copy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&workspace_id)
+        .to_string();
+    drain_outbox_to_remote(Arc::clone(state.inner()), target, req.remote_url, req.api_token)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn list_shelves_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<Vec<ShelfEntryDto>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_shelves_v2(&workspace_id)).await
+}
+
+#[tauri::command]
+pub async fn create_shelf_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    request: CreateShelfHttpRequest,
+) -> Result<ShelfEntryDto, String> {
+    let s = Arc::clone(state.inner());
+    let ctx = vault_core::RemoteVerificationContext::default();
+    run_cmd(move || s.create_shelf_v2(&workspace_id, request, &ctx)).await
+}
+
+#[tauri::command]
+pub async fn apply_shelf_v2(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    shelf_id: String,
+    drop_after_apply: Option<bool>,
+) -> Result<ApplyShelfHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    let ctx = vault_core::RemoteVerificationContext::default();
+    run_cmd(move || {
+        s.apply_shelf_v2(
+            &workspace_id,
+            &shelf_id,
+            ApplyShelfHttpRequest {
+                drop_after_apply: drop_after_apply.unwrap_or(false),
+            },
+            &ctx,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_storage_stats_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<StorageStatsHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.storage_stats_v2()).await
+}
+
+#[tauri::command]
+pub async fn estimate_storage_v2(
+    state: State<'_, Arc<AppState>>,
+    request: StorageEstimateHttpRequest,
+) -> Result<StorageEstimateHttpResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.estimate_storage_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn gc_vault_v2(
+    state: State<'_, Arc<AppState>>,
+    dry_run: Option<bool>,
+) -> Result<vault_core::GcV2Report, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        s.gc_v2(GcV2HttpRequest {
+            dry_run: dry_run.unwrap_or(true),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn preview_compatibility_v2(
+    state: State<'_, Arc<AppState>>,
+    request: CompatibilityPreviewRequest,
+) -> Result<CompatibilityPreviewResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.preview_compatibility_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn get_file_analysis_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+    file_id: String,
+) -> Result<FileAnalysisResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.analyze_commit_file_v2(&commit_id, &file_id)).await
 }

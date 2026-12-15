@@ -1,12 +1,16 @@
 import {
   buildDemoAssetGraph,
   buildDemoCompare,
+  buildDemoCompatibilityPreview,
   buildDemoDownloadPlan,
   buildDemoManifest,
   buildDemoMergePreview,
   buildDemoRestorePlan,
+  buildDemoStorageStats,
   buildDemoTextures,
   buildDemoVariantDetail,
+  buildDemoWorkspaceActionPlan,
+  buildDemoWorkspaceStatus,
   DEMO_LIBRARY,
   DEMO_SETTINGS,
 } from '../data/demoData';
@@ -16,12 +20,16 @@ import type {
   AssetGraphResponse,
   AssetRecord,
   AssetRef,
+  BindOrFetchWorkspaceRequest,
   CapabilitiesV2,
   CharacterNode,
   CommitManifestFile,
   CommitManifestResponse,
+  CompatibilityPreviewRequest,
+  CompatibilityPreviewResponse,
   CreateCommitV2Request,
   CreateRefRequest,
+  CreateShelfRequest,
   CreateVersionRequest,
   DownloadPlanEntry,
   DownloadPlanRequest,
@@ -31,6 +39,7 @@ import type {
   ExportReleaseRequest,
   ExportReleaseResponse,
   ExternalApp,
+  FileAnalysisResponse,
   FileCounts,
   FileRole,
   GenerateThumbnailsResponse,
@@ -45,6 +54,7 @@ import type {
   NasPullResponse,
   NasPushResponse,
   NasTestResponse,
+  OutboxEntry,
   PmxDiffReport,
   PmxQuickStats,
   RefKind,
@@ -54,7 +64,10 @@ import type {
   RestoreVersionResponse,
   SavePointEntry,
   ScanSummary,
+  ShelfEntry,
   SkinNode,
+  StorageEstimateResponse,
+  StorageStatsResponse,
   TextureItem,
   VariantDetailResponse,
   VariantSummary,
@@ -63,6 +76,14 @@ import type {
   VersionCompareResponse,
   VersionFile,
   VersionRecord,
+  WorkingCopyStatus,
+  WorkspaceActionPlanRequest,
+  WorkspaceActionPlanResponse,
+  WorkspaceApplyPlanResponse,
+  WorkspaceStatusResponse,
+  WorkspaceSubmitRequest,
+  WorkspaceSubmitResponse,
+  WorkspaceSummary,
 } from '../types/models';
 
 declare global {
@@ -123,6 +144,10 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supportsMerge: false,
   supportsRangeDownload: false,
   supportsZip64: false,
+  workspaceWrite: false,
+  chunkedRead: false,
+  chunkedWrite: false,
+  mmdAnalysis: 'none',
 };
 
 export function isTauriRuntime(): boolean {
@@ -1046,6 +1071,10 @@ export const vaultApi = {
         supportsMerge: data.supportsMerge !== false,
         supportsRangeDownload: data.supportsRangeDownload !== false,
         supportsZip64: data.supportsZip64 !== false,
+        workspaceWrite: Boolean(data.workspaceWrite ?? false),
+        chunkedRead: Boolean(data.chunkedRead ?? false),
+        chunkedWrite: Boolean(data.chunkedWrite ?? false),
+        mmdAnalysis: data.mmdAnalysis ? String(data.mmdAnalysis) : 'rust-native',
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1425,6 +1454,377 @@ export const vaultApi = {
     };
   },
 
+  // ===========================================================================
+  // M2W: Personal Workspace, Partial Commit, Shelves, Outbox & Space Release
+  // ===========================================================================
+
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    const data = await callBackend<unknown>(
+      'list_workspaces_v2',
+      undefined,
+      'GET',
+      '/api/v2/workspaces',
+    );
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray((data as Record<string, unknown>)?.workspaces)
+        ? ((data as Record<string, unknown>).workspaces as unknown[])
+        : [];
+    return list.map((w) => {
+      const o = w as Record<string, unknown>;
+      return {
+        id: String(o.id ?? ''),
+        name: String(o.name ?? '默认工作区'),
+        localRoot: String(o.localRoot ?? ''),
+        vaultId: o.vaultId ? String(o.vaultId) : null,
+        copyCount: o.copyCount != null ? Number(o.copyCount) : undefined,
+        createdAt: String(o.createdAt ?? new Date().toISOString()),
+        updatedAt: String(o.updatedAt ?? o.createdAt ?? new Date().toISOString()),
+      };
+    });
+  },
+
+  async bindOrFetchWorkspace(
+    req: BindOrFetchWorkspaceRequest,
+  ): Promise<WorkingCopyStatus> {
+    const data = await callBackend<Record<string, unknown>>(
+      'bind_or_fetch_workspace_v2',
+      { request: req },
+      'POST',
+      '/api/v2/workspaces',
+      req,
+    );
+    const co = (data.copy as Record<string, unknown>) ?? data;
+    return normalizeWorkingCopy(co);
+  },
+
+  async getWorkspaceStatus(workspaceId: string): Promise<WorkspaceStatusResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_workspace_status_v2',
+      { workspaceId },
+      'GET',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/status`,
+    );
+    return normalizeWorkspaceStatus(data, workspaceId);
+  },
+
+  async refreshWorkspace(workspaceId: string): Promise<WorkspaceStatusResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'refresh_workspace_v2',
+      { workspaceId },
+      'POST',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/refresh`,
+      {},
+    );
+    return normalizeWorkspaceStatus(data, workspaceId);
+  },
+
+  async planWorkspaceAction(
+    workspaceId: string,
+    req: WorkspaceActionPlanRequest,
+  ): Promise<WorkspaceActionPlanResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'plan_workspace_action_v2',
+      { workspaceId, request: req },
+      'POST',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/plan`,
+      req,
+    );
+    const rawEntries = Array.isArray(data.entries) ? data.entries : [];
+    const entries = rawEntries.map((e) => {
+      const eo = e as Record<string, unknown>;
+      return {
+        relPath: String(eo.relPath ?? ''),
+        role: (String(eo.role ?? 'other').toLowerCase() as FileRole) || 'other',
+        blake3Hash: eo.blake3Hash ? String(eo.blake3Hash) : null,
+        rawSize: Number(eo.rawSize ?? 0),
+        action: String(eo.action ?? req.action),
+        eligible: Boolean(eo.eligible ?? true),
+        nasVerified: typeof eo.nasVerified === 'boolean' ? eo.nasVerified : undefined,
+        referencedByOtherCopies:
+          eo.referencedByOtherCopies != null ? Number(eo.referencedByOtherCopies) : undefined,
+        skipReason: eo.skipReason ? String(eo.skipReason) : null,
+      };
+    });
+    return {
+      planId: String(data.planId ?? ''),
+      copyId: String(data.copyId ?? req.copyId),
+      action: (data.action as WorkspaceActionPlanResponse['action']) ?? req.action,
+      managed: Boolean(data.managed ?? false),
+      nasReachable: Boolean(data.nasReachable ?? false),
+      nasCommitVerified: Boolean(data.nasCommitVerified ?? false),
+      baseCommitId: data.baseCommitId ? String(data.baseCommitId) : null,
+      baseVersionLabel: data.baseVersionLabel ? String(data.baseVersionLabel) : null,
+      canExecute: Boolean(data.canExecute ?? false),
+      eligibleFiles: Number(
+        data.eligibleFiles ?? entries.filter((e) => e.eligible).length,
+      ),
+      skippedFiles: Number(
+        data.skippedFiles ?? entries.filter((e) => !e.eligible).length,
+      ),
+      netBytesToFree: Number(data.netBytesToFree ?? 0),
+      estimatedDownloadBytes: Number(data.estimatedDownloadBytes ?? 0),
+      estimatedDiskBytes: Number(data.estimatedDiskBytes ?? 0),
+      blockingReasons: Array.isArray(data.blockingReasons)
+        ? data.blockingReasons.map(String)
+        : [],
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      entries,
+    };
+  },
+
+  async applyWorkspacePlan(
+    workspaceId: string,
+    planId: string,
+  ): Promise<WorkspaceApplyPlanResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'apply_workspace_plan_v2',
+      { workspaceId, planId },
+      'POST',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/apply`,
+      { planId },
+    );
+    return {
+      planId: String(data.planId ?? planId),
+      action: (data.action as WorkspaceApplyPlanResponse['action']) ?? 'fetch',
+      appliedFiles: Number(data.appliedFiles ?? 0),
+      skippedFiles: Number(data.skippedFiles ?? 0),
+      netBytesFreed: Number(data.netBytesFreed ?? 0),
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+    };
+  },
+
+  async submitWorkspaceChanges(
+    workspaceId: string,
+    req: WorkspaceSubmitRequest,
+  ): Promise<WorkspaceSubmitResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'submit_workspace_changes_v2',
+      { workspaceId, request: req },
+      'POST',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/submit`,
+      req,
+    );
+    return {
+      commitId: String(data.commitId ?? data.versionId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'v1.0'),
+      branchName: String(data.branchName ?? req.branchName),
+      outboxId: data.outboxId ? String(data.outboxId) : null,
+      outboxStatus:
+        (data.outboxStatus as WorkspaceSubmitResponse['outboxStatus']) ?? 'pending',
+      totalFiles: Number(data.totalFiles ?? 0),
+      baselineReusedCount: Number(data.baselineReusedCount ?? 0),
+      modifiedCommittedCount: Number(data.modifiedCommittedCount ?? req.selectedPaths.length),
+      uploadedBytes: data.uploadedBytes != null ? Number(data.uploadedBytes) : undefined,
+      errorCode: data.errorCode ? String(data.errorCode) : null,
+      errorMessage: data.errorMessage ? String(data.errorMessage) : null,
+    };
+  },
+
+  async listShelves(workspaceId: string): Promise<ShelfEntry[]> {
+    const data = await callBackend<unknown>(
+      'list_shelves_v2',
+      { workspaceId },
+      'GET',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/shelves`,
+    );
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray((data as Record<string, unknown>)?.shelves)
+        ? ((data as Record<string, unknown>).shelves as unknown[])
+        : [];
+    return list.map((s) => normalizeShelf(s as Record<string, unknown>));
+  },
+
+  async createShelf(
+    workspaceId: string,
+    req: CreateShelfRequest,
+  ): Promise<ShelfEntry> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_shelf_v2',
+      { workspaceId, request: req },
+      'POST',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/shelves`,
+      req,
+    );
+    return normalizeShelf((data.shelf as Record<string, unknown>) ?? data);
+  },
+
+  async applyShelf(
+    workspaceId: string,
+    shelfId: string,
+    dropAfterApply = false,
+  ): Promise<{ appliedFiles: number; warnings: string[] }> {
+    const data = await callBackend<Record<string, unknown>>(
+      'apply_shelf_v2',
+      { workspaceId, shelfId, dropAfterApply },
+      'POST',
+      `/api/v2/workspaces/${encodeURIComponent(workspaceId)}/shelves/${encodeURIComponent(shelfId)}/apply`,
+      { dropAfterApply },
+    );
+    return {
+      appliedFiles: Number(data.appliedFiles ?? 0),
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+    };
+  },
+
+  // ===========================================================================
+  // M3G: Global Storage Stats & Estimate
+  // ===========================================================================
+
+  async getStorageStats(): Promise<StorageStatsResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_storage_stats_v2',
+      undefined,
+      'GET',
+      '/api/v2/storage/stats',
+    );
+    const perCharRaw = Array.isArray(data.perCharacter) ? data.perCharacter : [];
+    const totalLogicalBytes = Number(data.totalLogicalBytes ?? 0);
+    const perCharacterUniqueSumBytes = Number(
+      data.perCharacterUniqueSumBytes ?? totalLogicalBytes,
+    );
+    const globalUniqueFileBytes = Number(
+      data.globalUniqueFileBytes ?? perCharacterUniqueSumBytes,
+    );
+    const crossCharacterSavedBytes = Number(
+      data.crossCharacterSavedBytes ??
+        Math.max(0, perCharacterUniqueSumBytes - globalUniqueFileBytes),
+    );
+    return {
+      totalLogicalBytes,
+      perCharacterUniqueSumBytes,
+      globalUniqueFileBytes,
+      crossCharacterSavedBytes,
+      globalUniqueChunkBytes: Number(
+        data.globalUniqueChunkBytes ?? globalUniqueFileBytes,
+      ),
+      compressedPayloadBytes: Number(data.compressedPayloadBytes ?? 0),
+      dbAndIndexBytes: Number(data.dbAndIndexBytes ?? 0),
+      cacheBytes: Number(data.cacheBytes ?? 0),
+      workspaceCopiesBytes: Number(data.workspaceCopiesBytes ?? 0),
+      totalFiles: Number(data.totalFiles ?? 0),
+      uniqueFiles: Number(data.uniqueFiles ?? 0),
+      totalChunks: Number(data.totalChunks ?? 0),
+      uniqueChunks: Number(data.uniqueChunks ?? 0),
+      chunkedFiles: Number(data.chunkedFiles ?? 0),
+      wholeBlobFiles: Number(data.wholeBlobFiles ?? 0),
+      perCharacter: perCharRaw.map((c) => {
+        const co = c as Record<string, unknown>;
+        return {
+          characterName: String(co.characterName ?? '未分类'),
+          variantCount: Number(co.variantCount ?? 0),
+          fileCount: Number(co.fileCount ?? 0),
+          logicalBytes: Number(co.logicalBytes ?? 0),
+          uniqueBytes: Number(co.uniqueBytes ?? 0),
+          storedBytes: Number(co.storedBytes ?? 0),
+        };
+      }),
+      measuredAt: data.measuredAt ? String(data.measuredAt) : null,
+    };
+  },
+
+  async estimateStorage(pathsOrHashes: {
+    paths?: string[];
+    hashes?: string[];
+  }): Promise<StorageEstimateResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'estimate_storage_v2',
+      { request: pathsOrHashes },
+      'POST',
+      '/api/v2/storage/estimate',
+      pathsOrHashes,
+    );
+    return {
+      fileCount: Number(data.fileCount ?? 0),
+      logicalBytes: Number(data.logicalBytes ?? 0),
+      estimatedNewBytes: Number(data.estimatedNewBytes ?? 0),
+      dedupRatio: Number(data.dedupRatio ?? 0),
+    };
+  },
+
+  // ===========================================================================
+  // M4L: PMX + VMD Read-Only Analysis & Compatibility Preview
+  // ===========================================================================
+
+  async previewCompatibility(
+    req: CompatibilityPreviewRequest,
+  ): Promise<CompatibilityPreviewResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'preview_compatibility_v2',
+      { request: req },
+      'POST',
+      '/api/v2/compatibility/preview',
+      req,
+    );
+    return {
+      pmxFileName: String(data.pmxFileName ?? ''),
+      vmdFileName: String(data.vmdFileName ?? ''),
+      analyzerEngine: String(data.analyzerEngine ?? 'rust-native'),
+      parserBuild: data.parserBuild ? String(data.parserBuild) : null,
+      isCameraOnly: Boolean(data.isCameraOnly ?? false),
+      isPose: Boolean(data.isPose ?? false),
+      notApplicable: Boolean(data.notApplicable ?? data.isCameraOnly ?? false),
+      notApplicableReason: data.notApplicableReason
+        ? String(data.notApplicableReason)
+        : null,
+      boneCoveragePct: Number(data.boneCoveragePct ?? 0),
+      morphCoveragePct: Number(data.morphCoveragePct ?? 0),
+      totalVmdBones: Number(data.totalVmdBones ?? 0),
+      matchedBonesCount: Number(data.matchedBonesCount ?? 0),
+      totalVmdMorphs: Number(data.totalVmdMorphs ?? 0),
+      matchedMorphsCount: Number(data.matchedMorphsCount ?? 0),
+      totalBoneKeyframes: Number(data.totalBoneKeyframes ?? 0),
+      totalMorphKeyframes: Number(data.totalMorphKeyframes ?? 0),
+      maxFrame: Number(data.maxFrame ?? 0),
+      matchedBones: Array.isArray(data.matchedBones)
+        ? (data.matchedBones as CompatibilityPreviewResponse['matchedBones'])
+        : [],
+      missingBones: Array.isArray(data.missingBones)
+        ? data.missingBones.map(String)
+        : [],
+      matchedMorphs: Array.isArray(data.matchedMorphs)
+        ? (data.matchedMorphs as CompatibilityPreviewResponse['matchedMorphs'])
+        : [],
+      missingMorphs: Array.isArray(data.missingMorphs)
+        ? data.missingMorphs.map(String)
+        : [],
+      warnings: Array.isArray(data.warnings)
+        ? (data.warnings as CompatibilityPreviewResponse['warnings'])
+        : [],
+      physicsVerified: Boolean(data.physicsVerified ?? false),
+      discrepancyNotes: Array.isArray(data.discrepancyNotes)
+        ? data.discrepancyNotes.map(String)
+        : [],
+    };
+  },
+
+  async getFileAnalysis(
+    commitId: string,
+    fileId: string,
+  ): Promise<FileAnalysisResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_file_analysis_v2',
+      { commitId, fileId },
+      'GET',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/files/${encodeURIComponent(fileId)}/analysis`,
+    );
+    return {
+      fileId: String(data.fileId ?? fileId),
+      commitId: String(data.commitId ?? commitId),
+      fileHash: String(data.fileHash ?? ''),
+      role: (String(data.role ?? 'other').toLowerCase() as FileRole) || 'other',
+      engine: String(data.engine ?? 'rust-native'),
+      parserBuild: data.parserBuild ? String(data.parserBuild) : null,
+      summary:
+        data.summary && typeof data.summary === 'object'
+          ? (data.summary as Record<string, unknown>)
+          : {},
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      cachedAt: data.cachedAt ? String(data.cachedAt) : null,
+    };
+  },
+
   // Offline demo helpers (ONLY invoked when backend is unreachable)
   demo: {
     library: () => structuredClone(DEMO_LIBRARY),
@@ -1438,7 +1838,138 @@ export const vaultApi = {
       buildDemoMergePreview(assetId, source, target),
     restorePlan: (workDir: string, req: RestorePlanRequest, label?: string) =>
       buildDemoRestorePlan(workDir, req, label),
+    workspaceStatus: () => buildDemoWorkspaceStatus(),
+    workspacePlan: (req: WorkspaceActionPlanRequest) => buildDemoWorkspaceActionPlan(req),
+    storageStats: () => buildDemoStorageStats(),
+    compatibilityPreview: (req: CompatibilityPreviewRequest) =>
+      buildDemoCompatibilityPreview(req),
     compare: (a: VersionRecord, b: VersionRecord) => buildDemoCompare(a, b),
     textures: () => buildDemoTextures(),
   },
 };
+
+function normalizeWorkingCopy(co: Record<string, unknown>): WorkingCopyStatus {
+  const rawFiles = Array.isArray(co.files) ? co.files : [];
+  const files = rawFiles.map((f) => {
+    const fo = f as Record<string, unknown>;
+    return {
+      relPath: String(fo.relPath ?? ''),
+      role: (String(fo.role ?? 'other').toLowerCase() as FileRole) || 'other',
+      status:
+        (String(fo.status ?? 'synced') as WorkingCopyStatus['files'][number]['status']) ||
+        'synced',
+      materializedState: fo.materializedState
+        ? (String(
+            fo.materializedState,
+          ) as WorkingCopyStatus['files'][number]['materializedState'])
+        : undefined,
+      baseHash: fo.baseHash ? String(fo.baseHash) : null,
+      observedHash: fo.observedHash ? String(fo.observedHash) : null,
+      baseSize: fo.baseSize != null ? Number(fo.baseSize) : null,
+      observedSize: fo.observedSize != null ? Number(fo.observedSize) : null,
+      renameFrom: fo.renameFrom ? String(fo.renameFrom) : null,
+      locked: Boolean(fo.locked ?? false),
+      warnings: Array.isArray(fo.warnings) ? fo.warnings.map(String) : undefined,
+    };
+  });
+  return {
+    id: String(co.id ?? ''),
+    workspaceId: String(co.workspaceId ?? ''),
+    assetId: String(co.assetId ?? ''),
+    assetName: String(co.assetName ?? co.name ?? '未命名资产'),
+    characterName: co.characterName ? String(co.characterName) : undefined,
+    skinName: co.skinName ? String(co.skinName) : undefined,
+    branchName: String(co.branchName ?? 'main'),
+    baseCommitId: co.baseCommitId ? String(co.baseCommitId) : null,
+    baseVersionLabel: co.baseVersionLabel ? String(co.baseVersionLabel) : null,
+    lastRemoteHead: co.lastRemoteHead ? String(co.lastRemoteHead) : null,
+    localDir: String(co.localDir ?? ''),
+    managed: Boolean(co.managed ?? false),
+    status: (String(co.status ?? 'synced') as WorkingCopyStatus['status']) || 'synced',
+    lastVerifiedAt: co.lastVerifiedAt ? String(co.lastVerifiedAt) : null,
+    files,
+    modifiedCount: Number(
+      co.modifiedCount ?? files.filter((f) => f.status === 'modified').length,
+    ),
+    addedCount: Number(co.addedCount ?? files.filter((f) => f.status === 'added').length),
+    missingCount: Number(
+      co.missingCount ?? files.filter((f) => f.status === 'missing_confirm').length,
+    ),
+    untrackedCount: Number(
+      co.untrackedCount ?? files.filter((f) => f.status === 'untracked').length,
+    ),
+    pendingOutboxCount: Number(co.pendingOutboxCount ?? 0),
+    shelfCount: Number(co.shelfCount ?? 0),
+    localBytes: Number(co.localBytes ?? 0),
+  };
+}
+
+function normalizeShelf(so: Record<string, unknown>): ShelfEntry {
+  const rawFiles = Array.isArray(so.files) ? so.files : [];
+  return {
+    id: String(so.id ?? ''),
+    copyId: String(so.copyId ?? ''),
+    assetId: String(so.assetId ?? ''),
+    baseCommitId: so.baseCommitId ? String(so.baseCommitId) : null,
+    branchName: String(so.branchName ?? 'main'),
+    name: String(so.name ?? '未命名暂存'),
+    message: String(so.message ?? ''),
+    fileCount: Number(so.fileCount ?? rawFiles.length),
+    totalBytes: Number(so.totalBytes ?? 0),
+    syncedToNas: Boolean(so.syncedToNas ?? false),
+    files: rawFiles.map((f) => {
+      const fo = f as Record<string, unknown>;
+      return {
+        relPath: String(fo.relPath ?? ''),
+        role: (String(fo.role ?? 'other').toLowerCase() as FileRole) || 'other',
+        rawSize: Number(fo.rawSize ?? 0),
+        blake3Hash: fo.blake3Hash ? String(fo.blake3Hash) : null,
+      };
+    }),
+    createdAt: String(so.createdAt ?? new Date().toISOString()),
+  };
+}
+
+function normalizeWorkspaceStatus(
+  data: Record<string, unknown>,
+  fallbackId: string,
+): WorkspaceStatusResponse {
+  const ws = (data.workspace ?? {}) as Record<string, unknown>;
+  const rawCopies = Array.isArray(data.copies) ? data.copies : [];
+  const rawOutbox = Array.isArray(data.outbox) ? data.outbox : [];
+  const rawShelves = Array.isArray(data.shelves) ? data.shelves : [];
+  return {
+    workspace: {
+      id: String(ws.id ?? fallbackId),
+      name: String(ws.name ?? '本地工作区'),
+      localRoot: String(ws.localRoot ?? ''),
+      vaultId: ws.vaultId ? String(ws.vaultId) : null,
+      copyCount: rawCopies.length,
+      createdAt: String(ws.createdAt ?? new Date().toISOString()),
+      updatedAt: String(ws.updatedAt ?? new Date().toISOString()),
+    },
+    copies: rawCopies.map((c) => normalizeWorkingCopy(c as Record<string, unknown>)),
+    outbox: rawOutbox.map((o) => {
+      const oo = o as Record<string, unknown>;
+      return {
+        id: String(oo.id ?? ''),
+        copyId: String(oo.copyId ?? ''),
+        assetId: String(oo.assetId ?? ''),
+        assetName: oo.assetName ? String(oo.assetName) : undefined,
+        commitId: String(oo.commitId ?? ''),
+        branchName: String(oo.branchName ?? 'main'),
+        expectedHeadId: oo.expectedHeadId ? String(oo.expectedHeadId) : null,
+        idempotencyKey: oo.idempotencyKey ? String(oo.idempotencyKey) : null,
+        status: (String(oo.status ?? 'pending') as OutboxEntry['status']) || 'pending',
+        errorCode: oo.errorCode ? String(oo.errorCode) : null,
+        errorMessage: oo.errorMessage ? String(oo.errorMessage) : null,
+        attempts: Number(oo.attempts ?? 0),
+        createdAt: String(oo.createdAt ?? new Date().toISOString()),
+        updatedAt: String(oo.updatedAt ?? new Date().toISOString()),
+      };
+    }),
+    shelves: rawShelves.map((s) => normalizeShelf(s as Record<string, unknown>)),
+    nasReachable: Boolean(data.nasReachable ?? false),
+    lastVerifiedAt: data.lastVerifiedAt ? String(data.lastVerifiedAt) : null,
+  };
+}

@@ -23,6 +23,15 @@ pub struct StoredBlobInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct StoredChunkInfo {
+    pub chunk_hash: String,
+    pub raw_size: u64,
+    pub stored_size: u64,
+    pub codec: CompressionKind,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct CasStore {
     vault_root: PathBuf,
     zstd_level: i32,
@@ -52,6 +61,18 @@ impl CasStore {
         self.vault_root.join("objects")
     }
 
+    pub fn chunks_dir(&self) -> PathBuf {
+        self.vault_root.join("chunks")
+    }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.vault_root.join("staging")
+    }
+
+    pub fn exports_dir(&self) -> PathBuf {
+        self.vault_root.join("exports")
+    }
+
     pub fn cache_dir(&self) -> PathBuf {
         self.vault_root.join("cache")
     }
@@ -66,8 +87,177 @@ impl CasStore {
 
     pub fn ensure_layout(&self) -> VaultResult<()> {
         fs::create_dir_all(self.objects_dir())?;
+        fs::create_dir_all(self.chunks_dir())?;
         fs::create_dir_all(self.thumbnails_dir())?;
         Ok(())
+    }
+
+    /// Computes sharded chunk directory `<vault_root>/chunks/<h[0..2]>/<h[2..4]>`.
+    pub fn chunk_shard_dir(&self, hash: &str) -> VaultResult<PathBuf> {
+        validate_hash(hash)?;
+        Ok(self.chunks_dir().join(&hash[0..2]).join(&hash[2..4]))
+    }
+
+    /// Computes exact chunk path `<vault_root>/chunks/<h[0..2]>/<h[2..4]>/<hash>.(zst|raw)`.
+    pub fn chunk_path(&self, hash: &str, codec: CompressionKind) -> VaultResult<PathBuf> {
+        let dir = self.chunk_shard_dir(hash)?;
+        Ok(dir.join(format!("{}.{}", hash, codec.file_ext())))
+    }
+
+    /// Finds an existing chunk on disk (checking `.zst` then `.raw`), returning `(path, codec, stored_size)`.
+    pub fn locate_existing_chunk(
+        &self,
+        hash: &str,
+    ) -> VaultResult<Option<(PathBuf, CompressionKind, u64)>> {
+        for codec in [CompressionKind::Zstd, CompressionKind::None] {
+            let path = self.chunk_path(hash, codec)?;
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() {
+                    return Ok(Some((path, codec, meta.len())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Stores a chunk's raw bytes into `<vault_root>/chunks/` with optional conditional Zstd level 3.
+    /// `try_compress = false` stores the bytes verbatim (used for already-compressed Zstd `.blend` frames).
+    pub fn put_chunk(&self, raw_data: &[u8], try_compress: bool) -> VaultResult<StoredChunkInfo> {
+        let hash = blake3::hash(raw_data).to_hex().to_string();
+        self.put_chunk_with_hash(&hash, raw_data, try_compress)
+    }
+
+    /// Verifies BLAKE3(raw_data) == expected_hash before atomically writing chunk to disk.
+    pub fn put_chunk_verified(
+        &self,
+        expected_hash: &str,
+        raw_data: &[u8],
+        try_compress: bool,
+    ) -> VaultResult<StoredChunkInfo> {
+        let expected_lower = expected_hash.trim().to_ascii_lowercase();
+        validate_hash(&expected_lower)?;
+        let actual_hash = blake3::hash(raw_data).to_hex().to_string();
+        if actual_hash != expected_lower {
+            return Err(VaultError::CorruptChunk {
+                hash: expected_lower,
+                reason: format!("BLAKE3 mismatch: actual {actual_hash}"),
+            });
+        }
+        self.put_chunk_with_hash(&actual_hash, raw_data, try_compress)
+    }
+
+    fn put_chunk_with_hash(
+        &self,
+        hash: &str,
+        raw_data: &[u8],
+        try_compress: bool,
+    ) -> VaultResult<StoredChunkInfo> {
+        let raw_size = raw_data.len() as u64;
+        if let Some((_path, codec, stored_size)) = self.locate_existing_chunk(hash)? {
+            return Ok(StoredChunkInfo {
+                chunk_hash: hash.to_string(),
+                raw_size,
+                stored_size,
+                codec,
+                deduplicated: true,
+            });
+        }
+
+        let shard_dir = self.chunk_shard_dir(hash)?;
+        fs::create_dir_all(&shard_dir)?;
+
+        if try_compress && raw_size > 0 && !looks_already_compressed(raw_data) {
+            let compressed = zstd::bulk::compress(raw_data, self.zstd_level)?;
+            if (compressed.len() as u64) < raw_size {
+                let tmp = shard_dir.join(format!(".tmp-chunk-{}-{}.zst", hash, Uuid::new_v4()));
+                write_bytes_and_sync(&tmp, &compressed)?;
+                let final_path = self.chunk_path(hash, CompressionKind::Zstd)?;
+                atomic_commit_temp(&tmp, &final_path)?;
+                return Ok(StoredChunkInfo {
+                    chunk_hash: hash.to_string(),
+                    raw_size,
+                    stored_size: compressed.len() as u64,
+                    codec: CompressionKind::Zstd,
+                    deduplicated: false,
+                });
+            }
+        }
+
+        let tmp = shard_dir.join(format!(".tmp-chunk-{}-{}.raw", hash, Uuid::new_v4()));
+        write_bytes_and_sync(&tmp, raw_data)?;
+        let final_path = self.chunk_path(hash, CompressionKind::None)?;
+        atomic_commit_temp(&tmp, &final_path)?;
+        Ok(StoredChunkInfo {
+            chunk_hash: hash.to_string(),
+            raw_size,
+            stored_size: raw_size,
+            codec: CompressionKind::None,
+            deduplicated: false,
+        })
+    }
+
+    /// Reads and decodes a chunk from `<vault_root>/chunks/`, verifying its raw BLAKE3 digest.
+    pub fn read_chunk_bytes_verified(
+        &self,
+        hash: &str,
+        codec: Option<CompressionKind>,
+    ) -> VaultResult<Vec<u8>> {
+        let hash_lower = hash.trim().to_ascii_lowercase();
+        let (path, resolved_codec) = if let Some(c) = codec {
+            let p = self.chunk_path(&hash_lower, c)?;
+            if p.is_file() {
+                (p, c)
+            } else {
+                return Err(VaultError::CorruptChunk {
+                    hash: hash_lower,
+                    reason: format!("Chunk file missing at {}", p.display()),
+                });
+            }
+        } else if let Some((p, c, _)) = self.locate_existing_chunk(&hash_lower)? {
+            (p, c)
+        } else {
+            return Err(VaultError::CorruptChunk {
+                hash: hash_lower.clone(),
+                reason: "Chunk file missing from CAS".to_string(),
+            });
+        };
+
+        let file = File::open(&path)?;
+        let mut out = Vec::new();
+        match resolved_codec {
+            CompressionKind::Zstd => {
+                let mut decoder =
+                    zstd::stream::read::Decoder::new(BufReader::with_capacity(IO_BUF_SIZE, file))?;
+                decoder.read_to_end(&mut out)?;
+            }
+            CompressionKind::None => {
+                let mut reader = BufReader::with_capacity(IO_BUF_SIZE, file);
+                reader.read_to_end(&mut out)?;
+            }
+        }
+        let actual = blake3::hash(&out).to_hex().to_string();
+        if actual != hash_lower {
+            return Err(VaultError::CorruptChunk {
+                hash: hash_lower,
+                reason: format!("Chunk integrity mismatch: actual {actual}"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Removes a chunk file from disk if present, returning bytes freed.
+    pub fn remove_chunk_file(&self, hash: &str) -> VaultResult<u64> {
+        let mut freed = 0u64;
+        for codec in [CompressionKind::Zstd, CompressionKind::None] {
+            let path = self.chunk_path(hash, codec)?;
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() {
+                    freed += meta.len();
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        Ok(freed)
     }
 
     /// Computes sharded directory `<vault_root>/objects/<h[0..2]>/<h[2..4]>`.

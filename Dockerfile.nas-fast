@@ -60,11 +60,13 @@ WORKDIR /build
 
 # 1. Dependency pre-compile cache layer (invalidated ONLY when Cargo.toml or Cargo.lock changes)
 COPY Cargo.toml Cargo.lock ./
+COPY crates/vault-chunks/Cargo.toml ./crates/vault-chunks/Cargo.toml
 COPY crates/vault-core/Cargo.toml ./crates/vault-core/Cargo.toml
 COPY crates/scanner-pmx/Cargo.toml ./crates/scanner-pmx/Cargo.toml
 COPY src-tauri/Cargo.toml src-tauri/build.rs src-tauri/tauri.conf.json ./src-tauri/
 
-RUN mkdir -p crates/vault-core/src crates/scanner-pmx/src src-tauri/src/bin \
+RUN mkdir -p crates/vault-chunks/src crates/vault-core/src crates/scanner-pmx/src src-tauri/src/bin \
+    && printf 'pub fn _stub() {}\n' > crates/vault-chunks/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/vault-core/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/scanner-pmx/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > src-tauri/src/lib.rs \
@@ -76,13 +78,16 @@ RUN mkdir -p crates/vault-core/src crates/scanner-pmx/src src-tauri/src/bin \
         --bin vault-server \
         ${CARGO_BUILD_JOBS:+--jobs "${CARGO_BUILD_JOBS}"} \
     && rm -rf \
+        crates/vault-chunks/src \
         crates/vault-core/src \
         crates/scanner-pmx/src \
         src-tauri/src \
+        target/release/.fingerprint/vault-chunks-* \
         target/release/.fingerprint/vault-core-* \
         target/release/.fingerprint/scanner-pmx-* \
         target/release/.fingerprint/model-manager-* \
         target/release/vault-server \
+        target/release/deps/libvault_chunks* \
         target/release/deps/libvault_core* \
         target/release/deps/libscanner_pmx* \
         target/release/deps/libmodel_manager_lib* \

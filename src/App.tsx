@@ -9,10 +9,17 @@ import {
 import { BottomDock } from './components/BottomDock';
 import { ModelGrid } from './components/ModelGrid';
 import { Sidebar, type NavSelection } from './components/Sidebar';
+import { StorageStatsView } from './components/StorageStatsView';
 import { ToastHost, type ToastMessage } from './components/ToastHost';
-import { TopHeader } from './components/TopHeader';
+import { TopHeader, type MainViewKey } from './components/TopHeader';
 import { VersionInspector } from './components/VersionInspector';
+import { WorkspacePanel } from './components/WorkspacePanel';
 import { CompareModal } from './components/modals/CompareModal';
+import {
+  buildChoicesFromManifest,
+  CompatibilityModal,
+  type CompatFileChoice,
+} from './components/modals/CompatibilityModal';
 import { CreateBranchModal } from './components/modals/CreateBranchModal';
 import { DownloadModal } from './components/modals/DownloadModal';
 import { ExportModal } from './components/modals/ExportModal';
@@ -32,7 +39,9 @@ import type {
   CapabilitiesV2,
   CardSizeKey,
   CommitManifestFile,
+  CompatibilityPreviewRequest,
   CreateRefRequest,
+  CreateShelfRequest,
   CreateVersionRequest,
   DownloadPlanRequest,
   ExportReleaseRequest,
@@ -46,12 +55,16 @@ import type {
   RefKind,
   RestorePlanRequest,
   SortKey,
+  StorageStatsResponse,
   TextureItem,
   VariantDetailResponse,
   VariantSummary,
   VaultVerifyResponse,
   VersionCompareResponse,
   VersionRecord,
+  WorkspaceActionPlanRequest,
+  WorkspaceStatusResponse,
+  WorkspaceSubmitRequest,
 } from './types/models';
 
 const EMPTY_LIBRARY: LibraryTreeResponse = {
@@ -76,6 +89,19 @@ export function App() {
   const [reconnecting, setReconnecting] = useState(false);
   const [canLaunchDesktop, setCanLaunchDesktop] = useState(true);
   const [capabilities, setCapabilities] = useState<CapabilitiesV2>(V1_FALLBACK_CAPABILITIES);
+  const [activeView, setActiveView] = useState<MainViewKey>('library');
+
+  // M2W Personal Workspace, M3G Storage Stats, M4L Compatibility states
+  const [workspaceStatus, setWorkspaceStatus] = useState<WorkspaceStatusResponse | null>(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceRefreshing, setWorkspaceRefreshing] = useState(false);
+
+  const [storageStats, setStorageStats] = useState<StorageStatsResponse | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+
+  const [compatOpen, setCompatOpen] = useState(false);
+  const [compatPmxChoices, setCompatPmxChoices] = useState<CompatFileChoice[]>([]);
+  const [compatVmdChoices, setCompatVmdChoices] = useState<CompatFileChoice[]>([]);
 
   // Navigation, search, filter, sort
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
@@ -285,11 +311,15 @@ export function App() {
           setOfflineDemo(true);
           setCapabilities({
             apiVersion: 2,
-            storageLayouts: ['whole_blob'],
+            storageLayouts: ['whole_blob', 'chunked'],
             supportsBranchGraph: true,
             supportsMerge: true,
             supportsRangeDownload: true,
             supportsZip64: true,
+            workspaceWrite: true,
+            chunkedRead: true,
+            chunkedWrite: true,
+            mmdAnalysis: 'rust-native',
           });
           const demoLib = vaultApi.demo.library();
           setLibrary(demoLib);
@@ -1234,6 +1264,230 @@ export function App() {
     }
   };
 
+  const workspaceWriteEnabled = offlineDemo
+    ? true
+    : typeof capabilities.workspaceWrite === 'boolean'
+      ? capabilities.workspaceWrite
+      : canLaunchDesktop;
+
+  const workspacePendingCount = useMemo(() => {
+    if (!workspaceStatus) return 0;
+    const mods = workspaceStatus.copies.reduce(
+      (sum, c) => sum + c.modifiedCount + c.addedCount + c.missingCount,
+      0,
+    );
+    const outbox = workspaceStatus.outbox.filter((o) => o.status !== 'confirmed').length;
+    return mods + outbox;
+  }, [workspaceStatus]);
+
+  const loadWorkspaceStatus = useCallback(
+    async (refresh = false) => {
+      if (offlineDemo) {
+        setWorkspaceStatus(vaultApi.demo.workspaceStatus());
+        return;
+      }
+      if (refresh) setWorkspaceRefreshing(true);
+      else setWorkspaceLoading(true);
+      try {
+        const list = await vaultApi.listWorkspaces();
+        const wsId = workspaceStatus?.workspace.id ?? list[0]?.id ?? 'default';
+        const st = refresh
+          ? await vaultApi.refreshWorkspace(wsId)
+          : await vaultApi.getWorkspaceStatus(wsId);
+        setWorkspaceStatus(st);
+      } catch (err) {
+        pushToast(
+          'error',
+          '加载个人工作区失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setWorkspaceLoading(false);
+        setWorkspaceRefreshing(false);
+      }
+    },
+    [offlineDemo, workspaceStatus?.workspace.id, pushToast],
+  );
+
+  const loadStorageStats = useCallback(async () => {
+    if (offlineDemo) {
+      setStorageStats(vaultApi.demo.storageStats());
+      return;
+    }
+    setStorageLoading(true);
+    try {
+      const res = await vaultApi.getStorageStats();
+      setStorageStats(res);
+    } catch (err) {
+      pushToast(
+        'error',
+        '加载存储统计失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [offlineDemo, pushToast]);
+
+  useEffect(() => {
+    if (activeView === 'workspace' && !workspaceStatus) {
+      void loadWorkspaceStatus(false);
+    } else if (activeView === 'storage' && !storageStats) {
+      void loadStorageStats();
+    }
+  }, [activeView, workspaceStatus, storageStats, loadWorkspaceStatus, loadStorageStats]);
+
+  const handleWorkspaceRequestPlan = useCallback(
+    async (req: WorkspaceActionPlanRequest) => {
+      if (offlineDemo) {
+        return vaultApi.demo.workspacePlan(req);
+      }
+      const wsId = workspaceStatus?.workspace.id ?? 'default';
+      return vaultApi.planWorkspaceAction(wsId, req);
+    },
+    [offlineDemo, workspaceStatus?.workspace.id],
+  );
+
+  const handleWorkspaceApplyPlan = useCallback(
+    async (planId: string) => {
+      if (offlineDemo) {
+        pushToast('success', '离线演示：工作区计划已执行');
+        return {
+          planId,
+          action: 'release' as const,
+          appliedFiles: 3,
+          skippedFiles: 0,
+          netBytesFreed: 142_600_000,
+          warnings: [],
+        };
+      }
+      const wsId = workspaceStatus?.workspace.id ?? 'default';
+      const res = await vaultApi.applyWorkspacePlan(wsId, planId);
+      await loadWorkspaceStatus(true);
+      pushToast(
+        'success',
+        `工作区操作已完成 (${res.action})`,
+        res.netBytesFreed > 0
+          ? `处理 ${res.appliedFiles} 个文件，净释放 ${formatBytes(res.netBytesFreed)}`
+          : `处理 ${res.appliedFiles} 个文件`,
+      );
+      return res;
+    },
+    [offlineDemo, workspaceStatus?.workspace.id, loadWorkspaceStatus, pushToast],
+  );
+
+  const handleWorkspaceSubmitChanges = useCallback(
+    async (req: WorkspaceSubmitRequest) => {
+      if (offlineDemo) {
+        pushToast(
+          'success',
+          `离线演示：部分提交 ${req.selectedPaths.length} 个文件成功`,
+          '未勾选的文件已沿用基线版本，已加入待推队列',
+        );
+        return;
+      }
+      const wsId = workspaceStatus?.workspace.id ?? 'default';
+      try {
+        const res = await vaultApi.submitWorkspaceChanges(wsId, req);
+        await loadWorkspaceStatus(true);
+        await loadLibraryAndSettings(true);
+        pushToast(
+          res.outboxStatus === 'conflict' ? 'error' : 'success',
+          `工作区提交 ${res.versionLabel} (${res.outboxStatus === 'confirmed' ? 'NAS 已确认' : '已入待推队列'})`,
+          `提交 ${res.modifiedCommittedCount} 项，沿用基线 ${res.baselineReusedCount} 项`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '工作区部分提交失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, workspaceStatus?.workspace.id, loadWorkspaceStatus, loadLibraryAndSettings, pushToast],
+  );
+
+  const handleWorkspaceCreateShelf = useCallback(
+    async (req: CreateShelfRequest) => {
+      if (offlineDemo) {
+        pushToast('success', `离线演示：已暂存 ${req.name}（仅本机未同步）`);
+        return;
+      }
+      const wsId = workspaceStatus?.workspace.id ?? 'default';
+      const shelf = await vaultApi.createShelf(wsId, req);
+      await loadWorkspaceStatus(true);
+      pushToast('success', `已创建暂存 ${shelf.name}`, '暂存保存在本机 CAS，未同步至 NAS');
+    },
+    [offlineDemo, workspaceStatus?.workspace.id, loadWorkspaceStatus, pushToast],
+  );
+
+  const handleWorkspaceApplyShelf = useCallback(
+    async (shelfId: string) => {
+      if (offlineDemo) {
+        pushToast('success', '离线演示：已取回暂存修改到当前副本');
+        return;
+      }
+      const wsId = workspaceStatus?.workspace.id ?? 'default';
+      const res = await vaultApi.applyShelf(wsId, shelfId);
+      await loadWorkspaceStatus(true);
+      pushToast('success', `已取回暂存（应用 ${res.appliedFiles} 个文件）`);
+    },
+    [offlineDemo, workspaceStatus?.workspace.id, loadWorkspaceStatus, pushToast],
+  );
+
+  const handleOpenCompatibilityModal = useCallback(async () => {
+    if (!selectedVariant || !selectedCommit) return;
+    setCompatOpen(true);
+    if (offlineDemo) {
+      const m = vaultApi.demo.manifest(selectedVariant.id, selectedCommit.id);
+      const { pmx, vmd } = buildChoicesFromManifest(
+        selectedVariant.name,
+        selectedCommit.id,
+        selectedCommit.versionLabel,
+        m.files,
+      );
+      setCompatPmxChoices(pmx);
+      setCompatVmdChoices([
+        ...vmd,
+        {
+          commitId: selectedCommit.id,
+          versionLabel: selectedCommit.versionLabel,
+          fileId: 'demo-camera-vmd',
+          relPath: 'camera/Toon_Camera.vmd',
+          assetName: selectedVariant.name,
+        },
+      ]);
+      return;
+    }
+    try {
+      const m = await vaultApi.getCommitManifest(selectedCommit.id);
+      const { pmx, vmd } = buildChoicesFromManifest(
+        selectedVariant.name,
+        selectedCommit.id,
+        selectedCommit.versionLabel,
+        m.files,
+      );
+      setCompatPmxChoices(pmx);
+      setCompatVmdChoices(vmd);
+    } catch (err) {
+      pushToast(
+        'error',
+        '加载兼容检测候选文件失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }, [offlineDemo, selectedVariant, selectedCommit, pushToast]);
+
+  const handlePreviewCompatibility = useCallback(
+    async (req: CompatibilityPreviewRequest) => {
+      if (offlineDemo) {
+        return vaultApi.demo.compatibilityPreview(req);
+      }
+      return vaultApi.previewCompatibility(req);
+    },
+    [offlineDemo],
+  );
+
   const toggleCompareSelection = (versionId: string) => {
     setCompareSelection((prev) => {
       if (prev.includes(versionId)) return prev.filter((id) => id !== versionId);
@@ -1270,6 +1524,10 @@ export function App() {
 
       {/* 1. Top Header Bar */}
       <TopHeader
+        activeView={activeView}
+        onChangeView={setActiveView}
+        workspacePendingCount={workspacePendingCount}
+        v2Enabled={v2Enabled}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         quickFilter={quickFilter}
@@ -1286,70 +1544,94 @@ export function App() {
         canCreateSnapshot={Boolean(selectedVariant)}
       />
 
-      {/* 2+3+4. Main 3-Pane Studio Workspace */}
+      {/* 2+3+4. Main Studio Workspace (资产库 | 个人工作区 | 存储统计) */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        <Sidebar
-          characters={library.characters}
-          stats={library.stats}
-          selection={navSelection}
-          onSelect={setNavSelection}
-          onOpenSettings={() => {
-            setVerifyResult(null);
-            setSettingsOpen(true);
-          }}
-        />
+        {activeView === 'workspace' ? (
+          <WorkspacePanel
+            status={workspaceStatus}
+            loading={workspaceLoading}
+            refreshing={workspaceRefreshing}
+            workspaceWrite={workspaceWriteEnabled}
+            onRefresh={() => void loadWorkspaceStatus(true)}
+            onRequestPlan={handleWorkspaceRequestPlan}
+            onApplyPlan={handleWorkspaceApplyPlan}
+            onSubmitChanges={handleWorkspaceSubmitChanges}
+            onCreateShelf={handleWorkspaceCreateShelf}
+            onApplyShelf={handleWorkspaceApplyShelf}
+          />
+        ) : activeView === 'storage' ? (
+          <StorageStatsView
+            stats={storageStats}
+            loading={storageLoading}
+            onRefresh={() => void loadStorageStats()}
+          />
+        ) : (
+          <>
+            <Sidebar
+              characters={library.characters}
+              stats={library.stats}
+              selection={navSelection}
+              onSelect={setNavSelection}
+              onOpenSettings={() => {
+                setVerifyResult(null);
+                setNasTestResult(null);
+                setSettingsOpen(true);
+              }}
+            />
 
-        <ModelGrid
-          breadcrumb={breadcrumb}
-          variants={visibleVariants}
-          selectedVariantId={selectedVariantId}
-          onSelectVariant={(v) => setSelectedVariantId(v.id)}
-          sortKey={sortKey}
-          onSortChange={setSortKey}
-          cardSize={cardSize}
-          onCardSizeChange={setCardSize}
-          workspaceRoot={settings.workspaceRoot}
-          scanning={scanning}
-          generatingThumbs={generatingThumbs}
-          onScanWorkspace={handleScanWorkspace}
-          onRefreshThumbnails={handleRefreshThumbnails}
-          hasActiveSearchOrFilter={searchQuery.trim().length > 0 || quickFilter !== 'all'}
-          onResetFilters={() => {
-            setSearchQuery('');
-            setQuickFilter('all');
-          }}
-        />
+            <ModelGrid
+              breadcrumb={breadcrumb}
+              variants={visibleVariants}
+              selectedVariantId={selectedVariantId}
+              onSelectVariant={(v) => setSelectedVariantId(v.id)}
+              sortKey={sortKey}
+              onSortChange={setSortKey}
+              cardSize={cardSize}
+              onCardSizeChange={setCardSize}
+              workspaceRoot={settings.workspaceRoot}
+              scanning={scanning}
+              generatingThumbs={generatingThumbs}
+              onScanWorkspace={handleScanWorkspace}
+              onRefreshThumbnails={handleRefreshThumbnails}
+              hasActiveSearchOrFilter={searchQuery.trim().length > 0 || quickFilter !== 'all'}
+              onResetFilters={() => {
+                setSearchQuery('');
+                setQuickFilter('all');
+              }}
+            />
 
-        <VersionInspector
-          variant={selectedVariant}
-          detail={variantDetail}
-          graph={assetGraph}
-          v2Enabled={v2Enabled}
-          loading={detailLoading}
-          selectedVersionId={selectedCommit?.id ?? selectedVersion?.id ?? null}
-          onSelectVersion={setSelectedVersionId}
-          compareSelection={compareSelection}
-          onToggleCompareSelection={toggleCompareSelection}
-          onClearCompareSelection={() => setCompareSelection([])}
-          onOpenCompare={handleOpenCompare}
-          onOpenRestore={(ver) => setRestoreTarget(ver)}
-          onOpenCreateBranch={(commit) => setBranchModalCommit(commit)}
-          onOpenDownload={(commit) => void handleOpenDownloadModal(commit)}
-          onOpenMerge={() => setMergeOpen(true)}
-          onDeleteRef={(kind, name) => void handleDeleteRef(kind, name)}
-          onToggleRelease={handleToggleRelease}
-          onImportSavePoints={handleImportSavePoints}
-          importingSavePoints={importingSavePoints}
-          nasConfigured={nasConfigured}
-          pushingToNas={pushingToNas}
-          onPushToNas={(ver) => void handlePushVersionToNas(ver)}
-          onOpenSnapshot={() => {
-            setHeadConflict(null);
-            setSnapshotOpen(true);
-          }}
-          onOpenFolder={(p) => handleLaunchApp('explorer', p)}
-          onCopyPath={handleCopyPath}
-        />
+            <VersionInspector
+              variant={selectedVariant}
+              detail={variantDetail}
+              graph={assetGraph}
+              v2Enabled={v2Enabled}
+              loading={detailLoading}
+              selectedVersionId={selectedCommit?.id ?? selectedVersion?.id ?? null}
+              onSelectVersion={setSelectedVersionId}
+              compareSelection={compareSelection}
+              onToggleCompareSelection={toggleCompareSelection}
+              onClearCompareSelection={() => setCompareSelection([])}
+              onOpenCompare={handleOpenCompare}
+              onOpenRestore={(ver) => setRestoreTarget(ver)}
+              onOpenCreateBranch={(commit) => setBranchModalCommit(commit)}
+              onOpenDownload={(commit) => void handleOpenDownloadModal(commit)}
+              onOpenMerge={() => setMergeOpen(true)}
+              onDeleteRef={(kind, name) => void handleDeleteRef(kind, name)}
+              onToggleRelease={handleToggleRelease}
+              onImportSavePoints={handleImportSavePoints}
+              importingSavePoints={importingSavePoints}
+              nasConfigured={nasConfigured}
+              pushingToNas={pushingToNas}
+              onPushToNas={(ver) => void handlePushVersionToNas(ver)}
+              onOpenSnapshot={() => {
+                setHeadConflict(null);
+                setSnapshotOpen(true);
+              }}
+              onOpenFolder={(p) => handleLaunchApp('explorer', p)}
+              onCopyPath={handleCopyPath}
+            />
+          </>
+        )}
       </main>
 
       {/* 5. Bottom Software & Action Dock */}
@@ -1368,6 +1650,7 @@ export function App() {
         }}
         onOpenDownload={() => selectedCommit && void handleOpenDownloadModal(selectedCommit)}
         onOpenCreateBranch={() => selectedCommit && setBranchModalCommit(selectedCommit)}
+        onOpenCompatibility={() => void handleOpenCompatibilityModal()}
       />
 
       {/* 6. Rich Modals */}
@@ -1502,6 +1785,14 @@ export function App() {
         onSave={handleSaveSettings}
         onVerifyVault={handleVerifyVault}
         onTestNas={handleTestNasConnection}
+      />
+
+      <CompatibilityModal
+        open={compatOpen}
+        onClose={() => setCompatOpen(false)}
+        pmxChoices={compatPmxChoices}
+        vmdChoices={compatVmdChoices}
+        onPreview={handlePreviewCompatibility}
       />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />

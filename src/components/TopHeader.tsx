@@ -1,6 +1,9 @@
 import { useEffect, useRef } from 'react';
 import {
+  BarChart3,
   Database,
+  FolderGit2,
+  Layers,
   Plus,
   RefreshCw,
   Search,
@@ -10,7 +13,13 @@ import {
 import type { QuickFilterKey, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
 
+export type MainViewKey = 'library' | 'workspace' | 'storage';
+
 interface TopHeaderProps {
+  activeView: MainViewKey;
+  onChangeView: (view: MainViewKey) => void;
+  workspacePendingCount?: number;
+  v2Enabled?: boolean;
   searchQuery: string;
   onSearchChange: (value: string) => void;
   quickFilter: QuickFilterKey;
@@ -32,6 +41,10 @@ const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
 ];
 
 export function TopHeader({
+  activeView,
+  onChangeView,
+  workspacePendingCount = 0,
+  v2Enabled = true,
   searchQuery,
   onSearchChange,
   quickFilter,
@@ -103,8 +116,63 @@ export function TopHeader({
         </div>
       </div>
 
-      {/* Instant Search */}
-      <div className="relative flex-1 max-w-[380px] min-w-[200px]">
+      {/* Primary View Switcher: 资产库 | 个人工作区 | 存储统计 */}
+      <nav
+        aria-label="主视图切换"
+        className="flex items-center gap-0.5 bg-[#0F1115] p-1 rounded-lg border border-[#232833] shrink-0"
+      >
+        <button
+          type="button"
+          onClick={() => onChangeView('library')}
+          className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+            activeView === 'library'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5" />
+          <span>资产库</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('workspace')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? '切换至 M2W 个人工作区（待提交修改、暂存、释放本地空间）' : '需要后端 /api/v2 支持'}
+          className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'workspace'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <FolderGit2 className="w-3.5 h-3.5" />
+          <span>个人工作区</span>
+          {workspacePendingCount > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-300 font-mono-num text-[10px]">
+              {workspacePendingCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('storage')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? '查看 M3G 全局分块去重与跨角色存储统计' : '需要后端 /api/v2 支持'}
+          className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'storage'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <BarChart3 className="w-3.5 h-3.5" />
+          <span>存储统计</span>
+        </button>
+      </nav>
+
+      {/* Instant Search (only on Library view to keep header uncluttered) */}
+      {activeView === 'library' && (
+        <div className="relative flex-1 max-w-[320px] min-w-[170px]">
         <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           ref={searchInputRef}
@@ -128,28 +196,31 @@ export function TopHeader({
             Ctrl+K
           </kbd>
         )}
-      </div>
+        </div>
+      )}
 
       {/* Quick Filter Chips */}
-      <div className="hidden xl:flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833]">
-        {FILTER_CHIPS.map((chip) => {
-          const active = quickFilter === chip.key;
-          return (
-            <button
-              key={chip.key}
-              type="button"
-              onClick={() => onQuickFilterChange(chip.key)}
-              className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
-                active
-                  ? 'bg-[#253046] text-[#8AB4FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
-                  : 'text-[#8F98A8] hover:text-[#E2E6EF] hover:bg-[#191D26]'
-              }`}
-            >
-              {chip.label}
-            </button>
-          );
-        })}
-      </div>
+      {activeView === 'library' && (
+        <div className="hidden 2xl:flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833]">
+          {FILTER_CHIPS.map((chip) => {
+            const active = quickFilter === chip.key;
+            return (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={() => onQuickFilterChange(chip.key)}
+                className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
+                  active
+                    ? 'bg-[#253046] text-[#8AB4FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+                    : 'text-[#8F98A8] hover:text-[#E2E6EF] hover:bg-[#191D26]'
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="flex-1" />
 

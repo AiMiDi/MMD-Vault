@@ -1,12 +1,15 @@
 use crate::api_types::{
-    BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, CompareVersionsRequest,
-    CreateCommitV2HttpRequest, CreateRefV2Request, CreateVersionHttpRequest, DeleteRefV2Response,
-    DeleteVariantResponse, ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto,
-    FileDiffSummaryDto, FileEntryDto, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
-    HealthResponse, ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
-    MergePreviewV2Request, PutBlobResponse, RestoreVersionHttpRequest, ScanSummaryResponse,
-    ScanWorkspaceRequest, TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse,
-    VaultVerifyResponse, VersionBundleResponse,
+    BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, ChunkCheckRequest,
+    ChunkCheckResponse, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
+    CreateVersionHttpRequest, DeleteRefV2Response, DeleteVariantResponse, ExportReleaseHttpRequest,
+    ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto, FileEntryDto, GcV2HttpRequest,
+    GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
+    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
+    MergePreviewV2Request, PutBlobResponse, PutChunkResponse, RestoreVersionHttpRequest,
+    ScanSummaryResponse, ScanWorkspaceRequest, StorageCharacterBreakdownDto,
+    StorageEstimateHttpRequest, StorageEstimateHttpResponse, StorageStatsHttpResponse,
+    TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse, VaultVerifyResponse,
+    VersionBundleResponse,
 };
 use crate::defaults::{discover_default_settings, resolve_api_token};
 use crate::image_meta::{content_type_for_path, probe_image_bytes, probe_image_file, sniff_content_type};
@@ -17,6 +20,21 @@ use crate::v2_downloads::{
     DownloadAndRestoreRegistry, DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest,
     ExecuteDownloadResponse, ExecuteRestoreV2Request, ExecuteRestoreV2Response,
     ReadyDownloadArtifact, RestorePlanRequest, RestorePlanResponse,
+};
+use crate::v2_m4l::{
+    analyze_commit_file_v2, preview_compatibility_v2, probe_mmd_analyzer_capabilities,
+    CompatibilityPreviewRequest, CompatibilityPreviewResponse, FileAnalysisResponse,
+};
+use crate::v2_workspace_service::{
+    build_workspace_summary_dto, ensure_workspace_writable, handle_sync_finalize_core,
+    handle_sync_prepare_core, is_workspace_write_enabled, map_copy_status_dto, map_shelf_dto,
+    map_workspace_plan_dto, ApplyShelfHttpRequest, ApplyShelfHttpResponse,
+    BindOrFetchWorkspaceHttpRequest, BindOrFetchWorkspaceHttpResponse, CreateShelfHttpRequest,
+    FrozenWorkspacePlan, ShelfEntryDto, SyncFinalizeRequest, SyncFinalizeResponse,
+    SyncPrepareRequest, SyncPrepareResponse, WorkspaceActionPlanHttpRequest,
+    WorkspaceApplyHttpRequest, WorkspaceApplyHttpResponse, WorkspacePlanHttpResponse,
+    WorkspacePlanRegistry, WorkspaceStatusHttpResponse, WorkspaceSubmitHttpRequest,
+    WorkspaceSubmitHttpResponse, WorkspaceSummaryDto,
 };
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -146,6 +164,15 @@ impl ApiError {
         }
     }
 
+    pub fn workspace_read_only(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+            error_code: Some("WORKSPACE_READ_ONLY"),
+            extra: None,
+        }
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -205,6 +232,35 @@ impl From<VaultError> for ApiError {
             }
             VaultError::PathCollision { collisions } => Self::path_collision(collisions),
             VaultError::MissingDependency { missing } => Self::missing_dependency(missing),
+            VaultError::CorruptChunk { hash, reason } => Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: format!("CORRUPT_CHUNK ({hash}): {reason}"),
+                error_code: Some("CORRUPT_CHUNK"),
+                extra: None,
+            },
+            VaultError::UnsupportedFormat(m) => Self {
+                status: StatusCode::BAD_REQUEST,
+                message: m,
+                error_code: Some("UNSUPPORTED_FORMAT"),
+                extra: None,
+            },
+            VaultError::WorkspaceReadOnly(m) => Self::workspace_read_only(m),
+            VaultError::WorkspaceOverlap(m) => Self {
+                status: StatusCode::CONFLICT,
+                message: m,
+                error_code: Some("WORKSPACE_OVERLAP"),
+                extra: None,
+            },
+            VaultError::ReleaseBlocked { reasons } => {
+                let mut extra = serde_json::Map::new();
+                extra.insert("blockingReasons".to_string(), serde_json::json!(reasons));
+                Self {
+                    status: StatusCode::CONFLICT,
+                    message: format!("RELEASE_BLOCKED: {}", reasons.join("; ")),
+                    error_code: Some("RELEASE_BLOCKED"),
+                    extra: Some(extra),
+                }
+            }
             VaultError::PathViolation(m) => Self::forbidden(m),
             other => Self::internal(other.to_string()),
         }
@@ -250,6 +306,13 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+pub struct V2SyncBundle {
+    pub asset_id: String,
+    pub prepare_files: Vec<serde_json::Value>,
+    pub finalize_payload: serde_json::Value,
+    pub chunked_file_hashes: HashSet<String>,
+}
+
 pub struct AppState {
     engine: Mutex<VaultEngine>,
     settings: Mutex<AppSettings>,
@@ -257,6 +320,7 @@ pub struct AppState {
     api_token: Option<String>,
     runtime_mode: String,
     v2_registry: DownloadAndRestoreRegistry,
+    workspace_plans: WorkspacePlanRegistry,
 }
 
 impl AppState {
@@ -308,6 +372,7 @@ impl AppState {
             api_token: clean_token,
             runtime_mode: runtime_mode.to_string(),
             v2_registry: DownloadAndRestoreRegistry::default(),
+            workspace_plans: WorkspacePlanRegistry::default(),
         })
     }
 
@@ -1195,13 +1260,18 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn capabilities_v2(&self) -> Result<CapabilitiesV2Response, ApiError> {
+        let mmd_cap = probe_mmd_analyzer_capabilities();
         Ok(CapabilitiesV2Response {
             api_version: 2,
-            storage_layouts: vec!["whole_blob".to_string()],
+            storage_layouts: vec!["whole_blob".to_string(), "chunked".to_string()],
             supports_branch_graph: true,
             supports_merge: true,
             supports_range_download: true,
             supports_zip64: true,
+            workspace_write: is_workspace_write_enabled(&self.runtime_mode),
+            chunked_read: true,
+            chunked_write: true,
+            mmd_analysis: mmd_cap.engine,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -1458,6 +1528,694 @@ impl AppState {
             plan_resp.create_safety_backup = backup_flag;
         }
         execute_safe_restore(&engine, &plan_resp, req.backup_message)
+    }
+
+    // -------------------------------------------------------------------------
+    // M3 / M3G Chunk Store, Global Storage Stats, Estimate, GC & Sync v2
+    // -------------------------------------------------------------------------
+
+    pub fn check_chunks_v2(&self, req: ChunkCheckRequest) -> Result<ChunkCheckResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let (existing, missing) = engine.check_chunks(&req.hashes)?;
+        Ok(ChunkCheckResponse { existing, missing })
+    }
+
+    pub fn put_verified_chunk_v2(
+        &self,
+        expected_hash: &str,
+        raw_data: &[u8],
+        try_compress: bool,
+    ) -> Result<PutChunkResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let (info, existed) = engine.put_verified_chunk(expected_hash, raw_data, try_compress)?;
+        Ok(PutChunkResponse {
+            chunk_hash: info.chunk_hash,
+            raw_size: info.raw_size,
+            stored_size: info.stored_size,
+            codec: info.codec.as_str().to_string(),
+            existed,
+        })
+    }
+
+    pub fn read_chunk_raw_v2(&self, chunk_hash: &str) -> Result<Vec<u8>, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.read_chunk_verified(chunk_hash)?)
+    }
+
+    pub fn read_archived_file_bytes_v2(&self, file_hash: &str) -> Result<Vec<u8>, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.read_blob(file_hash)?)
+    }
+
+    pub fn sync_prepare_v2(&self, req: SyncPrepareRequest) -> Result<SyncPrepareResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        handle_sync_prepare_core(&engine, req)
+    }
+
+    pub fn sync_finalize_v2(
+        &self,
+        req: SyncFinalizeRequest,
+    ) -> Result<SyncFinalizeResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        handle_sync_finalize_core(&engine, req)
+    }
+
+    pub fn storage_stats_v2(&self) -> Result<StorageStatsHttpResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let s = engine.storage_stats_v2()?;
+
+        // Compute total chunk reference occurrences across all chunked files + working copy disk bytes
+        let total_chunks = engine.db().count_total_file_chunks().unwrap_or(0);
+
+        let copies = engine.db().list_working_copies(None)?;
+        let mut workspace_copies_bytes: u64 = 0;
+        for wc in &copies {
+            let p = Path::new(&wc.local_dir);
+            if p.is_dir() {
+                for entry in WalkDir::new(p).follow_links(false).into_iter().flatten() {
+                    if entry.file_type().is_file() {
+                        if let Ok(m) = entry.metadata() {
+                            workspace_copies_bytes += m.len();
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut per_char = Vec::with_capacity(s.per_character_breakdown.len());
+        for c in s.per_character_breakdown {
+            let variant_count = engine
+                .db()
+                .count_character_variants(&c.character_id)
+                .unwrap_or(0);
+            per_char.push(StorageCharacterBreakdownDto {
+                character_id: c.character_id,
+                character_name: c.character_name,
+                variant_count,
+                version_count: c.version_count,
+                file_count: c.file_count,
+                logical_bytes: c.logical_bytes,
+                unique_bytes: c.unique_file_bytes,
+                unique_file_bytes: c.unique_file_bytes,
+                stored_bytes: c.unique_file_bytes,
+            });
+        }
+
+        Ok(StorageStatsHttpResponse {
+            total_logical_bytes: s.total_logical_bytes,
+            per_character_unique_sum_bytes: s.per_character_unique_bytes,
+            per_character_unique_bytes: s.per_character_unique_bytes,
+            global_unique_file_bytes: s.global_unique_file_bytes,
+            cross_character_saved_bytes: s.cross_character_saved_bytes,
+            global_unique_chunk_bytes: s.global_unique_chunk_raw_bytes,
+            global_unique_chunk_raw_bytes: s.global_unique_chunk_raw_bytes,
+            compressed_payload_bytes: s.compressed_payload_bytes,
+            whole_blob_stored_bytes: s.whole_blob_stored_bytes,
+            chunked_stored_bytes: s.chunked_stored_bytes,
+            db_and_index_bytes: s.db_bytes,
+            db_bytes: s.db_bytes,
+            cache_bytes: s.cache_bytes,
+            exports_bytes: s.exports_bytes,
+            workspace_copies_bytes,
+            total_vault_disk_bytes: s.total_vault_disk_bytes,
+            total_files: s.total_files,
+            unique_files: s.unique_files,
+            total_chunks,
+            unique_chunks: s.unique_chunks,
+            whole_blob_files: s.whole_blob_files,
+            chunked_files: s.chunked_files,
+            dedup_ratio: s.dedup_ratio,
+            per_character: per_char.clone(),
+            per_character_breakdown: per_char,
+            measured_at: chrono::Utc::now().to_rfc3339(),
+            note: s.note,
+        })
+    }
+
+    pub fn estimate_storage_v2(
+        &self,
+        mut req: StorageEstimateHttpRequest,
+    ) -> Result<StorageEstimateHttpResponse, ApiError> {
+        // Also support shorthand `paths` or `hashes` sent by frontend
+        for p in &req.paths {
+            let path = Path::new(p);
+            if path.is_file() {
+                if let Ok((h, sz)) = vault_core::CasStore::hash_file(path) {
+                    req.files.push(vault_core::StorageEstimateFileInput {
+                        rel_path: p.clone(),
+                        blake3_hash: h,
+                        raw_size: sz,
+                        chunk_hashes: Vec::new(),
+                    });
+                }
+            }
+        }
+        for h in &req.hashes {
+            req.files.push(vault_core::StorageEstimateFileInput {
+                rel_path: h.clone(),
+                blake3_hash: h.clone(),
+                raw_size: 0,
+                chunk_hashes: Vec::new(),
+            });
+        }
+
+        let engine = self.lock_engine()?;
+        let core_req = vault_core::StorageEstimateRequest {
+            files: req.files,
+            commit_ids: req.commit_ids,
+        };
+        let r = engine.estimate_storage_v2(&core_req)?;
+        let file_count = r.already_existing_files + r.missing_files;
+        let dedup_ratio = if r.total_logical_bytes > 0 {
+            r.already_stored_bytes as f64 / r.total_logical_bytes as f64
+        } else {
+            0.0
+        };
+        Ok(StorageEstimateHttpResponse {
+            file_count,
+            logical_bytes: r.total_logical_bytes,
+            estimated_new_bytes: r.new_bytes_to_upload,
+            dedup_ratio,
+            total_logical_bytes: r.total_logical_bytes,
+            already_stored_bytes: r.already_stored_bytes,
+            new_bytes_to_upload: r.new_bytes_to_upload,
+            already_existing_files: r.already_existing_files,
+            missing_files: r.missing_files,
+            already_existing_chunks: r.already_existing_chunks,
+            missing_chunks: r.missing_chunks,
+        })
+    }
+
+    pub fn gc_v2(&self, req: GcV2HttpRequest) -> Result<vault_core::GcV2Report, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.gc_v2(req.dry_run)?)
+    }
+
+    // -------------------------------------------------------------------------
+    // M2W Personal Workspace Operations
+    // -------------------------------------------------------------------------
+
+    pub fn list_workspaces_v2(&self) -> Result<Vec<WorkspaceSummaryDto>, ApiError> {
+        let engine = self.lock_engine()?;
+        let list = engine.db().list_workspaces()?;
+        let mut out = Vec::with_capacity(list.len());
+        for ws in list {
+            let copies = engine.db().list_working_copies(Some(&ws.id))?;
+            out.push(build_workspace_summary_dto(ws, copies.len() as u64));
+        }
+        Ok(out)
+    }
+
+    pub fn bind_or_fetch_workspace_v2(
+        &self,
+        req: BindOrFetchWorkspaceHttpRequest,
+        remote_ctx: &vault_core::RemoteVerificationContext,
+    ) -> Result<BindOrFetchWorkspaceHttpResponse, ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let mode = match req.mode.as_deref() {
+            Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+            _ => {
+                if req.managed.unwrap_or(false) {
+                    "fetch".to_string()
+                } else {
+                    "bind".to_string()
+                }
+            }
+        };
+        let engine = self.lock_engine()?;
+        let (ws, _copy, status) = engine.bind_or_fetch_working_copy(
+            vault_core::BindOrFetchInput {
+                workspace_id: req.workspace_id,
+                workspace_name: req.workspace_name,
+                workspace_root: req.workspace_root,
+                asset_id: req.asset_id,
+                branch_name: req.branch_name,
+                commit_id: req.commit_id,
+                local_dir: req.local_dir,
+                mode,
+                include_paths: req.include_paths,
+                scope: req.scope,
+            },
+            remote_ctx,
+        )?;
+        let copies = engine.db().list_working_copies(Some(&ws.id))?;
+        let copy_dto = map_copy_status_dto(&engine, status);
+        Ok(BindOrFetchWorkspaceHttpResponse {
+            workspace: build_workspace_summary_dto(ws, copies.len() as u64),
+            copy: copy_dto,
+        })
+    }
+
+    pub fn get_workspace_status_v2(
+        &self,
+        ws_or_copy_id: &str,
+        force_hash_verify: bool,
+        remote_configured: bool,
+        remote_reachable: bool,
+        per_copy_ctxs: &HashMap<String, vault_core::RemoteVerificationContext>,
+    ) -> Result<WorkspaceStatusHttpResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let (ws, copies_raw) = if let Ok(w) = engine.db().get_workspace(ws_or_copy_id) {
+            let c = engine.db().list_working_copies(Some(&w.id))?;
+            (w, c)
+        } else if let Ok(wc) = engine.db().get_working_copy(ws_or_copy_id) {
+            let w = engine.db().get_workspace(&wc.workspace_id)?;
+            let c = engine.db().list_working_copies(Some(&w.id))?;
+            (w, c)
+        } else {
+            return Err(ApiError::not_found(format!(
+                "Workspace or working copy not found: {ws_or_copy_id}"
+            )));
+        };
+
+        let fallback_ctx = vault_core::RemoteVerificationContext {
+            remote_configured,
+            remote_reachable,
+            remote_head_id: None,
+            nas_base_commit_verified: false,
+            nas_verify_error: None,
+        };
+
+        let mut copies_dto = Vec::with_capacity(copies_raw.len());
+        let mut all_outbox = Vec::new();
+        let mut all_shelves = Vec::new();
+        let mut last_verified_at: Option<String> = None;
+
+        for wc in copies_raw {
+            let copy_ctx = per_copy_ctxs.get(&wc.id).unwrap_or(&fallback_ctx);
+            let st = engine.get_workspace_status(&wc.id, force_hash_verify, copy_ctx)?;
+            if last_verified_at.is_none() {
+                last_verified_at = st.copy.last_verified_at.clone();
+            }
+            all_outbox.extend(st.outbox.clone());
+            for sh in &st.shelves {
+                all_shelves.push(map_shelf_dto(sh.clone()));
+            }
+            copies_dto.push(map_copy_status_dto(&engine, st));
+        }
+
+        let copy_count = copies_dto.len() as u64;
+        Ok(WorkspaceStatusHttpResponse {
+            workspace: build_workspace_summary_dto(ws, copy_count),
+            copies: copies_dto,
+            outbox: all_outbox,
+            shelves: all_shelves,
+            nas_reachable: !remote_configured || remote_reachable,
+            last_verified_at,
+        })
+    }
+
+    pub fn resolve_workspace_copies_meta(
+        &self,
+        ws_or_copy_id: &str,
+    ) -> Result<Vec<vault_core::WorkingCopyRecord>, ApiError> {
+        let engine = self.lock_engine()?;
+        if let Ok(w) = engine.db().get_workspace(ws_or_copy_id) {
+            return Ok(engine.db().list_working_copies(Some(&w.id))?);
+        }
+        if let Ok(wc) = engine.db().get_working_copy(ws_or_copy_id) {
+            return Ok(engine.db().list_working_copies(Some(&wc.workspace_id))?);
+        }
+        Err(ApiError::not_found(format!(
+            "Workspace or working copy not found: {ws_or_copy_id}"
+        )))
+    }
+
+    pub fn list_copy_ids_for_outbox(
+        &self,
+        copy_id_or_ws: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        let engine = self.lock_engine()?;
+        if let Ok(w) = engine.db().get_workspace(copy_id_or_ws) {
+            let copies = engine.db().list_working_copies(Some(&w.id))?;
+            return Ok(copies.into_iter().map(|c| c.id).collect());
+        }
+        let wc = engine.db().get_working_copy(copy_id_or_ws)?;
+        Ok(vec![wc.id])
+    }
+
+    pub fn resolve_working_copy_meta(
+        &self,
+        ws_or_copy_id: &str,
+        explicit_copy_id: Option<&str>,
+    ) -> Result<vault_core::WorkingCopyRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        let target = explicit_copy_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ws_or_copy_id);
+        Ok(engine.db().get_working_copy(target)?)
+    }
+
+    pub fn plan_workspace_action_v2(
+        &self,
+        ws_or_copy_id: &str,
+        req: WorkspaceActionPlanHttpRequest,
+        remote_ctx: &vault_core::RemoteVerificationContext,
+    ) -> Result<WorkspacePlanHttpResponse, ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let target = req
+            .copy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ws_or_copy_id);
+        let engine = self.lock_engine()?;
+        let core_plan = engine.build_workspace_action_plan(
+            target,
+            vault_core::PlanWorkspaceActionInput {
+                action: req.action,
+                target_branch: req.target_branch,
+                target_commit_id: req.target_commit_id,
+                selected_paths: req.selected_paths,
+                include_paths: req.include_paths,
+                scope: req.scope,
+            },
+            remote_ctx,
+        )?;
+        let dto = map_workspace_plan_dto(&engine, &core_plan, remote_ctx)?;
+        self.workspace_plans.store(FrozenWorkspacePlan {
+            core_plan,
+            dto: dto.clone(),
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+        });
+        Ok(dto)
+    }
+
+    pub fn get_frozen_workspace_plan(&self, plan_id: &str) -> Result<FrozenWorkspacePlan, ApiError> {
+        self.workspace_plans.get(plan_id)
+    }
+
+    pub fn apply_workspace_plan_v2(
+        &self,
+        req: WorkspaceApplyHttpRequest,
+        remote_ctx: &vault_core::RemoteVerificationContext,
+    ) -> Result<WorkspaceApplyHttpResponse, ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let frozen = self.workspace_plans.get(&req.plan_id)?;
+        let engine = self.lock_engine()?;
+        let res = engine.apply_workspace_action_plan(&frozen.core_plan, remote_ctx)?;
+        Ok(WorkspaceApplyHttpResponse {
+            plan_id: res.plan_id,
+            copy_id: res.copy_id,
+            action: res.action,
+            applied_files: res.applied_files,
+            skipped_files: res.skipped_files,
+            net_bytes_freed: res.net_bytes_freed,
+            bytes_written: res.bytes_written,
+            new_base_commit_id: res.new_base_commit_id,
+            new_branch_name: res.new_branch_name,
+            warnings: res.status.warnings,
+        })
+    }
+
+    pub fn submit_workspace_changes_local_v2(
+        &self,
+        ws_or_copy_id: &str,
+        req: WorkspaceSubmitHttpRequest,
+        remote_ctx: &vault_core::RemoteVerificationContext,
+    ) -> Result<(String, WorkspaceSubmitHttpResponse), ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let target = req
+            .copy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ws_or_copy_id);
+        let mut deleted_paths = req.deleted_paths;
+        deleted_paths.extend(req.explicit_deletes);
+        let selected_count = req.selected_paths.len() as u64;
+
+        let engine = self.lock_engine()?;
+        let res = engine.submit_workspace_changes(
+            target,
+            vault_core::WorkspaceSubmitInput {
+                selected_paths: req.selected_paths,
+                deleted_paths,
+                renamed_paths: req.renamed_paths,
+                branch_name: req.branch_name,
+                message: req.message,
+                version_label: req.version_label,
+                is_release: req.is_release,
+                idempotency_key: req.idempotency_key,
+                push_to_nas: req.push_to_nas,
+                remote_url: req.remote_url,
+                api_token: req.api_token,
+            },
+            remote_ctx,
+            |db, cas, path| vault_core::storage_v2::store_file_default_chunked(db, cas, path),
+        )?;
+
+        let total_files = res.commit.file_count;
+        let baseline_reused = total_files.saturating_sub(selected_count);
+        let copy_id = res.outbox.copy_id.clone();
+        Ok((
+            copy_id,
+            WorkspaceSubmitHttpResponse {
+                commit_id: res.commit.id,
+                version_label: res.commit.version_label,
+                branch_name: res.commit.branch_name,
+                outbox_id: res.outbox.id,
+                outbox_status: res.outbox.status,
+                total_files,
+                baseline_reused_count: baseline_reused,
+                modified_committed_count: selected_count,
+                uploaded_bytes: 0,
+                idempotent_replay: res.idempotent_replay,
+                remaining_modified_count: res.remaining_modified_count,
+                error_code: res.outbox.error_code,
+                error_message: res.outbox.error_message,
+            },
+        ))
+    }
+
+    pub fn list_shelves_v2(&self, ws_or_copy_id: &str) -> Result<Vec<ShelfEntryDto>, ApiError> {
+        let engine = self.lock_engine()?;
+        if let Ok(wc) = engine.db().get_working_copy(ws_or_copy_id) {
+            return Ok(engine
+                .db()
+                .list_shelves(Some(&wc.id))?
+                .into_iter()
+                .map(map_shelf_dto)
+                .collect());
+        }
+        let copies = engine.db().list_working_copies(Some(ws_or_copy_id))?;
+        let mut out = Vec::new();
+        for wc in copies {
+            for s in engine.db().list_shelves(Some(&wc.id))? {
+                out.push(map_shelf_dto(s));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn create_shelf_v2(
+        &self,
+        ws_or_copy_id: &str,
+        req: CreateShelfHttpRequest,
+        remote_ctx: &vault_core::RemoteVerificationContext,
+    ) -> Result<ShelfEntryDto, ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let target = req
+            .copy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ws_or_copy_id);
+        let engine = self.lock_engine()?;
+        let sh = engine.create_shelf(
+            target,
+            vault_core::CreateShelfInput {
+                name: req.name,
+                message: req.message,
+                selected_paths: req.selected_paths,
+                revert_after_shelf: req.revert_after_shelf,
+            },
+            remote_ctx,
+        )?;
+        Ok(map_shelf_dto(sh))
+    }
+
+    pub fn apply_shelf_v2(
+        &self,
+        ws_or_copy_id: &str,
+        shelf_id: &str,
+        req: ApplyShelfHttpRequest,
+        remote_ctx: &vault_core::RemoteVerificationContext,
+    ) -> Result<ApplyShelfHttpResponse, ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let engine = self.lock_engine()?;
+        let shelf = engine.db().get_shelf(shelf_id)?;
+        let applied_files = shelf.files.len() as u64;
+        let copy_id = if engine.db().get_working_copy(ws_or_copy_id).is_ok() {
+            ws_or_copy_id.to_string()
+        } else {
+            shelf.copy_id.clone()
+        };
+        let st = engine.apply_shelf(&copy_id, shelf_id, req.drop_after_apply, remote_ctx)?;
+        Ok(ApplyShelfHttpResponse {
+            applied_files,
+            warnings: st.warnings,
+        })
+    }
+
+    pub fn delete_shelf_v2(&self, shelf_id: &str) -> Result<bool, ApiError> {
+        ensure_workspace_writable(&self.runtime_mode)?;
+        let engine = self.lock_engine()?;
+        engine.db().delete_shelf(shelf_id)?;
+        Ok(true)
+    }
+
+    pub fn get_copy_and_outbox(
+        &self,
+        copy_id_or_ws: &str,
+    ) -> Result<(vault_core::WorkingCopyRecord, Vec<vault_core::OutboxRecord>), ApiError> {
+        let engine = self.lock_engine()?;
+        let wc = engine.db().get_working_copy(copy_id_or_ws)?;
+        let ob = engine.db().list_outbox(Some(&wc.id))?;
+        Ok((wc, ob))
+    }
+
+    pub fn update_outbox_entry(
+        &self,
+        outbox_id: &str,
+        status: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        increment_attempts: bool,
+    ) -> Result<vault_core::OutboxRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.db().update_outbox_status(
+            outbox_id,
+            status,
+            error_code,
+            error_message,
+            increment_attempts,
+        )?)
+    }
+
+    pub fn mark_copy_remote_head(
+        &self,
+        copy_id: &str,
+        remote_head_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let engine = self.lock_engine()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = engine.db().update_working_copy_state(
+            copy_id,
+            None,
+            None,
+            Some(remote_head_id),
+            None,
+            Some(Some(&now)),
+        )?;
+        Ok(())
+    }
+
+    pub fn build_v2_sync_bundle(
+        &self,
+        commit_id: &str,
+        branch_name: &str,
+        expected_head_id: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<V2SyncBundle, ApiError> {
+        let engine = self.lock_engine()?;
+        let ver = engine.db().get_version(commit_id)?;
+        let (asset_id, _) = engine.db().resolve_asset_ids(&ver.variant_id)?;
+        let summary = engine.db().get_variant_summary(&ver.variant_id)?;
+        let parents = engine.db().list_commit_parents(commit_id)?;
+        let files = engine.db().list_version_files(commit_id)?;
+
+        let mut prepare_files = Vec::with_capacity(files.len());
+        let mut finalize_files = Vec::with_capacity(files.len());
+        let mut chunked_file_hashes = HashSet::new();
+
+        for vf in &files {
+            let layout = engine.db().get_file_layout(&vf.blake3_hash)?;
+            let is_chunked = layout
+                .as_ref()
+                .map(|l| l.layout_kind == vault_core::LayoutKind::Chunked)
+                .unwrap_or(false);
+            let chunks = if is_chunked {
+                chunked_file_hashes.insert(vf.blake3_hash.clone());
+                engine.db().list_file_chunks(&vf.blake3_hash)?
+            } else {
+                Vec::new()
+            };
+            let chunk_hashes: Vec<String> = chunks.iter().map(|c| c.chunk_hash.clone()).collect();
+            prepare_files.push(serde_json::json!({
+                "relPath": vf.rel_path,
+                "fileHash": vf.blake3_hash,
+                "rawSize": vf.raw_size,
+                "chunkHashes": chunk_hashes,
+            }));
+            let finalize_chunks: Vec<serde_json::Value> = chunks
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "ordinal": c.ordinal,
+                        "offset": c.offset,
+                        "chunkHash": c.chunk_hash,
+                        "rawSize": c.raw_size,
+                    })
+                })
+                .collect();
+            finalize_files.push(serde_json::json!({
+                "relPath": vf.rel_path,
+                "role": vf.role,
+                "fileHash": vf.blake3_hash,
+                "rawSize": vf.raw_size,
+                "mtime": vf.mtime,
+                "layoutKind": if is_chunked { "chunked" } else { "whole_blob" },
+                "chunkerId": layout.and_then(|l| l.chunker_id),
+                "chunks": finalize_chunks,
+            }));
+        }
+
+        let finalize_payload = serde_json::json!({
+            "characterName": summary.character_name,
+            "skinName": summary.skin_name,
+            "variantName": summary.name,
+            "variantWorkDir": summary.work_dir,
+            "assetId": asset_id,
+            "commitId": ver.id,
+            "parentCommitIds": parents,
+            "branchName": branch_name,
+            "expectedHeadId": expected_head_id,
+            "idempotencyKey": idempotency_key,
+            "versionLabel": ver.version_label,
+            "message": ver.message,
+            "isRelease": ver.is_release,
+            "files": finalize_files,
+        });
+
+        Ok(V2SyncBundle {
+            asset_id,
+            prepare_files,
+            finalize_payload,
+            chunked_file_hashes,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // M4L Read-Only Analysis & PMX+VMD Compatibility
+    // -------------------------------------------------------------------------
+
+    pub fn analyze_commit_file_v2(
+        &self,
+        commit_id: &str,
+        file_id: &str,
+    ) -> Result<FileAnalysisResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        analyze_commit_file_v2(&engine, commit_id, file_id)
+    }
+
+    pub fn preview_compatibility_v2(
+        &self,
+        req: CompatibilityPreviewRequest,
+    ) -> Result<CompatibilityPreviewResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        preview_compatibility_v2(&engine, req)
     }
 
     fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {

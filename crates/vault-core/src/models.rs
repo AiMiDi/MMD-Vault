@@ -859,3 +859,349 @@ pub struct SyncReceiveVersionResult {
     pub synced: bool,
     pub already_existed: bool,
 }
+
+// -----------------------------------------------------------------------------
+// M3 / M3G Chunked Storage, Global Dedup Stats & Root-Tracing GC Models
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkRecord {
+    pub chunk_hash: String,
+    pub raw_size: u64,
+    pub stored_size: u64,
+    pub codec: CompressionKind,
+    pub ref_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChunkRef {
+    pub file_hash: String,
+    pub ordinal: u32,
+    pub offset: u64,
+    pub chunk_hash: String,
+    pub raw_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterStorageBreakdown {
+    pub character_id: String,
+    pub character_name: String,
+    pub logical_bytes: u64,
+    pub unique_file_bytes: u64,
+    pub version_count: u64,
+    pub file_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStatsResponse {
+    pub total_logical_bytes: u64,
+    pub per_character_unique_bytes: u64,
+    pub global_unique_file_bytes: u64,
+    pub cross_character_saved_bytes: u64,
+    pub global_unique_chunk_raw_bytes: u64,
+    pub compressed_payload_bytes: u64,
+    pub whole_blob_stored_bytes: u64,
+    pub chunked_stored_bytes: u64,
+    pub db_bytes: u64,
+    pub cache_bytes: u64,
+    pub exports_bytes: u64,
+    pub total_vault_disk_bytes: u64,
+    pub total_files: u64,
+    pub unique_files: u64,
+    pub unique_chunks: u64,
+    pub whole_blob_files: u64,
+    pub chunked_files: u64,
+    pub dedup_ratio: f64,
+    pub per_character_breakdown: Vec<CharacterStorageBreakdown>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageEstimateFileInput {
+    pub rel_path: String,
+    pub blake3_hash: String,
+    pub raw_size: u64,
+    #[serde(default)]
+    pub chunk_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageEstimateRequest {
+    #[serde(default)]
+    pub files: Vec<StorageEstimateFileInput>,
+    #[serde(default)]
+    pub commit_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageEstimateResponse {
+    pub total_logical_bytes: u64,
+    pub already_stored_bytes: u64,
+    pub new_bytes_to_upload: u64,
+    pub already_existing_files: u64,
+    pub missing_files: u64,
+    pub already_existing_chunks: u64,
+    pub missing_chunks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcV2Report {
+    pub dry_run: bool,
+    pub root_commits: u64,
+    pub reachable_commits: u64,
+    pub reachable_files: u64,
+    pub reachable_chunks: u64,
+    pub candidate_blobs: u64,
+    pub candidate_chunks: u64,
+    pub removed_blobs: u64,
+    pub removed_chunks: u64,
+    pub reclaimable_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub retained_reasons: Vec<String>,
+}
+
+// -----------------------------------------------------------------------------
+// M2W Personal P4-Style Workspace Models
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub name: String,
+    pub local_root: String,
+    pub vault_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingCopyRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub branch_name: String,
+    pub base_commit_id: Option<String>,
+    pub base_version_label: Option<String>,
+    pub last_remote_head: Option<String>,
+    pub local_dir: String,
+    pub managed: bool,
+    pub scope_json: String,
+    pub status: String,
+    pub last_verified_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileRecord {
+    pub copy_id: String,
+    pub rel_path: String,
+    pub base_hash: Option<String>,
+    pub materialized_state: String, // "materialized" | "not_fetched" | "released" | "missing_confirm"
+    pub observed_hash: Option<String>,
+    pub observed_size: u64,
+    pub observed_mtime: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePendingFile {
+    pub rel_path: String,
+    pub role: FileRole,
+    pub state: String, // "unchanged" | "added" | "modified" | "missing_confirm" | "renamed" | "untracked" | "mtime_only" | "not_fetched" | "released"
+    pub materialized_state: String,
+    pub base_hash: Option<String>,
+    pub observed_hash: Option<String>,
+    pub base_size: u64,
+    pub observed_size: u64,
+    pub renamed_from: Option<String>,
+    pub selectable_for_commit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfFileEntry {
+    pub rel_path: String,
+    pub role: FileRole,
+    pub blake3_hash: String,
+    pub raw_size: u64,
+    pub change_kind: String, // "added" | "modified" | "deleted"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfRecord {
+    pub id: String,
+    pub copy_id: String,
+    pub asset_id: String,
+    pub base_commit_id: Option<String>,
+    pub branch_name: String,
+    pub name: String,
+    pub message: String,
+    pub files: Vec<ShelfFileEntry>,
+    pub synced_to_nas: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxRecord {
+    pub id: String,
+    pub copy_id: String,
+    pub asset_id: String,
+    pub commit_id: String,
+    pub parent_commit_id: Option<String>,
+    pub branch_name: String,
+    pub expected_head_id: Option<String>,
+    pub idempotency_key: String,
+    pub status: String, // "pending" | "pushing" | "confirmed" | "conflict" | "failed"
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub attempts: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCopyStatusResponse {
+    pub copy: WorkingCopyRecord,
+    pub visible_status: String, // "nas_only" | "local_only" | "synced" | "modified" | "nas_ahead" | "conflict" | "offline"
+    pub remote_head_id: Option<String>,
+    pub remote_reachable: bool,
+    pub local_disk_bytes: u64,
+    pub releasable_bytes: u64,
+    pub pending_change_count: u64,
+    pub pending_outbox_count: u64,
+    pub shelf_count: u64,
+    pub files: Vec<WorkspacePendingFile>,
+    pub outbox: Vec<OutboxRecord>,
+    pub shelves: Vec<ShelfRecord>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceActionPlanItem {
+    pub rel_path: String,
+    pub action: String, // "write" | "overwrite" | "revert" | "release" | "skip"
+    pub blake3_hash: Option<String>,
+    pub raw_size: u64,
+    pub reason: Option<String>,
+    pub nas_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceActionPlanResponse {
+    pub plan_id: String,
+    pub copy_id: String,
+    pub action: String, // "fetch" | "switch" | "revert" | "release"
+    pub target_branch: Option<String>,
+    pub target_commit_id: Option<String>,
+    pub can_execute: bool,
+    pub nas_verified: bool,
+    pub net_free_bytes: u64,
+    pub bytes_to_write: u64,
+    pub items: Vec<WorkspaceActionPlanItem>,
+    pub skipped: Vec<WorkspaceActionPlanItem>,
+    pub blocked_reasons: Vec<String>,
+    pub warnings: Vec<String>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceApplyResult {
+    pub plan_id: String,
+    pub copy_id: String,
+    pub action: String,
+    pub applied_files: u64,
+    pub skipped_files: u64,
+    pub bytes_written: u64,
+    pub net_bytes_freed: u64,
+    pub new_base_commit_id: Option<String>,
+    pub new_branch_name: String,
+    pub status: WorkspaceCopyStatusResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRenameInput {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSubmitInput {
+    #[serde(default)]
+    pub selected_paths: Vec<String>,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
+    #[serde(default)]
+    pub renamed_paths: Vec<WorkspaceRenameInput>,
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub is_release: bool,
+    pub idempotency_key: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub push_to_nas: bool,
+    pub remote_url: Option<String>,
+    pub api_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSubmitResult {
+    pub commit: CommitGraphNode,
+    pub branch_ref: RefRecord,
+    pub outbox: OutboxRecord,
+    pub idempotent_replay: bool,
+    pub pushed_to_nas: bool,
+    pub remaining_modified_count: u64,
+    pub status: WorkspaceCopyStatusResponse,
+}
+
+// -----------------------------------------------------------------------------
+// M4L Cached Analysis & Compatibility Records
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedAnalysisRecord {
+    pub file_hash: String,
+    pub parser_build: String,
+    pub schema_version: u32,
+    pub format: String,
+    pub status: String,
+    pub result_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedCompatibilityRecord {
+    pub pmx_hash: String,
+    pub vmd_hash: String,
+    pub parser_build: String,
+    pub schema_version: u32,
+    pub result_json: String,
+    pub created_at: String,
+}

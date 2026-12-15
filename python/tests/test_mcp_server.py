@@ -364,6 +364,154 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 self.wfile.write(SAMPLE_ZIP_PAYLOAD)
                 return
 
+            # --- v2 M2W / M3G / M4L endpoints (exact #91 vault-engine DTO shapes) ---
+            if method == "GET" and self.path == "/api/v2/workspaces/ws-1/status":
+                self._send_json(
+                    200,
+                    {
+                        "workspace": {
+                            "id": "ws-1",
+                            "name": "本地 SSD 工作区",
+                            "localRoot": r"D:\mv-work",
+                            "vaultId": "vault-local",
+                            "copyCount": 1,
+                        },
+                        "copies": [
+                            {
+                                "id": "cp-1",
+                                "workspaceId": "ws-1",
+                                "assetId": "asset-1",
+                                "assetName": "偏肩长上衣",
+                                "branchName": "main",
+                                "baseCommitId": "c-2",
+                                "baseVersionLabel": "v2.1",
+                                "localDir": r"D:\mv-work\anchorage_sleep",
+                                "managed": True,
+                                "status": "modified",
+                                "visibleStatus": "modified",
+                                "files": [
+                                    {"relPath": "PMX/AC_Sleep_v1.pmx", "role": "pmx", "status": "modified", "selectableForCommit": True},
+                                    {"relPath": "安克雷奇_偏肩长上衣_正式版1.blend", "role": "blend", "status": "modified", "selectableForCommit": True},
+                                ],
+                                "modifiedCount": 2,
+                                "releasableBytes": 0,
+                            }
+                        ],
+                        "outbox": [],
+                        "shelves": [],
+                        "nasReachable": True,
+                        "lastVerifiedAt": "2026-12-16T02:10:00Z",
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/workspaces/ws-1/submit":
+                if body.get("expectedHeadId") == "c-stale":
+                    self._send_json(
+                        409,
+                        {
+                            "errorCode": "HEAD_MOVED",
+                            "message": "Remote head moved before workspace submit",
+                            "expectedHeadId": "c-stale",
+                            "actualHeadId": "c-2",
+                        },
+                    )
+                    return
+                self._send_json(
+                    201,
+                    {
+                        "commitId": "c-5",
+                        "versionLabel": body.get("versionLabel", "v2.3"),
+                        "branchName": body.get("branchName", "main"),
+                        "outboxId": "ob-1",
+                        "outboxStatus": "confirmed" if body.get("pushToNas", True) else "pending",
+                        "totalFiles": 35,
+                        "baselineReusedCount": 34,
+                        "modifiedCommittedCount": 1,
+                        "uploadedBytes": 120_000,
+                        "idempotentReplay": False,
+                        "remainingModifiedCount": 1,
+                        "errorCode": None,
+                        "errorMessage": None,
+                        "selectedPaths": body.get("selectedPaths", []),
+                    },
+                )
+                return
+
+            if method == "GET" and self.path == "/api/v2/storage/stats":
+                self._send_json(
+                    200,
+                    {
+                        "totalLogicalBytes": 10_000_000_000,
+                        "perCharacterUniqueSumBytes": 6_500_000_000,
+                        "globalUniqueFileBytes": 6_100_000_000,
+                        "crossCharacterSavedBytes": 400_000_000,
+                        "globalUniqueChunkBytes": 2_400_000_000,
+                        "compressedPayloadBytes": 1_850_000_000,
+                        "wholeBlobStoredBytes": 450_000_000,
+                        "chunkedStoredBytes": 1_400_000_000,
+                        "dbAndIndexBytes": 12_000_000,
+                        "cacheBytes": 30_000_000,
+                        "exportsBytes": 0,
+                        "workspaceCopiesBytes": 0,
+                        "totalVaultDiskBytes": 1_892_000_000,
+                        "totalFiles": 2518,
+                        "uniqueFiles": 561,
+                        "totalChunks": 9800,
+                        "uniqueChunks": 3420,
+                        "wholeBlobFiles": 120,
+                        "chunkedFiles": 441,
+                        "dedupRatio": 0.815,
+                        "perCharacter": [],
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/compatibility/preview":
+                if body.get("vmdFileId") == "vmd-cam":
+                    self._send_json(
+                        200,
+                        {
+                            "notApplicable": True,
+                            "isCameraOnly": True,
+                            "isPose": False,
+                            "notApplicableReason": "纯镜头动作，不适用骨骼/表情覆盖检查",
+                            "physicsVerified": False,
+                            "disclaimer": "仅名称覆盖检查 · 物理与穿模需独立验收",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "pmxFileName": "Anchorage_Moon_33_v1.pmx",
+                        "vmdFileName": "StepTest.vmd",
+                        "analyzerEngine": "libmmd-cpp",
+                        "parserBuild": "scanner-pmx/0.1.0",
+                        "isCameraOnly": False,
+                        "isPose": False,
+                        "notApplicable": False,
+                        "boneCoveragePct": 100.0,
+                        "morphCoveragePct": 80.0,
+                        "totalVmdBones": 31,
+                        "matchedBonesCount": 31,
+                        "totalVmdMorphs": 5,
+                        "matchedMorphsCount": 4,
+                        "totalBoneKeyframes": 455,
+                        "totalMorphKeyframes": 42,
+                        "maxFrame": 240,
+                        "matchedBones": [],
+                        "missingBones": [],
+                        "matchedMorphs": [],
+                        "missingMorphs": ["ウィンク２"],
+                        "warnings": [],
+                        "physicsVerified": False,
+                        "disclaimer": "仅名称覆盖检查 · 物理与穿模需独立验收",
+                        "discrepancyNotes": [],
+                    },
+                )
+                return
+
             self._send_json(404, {"error": f"Unknown route {method} {self.path}"})
 
         def _send_json(self, status: int, obj: Any) -> None:
@@ -445,6 +593,10 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "create_branch_or_tag",
         "plan_version_download",
         "download_version_package",
+        "get_workspace_status",
+        "submit_workspace_changes",
+        "get_storage_stats",
+        "check_mmd_compatibility",
     }
 
 
@@ -584,7 +736,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 14
+    assert len(json.loads(lines[1])["result"]["tools"]) == 18
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -927,3 +1079,133 @@ def test_mvault_cli_v2_subcommands_against_mock_api(mock_api, tmp_path: Path):
     assert dl_obj["bytesWritten"] == len(SAMPLE_ZIP_PAYLOAD)
     assert dl_obj["hashVerified"] is True
     assert cli_zip.read_bytes() == SAMPLE_ZIP_PAYLOAD
+
+    p_ws = run_mv("ws-status", "ws-1")
+    assert "本地 SSD 工作区" in p_ws.stdout
+    assert "PMX/AC_Sleep_v1.pmx" in p_ws.stdout
+
+    p_wsub = run_mv(
+        "ws-submit",
+        "ws-1",
+        "-m",
+        "部分提交仅含PMX",
+        "--copy",
+        "cp-1",
+        "--path",
+        "PMX/AC_Sleep_v1.pmx",
+        "--json",
+    )
+    assert json.loads(p_wsub.stdout)["commitId"] == "c-5"
+
+    p_st = run_mv("storage-stats")
+    assert "跨角色额外节省" in p_st.stdout
+
+    p_cp = run_mv(
+        "compat",
+        "--pmx-commit",
+        "c-1",
+        "--pmx-file",
+        "pmx-1",
+        "--vmd-commit",
+        "c-vmd",
+        "--vmd-file",
+        "vmd-1",
+    )
+    assert "骨骼覆盖率: 100.0%" in p_cp.stdout
+    assert "ウィンク２" in p_cp.stdout
+
+
+def test_mcp_wave2_workspace_storage_and_compat_tools(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp["result"]
+
+    # 15. get_workspace_status
+    ws_res = call_raw(301, "get_workspace_status", {"workspaceId": "ws-1"})
+    assert ws_res["isError"] is False
+    ws = json.loads(ws_res["content"][0]["text"])
+    assert ws["workspace"]["id"] == "ws-1"
+    assert len(ws["copies"]) == 1
+
+    # 16. submit_workspace_changes (partial commit + stale HEAD_MOVED error)
+    sub_res = call_raw(
+        302,
+        "submit_workspace_changes",
+        {
+            "workspaceId": "ws-1",
+            "copyId": "cp-1",
+            "message": "仅提交 PMX 权重调整",
+            "selectedPaths": ["PMX/AC_Sleep_v1.pmx"],
+            "pushToNas": True,
+        },
+    )
+    assert sub_res["isError"] is False
+    sub_data = json.loads(sub_res["content"][0]["text"])
+    assert sub_data["commitId"] == "c-5"
+    assert sub_data["baselineReusedCount"] == 34
+    assert sub_data["selectedPaths"] == ["PMX/AC_Sleep_v1.pmx"]
+
+    stale_res = call_raw(
+        303,
+        "submit_workspace_changes",
+        {
+            "workspaceId": "ws-1",
+            "message": "stale submit",
+            "expectedHeadId": "c-stale",
+        },
+    )
+    assert stale_res["isError"] is True
+    assert "HEAD_MOVED" in stale_res["content"][0]["text"]
+
+    # 17. get_storage_stats
+    st_res = call_raw(304, "get_storage_stats", {})
+    assert st_res["isError"] is False
+    stats = json.loads(st_res["content"][0]["text"])
+    assert stats["crossCharacterSavedBytes"] == 400_000_000
+    assert stats["uniqueChunks"] == 3420
+
+    # 18. check_mmd_compatibility (regular + pure-camera VMD)
+    cp_res = call_raw(
+        305,
+        "check_mmd_compatibility",
+        {
+            "pmxCommitId": "c-1",
+            "pmxFileId": "pmx-1",
+            "vmdCommitId": "c-vmd",
+            "vmdFileId": "vmd-1",
+        },
+    )
+    assert cp_res["isError"] is False
+    compat = json.loads(cp_res["content"][0]["text"])
+    assert compat["boneCoveragePct"] == 100.0
+    assert compat["physicsVerified"] is False
+
+    cam_res = call_raw(
+        306,
+        "check_mmd_compatibility",
+        {
+            "pmxCommitId": "c-1",
+            "pmxFileId": "pmx-1",
+            "vmdCommitId": "c-vmd",
+            "vmdFileId": "vmd-cam",
+        },
+    )
+    assert cam_res["isError"] is False
+    assert json.loads(cam_res["content"][0]["text"])["notApplicable"] is True
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("GET", "/api/v2/workspaces/ws-1/status") in seen
+    assert ("POST", "/api/v2/workspaces/ws-1/submit") in seen
+    assert ("GET", "/api/v2/storage/stats") in seen
+    assert ("POST", "/api/v2/compatibility/preview") in seen

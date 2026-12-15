@@ -293,7 +293,8 @@ pub fn create_commit_v2(
 
     let version_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
-    let mut staged_files: Vec<(SnapshotFileInput, crate::cas::StoredBlobInfo, i64)> =
+    // 2. Store files into CAS (auto-selecting M3 Zstd-frame / FastCDC / whole-blob layout) OUTSIDE SQLite lock!
+    let mut staged_files: Vec<(SnapshotFileInput, String, u64, u64, i64)> =
         Vec::with_capacity(normalized_inputs.len());
 
     for item in normalized_inputs.into_values() {
@@ -310,8 +311,9 @@ pub fn create_commit_v2(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let stored = cas.put_file(src_path)?;
-        staged_files.push((item, stored, mtime));
+        let (file_hash, raw_size, inc_stored) =
+            crate::storage_v2::store_file_default_chunked(db, cas, src_path)?;
+        staged_files.push((item, file_hash, raw_size, inc_stored, mtime));
     }
 
     let variant = db.get_variant(&variant_id)?;
@@ -363,16 +365,10 @@ pub fn create_commit_v2(
 
         let mut total_raw_size: u64 = 0;
         let mut total_stored_size: u64 = 0;
-        let mut seen_hashes: HashSet<String> = HashSet::new();
-        let mut vf_list: Vec<(VersionFile, crate::cas::StoredBlobInfo)> =
-            Vec::with_capacity(staged_files.len());
+        let mut vf_list: Vec<VersionFile> = Vec::with_capacity(staged_files.len());
 
-        for (item, stored, mtime) in staged_files {
-            let already_known = seen_hashes.contains(&stored.blake3_hash)
-                || db.get_blob(&stored.blake3_hash)?.is_some();
-            seen_hashes.insert(stored.blake3_hash.clone());
-            let inc_stored = if already_known { 0 } else { stored.stored_size };
-            total_raw_size += stored.raw_size;
+        for (item, file_hash, raw_size, inc_stored, mtime) in staged_files {
+            total_raw_size += raw_size;
             total_stored_size += inc_stored;
 
             let vf = VersionFile {
@@ -381,12 +377,12 @@ pub fn create_commit_v2(
                 rel_path: item.rel_path,
                 abs_source_path: item.abs_source_path,
                 role: item.role,
-                blake3_hash: stored.blake3_hash.clone(),
-                raw_size: stored.raw_size,
+                blake3_hash: file_hash,
+                raw_size,
                 stored_size: inc_stored,
                 mtime,
             };
-            vf_list.push((vf, stored));
+            vf_list.push(vf);
         }
 
         let version = Version {
@@ -412,12 +408,10 @@ pub fn create_commit_v2(
             db.insert_commit_parents(&version.id, std::slice::from_ref(pid))?;
         }
 
-        for (vf, stored) in vf_list {
-            db.record_blob_ref(
-                &stored.blake3_hash,
-                stored.raw_size,
-                stored.stored_size,
-                stored.compression,
+        for vf in vf_list {
+            conn.execute(
+                "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
+                rusqlite::params![vf.blake3_hash],
             )?;
             db.insert_version_file(&vf)?;
         }

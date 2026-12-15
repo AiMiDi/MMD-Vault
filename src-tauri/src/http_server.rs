@@ -1,8 +1,9 @@
 use crate::api_types::{
-    BlobCheckRequest, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
-    CreateVersionHttpRequest, ExportReleaseHttpRequest, GenerateThumbnailsRequest,
-    LaunchExternalRequest, MergePreviewV2Request, RestoreVersionHttpRequest, ScanWorkspaceRequest,
-    SetReleaseHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
+    BlobCheckRequest, ChunkCheckRequest, CompareVersionsRequest, CreateCommitV2HttpRequest,
+    CreateRefV2Request, CreateVersionHttpRequest, ExportReleaseHttpRequest, GcV2HttpRequest,
+    GenerateThumbnailsRequest, LaunchExternalRequest, MergePreviewV2Request,
+    RestoreVersionHttpRequest, ScanWorkspaceRequest, SetReleaseHttpRequest,
+    StorageEstimateHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
     UpdateVariantHttpRequest,
 };
 use crate::image_meta::content_type_for_path;
@@ -11,6 +12,14 @@ use crate::sync_client;
 use crate::v2_downloads::{
     build_content_disposition, parse_http_byte_range, read_file_slice, DownloadPlanRequest,
     ExecuteDownloadRequest, ExecuteRestoreV2Request, ParsedRange, RestorePlanRequest,
+};
+use crate::v2_m4l::CompatibilityPreviewRequest;
+use crate::v2_streaming::{body_from_blocking_reader, body_from_disk_file};
+use crate::v2_workspace_service::{
+    drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
+    ApplyShelfHttpRequest, BindOrFetchWorkspaceHttpRequest, CreateShelfHttpRequest,
+    OutboxSyncHttpRequest, SyncFinalizeRequest, SyncPrepareRequest, WorkspaceActionPlanHttpRequest,
+    WorkspaceApplyHttpRequest, WorkspaceSubmitHttpRequest,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
@@ -131,9 +140,13 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         ])
         .allow_headers(Any);
 
-    // Blob upload route allows arbitrarily large .blend / .pmx / 4K texture payloads
+    // Blob / chunk / thumbnail upload routes allow arbitrarily large payloads
     let blob_routes = Router::new()
         .route("/api/blobs/:hash", get(handle_blob_raw).put(handle_put_blob))
+        .route(
+            "/api/v2/chunks/:hash",
+            get(handle_v2_get_chunk).put(handle_v2_put_chunk),
+        )
         .route(
             "/api/variants/:id/thumbnail",
             put(handle_upload_variant_thumbnail),
@@ -199,6 +212,54 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         )
         .route("/api/v2/restores/plan", post(handle_v2_restore_plan))
         .route("/api/v2/restores", post(handle_v2_execute_restore))
+        // M3 / M3G Chunked Sync, Global Dedup Stats & Root-Tracing GC
+        .route("/api/v2/chunks/check", post(handle_v2_check_chunks))
+        .route("/api/v2/sync/prepare", post(handle_v2_sync_prepare))
+        .route("/api/v2/sync/finalize", post(handle_v2_sync_finalize))
+        .route("/api/v2/storage/stats", get(handle_v2_storage_stats))
+        .route("/api/v2/storage/estimate", post(handle_v2_storage_estimate))
+        .route("/api/v2/vault/gc", post(handle_v2_gc))
+        // M2W Personal P4-Style Workspace Routes
+        .route(
+            "/api/v2/workspaces",
+            get(handle_v2_list_workspaces).post(handle_v2_bind_or_fetch_workspace),
+        )
+        .route("/api/v2/workspaces/:id/status", get(handle_v2_workspace_status))
+        .route(
+            "/api/v2/workspaces/:id/refresh",
+            post(handle_v2_workspace_refresh),
+        )
+        .route("/api/v2/workspaces/:id/plan", post(handle_v2_workspace_plan))
+        .route("/api/v2/workspaces/:id/apply", post(handle_v2_workspace_apply))
+        .route(
+            "/api/v2/workspaces/:id/submit",
+            post(handle_v2_workspace_submit),
+        )
+        .route(
+            "/api/v2/workspaces/:id/outbox/sync",
+            post(handle_v2_workspace_outbox_sync),
+        )
+        .route(
+            "/api/v2/workspaces/:id/shelves",
+            get(handle_v2_list_shelves).post(handle_v2_create_shelf),
+        )
+        .route(
+            "/api/v2/workspaces/:id/shelves/:sid/apply",
+            post(handle_v2_apply_shelf),
+        )
+        .route(
+            "/api/v2/workspaces/:id/shelves/:sid",
+            delete(handle_v2_delete_shelf),
+        )
+        // M4L Read-Only Analysis & PMX+VMD Compatibility
+        .route(
+            "/api/v2/commits/:id/files/:file_id/analysis",
+            get(handle_v2_file_analysis),
+        )
+        .route(
+            "/api/v2/compatibility/preview",
+            post(handle_v2_compatibility_preview),
+        )
         .merge(blob_routes)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -667,7 +728,12 @@ async fn handle_v2_commit_file_content(
                 .into_response())
         }
         ParsedRange::Full => {
-            let bytes = run_blocking(move || handle.read_all().map_err(ApiError::from)).await?;
+            // Bounded-memory streaming (256 KiB chunks, ~1 MiB peak RAM even for multi-GB files!)
+            let reader = run_blocking(move || {
+                handle.open_stream_reader().map_err(ApiError::from)
+            })
+            .await?;
+            let body = body_from_blocking_reader(reader);
             Ok((
                 StatusCode::OK,
                 [
@@ -675,7 +741,7 @@ async fn handle_v2_commit_file_content(
                     (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
                     (
                         header::CONTENT_LENGTH,
-                        HeaderValue::from_str(&bytes.len().to_string())
+                        HeaderValue::from_str(&total_len.to_string())
                             .unwrap_or_else(|_| HeaderValue::from_static("0")),
                     ),
                     (
@@ -693,7 +759,7 @@ async fn handle_v2_commit_file_content(
                         HeaderValue::from_static("public, max-age=31536000, immutable"),
                     ),
                 ],
-                bytes,
+                body,
             )
                 .into_response())
         }
@@ -780,11 +846,9 @@ async fn handle_v2_download_content(
                 .into_response())
         }
         ParsedRange::Full => {
+            // Bounded-memory streaming for multi-GB ZIP64 & raw downloads!
             let p = art.file_path.clone();
-            let bytes = run_blocking(move || {
-                std::fs::read(&p).map_err(|e| ApiError::internal(e.to_string()))
-            })
-            .await?;
+            let body = body_from_disk_file(p).map_err(|e| ApiError::internal(e.to_string()))?;
             Ok((
                 StatusCode::OK,
                 [
@@ -792,7 +856,7 @@ async fn handle_v2_download_content(
                     (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
                     (
                         header::CONTENT_LENGTH,
-                        HeaderValue::from_str(&bytes.len().to_string())
+                        HeaderValue::from_str(&total_len.to_string())
                             .unwrap_or_else(|_| HeaderValue::from_static("0")),
                     ),
                     (
@@ -806,7 +870,7 @@ async fn handle_v2_download_content(
                             .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
                     ),
                 ],
-                bytes,
+                body,
             )
                 .into_response())
         }
@@ -826,5 +890,356 @@ async fn handle_v2_execute_restore(
     Json(req): Json<ExecuteRestoreV2Request>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.execute_restore_v2(req)).await?;
+    Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// M3 / M3G Chunk, Storage Stats, Estimate, GC & Sync Handlers
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct PutChunkQuery {
+    #[serde(default)]
+    raw: bool,
+}
+
+async fn handle_v2_check_chunks(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChunkCheckRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.check_chunks_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_put_chunk(
+    State(state): State<Arc<AppState>>,
+    AxumPath(hash): AxumPath<String>,
+    Query(query): Query<PutChunkQuery>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let try_compress = !query.raw;
+    let res = run_blocking(move || state.put_verified_chunk_v2(&hash, &body, try_compress)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_get_chunk(
+    State(state): State<Arc<AppState>>,
+    AxumPath(hash): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let etag = format!("\"{}\"", hash.trim().to_ascii_lowercase());
+    let bytes = run_blocking(move || state.read_chunk_raw_v2(&hash)).await?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn handle_v2_sync_prepare(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SyncPrepareRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.sync_prepare_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_sync_finalize(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SyncFinalizeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.sync_finalize_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_storage_stats(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.storage_stats_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_storage_estimate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StorageEstimateHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.estimate_storage_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_gc(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<GcV2HttpRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.gc_v2(req)).await?;
+    Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// M2W Personal Workspace Handlers
+// -----------------------------------------------------------------------------
+
+async fn resolve_remote_ctx_for_copy(
+    state: &Arc<AppState>,
+    ws_or_copy_id: &str,
+    explicit_copy_id: Option<&str>,
+    remote_url_override: Option<&str>,
+    api_token_override: Option<&str>,
+) -> vault_core::RemoteVerificationContext {
+    let s = Arc::clone(state);
+    let id_owned = ws_or_copy_id.to_string();
+    let copy_owned = explicit_copy_id.map(ToOwned::to_owned);
+    let meta = run_blocking(move || {
+        let settings = s.get_settings()?;
+        let copy = s.resolve_working_copy_meta(&id_owned, copy_owned.as_deref()).ok();
+        Ok((settings, copy))
+    })
+    .await;
+
+    let Ok((settings, maybe_copy)) = meta else {
+        return vault_core::RemoteVerificationContext::default();
+    };
+    let remote_url = remote_url_override
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .unwrap_or(&settings.remote_vault_url);
+    let api_token = api_token_override
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .unwrap_or(&settings.remote_api_token);
+
+    if let Some(copy) = maybe_copy {
+        probe_remote_verification_context(
+            remote_url,
+            api_token,
+            &copy.asset_id,
+            &copy.branch_name,
+            copy.base_commit_id.as_deref(),
+        )
+        .await
+    } else {
+        vault_core::RemoteVerificationContext::default()
+    }
+}
+
+async fn handle_v2_list_workspaces(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_workspaces_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_bind_or_fetch_workspace(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BindOrFetchWorkspaceHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let remote_ctx = vault_core::RemoteVerificationContext::default();
+    let res = run_blocking(move || state.bind_or_fetch_workspace_v2(req, &remote_ctx)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_workspace_status(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (remote_configured, remote_reachable, per_copy_ctxs) =
+        probe_workspace_remote_contexts(&state, &id, None, None).await;
+    let res = run_blocking(move || {
+        state.get_workspace_status_v2(
+            &id,
+            false,
+            remote_configured,
+            remote_reachable,
+            &per_copy_ctxs,
+        )
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_workspace_refresh(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (remote_configured, remote_reachable, per_copy_ctxs) =
+        probe_workspace_remote_contexts(&state, &id, None, None).await;
+    let res = run_blocking(move || {
+        state.get_workspace_status_v2(
+            &id,
+            true,
+            remote_configured,
+            remote_reachable,
+            &per_copy_ctxs,
+        )
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_workspace_plan(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<WorkspaceActionPlanHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let remote_ctx = resolve_remote_ctx_for_copy(
+        &state,
+        &id,
+        req.copy_id.as_deref(),
+        req.remote_url.as_deref(),
+        req.api_token.as_deref(),
+    )
+    .await;
+    let res = run_blocking(move || state.plan_workspace_action_v2(&id, req, &remote_ctx)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_workspace_apply(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<WorkspaceApplyHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let copy_id_opt = {
+        let s = Arc::clone(&state);
+        let pid = req.plan_id.clone();
+        run_blocking(move || Ok(s.get_frozen_workspace_plan(&pid).ok().map(|p| p.core_plan.copy_id)))
+            .await
+            .ok()
+            .flatten()
+    };
+    let remote_ctx = resolve_remote_ctx_for_copy(
+        &state,
+        &id,
+        copy_id_opt.as_deref(),
+        req.remote_url.as_deref(),
+        req.api_token.as_deref(),
+    )
+    .await;
+    let res = run_blocking(move || state.apply_workspace_plan_v2(req, &remote_ctx)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_workspace_submit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<WorkspaceSubmitHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let push_to_nas = req.push_to_nas;
+    let remote_url_override = req.remote_url.clone();
+    let api_token_override = req.api_token.clone();
+    let remote_ctx = vault_core::RemoteVerificationContext::default();
+
+    let s = Arc::clone(&state);
+    let (copy_id, mut submit_resp) =
+        run_blocking(move || s.submit_workspace_changes_local_v2(&id, req, &remote_ctx)).await?;
+
+    if push_to_nas {
+        if let Ok(sync_res) = drain_outbox_to_remote(
+            Arc::clone(&state),
+            copy_id.clone(),
+            remote_url_override,
+            api_token_override,
+        )
+        .await
+        {
+            submit_resp.uploaded_bytes = sync_res.uploaded_bytes;
+            if let Some(entry) = sync_res
+                .outbox
+                .iter()
+                .find(|o| o.id == submit_resp.outbox_id)
+            {
+                submit_resp.outbox_status = entry.status.clone();
+                submit_resp.error_code = entry.error_code.clone();
+                submit_resp.error_message = entry.error_message.clone();
+            }
+        }
+    }
+
+    Ok((StatusCode::CREATED, Json(submit_resp)))
+}
+
+async fn handle_v2_workspace_outbox_sync(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<OutboxSyncHttpRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let target = req
+        .copy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let res = drain_outbox_to_remote(state, target, req.remote_url, req.api_token).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_list_shelves(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_shelves_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_create_shelf(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateShelfHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let remote_ctx = vault_core::RemoteVerificationContext::default();
+    let res = run_blocking(move || state.create_shelf_v2(&id, req, &remote_ctx)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_apply_shelf(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+    body: Option<Json<ApplyShelfHttpRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let remote_ctx = vault_core::RemoteVerificationContext::default();
+    let res = run_blocking(move || state.apply_shelf_v2(&id, &sid, req, &remote_ctx)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_delete_shelf(
+    State(state): State<Arc<AppState>>,
+    AxumPath((_id, sid)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let deleted = run_blocking(move || state.delete_shelf_v2(&sid)).await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+// -----------------------------------------------------------------------------
+// M4L Read-Only Analysis & Compatibility Handlers
+// -----------------------------------------------------------------------------
+
+async fn handle_v2_file_analysis(
+    State(state): State<Arc<AppState>>,
+    AxumPath((commit_id, file_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.analyze_commit_file_v2(&commit_id, &file_id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_compatibility_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompatibilityPreviewRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.preview_compatibility_v2(req)).await?;
     Ok(Json(res))
 }

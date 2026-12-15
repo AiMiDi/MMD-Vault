@@ -1,9 +1,12 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, AssetRecord, BlobRecord, CategoryRecord, Character, CharacterNode,
-    CompressionKind, FileLayoutRecord, FileRole, FileRoleCounts, LayoutKind, LibraryTree,
-    PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord, Skin, SkinNode, SourceType,
-    TestRun, UpdateVariantInput, Variant, VariantSummary, VaultStats, Version, VersionFile,
+    AppSettings, AssetRecord, BlobRecord, CachedAnalysisRecord, CachedCompatibilityRecord,
+    CategoryRecord, Character, CharacterNode, CharacterStorageBreakdown, ChunkRecord,
+    CompressionKind, FileChunkRef, FileLayoutRecord, FileRole, FileRoleCounts, LayoutKind,
+    LibraryTree, OutboxRecord, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
+    ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun, UpdateVariantInput, Variant,
+    VariantSummary, VaultStats, Version, VersionFile, WorkingCopyRecord, WorkspaceFileRecord,
+    WorkspaceRecord,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -249,6 +252,123 @@ impl VaultDb {
                 asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
                 version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
                 created_at TEXT NOT NULL
+            );
+
+            -- M3 / M3G Chunked Storage Tables (100% additive)
+            CREATE TABLE IF NOT EXISTS chunks (
+                chunk_hash TEXT PRIMARY KEY,
+                raw_size INTEGER NOT NULL,
+                stored_size INTEGER NOT NULL,
+                codec TEXT NOT NULL,
+                ref_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS file_chunks (
+                file_hash TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                chunk_hash TEXT NOT NULL REFERENCES chunks(chunk_hash),
+                raw_size INTEGER NOT NULL,
+                PRIMARY KEY (file_hash, ordinal)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_file_chunks_chunk ON file_chunks(chunk_hash);
+
+            -- M2W Personal P4-Style Workspace Tables (100% additive)
+            CREATE TABLE IF NOT EXISTS workspaces (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                local_root TEXT NOT NULL UNIQUE,
+                vault_id TEXT NOT NULL DEFAULT 'default',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS working_copies (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                branch_name TEXT NOT NULL DEFAULT 'main',
+                base_commit_id TEXT,
+                last_remote_head TEXT,
+                local_dir TEXT NOT NULL UNIQUE,
+                managed INTEGER NOT NULL DEFAULT 0,
+                scope_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'synced',
+                last_verified_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_working_copies_workspace ON working_copies(workspace_id);
+            CREATE INDEX IF NOT EXISTS idx_working_copies_asset ON working_copies(asset_id);
+
+            CREATE TABLE IF NOT EXISTS workspace_files (
+                copy_id TEXT NOT NULL REFERENCES working_copies(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                base_hash TEXT,
+                materialized_state TEXT NOT NULL DEFAULT 'materialized',
+                observed_hash TEXT,
+                observed_size INTEGER NOT NULL DEFAULT 0,
+                observed_mtime INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (copy_id, rel_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS shelves (
+                id TEXT PRIMARY KEY,
+                copy_id TEXT NOT NULL REFERENCES working_copies(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                base_commit_id TEXT,
+                branch_name TEXT NOT NULL DEFAULT 'main',
+                name TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                files_json TEXT NOT NULL DEFAULT '[]',
+                synced_to_nas INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_shelves_copy ON shelves(copy_id);
+
+            CREATE TABLE IF NOT EXISTS outbox (
+                id TEXT PRIMARY KEY,
+                copy_id TEXT NOT NULL REFERENCES working_copies(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                parent_commit_id TEXT,
+                branch_name TEXT NOT NULL DEFAULT 'main',
+                expected_head_id TEXT,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_code TEXT,
+                error_message TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_outbox_copy_status ON outbox(copy_id, status);
+
+            -- M4L Analysis & Compatibility Cache Tables (100% additive)
+            CREATE TABLE IF NOT EXISTS analysis_results (
+                file_hash TEXT NOT NULL,
+                parser_build TEXT NOT NULL,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                format TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (file_hash, parser_build, schema_version)
+            );
+
+            CREATE TABLE IF NOT EXISTS compatibility_reports (
+                pmx_hash TEXT NOT NULL,
+                vmd_hash TEXT NOT NULL,
+                parser_build TEXT NOT NULL,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (pmx_hash, vmd_hash, parser_build, schema_version)
             );
             ",
         )?;
@@ -1022,11 +1142,18 @@ impl VaultDb {
     }
 
     pub fn get_vault_stats(&self) -> VaultResult<VaultStats> {
-        let (total_blobs, total_stored_bytes): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(stored_size), 0) FROM blobs",
+        let (total_blobs, whole_blob_stored_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN compression != 'chunked' THEN stored_size ELSE 0 END), 0) FROM blobs",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+
+        let chunk_stored_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(stored_size), 0) FROM chunks",
+            [],
+            |row| row.get(0),
+        )?;
+        let total_stored_bytes = whole_blob_stored_bytes + chunk_stored_bytes;
 
         let total_logical_bytes: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(raw_size), 0) FROM version_files",
@@ -2003,8 +2130,969 @@ impl VaultDb {
     }
 
     // -------------------------------------------------------------------------
+    // M3 / M3G Chunk Store, File Layouts & Storage Breakdown Queries
+    // -------------------------------------------------------------------------
+
+    pub fn get_chunk(&self, chunk_hash: &str) -> VaultResult<Option<ChunkRecord>> {
+        self.conn
+            .query_row(
+                "SELECT chunk_hash, raw_size, stored_size, codec, ref_count, created_at
+                 FROM chunks WHERE chunk_hash = ?1",
+                params![chunk_hash],
+                Self::map_chunk,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_chunks(&self) -> VaultResult<Vec<ChunkRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chunk_hash, raw_size, stored_size, codec, ref_count, created_at FROM chunks",
+        )?;
+        let rows = stmt.query_map([], Self::map_chunk)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn ensure_chunk_present(
+        &self,
+        chunk_hash: &str,
+        raw_size: u64,
+        stored_size: u64,
+        codec: CompressionKind,
+    ) -> VaultResult<bool> {
+        let existed = self.get_chunk(chunk_hash)?.is_some();
+        if !existed {
+            let now = Utc::now().to_rfc3339();
+            self.conn.execute(
+                "INSERT OR IGNORE INTO chunks (chunk_hash, raw_size, stored_size, codec, ref_count, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![
+                    chunk_hash,
+                    raw_size as i64,
+                    stored_size as i64,
+                    codec.as_str(),
+                    now
+                ],
+            )?;
+        }
+        Ok(existed)
+    }
+
+    pub fn record_chunked_file_layout(
+        &self,
+        file_hash: &str,
+        raw_size: u64,
+        chunker_id: &str,
+        chunks: &[(u32, u64, String, u64, u64, CompressionKind)], // (ordinal, offset, chunk_hash, chunk_raw_size, chunk_stored_size, codec)
+    ) -> VaultResult<()> {
+        let now = Utc::now().to_rfc3339();
+        // Keep a lightweight logical catalog row in `blobs` (stored_size = 0, compression = 'chunked')
+        // so `version_files.blake3_hash REFERENCES blobs(blake3_hash)` stays 100% FK-valid with ZERO whole-blob duplicate on disk!
+        let existing_blob: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT compression FROM blobs WHERE blake3_hash = ?1",
+                params![file_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_blob.is_none() {
+            self.conn.execute(
+                "INSERT INTO blobs (blake3_hash, raw_size, stored_size, compression, ref_count, created_at)
+                 VALUES (?1, ?2, 0, 'chunked', 1, ?3)",
+                params![file_hash, raw_size as i64, now],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
+                params![file_hash],
+            )?;
+        }
+
+        // Insert chunks first so file_chunks FK succeeds
+        for &(_, _, ref chash, craw, cstored, codec) in chunks {
+            self.ensure_chunk_present(chash, craw, cstored, codec)?;
+        }
+
+        // Only populate file_chunks if not already recorded for this file_hash
+        let existing_fc: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM file_chunks WHERE file_hash = ?1",
+            params![file_hash],
+            |row| row.get(0),
+        )?;
+        if existing_fc == 0 {
+            for &(ordinal, offset, ref chash, craw, _, _) in chunks {
+                self.conn.execute(
+                    "INSERT INTO file_chunks (file_hash, ordinal, offset, chunk_hash, raw_size)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![file_hash, ordinal as i64, offset as i64, chash, craw as i64],
+                )?;
+                self.conn.execute(
+                    "UPDATE chunks SET ref_count = ref_count + 1 WHERE chunk_hash = ?1",
+                    params![chash],
+                )?;
+            }
+        }
+
+        self.conn.execute(
+            "INSERT INTO file_layouts (file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at)
+             VALUES (?1, ?2, 'chunked', NULL, ?3, ?4)
+             ON CONFLICT(file_hash) DO UPDATE SET
+                 layout_kind = 'chunked',
+                 chunker_id = excluded.chunker_id",
+            params![file_hash, raw_size as i64, chunker_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_file_chunks(&self, file_hash: &str) -> VaultResult<Vec<FileChunkRef>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_hash, ordinal, offset, chunk_hash, raw_size
+             FROM file_chunks WHERE file_hash = ?1 ORDER BY ordinal ASC",
+        )?;
+        let rows = stmt.query_map(params![file_hash], |row| {
+            let ord: i64 = row.get(1)?;
+            let off: i64 = row.get(2)?;
+            let sz: i64 = row.get(4)?;
+            Ok(FileChunkRef {
+                file_hash: row.get(0)?,
+                ordinal: ord.max(0) as u32,
+                offset: off.max(0) as u64,
+                chunk_hash: row.get(3)?,
+                raw_size: sz.max(0) as u64,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn list_all_file_layouts(&self) -> VaultResult<Vec<FileLayoutRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at
+             FROM file_layouts",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let raw_size: i64 = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            Ok(FileLayoutRecord {
+                file_hash: row.get(0)?,
+                raw_size: raw_size.max(0) as u64,
+                layout_kind: LayoutKind::from_db_str(&kind_str),
+                legacy_blob_hash: row.get(3)?,
+                chunker_id: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_file_layout_and_chunks(&self, file_hash: &str) -> VaultResult<()> {
+        self.conn
+            .execute("DELETE FROM file_chunks WHERE file_hash = ?1", params![file_hash])?;
+        self.conn
+            .execute("DELETE FROM file_layouts WHERE file_hash = ?1", params![file_hash])?;
+        self.conn.execute(
+            "DELETE FROM blobs WHERE blake3_hash = ?1",
+            params![file_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chunk_record(&self, chunk_hash: &str) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM chunks WHERE chunk_hash = ?1",
+            params![chunk_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_total_file_chunks(&self) -> VaultResult<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM file_chunks", [], |row| row.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    pub fn count_character_variants(&self, character_id: &str) -> VaultResult<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(v.id) FROM variants v JOIN skins sk ON v.skin_id = sk.id WHERE sk.character_id = ?1",
+            params![character_id],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
+    pub fn increment_blob_ref_count(&self, blake3_hash: &str) -> VaultResult<()> {
+        self.conn.execute(
+            "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
+            params![blake3_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn begin_immediate(&self) -> VaultResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    pub fn commit_tx(&self) -> VaultResult<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback_tx(&self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+
+    /// Ensures a character -> skin -> variant -> asset chain exists preserving an exact stable `preferred_id`
+    /// when syncing across PC and NAS (§4.4 #4 stable ID alignment).
+    pub fn ensure_synced_variant_with_id(
+        &self,
+        preferred_id: Option<&str>,
+        character_name: &str,
+        skin_name: &str,
+        variant_name: &str,
+        work_dir: &str,
+    ) -> VaultResult<(String, String)> {
+        if let Some(pid) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok((aid, Some(vid))) = self.resolve_asset_ids(pid) {
+                return Ok((aid, vid));
+            }
+            let ch = self.upsert_character(character_name, None, None, None)?;
+            let sk = self.upsert_skin(&ch.id, skin_name, None, None)?;
+            let now = Utc::now().to_rfc3339();
+            // If a variant with same (skin_id, name) already exists, reuse it and alias asset or return it
+            let existing: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM variants WHERE skin_id = ?1 AND name = ?2",
+                    params![sk.id, variant_name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(vid) = existing {
+                let (aid, _) = self.resolve_asset_ids(&vid)?;
+                return Ok((aid, vid));
+            }
+            self.conn.execute(
+                "INSERT INTO variants (
+                    id, skin_id, name, work_dir, active_version_id, thumbnail_path,
+                    tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, '[]', NULL, '{}', 0, ?5, ?5)",
+                params![pid, sk.id, variant_name, work_dir, now],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO assets (id, kind, name, legacy_variant_id, origin, status, created_at, updated_at)
+                 VALUES (?1, 'model', ?2, ?1, 'sync', 'active', ?3, ?3)",
+                params![pid, variant_name, now],
+            )?;
+            return Ok((pid.to_string(), pid.to_string()));
+        }
+
+        let ch = self.upsert_character(character_name, None, None, None)?;
+        let sk = self.upsert_skin(&ch.id, skin_name, None, None)?;
+        let var = self.upsert_variant(
+            &sk.id,
+            variant_name,
+            work_dir,
+            None,
+            Some(&[]),
+            None,
+            Some(&FileRoleCounts::default()),
+            Some(0),
+        )?;
+        let (aid, _) = self.resolve_asset_ids(&var.id)?;
+        Ok((aid, var.id))
+    }
+
+    pub fn list_character_storage_breakdowns(&self) -> VaultResult<Vec<CharacterStorageBreakdown>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                c.id,
+                c.name,
+                COALESCE(SUM(vf.raw_size), 0) AS logical_bytes,
+                COUNT(DISTINCT ver.id) AS version_count,
+                COUNT(vf.id) AS file_count
+             FROM characters c
+             LEFT JOIN skins s ON s.character_id = c.id
+             LEFT JOIN variants v ON v.skin_id = s.id
+             LEFT JOIN versions ver ON ver.variant_id = v.id
+             LEFT JOIN version_files vf ON vf.version_id = ver.id
+             GROUP BY c.id, c.name
+             ORDER BY c.sort_order ASC, c.name ASC",
+        )?;
+        let base_rows: Vec<(String, String, u64, u64, u64)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                    row.get::<_, i64>(3)?.max(0) as u64,
+                    row.get::<_, i64>(4)?.max(0) as u64,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut out = Vec::with_capacity(base_rows.len());
+        for (cid, cname, logical_bytes, version_count, file_count) in base_rows {
+            let unique_file_bytes: i64 = self.conn.query_row(
+                "SELECT COALESCE(SUM(u.raw_size), 0) FROM (
+                    SELECT vf.blake3_hash, MAX(vf.raw_size) AS raw_size
+                    FROM skins s
+                    JOIN variants v ON v.skin_id = s.id
+                    JOIN versions ver ON ver.variant_id = v.id
+                    JOIN version_files vf ON vf.version_id = ver.id
+                    WHERE s.character_id = ?1
+                    GROUP BY vf.blake3_hash
+                ) u",
+                params![cid],
+                |row| row.get(0),
+            )?;
+            out.push(CharacterStorageBreakdown {
+                character_id: cid,
+                character_name: cname,
+                logical_bytes,
+                unique_file_bytes: unique_file_bytes.max(0) as u64,
+                version_count,
+                file_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_refs_raw(&self) -> VaultResult<Vec<RefRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, asset_id, kind, name, target_version_id, generation, is_protected, created_at, updated_at
+             FROM refs",
+        )?;
+        let rows = stmt.query_map([], Self::map_ref)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn list_all_versions_raw(&self) -> VaultResult<Vec<Version>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
+                    is_release, source_type, source_ref, thumbnail_path,
+                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+             FROM versions",
+        )?;
+        let rows = stmt.query_map([], Self::map_version)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    // -------------------------------------------------------------------------
+    // M2W Personal Workspace CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_workspace(
+        &self,
+        name: &str,
+        local_root: &str,
+        vault_id: &str,
+    ) -> VaultResult<WorkspaceRecord> {
+        let now = Utc::now().to_rfc3339();
+        if let Some(mut existing) = self
+            .conn
+            .query_row(
+                "SELECT id, name, local_root, vault_id, created_at, updated_at
+                 FROM workspaces WHERE local_root = ?1",
+                params![local_root],
+                Self::map_workspace,
+            )
+            .optional()?
+        {
+            self.conn.execute(
+                "UPDATE workspaces SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![name, now, existing.id],
+            )?;
+            existing.name = name.to_string();
+            existing.updated_at = now;
+            return Ok(existing);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO workspaces (id, name, local_root, vault_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, local_root, vault_id, now, now],
+        )?;
+        Ok(WorkspaceRecord {
+            id,
+            name: name.to_string(),
+            local_root: local_root.to_string(),
+            vault_id: vault_id.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn list_workspaces(&self) -> VaultResult<Vec<WorkspaceRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, local_root, vault_id, created_at, updated_at
+             FROM workspaces ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_workspace)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn get_workspace(&self, workspace_id: &str) -> VaultResult<WorkspaceRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, name, local_root, vault_id, created_at, updated_at
+                 FROM workspaces WHERE id = ?1",
+                params![workspace_id],
+                Self::map_workspace,
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Workspace not found: {workspace_id}")))
+    }
+
+    pub fn insert_working_copy(&self, copy: &WorkingCopyRecord) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT INTO working_copies (
+                id, workspace_id, asset_id, branch_name, base_commit_id, last_remote_head,
+                local_dir, managed, scope_json, status, last_verified_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                copy.id,
+                copy.workspace_id,
+                copy.asset_id,
+                copy.branch_name,
+                copy.base_commit_id,
+                copy.last_remote_head,
+                copy.local_dir,
+                if copy.managed { 1 } else { 0 },
+                copy.scope_json,
+                copy.status,
+                copy.last_verified_at,
+                copy.created_at,
+                copy.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_working_copies(&self, workspace_id: Option<&str>) -> VaultResult<Vec<WorkingCopyRecord>> {
+        let sql = if workspace_id.is_some() {
+            "SELECT wc.id, wc.workspace_id, wc.asset_id, a.name, wc.branch_name, wc.base_commit_id,
+                    ver.version_label, wc.last_remote_head, wc.local_dir, wc.managed, wc.scope_json,
+                    wc.status, wc.last_verified_at, wc.created_at, wc.updated_at
+             FROM working_copies wc
+             JOIN assets a ON a.id = wc.asset_id
+             LEFT JOIN versions ver ON ver.id = wc.base_commit_id
+             WHERE wc.workspace_id = ?1
+             ORDER BY wc.updated_at DESC"
+        } else {
+            "SELECT wc.id, wc.workspace_id, wc.asset_id, a.name, wc.branch_name, wc.base_commit_id,
+                    ver.version_label, wc.last_remote_head, wc.local_dir, wc.managed, wc.scope_json,
+                    wc.status, wc.last_verified_at, wc.created_at, wc.updated_at
+             FROM working_copies wc
+             JOIN assets a ON a.id = wc.asset_id
+             LEFT JOIN versions ver ON ver.id = wc.base_commit_id
+             ORDER BY wc.updated_at DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = if let Some(wid) = workspace_id {
+            stmt.query_map(params![wid], Self::map_working_copy)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], Self::map_working_copy)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn get_working_copy(&self, copy_id_or_workspace: &str) -> VaultResult<WorkingCopyRecord> {
+        if let Some(wc) = self
+            .conn
+            .query_row(
+                "SELECT wc.id, wc.workspace_id, wc.asset_id, a.name, wc.branch_name, wc.base_commit_id,
+                        ver.version_label, wc.last_remote_head, wc.local_dir, wc.managed, wc.scope_json,
+                        wc.status, wc.last_verified_at, wc.created_at, wc.updated_at
+                 FROM working_copies wc
+                 JOIN assets a ON a.id = wc.asset_id
+                 LEFT JOIN versions ver ON ver.id = wc.base_commit_id
+                 WHERE wc.id = ?1",
+                params![copy_id_or_workspace],
+                Self::map_working_copy,
+            )
+            .optional()?
+        {
+            return Ok(wc);
+        }
+        // Fallback: if caller passed a workspace_id with a working copy, pick the newest one
+        self.conn
+            .query_row(
+                "SELECT wc.id, wc.workspace_id, wc.asset_id, a.name, wc.branch_name, wc.base_commit_id,
+                        ver.version_label, wc.last_remote_head, wc.local_dir, wc.managed, wc.scope_json,
+                        wc.status, wc.last_verified_at, wc.created_at, wc.updated_at
+                 FROM working_copies wc
+                 JOIN assets a ON a.id = wc.asset_id
+                 LEFT JOIN versions ver ON ver.id = wc.base_commit_id
+                 WHERE wc.workspace_id = ?1
+                 ORDER BY wc.updated_at DESC LIMIT 1",
+                params![copy_id_or_workspace],
+                Self::map_working_copy,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                VaultError::NotFound(format!("Working copy not found: {copy_id_or_workspace}"))
+            })
+    }
+
+    pub fn update_working_copy_state(
+        &self,
+        copy_id: &str,
+        branch_name: Option<&str>,
+        base_commit_id: Option<Option<&str>>,
+        last_remote_head: Option<Option<&str>>,
+        status: Option<&str>,
+        last_verified_at: Option<Option<&str>>,
+    ) -> VaultResult<WorkingCopyRecord> {
+        let mut cur = self.get_working_copy(copy_id)?;
+        let now = Utc::now().to_rfc3339();
+        if let Some(b) = branch_name {
+            cur.branch_name = b.to_string();
+        }
+        if let Some(bc) = base_commit_id {
+            cur.base_commit_id = bc.map(ToOwned::to_owned);
+        }
+        if let Some(rh) = last_remote_head {
+            cur.last_remote_head = rh.map(ToOwned::to_owned);
+        }
+        if let Some(st) = status {
+            cur.status = st.to_string();
+        }
+        if let Some(lv) = last_verified_at {
+            cur.last_verified_at = lv.map(ToOwned::to_owned);
+        }
+        cur.updated_at = now;
+        self.conn.execute(
+            "UPDATE working_copies
+             SET branch_name = ?1, base_commit_id = ?2, last_remote_head = ?3,
+                 status = ?4, last_verified_at = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                cur.branch_name,
+                cur.base_commit_id,
+                cur.last_remote_head,
+                cur.status,
+                cur.last_verified_at,
+                cur.updated_at,
+                cur.id
+            ],
+        )?;
+        self.get_working_copy(&cur.id)
+    }
+
+    pub fn upsert_workspace_file(&self, wf: &WorkspaceFileRecord) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT INTO workspace_files (
+                copy_id, rel_path, base_hash, materialized_state,
+                observed_hash, observed_size, observed_mtime
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(copy_id, rel_path) DO UPDATE SET
+                base_hash = excluded.base_hash,
+                materialized_state = excluded.materialized_state,
+                observed_hash = excluded.observed_hash,
+                observed_size = excluded.observed_size,
+                observed_mtime = excluded.observed_mtime",
+            params![
+                wf.copy_id,
+                wf.rel_path,
+                wf.base_hash,
+                wf.materialized_state,
+                wf.observed_hash,
+                wf.observed_size as i64,
+                wf.observed_mtime
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_workspace_files(&self, copy_id: &str) -> VaultResult<Vec<WorkspaceFileRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT copy_id, rel_path, base_hash, materialized_state, observed_hash, observed_size, observed_mtime
+             FROM workspace_files WHERE copy_id = ?1 ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![copy_id], |row| {
+            let sz: i64 = row.get(5)?;
+            Ok(WorkspaceFileRecord {
+                copy_id: row.get(0)?,
+                rel_path: row.get(1)?,
+                base_hash: row.get(2)?,
+                materialized_state: row.get(3)?,
+                observed_hash: row.get(4)?,
+                observed_size: sz.max(0) as u64,
+                observed_mtime: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn replace_workspace_files(
+        &self,
+        copy_id: &str,
+        files: &[WorkspaceFileRecord],
+    ) -> VaultResult<()> {
+        self.conn
+            .execute("DELETE FROM workspace_files WHERE copy_id = ?1", params![copy_id])?;
+        for wf in files {
+            self.upsert_workspace_file(wf)?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_shelf(&self, shelf: &ShelfRecord) -> VaultResult<()> {
+        let files_json = serde_json::to_string(&shelf.files)?;
+        self.conn.execute(
+            "INSERT INTO shelves (
+                id, copy_id, asset_id, base_commit_id, branch_name, name, message,
+                files_json, synced_to_nas, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                shelf.id,
+                shelf.copy_id,
+                shelf.asset_id,
+                shelf.base_commit_id,
+                shelf.branch_name,
+                shelf.name,
+                shelf.message,
+                files_json,
+                if shelf.synced_to_nas { 1 } else { 0 },
+                shelf.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_shelves(&self, copy_id: Option<&str>) -> VaultResult<Vec<ShelfRecord>> {
+        let sql = if copy_id.is_some() {
+            "SELECT id, copy_id, asset_id, base_commit_id, branch_name, name, message, files_json, synced_to_nas, created_at
+             FROM shelves WHERE copy_id = ?1 ORDER BY created_at DESC"
+        } else {
+            "SELECT id, copy_id, asset_id, base_commit_id, branch_name, name, message, files_json, synced_to_nas, created_at
+             FROM shelves ORDER BY created_at DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = if let Some(cid) = copy_id {
+            stmt.query_map(params![cid], Self::map_shelf)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], Self::map_shelf)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn get_shelf(&self, shelf_id: &str) -> VaultResult<ShelfRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, copy_id, asset_id, base_commit_id, branch_name, name, message, files_json, synced_to_nas, created_at
+                 FROM shelves WHERE id = ?1",
+                params![shelf_id],
+                Self::map_shelf,
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Shelf not found: {shelf_id}")))
+    }
+
+    pub fn delete_shelf(&self, shelf_id: &str) -> VaultResult<()> {
+        self.conn
+            .execute("DELETE FROM shelves WHERE id = ?1", params![shelf_id])?;
+        Ok(())
+    }
+
+    pub fn insert_outbox(&self, rec: &OutboxRecord) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT INTO outbox (
+                id, copy_id, asset_id, commit_id, parent_commit_id, branch_name,
+                expected_head_id, idempotency_key, status, error_code, error_message,
+                attempts, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                rec.id,
+                rec.copy_id,
+                rec.asset_id,
+                rec.commit_id,
+                rec.parent_commit_id,
+                rec.branch_name,
+                rec.expected_head_id,
+                rec.idempotency_key,
+                rec.status,
+                rec.error_code,
+                rec.error_message,
+                rec.attempts,
+                rec.created_at,
+                rec.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_outbox_by_idempotency_key(&self, key: &str) -> VaultResult<Option<OutboxRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, copy_id, asset_id, commit_id, parent_commit_id, branch_name,
+                        expected_head_id, idempotency_key, status, error_code, error_message,
+                        attempts, created_at, updated_at
+                 FROM outbox WHERE idempotency_key = ?1",
+                params![key],
+                Self::map_outbox,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_outbox(&self, copy_id: Option<&str>) -> VaultResult<Vec<OutboxRecord>> {
+        let sql = if copy_id.is_some() {
+            "SELECT id, copy_id, asset_id, commit_id, parent_commit_id, branch_name,
+                    expected_head_id, idempotency_key, status, error_code, error_message,
+                    attempts, created_at, updated_at
+             FROM outbox WHERE copy_id = ?1 ORDER BY created_at ASC, rowid ASC"
+        } else {
+            "SELECT id, copy_id, asset_id, commit_id, parent_commit_id, branch_name,
+                    expected_head_id, idempotency_key, status, error_code, error_message,
+                    attempts, created_at, updated_at
+             FROM outbox ORDER BY created_at ASC, rowid ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = if let Some(cid) = copy_id {
+            stmt.query_map(params![cid], Self::map_outbox)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], Self::map_outbox)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn update_outbox_status(
+        &self,
+        outbox_id: &str,
+        status: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        increment_attempts: bool,
+    ) -> VaultResult<OutboxRecord> {
+        let now = Utc::now().to_rfc3339();
+        if increment_attempts {
+            self.conn.execute(
+                "UPDATE outbox
+                 SET status = ?1, error_code = ?2, error_message = ?3,
+                     attempts = attempts + 1, updated_at = ?4
+                 WHERE id = ?5",
+                params![status, error_code, error_message, now, outbox_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE outbox
+                 SET status = ?1, error_code = ?2, error_message = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![status, error_code, error_message, now, outbox_id],
+            )?;
+        }
+        self.conn
+            .query_row(
+                "SELECT id, copy_id, asset_id, commit_id, parent_commit_id, branch_name,
+                        expected_head_id, idempotency_key, status, error_code, error_message,
+                        attempts, created_at, updated_at
+                 FROM outbox WHERE id = ?1",
+                params![outbox_id],
+                Self::map_outbox,
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Outbox entry not found: {outbox_id}")))
+    }
+
+    // -------------------------------------------------------------------------
+    // M4L Analysis & Compatibility Cache CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn get_cached_analysis(
+        &self,
+        file_hash: &str,
+        parser_build: &str,
+        schema_version: u32,
+    ) -> VaultResult<Option<CachedAnalysisRecord>> {
+        self.conn
+            .query_row(
+                "SELECT file_hash, parser_build, schema_version, format, status, result_json, created_at
+                 FROM analysis_results
+                 WHERE file_hash = ?1 AND parser_build = ?2 AND schema_version = ?3",
+                params![file_hash, parser_build, schema_version as i64],
+                |row| {
+                    Ok(CachedAnalysisRecord {
+                        file_hash: row.get(0)?,
+                        parser_build: row.get(1)?,
+                        schema_version: row.get::<_, i64>(2)?.max(0) as u32,
+                        format: row.get(3)?,
+                        status: row.get(4)?,
+                        result_json: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn save_cached_analysis(&self, rec: &CachedAnalysisRecord) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT INTO analysis_results (
+                file_hash, parser_build, schema_version, format, status, result_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(file_hash, parser_build, schema_version) DO UPDATE SET
+                format = excluded.format,
+                status = excluded.status,
+                result_json = excluded.result_json,
+                created_at = excluded.created_at",
+            params![
+                rec.file_hash,
+                rec.parser_build,
+                rec.schema_version as i64,
+                rec.format,
+                rec.status,
+                rec.result_json,
+                rec.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_compatibility(
+        &self,
+        pmx_hash: &str,
+        vmd_hash: &str,
+        parser_build: &str,
+        schema_version: u32,
+    ) -> VaultResult<Option<CachedCompatibilityRecord>> {
+        self.conn
+            .query_row(
+                "SELECT pmx_hash, vmd_hash, parser_build, schema_version, result_json, created_at
+                 FROM compatibility_reports
+                 WHERE pmx_hash = ?1 AND vmd_hash = ?2 AND parser_build = ?3 AND schema_version = ?4",
+                params![pmx_hash, vmd_hash, parser_build, schema_version as i64],
+                |row| {
+                    Ok(CachedCompatibilityRecord {
+                        pmx_hash: row.get(0)?,
+                        vmd_hash: row.get(1)?,
+                        parser_build: row.get(2)?,
+                        schema_version: row.get::<_, i64>(3)?.max(0) as u32,
+                        result_json: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn save_cached_compatibility(&self, rec: &CachedCompatibilityRecord) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT INTO compatibility_reports (
+                pmx_hash, vmd_hash, parser_build, schema_version, result_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pmx_hash, vmd_hash, parser_build, schema_version) DO UPDATE SET
+                result_json = excluded.result_json,
+                created_at = excluded.created_at",
+            params![
+                rec.pmx_hash,
+                rec.vmd_hash,
+                rec.parser_build,
+                rec.schema_version as i64,
+                rec.result_json,
+                rec.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // Row mappers
     // -------------------------------------------------------------------------
+
+    fn map_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRecord> {
+        let raw_size: i64 = row.get(1)?;
+        let stored_size: i64 = row.get(2)?;
+        let codec_str: String = row.get(3)?;
+        Ok(ChunkRecord {
+            chunk_hash: row.get(0)?,
+            raw_size: raw_size.max(0) as u64,
+            stored_size: stored_size.max(0) as u64,
+            codec: CompressionKind::from_db_str(&codec_str),
+            ref_count: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    }
+
+    fn map_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
+        Ok(WorkspaceRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            local_root: row.get(2)?,
+            vault_id: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    }
+
+    fn map_working_copy(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkingCopyRecord> {
+        let managed_int: i64 = row.get(9)?;
+        Ok(WorkingCopyRecord {
+            id: row.get(0)?,
+            workspace_id: row.get(1)?,
+            asset_id: row.get(2)?,
+            asset_name: row.get(3)?,
+            branch_name: row.get(4)?,
+            base_commit_id: row.get(5)?,
+            base_version_label: row.get(6)?,
+            last_remote_head: row.get(7)?,
+            local_dir: row.get(8)?,
+            managed: managed_int != 0,
+            scope_json: row.get(10)?,
+            status: row.get(11)?,
+            last_verified_at: row.get(12)?,
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+        })
+    }
+
+    fn map_shelf(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShelfRecord> {
+        let files_json: String = row.get(7)?;
+        let synced: i64 = row.get(8)?;
+        let files: Vec<ShelfFileEntry> = serde_json::from_str(&files_json).unwrap_or_default();
+        Ok(ShelfRecord {
+            id: row.get(0)?,
+            copy_id: row.get(1)?,
+            asset_id: row.get(2)?,
+            base_commit_id: row.get(3)?,
+            branch_name: row.get(4)?,
+            name: row.get(5)?,
+            message: row.get(6)?,
+            files,
+            synced_to_nas: synced != 0,
+            created_at: row.get(9)?,
+        })
+    }
+
+    fn map_outbox(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRecord> {
+        Ok(OutboxRecord {
+            id: row.get(0)?,
+            copy_id: row.get(1)?,
+            asset_id: row.get(2)?,
+            commit_id: row.get(3)?,
+            parent_commit_id: row.get(4)?,
+            branch_name: row.get(5)?,
+            expected_head_id: row.get(6)?,
+            idempotency_key: row.get(7)?,
+            status: row.get(8)?,
+            error_code: row.get(9)?,
+            error_message: row.get(10)?,
+            attempts: row.get(11)?,
+            created_at: row.get(12)?,
+            updated_at: row.get(13)?,
+        })
+    }
 
     fn map_character(row: &rusqlite::Row<'_>) -> rusqlite::Result<Character> {
         Ok(Character {

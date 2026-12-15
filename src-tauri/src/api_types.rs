@@ -349,6 +349,10 @@ pub struct CapabilitiesV2Response {
     pub supports_merge: bool,
     pub supports_range_download: bool,
     pub supports_zip64: bool,
+    pub workspace_write: bool,
+    pub chunked_read: bool,
+    pub chunked_write: bool,
+    pub mmd_analysis: String,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
@@ -400,4 +404,117 @@ pub struct MergePreviewV2Request {
     pub asset_id: String,
     pub source_ref_or_commit: String,
     pub target_branch: String,
+}
+
+// -----------------------------------------------------------------------------
+// M3 / M3G Chunk, Storage Stats, Estimate & GC HTTP DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkCheckRequest {
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkCheckResponse {
+    pub existing: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutChunkResponse {
+    pub chunk_hash: String,
+    pub raw_size: u64,
+    pub stored_size: u64,
+    pub codec: String,
+    pub existed: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcV2HttpRequest {
+    #[serde(default = "default_true_gc")]
+    pub dry_run: bool,
+}
+
+fn default_true_gc() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCharacterBreakdownDto {
+    pub character_id: String,
+    pub character_name: String,
+    pub variant_count: u64,
+    pub version_count: u64,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub unique_bytes: u64,
+    pub unique_file_bytes: u64,
+    pub stored_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStatsHttpResponse {
+    pub total_logical_bytes: u64,
+    pub per_character_unique_sum_bytes: u64,
+    pub per_character_unique_bytes: u64,
+    pub global_unique_file_bytes: u64,
+    pub cross_character_saved_bytes: u64,
+    pub global_unique_chunk_bytes: u64,
+    pub global_unique_chunk_raw_bytes: u64,
+    pub compressed_payload_bytes: u64,
+    pub whole_blob_stored_bytes: u64,
+    pub chunked_stored_bytes: u64,
+    pub db_and_index_bytes: u64,
+    pub db_bytes: u64,
+    pub cache_bytes: u64,
+    pub exports_bytes: u64,
+    pub workspace_copies_bytes: u64,
+    pub total_vault_disk_bytes: u64,
+    pub total_files: u64,
+    pub unique_files: u64,
+    pub total_chunks: u64,
+    pub unique_chunks: u64,
+    pub whole_blob_files: u64,
+    pub chunked_files: u64,
+    pub dedup_ratio: f64,
+    pub per_character: Vec<StorageCharacterBreakdownDto>,
+    pub per_character_breakdown: Vec<StorageCharacterBreakdownDto>,
+    pub measured_at: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageEstimateHttpRequest {
+    #[serde(default)]
+    pub files: Vec<vault_core::StorageEstimateFileInput>,
+    #[serde(default)]
+    pub commit_ids: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageEstimateHttpResponse {
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub estimated_new_bytes: u64,
+    pub dedup_ratio: f64,
+    pub total_logical_bytes: u64,
+    pub already_stored_bytes: u64,
+    pub new_bytes_to_upload: u64,
+    pub already_existing_files: u64,
+    pub missing_files: u64,
+    pub already_existing_chunks: u64,
+    pub missing_chunks: u64,
 }

@@ -52,4 +52,19 @@ pub enum VaultError {
 
     #[error("MISSING_DEPENDENCY: {}", missing.join(", "))]
     MissingDependency { missing: Vec<String> },
+
+    #[error("CORRUPT_CHUNK: {hash} ({reason})")]
+    CorruptChunk { hash: String, reason: String },
+
+    #[error("UNSUPPORTED_FORMAT: {0}")]
+    UnsupportedFormat(String),
+
+    #[error("WORKSPACE_READ_ONLY: {0}")]
+    WorkspaceReadOnly(String),
+
+    #[error("WORKSPACE_OVERLAP: {0}")]
+    WorkspaceOverlap(String),
+
+    #[error("RELEASE_BLOCKED: {}", reasons.join("; "))]
+    ReleaseBlocked { reasons: Vec<String> },
 }

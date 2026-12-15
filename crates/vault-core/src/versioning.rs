@@ -492,8 +492,33 @@ pub fn restore_version(
     let mut restored_files: u64 = 0;
     let mut restored_bytes: u64 = 0;
 
-    for (vf, dest_path, blob_comp) in restore_plan {
-        let written = cas.extract_blob_to_file(&vf.blake3_hash, blob_comp, &dest_path)?;
+    for (vf, dest_path, _blob_comp) in restore_plan {
+        let handle = crate::archive_reader::open_archived_file(db, cas, &vf.blake3_hash)?;
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_dest = parent.join(format!(".restore-tmp-{}", Uuid::new_v4()));
+        let written = {
+            let file = fs::File::create(&tmp_dest)?;
+            let mut writer = std::io::BufWriter::new(file);
+            let res = handle.stream_to_writer(&mut writer);
+            match res {
+                Ok((w, _)) => {
+                    std::io::Write::flush(&mut writer)?;
+                    w
+                }
+                Err(e) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&tmp_dest);
+                    return Err(e);
+                }
+            }
+        };
+        if dest_path.exists() {
+            let _ = fs::remove_file(&dest_path);
+        }
+        fs::rename(&tmp_dest, &dest_path)?;
         restored_files += 1;
         restored_bytes += written;
     }
@@ -518,7 +543,8 @@ pub fn restore_version(
     })
 }
 
-/// Verifies every blob recorded in SQLite by re-hashing its decompressed payload in CAS.
+/// Verifies every archived file (both WholeBlob and Chunked layouts) recorded in SQLite
+/// by streaming & re-hashing its reconstructed payload from CAS.
 pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyReport> {
     let blobs = db.list_blobs()?;
     let mut checked_blobs: u64 = 0;
@@ -529,13 +555,37 @@ pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyRepo
 
     for blob in blobs {
         checked_blobs += 1;
-        match cas.verify_blob(&blob.blake3_hash, blob.compression) {
-            Ok(bytes) => {
-                valid_blobs += 1;
-                total_bytes_verified += bytes;
+        match crate::archive_reader::open_archived_file(db, cas, &blob.blake3_hash) {
+            Ok(handle) => {
+                let mut sink = std::io::sink();
+                match handle.stream_to_writer(&mut sink) {
+                    Ok((bytes, _)) => {
+                        valid_blobs += 1;
+                        total_bytes_verified += bytes;
+                    }
+                    Err(VaultError::BlobMissing { hash, .. }) => {
+                        missing_blobs.push(hash);
+                    }
+                    Err(err) => {
+                        corrupted_blobs.push(CorruptedBlob {
+                            blake3_hash: blob.blake3_hash,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
             }
             Err(VaultError::BlobMissing { hash, .. }) => {
                 missing_blobs.push(hash);
+            }
+            Err(VaultError::CorruptChunk { hash, reason }) => {
+                if reason.to_ascii_lowercase().contains("missing") {
+                    missing_blobs.push(hash);
+                } else {
+                    corrupted_blobs.push(CorruptedBlob {
+                        blake3_hash: blob.blake3_hash,
+                        reason,
+                    });
+                }
             }
             Err(err) => {
                 corrupted_blobs.push(CorruptedBlob {

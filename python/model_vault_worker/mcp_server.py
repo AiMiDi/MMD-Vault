@@ -746,6 +746,136 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "get_workspace_status",
+        "description": (
+            "Inspect a personal P4-style local workspace's working copies, sync state "
+            "(nas_only/local_only/synced/modified/nas_ahead/conflict/offline), pending file "
+            "changes, and outbox queue (GET /api/v2/workspaces/:id/status)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspaceId": {
+                    "type": "string",
+                    "description": "Workspace ID (e.g. 'default' or workspace UUID).",
+                },
+            },
+            "required": ["workspaceId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "submit_workspace_changes",
+        "description": (
+            "Synthesize a partial or full commit from the workspace baseline (preserving "
+            "unselected/unfetched baseline files without touching disk), enqueue in the "
+            "restart-safe outbox, and push to NAS if online (POST /api/v2/workspaces/:id/submit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspaceId": {
+                    "type": "string",
+                    "description": "Target workspace ID.",
+                },
+                "copyId": {
+                    "type": "string",
+                    "description": "Optional working copy ID inside the workspace.",
+                },
+                "assetId": {
+                    "type": "string",
+                    "description": "Optional asset ID to target within the workspace.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Commit changelog message.",
+                },
+                "branchName": {
+                    "type": "string",
+                    "description": "Optional target branch override.",
+                },
+                "versionLabel": {
+                    "type": "string",
+                    "description": "Optional explicit version label.",
+                },
+                "selectedPaths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Relative file paths to include in this partial commit; omitted paths retain baseline refs.",
+                },
+                "deletedPaths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Explicitly confirmed relative paths to delete from the new commit.",
+                },
+                "expectedHeadId": {
+                    "type": "string",
+                    "description": "Optional optimistic-concurrency head commit ID (409 HEAD_MOVED if stale).",
+                },
+                "idempotencyKey": {
+                    "type": "string",
+                    "description": "Optional idempotency key for safe retries.",
+                },
+                "isRelease": {
+                    "type": "boolean",
+                    "default": False,
+                },
+                "pushToNas": {
+                    "type": "boolean",
+                    "description": "Push committed snapshot to configured NAS immediately when online (default: true).",
+                    "default": True,
+                },
+            },
+            "required": ["workspaceId", "message"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_storage_stats",
+        "description": (
+            "Retrieve M3/M3G global cross-character deduplication & chunked storage statistics "
+            "(logical bytes, per-character unique sum, global unique files/chunks, cross-character "
+            "extra savings, compressed payload, DB/cache footprint) (GET /api/v2/storage/stats)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "check_mmd_compatibility",
+        "description": (
+            "Preview PMX + VMD bone/morph name compatibility between an archived PMX file and "
+            "VMD motion file (exact matches, alias candidates, Shift-JIS truncation/duplicate "
+            "warnings, missing tracks, coverage %, pure-camera handling; name coverage only, "
+            "physics requires separate verification) (POST /api/v2/compatibility/preview)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pmxCommitId": {
+                    "type": "string",
+                    "description": "Commit/version ID containing the PMX model.",
+                },
+                "pmxFileId": {
+                    "type": "string",
+                    "description": "Optional PMX file ID inside pmxCommitId (auto-picks primary PMX if omitted).",
+                },
+                "vmdCommitId": {
+                    "type": "string",
+                    "description": "Commit/version ID containing the VMD motion.",
+                },
+                "vmdFileId": {
+                    "type": "string",
+                    "description": "Optional VMD file ID inside vmdCommitId (auto-picks primary VMD if omitted).",
+                },
+            },
+            "required": ["pmxCommitId", "vmdCommitId"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1030,6 +1160,56 @@ class ModelVaultMcpServer:
                 "fileName": dl_meta.get("fileName"),
                 **file_res,
             }
+
+        if name == "get_workspace_status":
+            ws_id = args.get("workspaceId")
+            if ws_id is None or str(ws_id).strip() == "":
+                raise ValueError("Missing required argument: workspaceId")
+            encoded_ws = urllib.parse.quote(str(ws_id), safe="")
+            return self.api.request_json("GET", f"/api/v2/workspaces/{encoded_ws}/status")
+
+        if name == "submit_workspace_changes":
+            ws_id = args.get("workspaceId")
+            message = args.get("message")
+            if ws_id is None or str(ws_id).strip() == "":
+                raise ValueError("Missing required argument: workspaceId")
+            if message is None:
+                raise ValueError("Missing required argument: message")
+            encoded_ws = urllib.parse.quote(str(ws_id), safe="")
+            body: Dict[str, Any] = {
+                "message": str(message),
+                "isRelease": bool(args.get("isRelease", False)),
+                "pushToNas": bool(args.get("pushToNas", True)),
+            }
+            for field in ("copyId", "assetId", "branchName", "versionLabel", "expectedHeadId", "idempotencyKey"):
+                if args.get(field) is not None:
+                    body[field] = str(args[field])
+            for list_field in ("selectedPaths", "deletedPaths"):
+                if args.get(list_field) is not None:
+                    if not isinstance(args[list_field], list):
+                        raise ValueError(f"'{list_field}' must be a list of strings")
+                    body[list_field] = [str(p) for p in args[list_field]]
+            return self.api.request_json("POST", f"/api/v2/workspaces/{encoded_ws}/submit", payload=body)
+
+        if name == "get_storage_stats":
+            return self.api.request_json("GET", "/api/v2/storage/stats")
+
+        if name == "check_mmd_compatibility":
+            pmx_cid = args.get("pmxCommitId")
+            vmd_cid = args.get("vmdCommitId")
+            if pmx_cid is None or str(pmx_cid).strip() == "":
+                raise ValueError("Missing required argument: pmxCommitId")
+            if vmd_cid is None or str(vmd_cid).strip() == "":
+                raise ValueError("Missing required argument: vmdCommitId")
+            body = {
+                "pmxCommitId": str(pmx_cid),
+                "vmdCommitId": str(vmd_cid),
+            }
+            if args.get("pmxFileId"):
+                body["pmxFileId"] = str(args["pmxFileId"])
+            if args.get("vmdFileId"):
+                body["vmdFileId"] = str(args["vmdFileId"])
+            return self.api.request_json("POST", "/api/v2/compatibility/preview", payload=body)
 
         raise KeyError(f"Unknown tool: {name}")
 

@@ -3,18 +3,25 @@ pub mod cas;
 pub mod db;
 pub mod error;
 pub mod models;
+pub mod storage_v2;
 pub mod v2_engine;
 pub mod versioning;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 
-pub use archive_reader::{is_archived_file_available, open_archived_file, ArchivedFileHandle};
-pub use cas::{CasStore, StoredBlobInfo};
+pub use archive_reader::{
+    is_archived_file_available, open_archived_file, ArchivedFileHandle, ArchivedStreamReader,
+};
+pub use cas::{CasStore, StoredBlobInfo, StoredChunkInfo};
 pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
 pub use models::*;
 pub use versioning::{
     collect_directory_files, normalize_rel_path, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
+};
+pub use workspace::{
+    BindOrFetchInput, CreateShelfInput, PlanWorkspaceActionInput, RemoteVerificationContext,
 };
 
 /// High-level entry point uniting SQLite metadata storage, BLAKE3+Zstd CAS, and version control.
@@ -179,6 +186,161 @@ impl VaultEngine {
 
     pub fn get_commit_manifest(&self, commit_id: &str) -> VaultResult<CommitManifestResponse> {
         v2_engine::get_commit_manifest(&self.db, &self.cas, commit_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // M3 / M3G Chunked Storage, Global Stats, Estimate & Root-Tracing GC
+    // -------------------------------------------------------------------------
+
+    pub fn check_chunks(&self, hashes: &[String]) -> VaultResult<(Vec<String>, Vec<String>)> {
+        let mut existing = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw_hash in hashes {
+            let h = raw_hash.trim().to_ascii_lowercase();
+            if h.is_empty() || !seen.insert(h.clone()) {
+                continue;
+            }
+            if let Some((_path, codec, stored_size)) = self.cas.locate_existing_chunk(&h)? {
+                if self.db.get_chunk(&h)?.is_none() {
+                    let raw_size = self
+                        .cas
+                        .read_chunk_bytes_verified(&h, Some(codec))
+                        .map(|b| b.len() as u64)
+                        .unwrap_or(stored_size);
+                    let _ = self
+                        .db
+                        .ensure_chunk_present(&h, raw_size, stored_size, codec);
+                }
+                existing.push(h);
+            } else {
+                missing.push(h);
+            }
+        }
+        Ok((existing, missing))
+    }
+
+    pub fn put_verified_chunk(
+        &self,
+        expected_hash: &str,
+        raw_data: &[u8],
+        try_compress: bool,
+    ) -> VaultResult<(StoredChunkInfo, bool)> {
+        let info = self
+            .cas
+            .put_chunk_verified(expected_hash, raw_data, try_compress)?;
+        let db_existed = self.db.ensure_chunk_present(
+            &info.chunk_hash,
+            info.raw_size,
+            info.stored_size,
+            info.codec,
+        )?;
+        let existed = info.deduplicated && db_existed;
+        Ok((info, existed))
+    }
+
+    pub fn read_chunk_verified(&self, chunk_hash: &str) -> VaultResult<Vec<u8>> {
+        let codec = self.db.get_chunk(chunk_hash)?.map(|c| c.codec);
+        self.cas.read_chunk_bytes_verified(chunk_hash, codec)
+    }
+
+    pub fn storage_stats_v2(&self) -> VaultResult<StorageStatsResponse> {
+        storage_v2::compute_storage_stats(&self.db, &self.cas)
+    }
+
+    pub fn estimate_storage_v2(
+        &self,
+        req: &StorageEstimateRequest,
+    ) -> VaultResult<StorageEstimateResponse> {
+        storage_v2::estimate_storage(&self.db, &self.cas, req)
+    }
+
+    pub fn gc_v2(&self, dry_run: bool) -> VaultResult<GcV2Report> {
+        storage_v2::root_tracing_gc(&self.db, &self.cas, dry_run)
+    }
+
+    // -------------------------------------------------------------------------
+    // M2W Personal Workspace Operations
+    // -------------------------------------------------------------------------
+
+    pub fn bind_or_fetch_working_copy(
+        &self,
+        input: BindOrFetchInput,
+        remote_ctx: &RemoteVerificationContext,
+    ) -> VaultResult<(WorkspaceRecord, WorkingCopyRecord, WorkspaceCopyStatusResponse)> {
+        workspace::bind_or_fetch_working_copy(&self.db, &self.cas, input, remote_ctx)
+    }
+
+    pub fn get_workspace_status(
+        &self,
+        copy_id_or_ws: &str,
+        force_hash_verify: bool,
+        remote_ctx: &RemoteVerificationContext,
+    ) -> VaultResult<WorkspaceCopyStatusResponse> {
+        workspace::compute_workspace_status(&self.db, &self.cas, copy_id_or_ws, force_hash_verify, remote_ctx)
+    }
+
+    pub fn submit_workspace_changes<F>(
+        &self,
+        copy_id_or_ws: &str,
+        input: WorkspaceSubmitInput,
+        remote_ctx: &RemoteVerificationContext,
+        store_file_fn: F,
+    ) -> VaultResult<WorkspaceSubmitResult>
+    where
+        F: FnMut(&VaultDb, &CasStore, &Path) -> VaultResult<(String, u64, u64)>,
+    {
+        workspace::submit_workspace_changes(
+            &self.db,
+            &self.cas,
+            copy_id_or_ws,
+            input,
+            remote_ctx,
+            store_file_fn,
+        )
+    }
+
+    pub fn create_shelf(
+        &self,
+        copy_id_or_ws: &str,
+        input: CreateShelfInput,
+        remote_ctx: &RemoteVerificationContext,
+    ) -> VaultResult<ShelfRecord> {
+        workspace::create_shelf(&self.db, &self.cas, copy_id_or_ws, input, remote_ctx)
+    }
+
+    pub fn apply_shelf(
+        &self,
+        copy_id_or_ws: &str,
+        shelf_id: &str,
+        drop_after_apply: bool,
+        remote_ctx: &RemoteVerificationContext,
+    ) -> VaultResult<WorkspaceCopyStatusResponse> {
+        workspace::apply_shelf(
+            &self.db,
+            &self.cas,
+            copy_id_or_ws,
+            shelf_id,
+            drop_after_apply,
+            remote_ctx,
+        )
+    }
+
+    pub fn build_workspace_action_plan(
+        &self,
+        copy_id_or_ws: &str,
+        input: PlanWorkspaceActionInput,
+        remote_ctx: &RemoteVerificationContext,
+    ) -> VaultResult<WorkspaceActionPlanResponse> {
+        workspace::build_workspace_action_plan(&self.db, &self.cas, copy_id_or_ws, input, remote_ctx)
+    }
+
+    pub fn apply_workspace_action_plan(
+        &self,
+        plan: &WorkspaceActionPlanResponse,
+        remote_ctx: &RemoteVerificationContext,
+    ) -> VaultResult<WorkspaceApplyResult> {
+        workspace::apply_workspace_action_plan(&self.db, &self.cas, plan, remote_ctx)
     }
 
     /// Checks which BLAKE3 hashes already exist on disk in this vault's CAS.
@@ -1020,5 +1182,506 @@ mod tests {
         let handle = engine.open_archived_file(&pmx_entry.blake3_hash).unwrap();
         assert_eq!(handle.read_all().unwrap(), b"PMX_D_EXP_HAIR");
         assert_eq!(handle.read_range(4, 8).unwrap(), b"D_EXP");
+    }
+
+    #[test]
+    fn m3_chunked_zstd_frames_fastcdc_range_boundaries_and_cross_char_gc() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let work_a = tmp.path().join("char_a");
+        let work_b = tmp.path().join("char_b");
+        fs::create_dir_all(&work_a).unwrap();
+        fs::create_dir_all(&work_b).unwrap();
+
+        // Build a 3-frame Zstd .blend (RFC 8878 exact multi-frame!)
+        let mut blend_bytes = Vec::new();
+        for frame_idx in 0..3u8 {
+            let mut raw = vec![frame_idx.wrapping_mul(37).wrapping_add(11); 64 * 1024];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b ^= (i % 199) as u8;
+            }
+            blend_bytes.extend_from_slice(&zstd::bulk::compress(&raw, 3).unwrap());
+        }
+        // Build a >1.4 MiB pseudo-random compressible .pmx so FastCDC splits into >=2 chunks!
+        let mut pmx_bytes = Vec::with_capacity(1_500_000);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        for i in 0..1_500_000usize {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            pmx_bytes.push(((state >> 56) as u8) & 0x3F ^ ((i % 29) as u8));
+        }
+
+        // Shared identical files across Character A and Character B (different paths/names!)
+        let shared_tex = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42, 99, 128, 255];
+        let shared_vmd = b"Vocaloid Motion Data 0002\0\0\0\0\0SharedMotionPayloadBytes1234567890".to_vec();
+        let shared_wav = b"RIFF\x24\x00\x00\x00WAVEfmt shared audio payload".to_vec();
+
+        fs::write(work_a.join("model_a.blend"), &blend_bytes).unwrap();
+        fs::write(work_a.join("model_a.pmx"), &pmx_bytes).unwrap();
+        fs::write(work_a.join("tex_face.png"), &shared_tex).unwrap();
+        fs::write(work_a.join("dance_a.vmd"), &shared_vmd).unwrap();
+        fs::write(work_a.join("bgm_a.wav"), &shared_wav).unwrap();
+
+        fs::write(work_b.join("shared_skin.png"), &shared_tex).unwrap();
+        fs::write(work_b.join("dance_b.vmd"), &shared_vmd).unwrap();
+        fs::write(work_b.join("bgm_b.wav"), &shared_wav).unwrap();
+
+        let engine = VaultEngine::open(&vault_root).unwrap();
+
+        let ca = engine.db().upsert_character("安克雷奇", None, None, None).unwrap();
+        let sa = engine.db().upsert_skin(&ca.id, "睡衣", None, None).unwrap();
+        let va = engine
+            .db()
+            .upsert_variant(&sa.id, "长上衣", &work_a.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let cb = engine.db().upsert_character("纳西莫夫", None, None, None).unwrap();
+        let sb = engine.db().upsert_skin(&cb.id, "睡衣", None, None).unwrap();
+        let vb = engine
+            .db()
+            .upsert_variant(&sb.id, "纳西莫夫睡衣", &work_b.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let files_a = collect_directory_files(&work_a).unwrap();
+        let commit_a = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: va.id.clone(),
+                branch_name: "exp-char-a".into(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: Some("m3-char-a".into()),
+                version_label: Some("v1.0".into()),
+                message: "Char A initial chunked".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: files_a,
+            })
+            .unwrap();
+
+        // Verify .blend and >1.4 MiB .pmx were stored with Chunked layout and multi-chunk boundary Range reads!
+        let vf_a = engine.db().list_version_files(&commit_a.commit.id).unwrap();
+        let blend_vf = vf_a.iter().find(|f| f.rel_path == "model_a.blend").unwrap();
+        let pmx_vf = vf_a.iter().find(|f| f.rel_path == "model_a.pmx").unwrap();
+        assert_eq!(
+            engine.db().get_file_layout(&blend_vf.blake3_hash).unwrap().unwrap().layout_kind,
+            LayoutKind::Chunked
+        );
+        assert_eq!(
+            engine.db().get_file_layout(&pmx_vf.blake3_hash).unwrap().unwrap().layout_kind,
+            LayoutKind::Chunked
+        );
+        let pmx_chunks = engine.db().list_file_chunks(&pmx_vf.blake3_hash).unwrap();
+        assert!(pmx_chunks.len() >= 2, "Expected >=2 FastCDC chunks, got {}", pmx_chunks.len());
+
+        // Cross-chunk-boundary read_range verification + streaming reader full BLAKE3 check!
+        let boundary = pmx_chunks[0].raw_size;
+        let pmx_handle = engine.open_archived_file(&pmx_vf.blake3_hash).unwrap();
+        let cross_slice = pmx_handle.read_range(boundary - 128, boundary + 255).unwrap();
+        assert_eq!(
+            cross_slice.as_slice(),
+            &pmx_bytes[(boundary as usize - 128)..=(boundary as usize + 255)]
+        );
+        let mut streamed = Vec::new();
+        std::io::Read::read_to_end(&mut pmx_handle.open_stream_reader().unwrap(), &mut streamed)
+            .unwrap();
+        assert_eq!(streamed, pmx_bytes);
+
+        let blend_handle = engine.open_archived_file(&blend_vf.blake3_hash).unwrap();
+        assert_eq!(blend_handle.read_all().unwrap(), blend_bytes);
+
+        // Commit Character B with identical texture + VMD + WAV at DIFFERENT paths -> 0 extra stored bytes!
+        let files_b = collect_directory_files(&work_b).unwrap();
+        let commit_b = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: vb.id.clone(),
+                branch_name: "main".into(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: Some("m3-char-b".into()),
+                version_label: Some("v1.0".into()),
+                message: "Char B shared assets".into(),
+                is_release: true,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: files_b,
+            })
+            .unwrap();
+        assert_eq!(
+            commit_b.commit.total_stored_size, 0,
+            "Second character with identical files must add 0 stored bytes"
+        );
+
+        let stats = engine.storage_stats_v2().unwrap();
+        assert!(stats.cross_character_saved_bytes > 0);
+        assert!(stats.chunked_files >= 2);
+        assert!(stats.unique_chunks >= 4);
+
+        // Delete Character A's unprotected experimental branch ref and run Root-Tracing GC (dry-run then real) ->
+        // Char A's exclusive chunks are reclaimed, while Char B's shared files stay 100% intact!
+        engine.delete_ref(&va.id, RefKind::Branch, "exp-char-a").unwrap();
+        let dry = engine.gc_v2(true).unwrap();
+        assert!(dry.candidate_chunks >= 2);
+        assert_eq!(dry.removed_chunks, 0);
+
+        let real_gc = engine.gc_v2(false).unwrap();
+        assert!(real_gc.removed_chunks >= 2);
+        assert!(real_gc.reclaimed_bytes > 0);
+
+        // Verify Character B's full archive is STILL 100% intact and passes verify_vault!
+        let vf_b = engine.db().list_version_files(&commit_b.commit.id).unwrap();
+        assert_eq!(vf_b.len(), 3);
+        for f in &vf_b {
+            let data = engine.read_blob(&f.blake3_hash).unwrap();
+            assert!(!data.is_empty());
+        }
+        let verify = engine.verify_vault().unwrap();
+        assert!(verify.ok, "Vault verify failed after GC: {:?}", verify);
+    }
+
+    #[test]
+    fn m2w_bind_vs_fetch_partial_commit_shelf_revert_and_release_guards() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let seed_dir = tmp.path().join("seed");
+        let existing_dir = tmp.path().join("existing_orig");
+        let managed_dir = tmp.path().join("ssd_managed");
+        fs::create_dir_all(seed_dir.join("tex")).unwrap();
+        fs::create_dir_all(&existing_dir).unwrap();
+
+        fs::write(seed_dir.join("model.blend"), b"BLEND_V1_ORIGINAL").unwrap();
+        fs::write(seed_dir.join("model.pmx"), b"PMX_V1_ORIGINAL").unwrap();
+        fs::write(seed_dir.join("tex/body.png"), b"\x89PNG\r\n\x1a\nTEX_V1").unwrap();
+        fs::write(existing_dir.join("model.pmx"), b"PMX_V1_ORIGINAL").unwrap();
+
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let ch = engine.db().upsert_character("安克雷奇", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "睡衣", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "偏肩长上衣", &seed_dir.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let base_commit = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "main".into(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: Some("ws-base".into()),
+                version_label: Some("v1.0".into()),
+                message: "Baseline B".into(),
+                is_release: true,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&seed_dir).unwrap(),
+            })
+            .unwrap();
+
+        let base_blend_hash = engine
+            .db()
+            .list_version_files(&base_commit.commit.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.rel_path == "model.blend")
+            .unwrap()
+            .blake3_hash;
+
+        let offline_ctx = RemoteVerificationContext::default();
+
+        // 1. Bind existing directory (`managed=false`) -> overlap rejected, Release ALWAYS blocked!
+        let (ws1, bound_copy, _st1) = engine
+            .bind_or_fetch_working_copy(
+                BindOrFetchInput {
+                    workspace_id: None,
+                    workspace_name: Some("原目录只读绑定".into()),
+                    workspace_root: None,
+                    asset_id: var.id.clone(),
+                    branch_name: Some("main".into()),
+                    commit_id: Some(base_commit.commit.id.clone()),
+                    local_dir: existing_dir.to_string_lossy().into(),
+                    mode: "bind".into(),
+                    include_paths: None,
+                    scope: None,
+                },
+                &offline_ctx,
+            )
+            .unwrap();
+        assert!(!bound_copy.managed);
+
+        // Overlapping nested path MUST be rejected!
+        assert!(matches!(
+            engine.bind_or_fetch_working_copy(
+                BindOrFetchInput {
+                    workspace_id: None,
+                    workspace_name: None,
+                    workspace_root: None,
+                    asset_id: var.id.clone(),
+                    branch_name: Some("main".into()),
+                    commit_id: Some(base_commit.commit.id.clone()),
+                    local_dir: existing_dir.join("nested").to_string_lossy().into(),
+                    mode: "fetch".into(),
+                    include_paths: None,
+                    scope: None,
+                },
+                &offline_ctx,
+            ),
+            Err(VaultError::WorkspaceOverlap(_))
+        ));
+
+        let verified_nas_ctx = RemoteVerificationContext {
+            remote_configured: true,
+            remote_reachable: true,
+            remote_head_id: Some(base_commit.commit.id.clone()),
+            nas_base_commit_verified: true,
+            nas_verify_error: None,
+        };
+        let bound_rel_plan = engine
+            .build_workspace_action_plan(
+                &bound_copy.id,
+                PlanWorkspaceActionInput {
+                    action: "release".into(),
+                    target_branch: None,
+                    target_commit_id: None,
+                    selected_paths: None,
+                    include_paths: None,
+                    scope: None,
+                },
+                &verified_nas_ctx,
+            )
+            .unwrap();
+        assert!(!bound_rel_plan.can_execute, "Unmanaged dir MUST NOT be releasable!");
+
+        // 2. Fetch to managed SSD dir (`managed=true`) attaching explicitly to existing `ws1.id`,
+        //    directly edit BL + PMX + texture + add untracked note!
+        let (ws2, copy, _st2) = engine
+            .bind_or_fetch_working_copy(
+                BindOrFetchInput {
+                    workspace_id: Some(ws1.id.clone()),
+                    workspace_name: Some("SSD 受管区".into()),
+                    workspace_root: None,
+                    asset_id: var.id.clone(),
+                    branch_name: Some("main".into()),
+                    commit_id: Some(base_commit.commit.id.clone()),
+                    local_dir: managed_dir.to_string_lossy().into(),
+                    mode: "fetch".into(),
+                    include_paths: None,
+                    scope: None,
+                },
+                &verified_nas_ctx,
+            )
+            .unwrap();
+        assert!(copy.managed);
+        assert_eq!(ws2.id, ws1.id, "Explicit workspace_id MUST attach copy to existing workspace!");
+
+        fs::write(managed_dir.join("model.blend"), b"BLEND_EDITED_UNSELECTED").unwrap();
+        fs::write(managed_dir.join("model.pmx"), b"PMX_EDITED_SELECTED").unwrap();
+        fs::write(managed_dir.join("tex/body.png"), b"\x89PNG\r\n\x1a\nTEX_V2").unwrap();
+        fs::write(managed_dir.join("my_notes.txt"), b"untracked note").unwrap();
+
+        // 3. Partial commit selecting ONLY PMX + texture -> new commit STILL carries baseline's BL,
+        //    while local BL stays `modified` on disk!
+        let partial = engine
+            .submit_workspace_changes(
+                &copy.id,
+                WorkspaceSubmitInput {
+                    selected_paths: vec!["model.pmx".into(), "tex/body.png".into()],
+                    deleted_paths: vec![],
+                    renamed_paths: vec![],
+                    branch_name: Some("main".into()),
+                    message: "只提交 PMX 与贴图".into(),
+                    version_label: Some("v1.1".into()),
+                    is_release: false,
+                    idempotency_key: Some("partial-submit-1".into()),
+                    push_to_nas: false,
+                    remote_url: None,
+                    api_token: None,
+                },
+                &offline_ctx,
+                |db, cas, p| storage_v2::store_file_default_chunked(db, cas, p),
+            )
+            .unwrap();
+
+        let partial_files = engine.db().list_version_files(&partial.commit.id).unwrap();
+        assert_eq!(partial_files.len(), 3, "Baseline BL must stay in synthesized commit!");
+        let committed_bl = partial_files.iter().find(|f| f.rel_path == "model.blend").unwrap();
+        assert_eq!(
+            committed_bl.blake3_hash, base_blend_hash,
+            "Unselected BL MUST keep exact baseline hash, NOT disk edit!"
+        );
+        assert_eq!(
+            fs::read(managed_dir.join("model.blend")).unwrap(),
+            b"BLEND_EDITED_UNSELECTED"
+        );
+        assert!(partial.remaining_modified_count >= 2); // modified BL + untracked my_notes.txt
+
+        // 4. Shelf modified BL (with revert_after_shelf=true), survive GC dry-run, apply back!
+        let shelf = engine
+            .create_shelf(
+                &copy.id,
+                CreateShelfInput {
+                    name: "暂存未完BL".into(),
+                    message: Some("切任务前暂存".into()),
+                    selected_paths: Some(vec!["model.blend".into()]),
+                    revert_after_shelf: true,
+                },
+                &offline_ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(managed_dir.join("model.blend")).unwrap(),
+            b"BLEND_V1_ORIGINAL"
+        );
+        // Apply shelf back & drop shelf -> BL edit restored!
+        let _ = engine
+            .apply_shelf(&copy.id, &shelf.id, true, &offline_ctx)
+            .unwrap();
+        assert_eq!(
+            fs::read(managed_dir.join("model.blend")).unwrap(),
+            b"BLEND_EDITED_UNSELECTED"
+        );
+
+        // 5. Selective revert of ONLY model.blend -> preserves untracked my_notes.txt!
+        let rev_plan = engine
+            .build_workspace_action_plan(
+                &copy.id,
+                PlanWorkspaceActionInput {
+                    action: "revert".into(),
+                    target_branch: None,
+                    target_commit_id: None,
+                    selected_paths: Some(vec!["model.blend".into(), "my_notes.txt".into()]),
+                    include_paths: None,
+                    scope: None,
+                },
+                &offline_ctx,
+            )
+            .unwrap();
+        let _ = engine
+            .apply_workspace_action_plan(&rev_plan, &offline_ctx)
+            .unwrap();
+        assert_eq!(
+            fs::read(managed_dir.join("model.blend")).unwrap(),
+            b"BLEND_V1_ORIGINAL"
+        );
+        assert!(managed_dir.join("my_notes.txt").is_file(), "Untracked file must NOT be deleted!");
+
+        // 6. Release Space Guards:
+        //    a) Unpushed outbox -> BLOCKED!
+        let rel_unpushed = engine
+            .build_workspace_action_plan(
+                &copy.id,
+                PlanWorkspaceActionInput {
+                    action: "release".into(),
+                    target_branch: None,
+                    target_commit_id: None,
+                    selected_paths: None,
+                    include_paths: None,
+                    scope: None,
+                },
+                &verified_nas_ctx,
+            )
+            .unwrap();
+        assert!(!rel_unpushed.can_execute);
+
+        // Confirm outbox entry
+        engine
+            .db()
+            .update_outbox_status(&partial.outbox.id, "confirmed", None, None, false)
+            .unwrap();
+
+        //    b) NAS offline -> BLOCKED!
+        let rel_offline = engine
+            .build_workspace_action_plan(
+                &copy.id,
+                PlanWorkspaceActionInput {
+                    action: "release".into(),
+                    target_branch: None,
+                    target_commit_id: None,
+                    selected_paths: None,
+                    include_paths: None,
+                    scope: None,
+                },
+                &offline_ctx,
+            )
+            .unwrap();
+        assert!(!rel_offline.can_execute);
+
+        //    c) NAS verified + clean tracked files -> plan succeeds, but editing file AFTER plan aborts apply!
+        let rel_ok_plan = engine
+            .build_workspace_action_plan(
+                &copy.id,
+                PlanWorkspaceActionInput {
+                    action: "release".into(),
+                    target_branch: None,
+                    target_commit_id: None,
+                    selected_paths: None,
+                    include_paths: None,
+                    scope: None,
+                },
+                &verified_nas_ctx,
+            )
+            .unwrap();
+        assert!(rel_ok_plan.can_execute);
+        assert_eq!(rel_ok_plan.items.len(), 3); // 3 tracked files (my_notes.txt skipped!)
+        assert_eq!(rel_ok_plan.skipped.len(), 1);
+
+        // Mutate file after preflight -> apply MUST abort!
+        fs::write(managed_dir.join("model.pmx"), b"SAVED_AFTER_PREFLIGHT").unwrap();
+        assert!(matches!(
+            engine.apply_workspace_action_plan(&rel_ok_plan, &verified_nas_ctx),
+            Err(VaultError::ReleaseBlocked { .. })
+        ));
+        // Restore clean PMX, re-plan & release -> frees exact bytes, marks `released`, preserves untracked!
+        fs::write(managed_dir.join("model.pmx"), b"PMX_EDITED_SELECTED").unwrap();
+        let rel_final = engine
+            .build_workspace_action_plan(
+                &copy.id,
+                PlanWorkspaceActionInput {
+                    action: "release".into(),
+                    target_branch: None,
+                    target_commit_id: None,
+                    selected_paths: None,
+                    include_paths: None,
+                    scope: None,
+                },
+                &verified_nas_ctx,
+            )
+            .unwrap();
+        let freed = engine
+            .apply_workspace_action_plan(&rel_final, &verified_nas_ctx)
+            .unwrap();
+        assert!(freed.net_bytes_freed > 0);
+        assert_eq!(freed.applied_files, 3);
+        assert!(!managed_dir.join("model.pmx").exists());
+        assert!(managed_dir.join("my_notes.txt").is_file());
+
+        // Re-fetch after release -> restores 100% exact bytes!
+        let refetch_plan = engine
+            .build_workspace_action_plan(
+                &copy.id,
+                PlanWorkspaceActionInput {
+                    action: "fetch".into(),
+                    target_branch: Some("main".into()),
+                    target_commit_id: Some(partial.commit.id.clone()),
+                    selected_paths: None,
+                    include_paths: None,
+                    scope: None,
+                },
+                &verified_nas_ctx,
+            )
+            .unwrap();
+        let _ = engine
+            .apply_workspace_action_plan(&refetch_plan, &verified_nas_ctx)
+            .unwrap();
+        assert_eq!(
+            fs::read(managed_dir.join("model.pmx")).unwrap(),
+            b"PMX_EDITED_SELECTED"
+        );
+        assert_eq!(
+            fs::read(managed_dir.join("model.blend")).unwrap(),
+            b"BLEND_V1_ORIGINAL"
+        );
     }
 }

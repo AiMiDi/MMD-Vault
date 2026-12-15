@@ -1,0 +1,16 @@
+[package]
+name = "vault-chunks"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust M3/M3G format classifier, deterministic Gear-hash FastCDC, RFC 8878 Zstd frame-boundary splitter, G3 VMD format-aware splitter, and reproducible storage benchmarks"
+
+[dependencies]
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+walkdir = "2"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

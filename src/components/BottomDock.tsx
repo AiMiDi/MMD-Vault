@@ -1,4 +1,5 @@
 import {
+  Activity,
   Box,
   Copy,
   Download,
@@ -24,6 +25,7 @@ interface BottomDockProps {
   onOpenExport: () => void;
   onOpenDownload?: () => void;
   onOpenCreateBranch?: () => void;
+  onOpenCompatibility?: () => void;
 }
 
 export function BottomDock({
@@ -38,6 +40,7 @@ export function BottomDock({
   onOpenExport,
   onOpenDownload,
   onOpenCreateBranch,
+  onOpenCompatibility,
 }: BottomDockProps) {
   const blendFile = files.find((f) => f.role === 'blend');
   const pmxFile = files.find((f) => f.role === 'pmx');
@@ -85,6 +88,21 @@ export function BottomDock({
               ? `离线安全下载 ${selectedVersion.versionLabel}（单文件 / 依赖包 / ZIP64）`
               : '请先选择已归档版本',
             onClick: onOpenDownload,
+          },
+        ]
+      : []),
+    ...(v2Enabled && onOpenCompatibility
+      ? [
+          {
+            key: 'compat',
+            label: '动作兼容',
+            icon: Activity,
+            accent: 'text-sky-400',
+            enabled: hasVariant && Boolean(selectedVersion) && hasPmx,
+            tooltip: hasPmx
+              ? '检查 PMX 模型与 VMD/VPD 动作的骨骼及表情覆盖率（只读分析）'
+              : '当前变体未检测到 PMX 模型文件',
+            onClick: onOpenCompatibility,
           },
         ]
       : []),

@@ -125,6 +125,17 @@ Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server bridging AI agents to th
 | `create_branch_or_tag` | `POST /api/v2/assets/:id/refs` | Create a 0-byte branch or tag pointer from any historical commit |
 | `plan_version_download` | `POST /api/v2/downloads/plan` | Preview frozen download files, sizes, missing deps, and path collisions |
 | `download_version_package` | `POST /api/v2/downloads` + `GET /api/v2/downloads/:id/content` | Stream immutable ZIP64/raw package to local `--out` and verify bytes & BLAKE3 |
+| `get_workspace_status` | `GET /api/v2/workspaces/:id/status` | Inspect P4-style local working copies, pending changes, and outbox queue |
+| `submit_workspace_changes` | `POST /api/v2/workspaces/:id/submit` | Synthesize partial or full commit from baseline and push via outbox |
+| `get_storage_stats` | `GET /api/v2/storage/stats` | Report M3/M3G global cross-character dedup and chunked storage metrics |
+| `check_mmd_compatibility` | `POST /api/v2/compatibility/preview` | Preview PMX + VMD bone/morph name compatibility and truncation/missing warnings |
+
+### Optional Native MMD Cross-Check Adapter (`mmd_analyzer_client.py`)
+
+Zero mandatory native dependencies: `model_vault_worker.mmd_analyzer_client` optionally invokes
+the crash-isolated Rust FFI `mmd-analyzer` binary (or a configured local `libmmd` Python wheel
+via `MODEL_VAULT_LIBMMD_PYTHON`) for read-only PMX/VMD cross-checking and parser build/hash
+reporting, gracefully reporting `available: false` on ARM64 NAS / CI without native binaries.
 
 ### Example MCP Client Config (`mcp_config.json` / Claude / Antigravity)
 

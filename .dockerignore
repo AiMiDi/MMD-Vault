@@ -29,8 +29,9 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Tauri generated artifacts not needed for headless vault-server
+# Tauri generated artifacts & Windows-only C++ libMMD bridge not needed for ARM64 NAS vault-server
 src-tauri/gen/
+crates/libmmd-bridge/
 
 # Python caches, virtualenvs & test suites (only python/model_vault_worker is needed)
 **/__pycache__/

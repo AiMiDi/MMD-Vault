@@ -7,6 +7,9 @@ pub mod security;
 pub mod service;
 pub mod sync_client;
 pub mod v2_downloads;
+pub mod v2_m4l;
+pub mod v2_streaming;
+pub mod v2_workspace_service;
 
 #[cfg(feature = "desktop")]
 pub mod tauri_commands;
@@ -116,6 +119,22 @@ pub fn run_tauri_desktop(
             tauri_commands::execute_download_v2,
             tauri_commands::create_restore_plan_v2,
             tauri_commands::execute_restore_v2,
+            tauri_commands::list_workspaces_v2,
+            tauri_commands::bind_or_fetch_workspace_v2,
+            tauri_commands::get_workspace_status_v2,
+            tauri_commands::refresh_workspace_v2,
+            tauri_commands::plan_workspace_action_v2,
+            tauri_commands::apply_workspace_plan_v2,
+            tauri_commands::submit_workspace_changes_v2,
+            tauri_commands::sync_workspace_outbox_v2,
+            tauri_commands::list_shelves_v2,
+            tauri_commands::create_shelf_v2,
+            tauri_commands::apply_shelf_v2,
+            tauri_commands::get_storage_stats_v2,
+            tauri_commands::estimate_storage_v2,
+            tauri_commands::gc_vault_v2,
+            tauri_commands::preview_compatibility_v2,
+            tauri_commands::get_file_analysis_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1175,5 +1194,636 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "in_place restore failed: {ok_inplace}");
         assert!(ok_inplace["safetyBackupVersionId"].is_string());
         assert_eq!(fs::read(restore_new.join("模型_长上衣.pmx")).unwrap(), pmx_d);
+    }
+
+    fn build_synthetic_vmd(bone_names: &[&str], camera_frames: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut header = [0u8; 30];
+        let magic = b"Vocaloid Motion Data 0002";
+        header[..magic.len()].copy_from_slice(magic);
+        buf.extend_from_slice(&header);
+        let mut model = [0u8; 20];
+        let mname = if camera_frames > 0 && bone_names.is_empty() {
+            b"Camera/Light" as &[u8]
+        } else {
+            b"TestModel" as &[u8]
+        };
+        model[..mname.len()].copy_from_slice(mname);
+        buf.extend_from_slice(&model);
+
+        // Bone keyframes (111 bytes each)
+        buf.extend_from_slice(&(bone_names.len() as u32).to_le_bytes());
+        for (idx, bname) in bone_names.iter().enumerate() {
+            let mut raw = [0u8; 15];
+            let sjis: &[u8] = match *bname {
+                "センター" => &[0x83, 0x5A, 0x83, 0x93, 0x83, 0x5E, 0x81, 0x5B],
+                "腰" => &[0x8D, 0x98],
+                other => other.as_bytes(),
+            };
+            let n = sjis.len().min(15);
+            raw[..n].copy_from_slice(&sjis[..n]);
+            buf.extend_from_slice(&raw);
+            buf.extend_from_slice(&((idx as u32) * 10).to_le_bytes()); // frame
+            buf.extend_from_slice(&[0u8; 28]); // pos + rot
+            buf.extend_from_slice(&[0u8; 64]); // interp
+        }
+        // Morph keyframes = 0
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Camera keyframes (61 bytes each)
+        buf.extend_from_slice(&camera_frames.to_le_bytes());
+        for f in 0..camera_frames {
+            buf.extend_from_slice(&(f * 5).to_le_bytes());
+            buf.extend_from_slice(&[0u8; 57]);
+        }
+        // Light = 0, Shadow = 0, IK = 0
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf
+    }
+
+    #[tokio::test]
+    async fn m2w_dual_server_pc_nas_outbox_parent_order_head_moved_and_release_cycle() {
+        let tmp = TempDir::new().unwrap();
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        let pc_vault = tmp.path().join("pc_vault");
+        let pc_ws = tmp.path().join("pc_ws");
+        let managed_dir = tmp.path().join("ssd_managed_copy");
+        fs::create_dir_all(&nas_ws).unwrap();
+        let seed_model = pc_ws.join("安克雷奇").join("睡衣").join("偏肩长上衣");
+        fs::create_dir_all(seed_model.join("TEX")).unwrap();
+
+        let pmx1 = build_synthetic_pmx("TEX/body.png", 1.0, false);
+        fs::write(seed_model.join("AC_Sleep.pmx"), &pmx1).unwrap();
+        fs::write(seed_model.join("TEX/body.png"), minimal_png_bytes(64, 64)).unwrap();
+
+        // Start a real isolated mock NAS HTTP server on ephemeral 127.0.0.1:0!
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(Some(&nas_vault), Some(&nas_ws), None, "nas").unwrap(),
+        );
+        let nas_router = http_server::build_router(Arc::clone(&nas_state), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_addr = listener.local_addr().unwrap();
+        let nas_url = format!("http://{nas_addr}");
+        let nas_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, nas_router).await;
+        });
+
+        // Local PC AppState pointing remoteVaultUrl -> mock NAS!
+        let pc_state = Arc::new(
+            AppState::initialize_with_options(Some(&pc_vault), Some(&pc_ws), None, "desktop")
+                .unwrap(),
+        );
+        let mut settings = pc_state.get_settings().unwrap();
+        settings.remote_vault_url = nas_url.clone();
+        pc_state.update_settings(settings).unwrap();
+        let pc_app = http_server::build_router(Arc::clone(&pc_state), None);
+
+        // Verify capabilities v2 flags on PC vs NAS!
+        let (st, pc_caps) = json_request(&pc_app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pc_caps["chunkedRead"], true);
+        assert_eq!(pc_caps["chunkedWrite"], true);
+        assert_eq!(pc_caps["workspaceWrite"], cfg!(windows));
+
+        let client = reqwest::Client::new();
+        let nas_caps: Value = client
+            .get(format!("{nas_url}/api/v2/capabilities"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nas_caps["workspaceWrite"], false, "NAS mode MUST report workspaceWrite=false!");
+
+        // Scan + create initial Commit 1 on PC
+        let (st, _) = json_request(&pc_app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, assets) = json_request(&pc_app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let asset_id = assets[0]["id"].as_str().unwrap().to_string();
+
+        let (st, c1) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": "",
+                "versionLabel": "v1.0",
+                "message": "Initial C1"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let c1_id = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        // Sync C1 to mock NAS first via v2 sync bundle so NAS has baseline C1
+        let bundle1 = pc_state
+            .build_v2_sync_bundle(&c1_id, "main", Some(String::new()), Some("seed-c1".into()))
+            .unwrap();
+        let prep1: Value = client
+            .post(format!("{nas_url}/api/v2/sync/prepare"))
+            .json(&json!({
+                "assetId": bundle1.asset_id,
+                "branchName": "main",
+                "expectedHeadId": "",
+                "files": bundle1.prepare_files
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for chash in prep1["missingChunks"].as_array().unwrap() {
+            let h = chash.as_str().unwrap();
+            let raw = pc_state.read_chunk_raw_v2(h).unwrap();
+            let r = client
+                .put(format!("{nas_url}/api/v2/chunks/{h}"))
+                .body(raw)
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+        }
+        for fhash in prep1["missingFiles"].as_array().unwrap() {
+            let h = fhash.as_str().unwrap();
+            if bundle1.chunked_file_hashes.contains(h) {
+                continue;
+            }
+            let raw = pc_state.read_archived_file_bytes_v2(h).unwrap();
+            let r = client
+                .put(format!("{nas_url}/api/blobs/{h}"))
+                .body(raw)
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+        }
+        let fin1 = client
+            .post(format!("{nas_url}/api/v2/sync/finalize"))
+            .json(&bundle1.finalize_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin1.status(), StatusCode::CREATED);
+
+        // 1. Bind an existing unmanaged dir first (creates ws_1) -> then attach managed dir in a DIFFERENT parent via explicit workspaceId!
+        let unmanaged_dir = tmp.path().join("unmanaged_root_a").join("orig_bind");
+        fs::create_dir_all(&unmanaged_dir).unwrap();
+        fs::write(unmanaged_dir.join("AC_Sleep.pmx"), &pmx1).unwrap();
+
+        let (st, bound) = json_request(
+            &pc_app,
+            "POST",
+            "/api/v2/workspaces",
+            Some(json!({
+                "assetId": asset_id,
+                "branchName": "main",
+                "commitId": c1_id,
+                "localDir": unmanaged_dir.to_string_lossy(),
+                "managed": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bind failed: {bound}");
+        let ws_id = bound["workspace"]["id"].as_str().unwrap().to_string();
+
+        // Bogus workspaceId MUST return 404!
+        let (st, _) = json_request(
+            &pc_app,
+            "POST",
+            "/api/v2/workspaces",
+            Some(json!({
+                "workspaceId": "nonexistent-ws-id",
+                "assetId": asset_id,
+                "branchName": "main",
+                "commitId": c1_id,
+                "localDir": managed_dir.to_string_lossy(),
+                "managed": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Fetch managed copy under a DIFFERENT parent directory passing explicit `workspaceId: ws_id`!
+        let (st, fetched) = json_request(
+            &pc_app,
+            "POST",
+            "/api/v2/workspaces",
+            Some(json!({
+                "workspaceId": ws_id,
+                "assetId": asset_id,
+                "branchName": "main",
+                "commitId": c1_id,
+                "localDir": managed_dir.to_string_lossy(),
+                "managed": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "fetch failed: {fetched}");
+        assert_eq!(
+            fetched["workspace"]["id"].as_str().unwrap(),
+            ws_id,
+            "POST /api/v2/workspaces MUST attach to requested workspaceId!"
+        );
+        let copy_id = fetched["copy"]["id"].as_str().unwrap().to_string();
+
+        // Verify GET /api/v2/workspaces/{ws_id}/status returns BOTH copies AND accurate online NAS probe!
+        let (st, ws_status_online) = json_request(
+            &pc_app,
+            "GET",
+            &format!("/api/v2/workspaces/{ws_id}/status"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "ws status failed: {ws_status_online}");
+        assert_eq!(ws_status_online["copies"].as_array().unwrap().len(), 2);
+        assert_eq!(ws_status_online["nasReachable"], true);
+        assert_eq!(ws_status_online["copies"][0]["lastRemoteHead"], c1_id);
+
+        // Offline double-commit (Commit 2 -> Commit 3) with pushToNas=false!
+        fs::write(
+            managed_dir.join("AC_Sleep.pmx"),
+            build_synthetic_pmx("TEX/body.png", 2.0, false),
+        )
+        .unwrap();
+        let (st, sub2) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/submit"),
+            Some(json!({
+                "copyId": copy_id,
+                "branchName": "main",
+                "message": "Offline Commit 2",
+                "versionLabel": "v1.1",
+                "selectedPaths": ["AC_Sleep.pmx"],
+                "idempotencyKey": "offline-c2-key",
+                "pushToNas": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "sub2 failed: {sub2}");
+        assert_eq!(sub2["outboxStatus"], "pending");
+
+        // Re-submitting exact same idempotencyKey replays without duplicate commit!
+        let (st, sub2_replay) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/submit"),
+            Some(json!({
+                "copyId": copy_id,
+                "branchName": "main",
+                "message": "Offline Commit 2",
+                "versionLabel": "v1.1",
+                "selectedPaths": ["AC_Sleep.pmx"],
+                "idempotencyKey": "offline-c2-key",
+                "pushToNas": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(sub2_replay["idempotentReplay"], true);
+        assert_eq!(sub2_replay["commitId"], sub2["commitId"]);
+
+        fs::write(
+            managed_dir.join("AC_Sleep.pmx"),
+            build_synthetic_pmx("TEX/body.png", 3.0, true),
+        )
+        .unwrap();
+        let (st, sub3) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/submit"),
+            Some(json!({
+                "copyId": copy_id,
+                "branchName": "main",
+                "message": "Offline Commit 3",
+                "versionLabel": "v1.2",
+                "selectedPaths": ["AC_Sleep.pmx"],
+                "idempotencyKey": "offline-c3-key",
+                "pushToNas": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "sub3 failed: {sub3}");
+        let c3_id = sub3["commitId"].as_str().unwrap().to_string();
+
+        // Drain outbox using ONLY `workspaceId` (NO `copyId` in body!) -> both Commit 2 & Commit 3 push in parent order!
+        let (st, sync_res) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/outbox/sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "outbox sync by workspaceId failed: {sync_res}");
+        assert_eq!(sync_res["confirmed"], 2);
+        assert_eq!(sync_res["stoppedOnConflict"], false);
+
+        // Full Release Space cycle verified against live mock NAS!
+        let (st, rel_plan) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/plan"),
+            Some(json!({
+                "copyId": copy_id,
+                "action": "release"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "release plan failed: {rel_plan}");
+        assert_eq!(rel_plan["nasCommitVerified"], true);
+        assert_eq!(rel_plan["canExecute"], true);
+        assert!(rel_plan["netBytesToFree"].as_u64().unwrap() > 0);
+
+        let (st, rel_apply) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/apply"),
+            Some(json!({ "planId": rel_plan["planId"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "release apply failed: {rel_apply}");
+        assert_eq!(rel_apply["appliedFiles"], 2);
+        assert!(!managed_dir.join("AC_Sleep.pmx").exists());
+
+        // Re-fetch from CAS & verify exact byte match with Commit 3!
+        let (st, fetch_plan) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/plan"),
+            Some(json!({
+                "copyId": copy_id,
+                "action": "fetch",
+                "targetCommitId": c3_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/apply"),
+            Some(json!({ "planId": fetch_plan["planId"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            fs::read(managed_dir.join("AC_Sleep.pmx")).unwrap(),
+            build_synthetic_pmx("TEX/body.png", 3.0, true)
+        );
+
+        // Shut down mock NAS -> verify GET /api/v2/workspaces/{ws_id}/status & /refresh accurately detect NAS offline!
+        nas_task.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let (st, ws_status_offline) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/workspaces/{ws_id}/refresh"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "offline refresh failed: {ws_status_offline}");
+        assert_eq!(
+            ws_status_offline["nasReachable"], false,
+            "Configured NAS offline MUST report nasReachable=false!"
+        );
+        assert_eq!(ws_status_offline["copies"][0]["status"], "offline");
+    }
+
+    #[tokio::test]
+    async fn m3_m3g_m4l_streaming_chunked_range_storage_stats_and_pmx_vmd_compat() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let dir_a = workspace.join("安克雷奇").join("睡衣").join("长上衣");
+        fs::create_dir_all(dir_a.join("TEX")).unwrap();
+
+        let pmx = build_synthetic_pmx("TEX/body.png", 1.5, true);
+        let vmd_motion = build_synthetic_vmd(&["センター", "腰", "不存在的骨骼"], 0);
+        let vmd_cam = build_synthetic_vmd(&[], 4);
+        let mut multi_frame_blend = Vec::new();
+        for f in 0..3u8 {
+            let raw = vec![f + 7; 48 * 1024];
+            let h = vault_core::CasStore::hash_bytes(&raw);
+            let enc = vault_chunks::encode_raw_chunk(h, &raw, true, 3).unwrap();
+            multi_frame_blend.extend_from_slice(&enc.payload);
+        }
+
+        fs::write(dir_a.join("model.pmx"), &pmx).unwrap();
+        fs::write(dir_a.join("TEX/body.png"), minimal_png_bytes(32, 32)).unwrap();
+        fs::write(dir_a.join("dance.vmd"), &vmd_motion).unwrap();
+        fs::write(dir_a.join("camera.vmd"), &vmd_cam).unwrap();
+        fs::write(dir_a.join("scene.blend"), &multi_frame_blend).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // 1. Direct Chunk API check / verified PUT / corrupt reject / GET
+        let sample_chunk = b"HELLO_M3_CHUNK_DATA_PAYLOAD".to_vec();
+        let sample_hash = vault_core::CasStore::hash_bytes(&sample_chunk);
+        let (st, chk) = json_request(
+            &app,
+            "POST",
+            "/api/v2/chunks/check",
+            Some(json!({ "hashes": [sample_hash] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(chk["missing"][0], sample_hash);
+
+        let bad_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{sample_hash}"))
+                    .body(Body::from("CORRUPTED_BYTES"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_put.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{sample_hash}"))
+                    .body(Body::from(sample_chunk.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_put.status(), StatusCode::OK);
+
+        let get_chunk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v2/chunks/{sample_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_chunk.status(), StatusCode::OK);
+        assert_eq!(
+            get_chunk.into_body().collect().await.unwrap().to_bytes(),
+            sample_chunk
+        );
+
+        // 2. Scan + Commit (triggers Zstd frame splitting on scene.blend!)
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let asset_id = assets[0]["id"].as_str().unwrap().to_string();
+
+        let (st, c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": "",
+                "versionLabel": "v1.0",
+                "message": "M3+M4L sample"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let commit_id = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        // 3. Streaming full-GET & Range 206 on chunked scene.blend!
+        let (st, manifest) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{commit_id}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let find_fid = |name: &str| {
+            manifest["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["relPath"] == name)
+                .unwrap()["fileId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let blend_fid = find_fid("scene.blend");
+        let pmx_fid = find_fid("model.pmx");
+        let dance_fid = find_fid("dance.vmd");
+        let cam_fid = find_fid("camera.vmd");
+
+        let stream_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v2/commits/{commit_id}/files/{blend_fid}/content"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let full_blend = stream_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(full_blend.as_ref(), multi_frame_blend.as_slice());
+
+        // 4. Storage stats & estimate & GC dry-run!
+        let (st, stats) = json_request(&app, "GET", "/api/v2/storage/stats", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(stats["chunkedFiles"].as_u64().unwrap() >= 1);
+        assert!(stats["uniqueChunks"].as_u64().unwrap() >= 3);
+        assert!(stats["perCharacter"].as_array().unwrap().len() >= 1);
+
+        let (st, est) = json_request(
+            &app,
+            "POST",
+            "/api/v2/storage/estimate",
+            Some(json!({ "commitIds": [commit_id] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(est["estimatedNewBytes"], 0);
+
+        let (st, gc_dry) = json_request(
+            &app,
+            "POST",
+            "/api/v2/vault/gc",
+            Some(json!({ "dryRun": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(gc_dry["dryRun"], true);
+
+        // 5. M4L File Analysis (cache hit on 2nd call) + PMX+VMD Compatibility (motion + pure-camera)!
+        let (st, a1) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{commit_id}/files/{pmx_fid}/analysis"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "analysis failed: {a1}");
+        assert_eq!(a1["cacheHit"], false);
+        assert_eq!(a1["missingTexturesInCommit"].as_array().unwrap().len(), 0);
+
+        let (st, a2) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{commit_id}/files/{pmx_fid}/analysis"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(a2["cacheHit"], true);
+
+        let (st, compat) = json_request(
+            &app,
+            "POST",
+            "/api/v2/compatibility/preview",
+            Some(json!({
+                "pmxCommitId": commit_id,
+                "pmxFileId": pmx_fid,
+                "vmdCommitId": commit_id,
+                "vmdFileId": dance_fid
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "compat failed: {compat}");
+        assert_eq!(compat["physicsVerified"], false);
+        assert_eq!(compat["notApplicable"], false);
+        assert_eq!(compat["matchedBonesCount"], 2);
+        assert_eq!(compat["missingBones"].as_array().unwrap().len(), 1);
+
+        let (st, cam_compat) = json_request(
+            &app,
+            "POST",
+            "/api/v2/compatibility/preview",
+            Some(json!({
+                "pmxCommitId": commit_id,
+                "pmxFileId": pmx_fid,
+                "vmdCommitId": commit_id,
+                "vmdFileId": cam_fid
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "camera compat failed: {cam_compat}");
+        assert_eq!(cam_compat["isCameraOnly"], true);
+        assert_eq!(cam_compat["notApplicable"], true);
+        assert_eq!(cam_compat["physicsVerified"], false);
     }
 }
