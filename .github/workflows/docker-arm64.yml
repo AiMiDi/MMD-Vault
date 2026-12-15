@@ -1,0 +1,136 @@
+name: Build & Push ARM64 NAS Docker Image (mmd-vault)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: docker-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-arm64:
+    name: Build linux/arm64 (Native ARM64 Runner)
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check optional Aliyun ACR secrets
+        id: acr
+        env:
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          ACR_IMAGE: ${{ secrets.ACR_IMAGE }}
+        run: |
+          if [ -n "$ACR_REGISTRY" ] && [ -n "$ACR_USERNAME" ] && [ -n "$ACR_PASSWORD" ] && [ -n "$ACR_IMAGE" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to Aliyun ACR (optional)
+        if: steps.acr.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Extract Docker metadata (GHCR)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository_owner }}/mmd-vault
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=short
+
+      - name: Assemble push tags (GHCR + optional Aliyun ACR)
+        id: tags
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+          ACR_ENABLED: ${{ steps.acr.outputs.enabled }}
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_IMAGE: ${{ secrets.ACR_IMAGE }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$GHCR_TAGS"
+            if [ "$ACR_ENABLED" = "true" ]; then
+              ACR_REPO="${ACR_REGISTRY%/}/${ACR_IMAGE#/}"
+              SHORT_SHA="$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
+              echo "${ACR_REPO}:sha-${SHORT_SHA}"
+              if [ "$GITHUB_REF_TYPE" = "branch" ] && [ "$GITHUB_REF_NAME" = "${DEFAULT_BRANCH:-main}" ]; then
+                echo "${ACR_REPO}:latest"
+              elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+                echo "${ACR_REPO}:${GITHUB_REF_NAME}"
+                echo "${ACR_REPO}:latest"
+              fi
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push linux/arm64 image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            DOCKER_REGISTRY=docker.io/library
+            USE_CN_MIRRORS=false
+            CARGO_BUILD_JOBS=4
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Publish ARM64 NAS pull summary
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          OWNER_LC="$(printf '%s' "$OWNER_RAW" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "### ARM64 NAS Docker Image Published"
+            echo ""
+            echo "- **GHCR**: \`ghcr.io/${OWNER_LC}/mmd-vault:latest\`"
+            echo "- **China Mirror (NJU)**: \`ghcr.nju.edu.cn/${OWNER_LC}/mmd-vault:latest\`"
+            echo "- **China Mirror (DaoCloud)**: \`ghcr.m.daocloud.io/${OWNER_LC}/mmd-vault:latest\`"
+            echo "- **Digest**: \`${DIGEST}\`"
+            echo ""
+            echo "Zero-compile 10-second update on ARM64 NAS:"
+            echo '```bash'
+            echo "MODEL_VAULT_IMAGE=ghcr.nju.edu.cn/${OWNER_LC}/mmd-vault:latest docker compose -f docker-compose.ghcr.yml pull"
+            echo "MODEL_VAULT_IMAGE=ghcr.nju.edu.cn/${OWNER_LC}/mmd-vault:latest docker compose -f docker-compose.ghcr.yml up -d"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

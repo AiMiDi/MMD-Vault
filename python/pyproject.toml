@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-vault-worker"
+version = "0.1.0"
+description = "Python sidecar, fast .blend thumbnail pipeline, Blender studio renderer, and MCP automation server for 3D Character Model Manager"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+full = [
+    "Pillow>=10.0.0",
+    "zstandard>=0.21.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "Pillow>=10.0.0",
+    "zstandard>=0.21.0",
+]
+
+[project.scripts]
+model-vault-worker = "model_vault_worker.cli:main"
+model-vault-mcp = "model_vault_worker.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["model_vault_worker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,70 @@
+# ==============================================================================
+# docker-compose.ghcr.yml — ARM64 NAS 零编译极速拉取部署配置（推荐极空间 Z2Pro）
+#
+# 配合 GitHub Actions（.github/workflows/docker-arm64.yml）使用：
+#   - 云端原生 ARM64 Runner 自动编译并推送至 GHCR（ghcr.io/<你的GitHub用户名>/mmd-vault:latest）
+#   - NAS 端完全零编译，10 秒拉取更新，无需在 NAS 上传源码或消耗 CPU/内存编译！
+#
+# 使用方式（将 <owner> 替换为全小写的 GitHub 用户名）：
+#   1. 首次部署或日常更新（国内推荐走南京大学或 DaoCloud GHCR 镜像加速）：
+#        export MODEL_VAULT_IMAGE=ghcr.nju.edu.cn/<owner>/mmd-vault:latest
+#        docker compose -f docker-compose.ghcr.yml pull
+#        docker compose -f docker-compose.ghcr.yml up -d
+#   2. 或直接把下方 image 行默认值改成你的镜像地址，随后每次更新仅需：
+#        docker compose -f docker-compose.ghcr.yml pull && docker compose -f docker-compose.ghcr.yml up -d
+#
+# 可选镜像地址（公开 GHCR 仓库无需登录）：
+#   - 国内加速（南京大学，实测可用）：ghcr.nju.edu.cn/<owner>/mmd-vault:latest
+#   - 国内加速（DaoCloud，实测可用）：ghcr.m.daocloud.io/<owner>/mmd-vault:latest
+#   - GitHub 官方直连：               ghcr.io/<owner>/mmd-vault:latest
+#   - 阿里云个人版 ACR（若在 Actions 配置了 ACR_* Secrets）：registry.cn-hangzhou.aliyuncs.com/<ns>/mmd-vault:latest
+# ==============================================================================
+
+services:
+  model-vault:
+    image: "${MODEL_VAULT_IMAGE:-ghcr.nju.edu.cn/your-github-owner/mmd-vault:latest}"
+    container_name: model-vault-nas
+    restart: unless-stopped
+
+    ports:
+      # Web UI、REST API、PC 端 NAS 同步、MCP 服务均共用此端口
+      - "${MODEL_VAULT_PORT:-17420}:17420"
+
+    environment:
+      TZ: Asia/Shanghai
+      MODEL_VAULT_HOST: "0.0.0.0"
+      MODEL_VAULT_PORT: "17420"
+      MODEL_VAULT_VAULT_ROOT: "/data/vault"
+      MODEL_VAULT_WORKSPACE_ROOT: "/data/models"
+      MODEL_VAULT_STATIC_DIR: "/app/dist"
+      MODEL_VAULT_PYTHON_PATH: "/usr/bin/python3"
+      MODEL_VAULT_PYTHON_DIR: "/app/python"
+      MODEL_VAULT_SQLITE_JOURNAL: "WAL"
+      MODEL_VAULT_API_TOKEN: "${MODEL_VAULT_API_TOKEN:-}"
+      RUST_LOG: "${RUST_LOG:-info}"
+
+    volumes:
+      # 【必选】去重历史仓库持久化目录（存放 vault.db、BLAKE3+Zstd objects/、缩略图缓存、导出包）
+      # 极空间示例：/<你的存储卷>/Docker/model-manager/vault:/data/vault
+      # 群晖示例：/volume1/docker/mmd-vault/vault:/data/vault
+      - ./data/vault:/data/vault
+
+      # 【可选】只读挂载 NAS 上存放的原始模型目录（留空或注释掉即可纯作 PC 同步历史仓）
+      # 极空间示例：/<你的存储卷>/Docker/model-manager/models:/data/models:ro
+      - ./data/models:/data/models:ro
+
+    # 内存友好上限（专为 4GB 内存 ARM64 NAS 如极空间 Z2Pro 调优；Rust 常驻仅约 20~60 MB）
+    mem_limit: 512m
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:17420/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

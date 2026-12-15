@@ -1,0 +1,209 @@
+import { useEffect, useRef } from 'react';
+import {
+  Database,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { QuickFilterKey, VaultStats } from '../types/models';
+import { formatBytes, formatDedupPercent } from '../utils/format';
+
+interface TopHeaderProps {
+  searchQuery: string;
+  onSearchChange: (value: string) => void;
+  quickFilter: QuickFilterKey;
+  onQuickFilterChange: (filter: QuickFilterKey) => void;
+  stats: VaultStats;
+  scanning: boolean;
+  onScanWorkspace: () => void;
+  onOpenSettings: () => void;
+  onOpenSnapshot: () => void;
+  canCreateSnapshot: boolean;
+}
+
+const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'hasPmx', label: '含 PMX' },
+  { key: 'hasBlend', label: '含 Blend' },
+  { key: 'releaseOnly', label: '仅正式版' },
+  { key: 'hasSavePoints', label: '含 SavePoints' },
+];
+
+export function TopHeader({
+  searchQuery,
+  onSearchChange,
+  quickFilter,
+  onQuickFilterChange,
+  stats,
+  scanning,
+  onScanWorkspace,
+  onOpenSettings,
+  onOpenSnapshot,
+  canCreateSnapshot,
+}: TopHeaderProps) {
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+      if (e.key === 'Escape' && document.activeElement === searchInputRef.current) {
+        if (searchQuery) {
+          onSearchChange('');
+        } else {
+          searchInputRef.current?.blur();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [searchQuery, onSearchChange]);
+
+  const dedupPct = formatDedupPercent(stats.dedupRatio);
+  const savedLabel = formatBytes(stats.savedBytes);
+
+  return (
+    <header className="h-[54px] shrink-0 bg-[#14171D] border-b border-[#242934] px-3.5 flex items-center gap-3 select-none">
+      {/* App Brand */}
+      <div className="flex items-center gap-2.5 pr-2 shrink-0">
+        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#23324D] to-[#151A24] border border-[#3B82F6]/35 flex items-center justify-center shadow-[0_0_16px_rgba(79,140,255,0.16)]">
+          <svg
+            viewBox="0 0 24 24"
+            className="w-[18px] h-[18px]"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 2.75L20.25 7.4V16.6L12 21.25L3.75 16.6V7.4L12 2.75Z"
+              stroke="#5E9BFF"
+              strokeWidth="1.8"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M12 12L20.25 7.4M12 12L3.75 7.4M12 12V21.25"
+              stroke="#5E9BFF"
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+            />
+            <circle cx="12" cy="12" r="2.1" fill="#F5B942" />
+          </svg>
+        </div>
+        <div className="leading-tight">
+          <div className="text-[14px] font-semibold tracking-tight text-[#F3F5F9]">
+            模型管理器
+          </div>
+          <div className="text-[10px] text-[#7D8596] tracking-wide">
+            BLENDER · PMX VAULT
+          </div>
+        </div>
+      </div>
+
+      {/* Instant Search */}
+      <div className="relative flex-1 max-w-[380px] min-w-[200px]">
+        <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          ref={searchInputRef}
+          type="text"
+          value={searchQuery}
+          onChange={(e) => onSearchChange(e.target.value)}
+          placeholder="搜索模型、角色、皮肤、标签、版本备注..."
+          className="w-full h-8 pl-8.5 pr-16 rounded-lg bg-[#0F1115] border border-[#282E3B] text-[12.5px] text-[#ECEEF2] placeholder:text-[#666E80] focus:outline-none focus:border-[#4F8CFF] focus:ring-2 focus:ring-[#4F8CFF]/20 transition"
+        />
+        {searchQuery ? (
+          <button
+            type="button"
+            onClick={() => onSearchChange('')}
+            title="清除搜索"
+            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#858E9F] hover:text-white hover:bg-[#232834] transition"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        ) : (
+          <kbd className="absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono-num text-[#7E8799] bg-[#191D26] border border-[#2B3140] rounded">
+            Ctrl+K
+          </kbd>
+        )}
+      </div>
+
+      {/* Quick Filter Chips */}
+      <div className="hidden xl:flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833]">
+        {FILTER_CHIPS.map((chip) => {
+          const active = quickFilter === chip.key;
+          return (
+            <button
+              key={chip.key}
+              type="button"
+              onClick={() => onQuickFilterChange(chip.key)}
+              className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
+                active
+                  ? 'bg-[#253046] text-[#8AB4FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+                  : 'text-[#8F98A8] hover:text-[#E2E6EF] hover:bg-[#191D26]'
+              }`}
+            >
+              {chip.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="flex-1" />
+
+      {/* Vault Deduplication Pill */}
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        title="点击查看仓库去重健康状态与路径设置"
+        className="hidden lg:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0"
+      >
+        <Database className="w-3.5 h-3.5 text-emerald-400" />
+        <span className="font-mono-num">
+          去重节省 <strong className="text-emerald-300 font-semibold">{dedupPct}</strong>
+          <span className="mx-1 text-[#555E70]">·</span>
+          <span className="text-[#DCE2EE]">{savedLabel}</span>
+        </span>
+      </button>
+
+      {/* Scan Workspace */}
+      <button
+        type="button"
+        onClick={onScanWorkspace}
+        disabled={scanning}
+        className="h-8 px-3 rounded-lg bg-[#1C212C] hover:bg-[#242B39] disabled:opacity-60 border border-[#2E3647] text-[12px] font-medium text-[#DCE2EE] flex items-center gap-1.5 transition cursor-pointer shrink-0"
+      >
+        <RefreshCw className={`w-3.5 h-3.5 text-[#8AB4FF] ${scanning ? 'animate-spin' : ''}`} />
+        <span>{scanning ? '扫描中...' : '扫描工作区'}</span>
+      </button>
+
+      {/* Primary Action: New Snapshot */}
+      <button
+        type="button"
+        onClick={onOpenSnapshot}
+        disabled={!canCreateSnapshot}
+        title={canCreateSnapshot ? '为当前选中模型创建新版本快照' : '请先在中间区域选择一个模型变体'}
+        className="h-8 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] active:bg-[#3E7CF0] disabled:opacity-40 disabled:cursor-not-allowed text-[12px] font-semibold text-white flex items-center gap-1.5 shadow-[0_2px_10px_rgba(79,140,255,0.28)] transition cursor-pointer shrink-0"
+      >
+        <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+        <span>新建版本</span>
+      </button>
+
+      {/* Compact mobile/narrow filter indicator */}
+      {quickFilter !== 'all' && (
+        <button
+          type="button"
+          onClick={() => onQuickFilterChange('all')}
+          className="xl:hidden flex items-center gap-1 px-2 py-1 rounded bg-[#253046] text-[#8AB4FF] text-[11px]"
+          title="清除筛选"
+        >
+          <Sparkles className="w-3 h-3" />
+          <span>{FILTER_CHIPS.find((c) => c.key === quickFilter)?.label}</span>
+          <X className="w-3 h-3" />
+        </button>
+      )}
+    </header>
+  );
+}

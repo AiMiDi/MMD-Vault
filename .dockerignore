@@ -1,0 +1,70 @@
+# ==============================================================================
+# .dockerignore — Model Manager ARM64 NAS Docker Build Context
+# Keeps the build context minimal and fast by excluding build caches, local
+# vault data, docs, test suites, and desktop-only generated artifacts.
+# ==============================================================================
+
+# Version control & IDE metadata
+.git/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Rust build artifacts (rebuilt cleanly inside the Linux builder stage)
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Node / frontend dependencies & build outputs (rebuilt in Stage 1 of Dockerfile)
+node_modules/
+**/node_modules/
+dist/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Tauri generated artifacts not needed for headless vault-server
+src-tauri/gen/
+
+# Python caches, virtualenvs & test suites (only python/model_vault_worker is needed)
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+.pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+python/tests/
+
+# Local runtime vault data, mounted volumes & exported image archives
+# (includes vault/ in case the NAS volume is mounted directly inside the project dir)
+.vault/
+vault/
+data/
+models/
+deploy/
+
+# Documentation & Docker orchestration files
+docs/
+docker-compose*.yml
+Dockerfile*
+README.md
+
+# Logs, archives & temporary files
+*.log
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.tmp
+*.bak

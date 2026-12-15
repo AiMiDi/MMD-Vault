@@ -1,0 +1,49 @@
+[package]
+name = "model-manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tauri v2 desktop backend and headless ARM64-ready Axum HTTP API for 3D Character Model Version Manager"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri"]
+custom-protocol = ["desktop", "tauri/custom-protocol"]
+
+[lib]
+name = "model_manager_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "model-manager"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "vault-server"
+path = "src/bin/vault-server.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+vault-core = { path = "../crates/vault-core" }
+scanner-pmx = { path = "../crates/scanner-pmx" }
+tauri = { version = "2", features = [], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+axum = { version = "0.7", features = ["json", "query"] }
+tower-http = { version = "0.5", features = ["cors", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

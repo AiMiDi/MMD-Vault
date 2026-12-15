@@ -1,0 +1,719 @@
+pub mod cas;
+pub mod db;
+pub mod error;
+pub mod models;
+pub mod versioning;
+
+use std::path::{Path, PathBuf};
+
+pub use cas::{CasStore, StoredBlobInfo};
+pub use db::{resolve_sqlite_journal_mode, VaultDb};
+pub use error::{VaultError, VaultResult};
+pub use models::*;
+pub use versioning::{
+    collect_directory_files, normalize_rel_path, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
+};
+
+/// High-level entry point uniting SQLite metadata storage, BLAKE3+Zstd CAS, and version control.
+pub struct VaultEngine {
+    db: VaultDb,
+    cas: CasStore,
+}
+
+impl VaultEngine {
+    /// Opens or initializes a vault rooted at `vault_root` (supports local drives and NAS UNC paths).
+    pub fn open(vault_root: impl Into<PathBuf>) -> VaultResult<Self> {
+        let cas = CasStore::new(vault_root)?;
+        let db = VaultDb::open(&cas.db_path())?;
+        Ok(Self { db, cas })
+    }
+
+    pub fn vault_root(&self) -> &Path {
+        self.cas.vault_root()
+    }
+
+    pub fn db(&self) -> &VaultDb {
+        &self.db
+    }
+
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    pub fn get_library_tree(&self) -> VaultResult<LibraryTree> {
+        self.db.get_library_tree()
+    }
+
+    pub fn get_vault_stats(&self) -> VaultResult<VaultStats> {
+        self.db.get_vault_stats()
+    }
+
+    pub fn create_version(
+        &self,
+        input: CreateVersionInput,
+    ) -> VaultResult<(Version, Vec<VersionFile>)> {
+        versioning::create_version(&self.db, &self.cas, input, true)
+    }
+
+    pub fn create_version_from_dir(
+        &self,
+        variant_id: &str,
+        dir: &Path,
+        branch_name: Option<String>,
+        version_label: Option<String>,
+        message: String,
+        is_release: bool,
+        pmx_stats: Option<PmxQuickStats>,
+    ) -> VaultResult<(Version, Vec<VersionFile>)> {
+        let files = collect_directory_files(dir)?;
+        self.create_version(CreateVersionInput {
+            variant_id: variant_id.to_string(),
+            parent_version_id: None,
+            branch_name,
+            version_label,
+            message,
+            is_release,
+            source_type: SourceType::Snapshot,
+            source_ref: None,
+            thumbnail_path: None,
+            pmx_stats,
+            files,
+        })
+    }
+
+    pub fn diff_versions(
+        &self,
+        from_version_id: &str,
+        to_version_id: &str,
+    ) -> VaultResult<ManifestDiff> {
+        versioning::diff_versions(&self.db, from_version_id, to_version_id)
+    }
+
+    pub fn restore_version(
+        &self,
+        version_id: &str,
+        options: RestoreOptions,
+    ) -> VaultResult<RestoreReport> {
+        versioning::restore_version(&self.db, &self.cas, version_id, options)
+    }
+
+    pub fn set_version_release(&self, version_id: &str, is_release: bool) -> VaultResult<Version> {
+        self.db.set_version_release(version_id, is_release)
+    }
+
+    pub fn verify_vault(&self) -> VaultResult<VaultVerifyReport> {
+        versioning::verify_vault(&self.db, &self.cas)
+    }
+
+    pub fn garbage_collect(&self) -> VaultResult<GcReport> {
+        versioning::garbage_collect(&self.db, &self.cas)
+    }
+
+    pub fn read_blob(&self, hash: &str) -> VaultResult<Vec<u8>> {
+        let comp = self.db.get_blob(hash)?.map(|b| b.compression);
+        self.cas.read_blob_bytes(hash, comp)
+    }
+
+    /// Checks which BLAKE3 hashes already exist on disk in this vault's CAS.
+    pub fn check_blobs(&self, hashes: &[String]) -> VaultResult<(Vec<String>, Vec<String>)> {
+        let mut existing = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw_hash in hashes {
+            let h = raw_hash.trim().to_ascii_lowercase();
+            if h.is_empty() || !seen.insert(h.clone()) {
+                continue;
+            }
+            if let Some((_path, comp, stored_size)) = self.cas.locate_existing_blob(&h)? {
+                // Ensure DB metadata knows about the on-disk blob
+                if self.db.get_blob(&h)?.is_none() {
+                    let raw_size = self
+                        .cas
+                        .read_blob_bytes(&h, Some(comp))
+                        .map(|b| b.len() as u64)
+                        .unwrap_or(stored_size);
+                    let _ = self.db.ensure_blob_present(&h, raw_size, stored_size, comp);
+                }
+                existing.push(h);
+            } else {
+                missing.push(h);
+            }
+        }
+        Ok((existing, missing))
+    }
+
+    /// Verifies BLAKE3(data) == expected_hash, stores into CAS, and records in SQLite `blobs`.
+    /// Returns `(StoredBlobInfo, existed_before)`.
+    pub fn put_verified_blob(
+        &self,
+        expected_hash: &str,
+        data: &[u8],
+    ) -> VaultResult<(StoredBlobInfo, bool)> {
+        let info = self.cas.put_bytes_verified(expected_hash, data)?;
+        let db_existed = self.db.ensure_blob_present(
+            &info.blake3_hash,
+            info.raw_size,
+            info.stored_size,
+            info.compression,
+        )?;
+        let existed = info.deduplicated && db_existed;
+        Ok((info, existed))
+    }
+
+    /// Idempotently ingests a synced version manifest whose blobs are already present in CAS.
+    pub fn receive_synced_version(
+        &self,
+        payload: SyncReceiveVersionPayload,
+    ) -> VaultResult<SyncReceiveVersionResult> {
+        if payload.version_id.trim().is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "versionId cannot be empty".to_string(),
+            ));
+        }
+
+        // Idempotency check: if version already exists in this vault, return cleanly.
+        if let Ok(existing_ver) = self.db.get_version(&payload.version_id) {
+            return Ok(SyncReceiveVersionResult {
+                version_id: existing_ver.id,
+                variant_id: existing_ver.variant_id,
+                synced: true,
+                already_existed: true,
+            });
+        }
+
+        // Validate every referenced blob exists in CAS and collect sizes/compression.
+        let mut resolved_blobs: Vec<(SyncVersionFilePayload, String, CompressionKind, u64)> =
+            Vec::with_capacity(payload.files.len());
+        let mut missing_hashes = Vec::new();
+        for f in payload.files {
+            let norm_rel = normalize_rel_path(&f.rel_path)?;
+            let h = f.blake3_hash.trim().to_ascii_lowercase();
+            match self.cas.locate_existing_blob(&h)? {
+                Some((_path, comp, stored_size)) => {
+                    resolved_blobs.push((
+                        SyncVersionFilePayload {
+                            rel_path: norm_rel,
+                            blake3_hash: h,
+                            ..f
+                        },
+                        f.blake3_hash.trim().to_ascii_lowercase(),
+                        comp,
+                        stored_size,
+                    ));
+                }
+                None => missing_hashes.push(h),
+            }
+        }
+        if !missing_hashes.is_empty() {
+            return Err(VaultError::InvalidArgument(format!(
+                "Missing {} blob(s) in CAS before sync receive: {}",
+                missing_hashes.len(),
+                missing_hashes.join(", ")
+            )));
+        }
+
+        let mut role_counts = FileRoleCounts::default();
+        for (f, _, _, _) in &resolved_blobs {
+            role_counts.increment(f.role);
+        }
+
+        let work_dir = if payload.variant_work_dir.trim().is_empty() {
+            format!(
+                "synced/{}/{}/{}",
+                payload.character_name, payload.skin_name, payload.variant_name
+            )
+        } else {
+            payload.variant_work_dir.clone()
+        };
+
+        let ch = self.db.upsert_character(
+            &payload.character_name,
+            None,
+            if payload.character_notes.is_empty() {
+                None
+            } else {
+                Some(&payload.character_notes)
+            },
+            None,
+        )?;
+        let sk = self.db.upsert_skin(
+            &ch.id,
+            &payload.skin_name,
+            if payload.skin_description.is_empty() {
+                None
+            } else {
+                Some(&payload.skin_description)
+            },
+            None,
+        )?;
+        let var = self.db.upsert_variant(
+            &sk.id,
+            &payload.variant_name,
+            &work_dir,
+            None,
+            if payload.variant_tags.is_empty() {
+                None
+            } else {
+                Some(&payload.variant_tags)
+            },
+            payload.pmx_stats.as_ref(),
+            Some(&role_counts),
+            None,
+        )?;
+
+        // Preserve parent link only if parent version already exists in this vault (avoids FK error on out-of-order push).
+        let parent_version_id = payload
+            .parent_version_id
+            .as_deref()
+            .filter(|pid| self.db.get_version(pid).is_ok())
+            .map(ToOwned::to_owned);
+
+        let mut total_raw_size: u64 = 0;
+        let mut total_stored_size: u64 = 0;
+        let mut seen_hashes = std::collections::HashSet::new();
+        let mut vf_records: Vec<(VersionFile, CompressionKind, u64)> =
+            Vec::with_capacity(resolved_blobs.len());
+
+        for (f, hash, comp, blob_stored_size) in resolved_blobs {
+            let already_refd = seen_hashes.contains(&hash)
+                || self
+                    .db
+                    .get_blob(&hash)?
+                    .map(|b| b.ref_count > 0)
+                    .unwrap_or(false);
+            seen_hashes.insert(hash.clone());
+            let inc_stored = if already_refd { 0 } else { blob_stored_size };
+            total_raw_size += f.raw_size;
+            total_stored_size += inc_stored;
+
+            vf_records.push((
+                VersionFile {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    version_id: payload.version_id.clone(),
+                    rel_path: f.rel_path,
+                    abs_source_path: f.abs_source_path,
+                    role: f.role,
+                    blake3_hash: hash,
+                    raw_size: f.raw_size,
+                    stored_size: inc_stored,
+                    mtime: f.mtime,
+                },
+                comp,
+                blob_stored_size,
+            ));
+        }
+
+        let created_at = payload
+            .created_at
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+        let version = Version {
+            id: payload.version_id.clone(),
+            variant_id: var.id.clone(),
+            parent_version_id,
+            branch_name: if payload.branch_name.trim().is_empty() {
+                DEFAULT_BRANCH.to_string()
+            } else {
+                payload.branch_name
+            },
+            version_label: payload.version_label,
+            message: payload.message,
+            is_release: payload.is_release,
+            source_type: payload.source_type,
+            source_ref: payload.source_ref,
+            thumbnail_path: var.thumbnail_path.clone(),
+            total_raw_size,
+            total_stored_size,
+            file_count: vf_records.len() as u64,
+            pmx_stats: payload.pmx_stats.clone(),
+            created_at,
+        };
+
+        let conn = self.db.connection();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: VaultResult<()> = (|| {
+            self.db.insert_version(&version)?;
+            for (vf, comp, blob_stored_size) in vf_records {
+                self.db
+                    .record_blob_ref(&vf.blake3_hash, vf.raw_size, blob_stored_size, comp)?;
+                self.db.insert_version_file(&vf)?;
+            }
+            self.db.update_variant_active_version(
+                &var.id,
+                Some(&version.id),
+                payload.pmx_stats.as_ref(),
+                None,
+            )?;
+            Ok(())
+        })();
+
+        match tx_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(SyncReceiveVersionResult {
+                    version_id: version.id,
+                    variant_id: var.id,
+                    synced: true,
+                    already_existed: false,
+                })
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn write_test_file(dir: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn cas_skips_zstd_for_png_and_compresses_compressible_pmx() {
+        let tmp = TempDir::new().unwrap();
+        let cas = CasStore::new(tmp.path().join("vault")).unwrap();
+        let src_dir = tmp.path().join("src");
+
+        // Highly compressible PMX-like binary payload
+        let pmx_data = vec![0x42u8; 64 * 1024];
+        let pmx_path = write_test_file(&src_dir, "model.pmx", &pmx_data);
+        let pmx_blob = cas.put_file(&pmx_path).unwrap();
+        assert_eq!(pmx_blob.compression, CompressionKind::Zstd);
+        assert!(pmx_blob.stored_size < pmx_blob.raw_size);
+        assert!(!pmx_blob.deduplicated);
+
+        // PNG extension must skip zstd and store raw
+        let png_data = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let png_path = write_test_file(&src_dir, "tex/body.png", &png_data);
+        let png_blob = cas.put_file(&png_path).unwrap();
+        assert_eq!(png_blob.compression, CompressionKind::None);
+        assert_eq!(png_blob.stored_size, png_blob.raw_size);
+
+        // Re-storing identical PNG must deduplicate
+        let png_blob2 = cas.put_file(&png_path).unwrap();
+        assert!(png_blob2.deduplicated);
+        assert_eq!(png_blob2.blake3_hash, png_blob.blake3_hash);
+
+        // Round-trip read matches byte-for-byte
+        assert_eq!(
+            cas.read_blob_bytes(&pmx_blob.blake3_hash, Some(CompressionKind::Zstd))
+                .unwrap(),
+            pmx_data
+        );
+        assert_eq!(
+            cas.read_blob_bytes(&png_blob.blake3_hash, Some(CompressionKind::None))
+                .unwrap(),
+            png_data
+        );
+    }
+
+    #[test]
+    fn dedup_across_pmx_updates_stores_shared_textures_once() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("models").join("安克雷奇_睡衣");
+
+        // Shared textures (100 KB each) + PMX v1
+        let tex_body: Vec<u8> = (0..(100 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let tex_hair: Vec<u8> = (0..(80 * 1024)).map(|i| ((i * 17 + 7) % 251) as u8).collect();
+        let pmx_v1 = vec![b'A'; 50 * 1024];
+
+        write_test_file(&work_dir, "tex/body.png", &tex_body);
+        write_test_file(&work_dir, "tex/hair.png", &tex_hair);
+        write_test_file(&work_dir, "anchorage.pmx", &pmx_v1);
+
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("安克雷奇", Some(1), None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "睡衣", None, Some(1)).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "睡衣标准版", &work_dir.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let (v1, v1_files) = engine
+            .create_version_from_dir(
+                &var.id,
+                &work_dir,
+                None,
+                None,
+                "初始版本".to_string(),
+                false,
+                Some(PmxQuickStats {
+                    vertex_count: 85000,
+                    material_count: 18,
+                    bone_count: 210,
+                    morph_count: 42,
+                    rigid_body_count: 140,
+                    joint_count: 120,
+                    texture_count: 2,
+                }),
+            )
+            .unwrap();
+        assert_eq!(v1.version_label, "v1.0");
+        assert_eq!(v1.branch_name, "main");
+        assert_eq!(v1_files.len(), 3);
+
+        // Update ONLY anchorage.pmx while textures stay identical
+        let mut pmx_v2 = vec![b'B'; 50 * 1024];
+        pmx_v2[0..4].copy_from_slice(b"PMX ");
+        write_test_file(&work_dir, "anchorage.pmx", &pmx_v2);
+
+        let (v2, v2_files) = engine
+            .create_version_from_dir(
+                &var.id,
+                &work_dir,
+                None,
+                None,
+                "腰部物理优化".to_string(),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v2.version_label, "v1.1");
+        assert_eq!(v2.parent_version_id.as_deref(), Some(v1.id.as_str()));
+        assert!(v2.is_release);
+
+        // Shared textures in v2 must incur 0 incremental stored bytes
+        for f in &v2_files {
+            if f.role == FileRole::Texture {
+                assert_eq!(f.stored_size, 0, "Texture {} should be deduplicated", f.rel_path);
+            }
+        }
+        // Only 4 unique blobs total (2 textures + 2 PMX versions), NOT 6!
+        let stats = engine.get_vault_stats().unwrap();
+        assert_eq!(stats.total_blobs, 4);
+        assert!(stats.saved_bytes >= (tex_body.len() + tex_hair.len()) as u64);
+        assert!(stats.dedup_ratio > 0.45);
+
+        // Third snapshot with zero changes stores 0 extra bytes
+        let (v3, _) = engine
+            .create_version_from_dir(&var.id, &work_dir, None, None, "无变更快照".to_string(), false, None)
+            .unwrap();
+        assert_eq!(v3.version_label, "v1.2");
+        assert_eq!(v3.total_stored_size, 0);
+
+        // Diff v1 -> v2 reports 1 modified PMX and 2 unchanged textures
+        let diff = engine.diff_versions(&v1.id, &v2.id).unwrap();
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.modified[0].rel_path, "anchorage.pmx");
+        assert_eq!(diff.unchanged_count, 2);
+    }
+
+    #[test]
+    fn branching_release_toggle_and_safe_restore_with_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+
+        write_test_file(&work_dir, "model.pmx", b"VERSION_1_DATA");
+        write_test_file(&work_dir, "tex/a.png", b"PNG_A");
+
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("纳西莫夫", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "赛车服", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "赛车服精修", &work_dir.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let (v1, _) = engine
+            .create_version_from_dir(&var.id, &work_dir, None, None, "基础版本".to_string(), false, None)
+            .unwrap();
+
+        // Create an experimental branch from v1
+        write_test_file(&work_dir, "model.pmx", b"PHYSICS_EXP_DATA");
+        let (exp_v1, _) = engine
+            .create_version_from_dir(
+                &var.id,
+                &work_dir,
+                Some("physics-exp".to_string()),
+                None,
+                "五圈下摆实验".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(exp_v1.branch_name, "physics-exp");
+        assert_eq!(exp_v1.version_label, "v1.0");
+        assert_eq!(exp_v1.parent_version_id.as_deref(), Some(v1.id.as_str()));
+
+        // Toggle formal release on v1
+        let updated = engine.set_version_release(&v1.id, true).unwrap();
+        assert!(updated.is_release);
+
+        // Simulate unsaved local edits in work_dir before restoring v1
+        write_test_file(&work_dir, "model.pmx", b"UNSAVED_IMPORTANT_EDIT");
+
+        // Safe restore to v1 MUST first create a safety-backup snapshot of UNSAVED_IMPORTANT_EDIT!
+        let report = engine
+            .restore_version(
+                &v1.id,
+                RestoreOptions {
+                    target_dir: None,
+                    create_safety_backup: true,
+                    backup_message: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.restored_files, 2);
+        assert!(report.safety_backup_version_id.is_some());
+
+        // Working file is now restored to VERSION_1_DATA
+        assert_eq!(fs::read(work_dir.join("model.pmx")).unwrap(), b"VERSION_1_DATA");
+
+        // Recover the unsaved edit from the automatic safety-backup snapshot!
+        let backup_id = report.safety_backup_version_id.unwrap();
+        let backup_ver = engine.db().get_version(&backup_id).unwrap();
+        assert_eq!(backup_ver.branch_name, SAFETY_BACKUP_BRANCH);
+        assert_eq!(backup_ver.version_label, "backup-1");
+
+        let recovery_dir = tmp.path().join("recovered");
+        let rec_report = engine
+            .restore_version(
+                &backup_id,
+                RestoreOptions {
+                    target_dir: Some(recovery_dir.to_string_lossy().to_string()),
+                    create_safety_backup: false,
+                    backup_message: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rec_report.restored_files, 2);
+        assert_eq!(
+            fs::read(recovery_dir.join("model.pmx")).unwrap(),
+            b"UNSAVED_IMPORTANT_EDIT"
+        );
+    }
+
+    #[test]
+    fn verify_vault_detects_corruption_and_gc_reclaims_unreferenced_blobs() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+
+        write_test_file(&work_dir, "char.blend", &vec![0x33u8; 4096]);
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("TestChar", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "Base", &work_dir.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let (v1, files) = engine
+            .create_version_from_dir(&var.id, &work_dir, None, None, "v1".to_string(), false, None)
+            .unwrap();
+
+        // Healthy vault passes verification
+        let ok_report = engine.verify_vault().unwrap();
+        assert!(ok_report.ok);
+        assert_eq!(ok_report.checked_blobs, 1);
+        assert_eq!(ok_report.valid_blobs, 1);
+        assert_eq!(ok_report.total_bytes_verified, 4096);
+
+        // Corrupt the blob file on disk
+        let blob = engine.db().get_blob(&files[0].blake3_hash).unwrap().unwrap();
+        let blob_path = engine.cas().blob_path(&blob.blake3_hash, blob.compression).unwrap();
+        fs::write(&blob_path, b"CORRUPTED_BYTES").unwrap();
+
+        let bad_report = engine.verify_vault().unwrap();
+        assert!(!bad_report.ok);
+        assert_eq!(bad_report.corrupted_blobs.len(), 1);
+        assert_eq!(bad_report.corrupted_blobs[0].blake3_hash, blob.blake3_hash);
+
+        // Delete the version and run GC -> removes unreferenced blob
+        engine.db().delete_version(&v1.id).unwrap();
+        let gc = engine.garbage_collect().unwrap();
+        assert_eq!(gc.removed_blobs, 1);
+        assert!(!blob_path.exists());
+        assert_eq!(engine.get_vault_stats().unwrap().total_blobs, 0);
+    }
+
+    #[test]
+    fn settings_and_test_runs_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+
+        let settings = AppSettings {
+            workspace_root: r"F:\blender".to_string(),
+            vault_root: r"\\NAS\3d-models\vault".to_string(),
+            blender_path: r"C:\Program Files\Blender\blender.exe".to_string(),
+            pmx_editor_path: r"E:\PmxEditor\PmxEditor_x64.exe".to_string(),
+            md_path: String::new(),
+            python_path: "python".to_string(),
+            auto_safety_backup: true,
+            auto_generate_thumbnails: true,
+            remote_vault_url: "http://192.168.1.100:17420".to_string(),
+            remote_api_token: "secret-nas-token".to_string(),
+            auto_push_to_nas: true,
+            extra: Default::default(),
+        };
+        engine.db().save_app_settings(&settings).unwrap();
+        let loaded = engine.db().load_app_settings(&AppSettings::default()).unwrap();
+        assert_eq!(loaded.vault_root, r"\\NAS\3d-models\vault");
+        assert_eq!(loaded.workspace_root, r"F:\blender");
+        assert_eq!(loaded.remote_vault_url, "http://192.168.1.100:17420");
+        assert_eq!(loaded.remote_api_token, "secret-nas-token");
+        assert!(loaded.auto_push_to_nas);
+
+        // Verify SMB UNC path auto-selects DELETE journal mode while local path selects WAL
+        assert_eq!(
+            resolve_sqlite_journal_mode(Some(Path::new(r"\\NAS\models\vault\vault.db"))),
+            "DELETE"
+        );
+        assert_eq!(
+            resolve_sqlite_journal_mode(Some(Path::new(r"F:\blender\model-manager\.vault\vault.db"))),
+            "WAL"
+        );
+
+        let ch = engine.db().upsert_character("C1", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "S1", None, None).unwrap();
+        let work = tmp.path().join("w");
+        write_test_file(&work, "a.pmx", b"abc");
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "V1", &work.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+        let (v1, _) = engine
+            .create_version_from_dir(&var.id, &work, None, None, "init".to_string(), false, None)
+            .unwrap();
+
+        let tr = engine
+            .db()
+            .insert_test_run(
+                &v1.id,
+                "pmx-physics",
+                "passed",
+                "无穿插，刚体正常",
+                Some(&serde_json::json!({ "penetratingFrames": 0, "maxVel": 1.2 })),
+                None,
+            )
+            .unwrap();
+        let runs = engine.db().list_test_runs(&v1.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, tr.id);
+    }
+
+    #[test]
+    fn path_traversal_is_rejected() {
+        assert!(normalize_rel_path("../secret.txt").is_err());
+        assert!(normalize_rel_path("tex/../../evil.pmx").is_err());
+        assert!(normalize_rel_path("/etc/passwd").is_err());
+        assert_eq!(normalize_rel_path(r"tex\sub\body.png").unwrap(), "tex/sub/body.png");
+    }
+}

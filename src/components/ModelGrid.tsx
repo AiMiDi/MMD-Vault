@@ -1,0 +1,379 @@
+import { useState } from 'react';
+import {
+  ArrowUpDown,
+  Box,
+  FolderSearch,
+  History,
+  Image as ImageIcon,
+  LayoutGrid,
+  Sparkles,
+  Star,
+} from 'lucide-react';
+import { buildRawFileUrl } from '../api/vaultApi';
+import type { CardSizeKey, FileRole, SortKey, VariantSummary } from '../types/models';
+import { FILE_ROLE_META, formatCompactCount, formatRelativeTime } from '../utils/format';
+
+interface ModelGridProps {
+  breadcrumb: string[];
+  variants: VariantSummary[];
+  selectedVariantId: string | null;
+  onSelectVariant: (variant: VariantSummary) => void;
+  sortKey: SortKey;
+  onSortChange: (sort: SortKey) => void;
+  cardSize: CardSizeKey;
+  onCardSizeChange: (size: CardSizeKey) => void;
+  workspaceRoot: string;
+  scanning: boolean;
+  generatingThumbs: boolean;
+  onScanWorkspace: () => void;
+  onRefreshThumbnails: () => void;
+  hasActiveSearchOrFilter: boolean;
+  onResetFilters: () => void;
+}
+
+const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
+
+const GRID_CLASS_BY_SIZE: Record<CardSizeKey, string> = {
+  compact: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 gap-3',
+  medium: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3.5',
+  large: 'grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4',
+};
+
+function VariantThumbnail({ variant }: { variant: VariantSummary }) {
+  const [imgError, setImgError] = useState(false);
+  const imgUrl = !imgError ? buildRawFileUrl(variant.thumbnailPath) : null;
+
+  // Deterministic subtle studio hue per character name
+  const charHash = Array.from(variant.characterName || variant.name).reduce(
+    (acc, ch) => acc + ch.charCodeAt(0),
+    0,
+  );
+  const gradients = [
+    'from-[#1E2B44] via-[#151B28] to-[#11151E]',
+    'from-[#262344] via-[#171A29] to-[#11141D]',
+    'from-[#19303B] via-[#141D26] to-[#10141C]',
+    'from-[#2D2438] via-[#1A1826] to-[#11131B]',
+  ];
+  const gradient = gradients[charHash % gradients.length];
+
+  if (imgUrl) {
+    return (
+      <img
+        src={imgUrl}
+        alt={variant.name}
+        loading="lazy"
+        onError={() => setImgError(true)}
+        className="w-full h-full object-cover object-top group-hover:scale-[1.03] transition-transform duration-300"
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`w-full h-full bg-gradient-to-br ${gradient} relative flex flex-col items-center justify-center overflow-hidden`}
+    >
+      {/* Subtle 3D viewport floor grid */}
+      <div
+        className="absolute inset-0 opacity-[0.18]"
+        style={{
+          backgroundImage:
+            'linear-gradient(rgba(148,163,184,0.28) 1px, transparent 1px), linear-gradient(90deg, rgba(148,163,184,0.28) 1px, transparent 1px)',
+          backgroundSize: '20px 20px',
+          maskImage: 'radial-gradient(ellipse at center, black 35%, transparent 80%)',
+        }}
+      />
+      <div className="relative z-10 flex flex-col items-center gap-2">
+        <div className="w-11 h-11 rounded-xl bg-[#0F131C]/75 border border-white/10 flex items-center justify-center shadow-lg">
+          <Box className="w-5 h-5 text-[#7CA8FF]" />
+        </div>
+        <div className="text-[11px] font-medium text-[#A5B1C7] tracking-wide px-2.5 py-0.5 rounded-full bg-black/30 border border-white/5">
+          {variant.characterName || '3D 资产'} · {variant.skinName || '默认'}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ModelGrid({
+  breadcrumb,
+  variants,
+  selectedVariantId,
+  onSelectVariant,
+  sortKey,
+  onSortChange,
+  cardSize,
+  onCardSizeChange,
+  workspaceRoot,
+  scanning,
+  generatingThumbs,
+  onScanWorkspace,
+  onRefreshThumbnails,
+  hasActiveSearchOrFilter,
+  onResetFilters,
+}: ModelGridProps) {
+  const sizeValue = cardSize === 'compact' ? 0 : cardSize === 'medium' ? 1 : 2;
+
+  return (
+    <section className="flex-1 min-w-0 bg-[#0F1115] flex flex-col overflow-hidden">
+      {/* Grid Toolbar */}
+      <div className="h-[46px] shrink-0 px-4 border-b border-[#1E232D] bg-[#12151B]/90 flex items-center justify-between gap-3 select-none">
+        {/* Breadcrumb */}
+        <div className="flex items-center gap-1.5 min-w-0">
+          {breadcrumb.map((part, idx) => (
+            <span key={`${part}-${idx}`} className="flex items-center gap-1.5 min-w-0">
+              {idx > 0 && <span className="text-[#566074]">/</span>}
+              <span
+                className={
+                  idx === breadcrumb.length - 1
+                    ? 'text-[13px] font-semibold text-[#EFF2F7] truncate'
+                    : 'text-[12.5px] text-[#8E98AA] truncate'
+                }
+              >
+                {part}
+              </span>
+            </span>
+          ))}
+          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#1A1F29] text-[11px] font-mono-num text-[#8C96A8]">
+            {variants.length} 项
+          </span>
+        </div>
+
+        {/* Controls */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {/* Sort Selector */}
+          <label className="flex items-center gap-1.5 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7 text-[11.5px] text-[#B8C2D4]">
+            <ArrowUpDown className="w-3 h-3 text-[#7D879A]" />
+            <select
+              value={sortKey}
+              onChange={(e) => onSortChange(e.target.value as SortKey)}
+              className="bg-transparent text-[#DCE2EE] focus:outline-none cursor-pointer"
+            >
+              <option value="updatedAt" className="bg-[#171B23]">
+                最近修改
+              </option>
+              <option value="name" className="bg-[#171B23]">
+                按名称排序
+              </option>
+              <option value="versionCount" className="bg-[#171B23]">
+                按版本数
+              </option>
+            </select>
+          </label>
+
+          {/* Card Size Slider */}
+          <div
+            className="hidden sm:flex items-center gap-2 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7"
+            title="调整卡片尺寸（紧凑 / 标准 / 大图）"
+          >
+            <LayoutGrid className="w-3.5 h-3.5 text-[#7D879A]" />
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={1}
+              value={sizeValue}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                onCardSizeChange(v === 0 ? 'compact' : v === 1 ? 'medium' : 'large');
+              }}
+              className="w-16 accent-[#4F8CFF] cursor-pointer"
+            />
+            <span className="text-[11px] text-[#8E98AA] w-8 text-right whitespace-nowrap shrink-0">
+              {cardSize === 'compact' ? '紧凑' : cardSize === 'medium' ? '标准' : '大图'}
+            </span>
+          </div>
+
+          {/* Refresh Thumbnails */}
+          <button
+            type="button"
+            onClick={onRefreshThumbnails}
+            disabled={generatingThumbs || variants.length === 0}
+            title="提取或渲染缺失的模型预览缩略图"
+            className="h-7 px-2.5 rounded-lg bg-[#171B23] hover:bg-[#202634] disabled:opacity-45 border border-[#272D3A] text-[11.5px] text-[#C8D0DF] flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <ImageIcon
+              className={`w-3.5 h-3.5 text-[#8AB4FF] ${generatingThumbs ? 'animate-pulse' : ''}`}
+            />
+            <span className="hidden md:inline">
+              {generatingThumbs ? '生成中...' : '刷新缩略图'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Grid Content or Empty State */}
+      <div className="flex-1 overflow-y-auto p-4">
+        {variants.length === 0 ? (
+          <div className="h-full min-h-[340px] flex items-center justify-center">
+            <div className="max-w-md w-full rounded-2xl bg-[#14171D] border border-[#242A36] p-7 text-center space-y-4 shadow-xl">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-[#1A2233] border border-[#4F8CFF]/30 flex items-center justify-center">
+                <FolderSearch className="w-7 h-7 text-[#5E9BFF]" />
+              </div>
+              {hasActiveSearchOrFilter ? (
+                <>
+                  <div className="space-y-1.5">
+                    <h3 className="text-[15px] font-semibold text-[#F1F4F9]">
+                      未找到匹配的模型变体
+                    </h3>
+                    <p className="text-[12.5px] text-[#8B95A8]">
+                      当前搜索词或快速筛选条件未命中任何模型，试试清除筛选条件。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onResetFilters}
+                    className="h-9 px-4 rounded-lg bg-[#232A38] hover:bg-[#2B3446] text-[12.5px] font-medium text-white transition cursor-pointer"
+                  >
+                    重置搜索与筛选
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="space-y-1.5">
+                    <h3 className="text-[15px] font-semibold text-[#F1F4F9]">
+                      模型库尚未导入资产
+                    </h3>
+                    <p className="text-[12.5px] text-[#8B95A8] leading-relaxed">
+                      扫描工作目录将自动识别角色、皮肤变体、Blender/PMX/贴图/MD
+                      关联文件及 SavePoints 历史（全程只读，不会修改原文件）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onScanWorkspace}
+                    disabled={scanning}
+                    className="h-9 px-5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-60 text-[12.5px] font-semibold text-white inline-flex items-center gap-2 shadow-[0_2px_12px_rgba(79,140,255,0.3)] transition cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>
+                      {scanning ? '正在扫描工作区...' : `扫描 ${workspaceRoot} 导入模型库`}
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className={`grid ${GRID_CLASS_BY_SIZE[cardSize]}`}>
+            {variants.map((variant) => {
+              const selected = variant.id === selectedVariantId;
+              const activeBadges = BADGE_ROLES.filter(
+                (role) => (variant.fileCounts[role] ?? 0) > 0,
+              );
+
+              return (
+                <article
+                  key={variant.id}
+                  onClick={() => onSelectVariant(variant)}
+                  className={`group rounded-xl overflow-hidden bg-[#171B22] border transition-all duration-150 cursor-pointer flex flex-col ${
+                    selected
+                      ? 'border-[#4F8CFF] ring-2 ring-[#4F8CFF]/25 bg-[#1B2230] shadow-[0_8px_24px_rgba(0,0,0,0.45)]'
+                      : 'border-[#242A36] hover:border-[#374156] hover:bg-[#1B202A]'
+                  }`}
+                >
+                  {/* Visual Preview Frame */}
+                  <div
+                    className={`relative overflow-hidden bg-[#101319] ${
+                      cardSize === 'compact' ? 'aspect-[4/3]' : 'aspect-[16/11]'
+                    }`}
+                  >
+                    <VariantThumbnail variant={variant} />
+
+                    {/* Top-left Version Pill */}
+                    <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                      <span className="font-mono-num text-[11px] font-semibold px-2 py-0.5 rounded-md bg-[#0D1016]/85 backdrop-blur-sm border border-white/10 text-[#E6ECF7]">
+                        {variant.currentVersionLabel ??
+                          (variant.versionCount > 0 ? `v1.${variant.versionCount}` : '未快照')}
+                      </span>
+                      {variant.hasSavePoints && (
+                        <span
+                          title={`检测到 ${variant.savePointsCount || 1} 条 SavePoints 历史`}
+                          className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-[#0D1016]/85 backdrop-blur-sm border border-teal-400/50 text-teal-300 flex items-center gap-0.5 shadow"
+                        >
+                          <History className="w-2.5 h-2.5" />
+                          <span>SP</span>
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Top-right Formal Release Star Badge */}
+                    {variant.isRelease && (
+                      <div className="absolute top-2 right-2 px-2 py-0.5 rounded-md bg-[#0D1016]/85 backdrop-blur-sm border border-[#F5B942]/65 text-[#FFD57A] text-[10.5px] font-semibold flex items-center gap-1 shadow-md">
+                        <Star className="w-3 h-3 fill-[#F5B942] text-[#F5B942]" />
+                        <span>正式版</span>
+                      </div>
+                    )}
+
+                    {/* Bottom overlay gradient + relative time */}
+                    <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-[#101319]/90 to-transparent flex items-end justify-end px-2.5 pb-1.5">
+                      <span className="text-[10.5px] text-[#B7C0D1]/85">
+                        {formatRelativeTime(variant.updatedAt)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Card Body */}
+                  <div className="p-3 flex-1 flex flex-col gap-2">
+                    <div className="min-w-0">
+                      <h3
+                        className="text-[13.5px] font-semibold text-[#F0F3F8] truncate leading-snug"
+                        title={variant.name}
+                      >
+                        {variant.name}
+                      </h3>
+                      <div className="text-[11.5px] text-[#8A94A6] truncate mt-0.5">
+                        {variant.characterName}
+                        <span className="mx-1 text-[#50596B]">·</span>
+                        {variant.skinName}
+                        {variant.versionCount > 0 && (
+                          <span className="ml-1.5 text-[#6D778B] font-mono-num">
+                            ({variant.versionCount} 版)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Color-coded File Association Badges */}
+                    <div className="flex flex-wrap items-center gap-1">
+                      {activeBadges.length > 0 ? (
+                        activeBadges.map((role) => {
+                          const meta = FILE_ROLE_META[role];
+                          const count = variant.fileCounts[role];
+                          return (
+                            <span
+                              key={role}
+                              title={`${meta.label}: ${count} 个文件`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-semibold ${meta.pillClass}`}
+                            >
+                              <span>{meta.code}</span>
+                              <span className="opacity-80">{count}</span>
+                            </span>
+                          );
+                        })
+                      ) : (
+                        <span className="text-[10.5px] text-[#667084]">尚未索引关联文件</span>
+                      )}
+                    </div>
+
+                    {/* PMX Mini-Telemetry Footer */}
+                    {variant.pmxStats && (
+                      <div className="mt-auto pt-2 border-t border-[#222733] flex items-center justify-between text-[11px] font-mono-num text-[#929DB2]">
+                        <span className="truncate">
+                          {formatCompactCount(variant.pmxStats.vertexCount)} 顶点
+                          <span className="mx-1 text-[#4E5668]">·</span>
+                          {variant.pmxStats.boneCount} 骨
+                          <span className="mx-1 text-[#4E5668]">·</span>
+                          {variant.pmxStats.rigidBodyCount} 刚体
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

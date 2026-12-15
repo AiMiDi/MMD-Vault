@@ -1,0 +1,1046 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { RefreshCw, WifiOff } from 'lucide-react';
+import { ApiUnavailableError, vaultApi } from './api/vaultApi';
+import { BottomDock } from './components/BottomDock';
+import { ModelGrid } from './components/ModelGrid';
+import { Sidebar, type NavSelection } from './components/Sidebar';
+import { ToastHost, type ToastMessage } from './components/ToastHost';
+import { TopHeader } from './components/TopHeader';
+import { VersionInspector } from './components/VersionInspector';
+import { CompareModal } from './components/modals/CompareModal';
+import { ExportModal } from './components/modals/ExportModal';
+import { RestoreModal } from './components/modals/RestoreModal';
+import { SettingsModal } from './components/modals/SettingsModal';
+import { SnapshotModal } from './components/modals/SnapshotModal';
+import { TextureBrowserModal } from './components/modals/TextureBrowserModal';
+import { formatBytes } from './utils/format';
+import type {
+  AppSettings,
+  CardSizeKey,
+  CreateVersionRequest,
+  ExportReleaseRequest,
+  ExportReleaseResponse,
+  ExternalApp,
+  LibraryTreeResponse,
+  NasTestResponse,
+  QuickFilterKey,
+  RestoreVersionRequest,
+  SortKey,
+  TextureItem,
+  VariantDetailResponse,
+  VariantSummary,
+  VaultVerifyResponse,
+  VersionCompareResponse,
+  VersionRecord,
+} from './types/models';
+
+const EMPTY_LIBRARY: LibraryTreeResponse = {
+  characters: [],
+  stats: {
+    totalCharacters: 0,
+    totalVariants: 0,
+    totalVersions: 0,
+    totalBlobs: 0,
+    totalLogicalBytes: 0,
+    totalStoredBytes: 0,
+    savedBytes: 0,
+    dedupRatio: 0,
+  },
+};
+
+export function App() {
+  // Core library & connection state
+  const [library, setLibrary] = useState<LibraryTreeResponse>(EMPTY_LIBRARY);
+  const [settings, setSettings] = useState<AppSettings>(() => vaultApi.demo.settings());
+  const [offlineDemo, setOfflineDemo] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [canLaunchDesktop, setCanLaunchDesktop] = useState(true);
+
+  // Navigation, search, filter, sort
+  const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
+  const [searchQuery, setSearchQuery] = useState('');
+  const [quickFilter, setQuickFilter] = useState<QuickFilterKey>('all');
+  const [sortKey, setSortKey] = useState<SortKey>('updatedAt');
+  const [cardSize, setCardSize] = useState<CardSizeKey>('medium');
+
+  // Selected variant & detail
+  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
+  const [variantDetail, setVariantDetail] = useState<VariantDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
+  const [compareSelection, setCompareSelection] = useState<string[]>([]);
+
+  // Busy states
+  const [scanning, setScanning] = useState(false);
+  const [generatingThumbs, setGeneratingThumbs] = useState(false);
+  const [importingSavePoints, setImportingSavePoints] = useState(false);
+  const [pushingToNas, setPushingToNas] = useState(false);
+
+  // Modal states
+  const [snapshotOpen, setSnapshotOpen] = useState(false);
+  const [snapshotSubmitting, setSnapshotSubmitting] = useState(false);
+
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [comparePair, setComparePair] = useState<{ fromId: string; toId: string }>({
+    fromId: '',
+    toId: '',
+  });
+  const [compareResult, setCompareResult] = useState<VersionCompareResponse | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+
+  const [restoreTarget, setRestoreTarget] = useState<VersionRecord | null>(null);
+  const [restoreSubmitting, setRestoreSubmitting] = useState(false);
+
+  const [texturesOpen, setTexturesOpen] = useState(false);
+  const [textures, setTextures] = useState<TextureItem[]>([]);
+  const [texturesLoading, setTexturesLoading] = useState(false);
+
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportSubmitting, setExportSubmitting] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportReleaseResponse | null>(null);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [vaultVerifying, setVaultVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<VaultVerifyResponse | null>(null);
+  const [testingNas, setTestingNas] = useState(false);
+  const [nasTestResult, setNasTestResult] = useState<NasTestResponse | null>(null);
+
+  // Toasts
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const pushToast = useCallback(
+    (kind: ToastMessage['kind'], title: string, description?: string) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, title, description }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4600);
+    },
+    [],
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Flatten all variants for quick lookup
+  const allVariants = useMemo(() => {
+    const out: VariantSummary[] = [];
+    for (const ch of library.characters) {
+      for (const sk of ch.skins) {
+        for (const v of sk.variants) {
+          out.push(v);
+        }
+      }
+    }
+    return out;
+  }, [library]);
+
+  const selectedVariant = useMemo(
+    () => allVariants.find((v) => v.id === selectedVariantId) ?? null,
+    [allVariants, selectedVariantId],
+  );
+
+  const selectedVersion = useMemo(() => {
+    const versions = variantDetail?.versions ?? [];
+    if (versions.length === 0) return null;
+    return (
+      versions.find((v) => v.id === selectedVersionId) ??
+      versions.find((v) => v.id === variantDetail?.variant.activeVersionId) ??
+      versions[0]
+    );
+  }, [variantDetail, selectedVersionId]);
+
+  const activeFiles = useMemo(() => {
+    if (!variantDetail) return [];
+    return variantDetail.currentFiles.length > 0
+      ? variantDetail.currentFiles
+      : variantDetail.workingFiles;
+  }, [variantDetail]);
+
+  const nasConfigured = Boolean(settings.remoteVaultUrl?.trim());
+
+  // Initial & manual reload
+  const loadLibraryAndSettings = useCallback(
+    async (silent = false) => {
+      try {
+        const [lib, cfg, health] = await Promise.all([
+          vaultApi.getLibrary(),
+          vaultApi.getSettings().catch(() => vaultApi.demo.settings()),
+          vaultApi.getHealth().catch(() => null),
+        ]);
+        setOfflineDemo(false);
+        setLibrary(lib);
+        setSettings(cfg);
+        if (health) {
+          setCanLaunchDesktop(health.canLaunchDesktop);
+        } else {
+          setCanLaunchDesktop(!cfg.vaultRoot.startsWith('/'));
+        }
+
+        // Preserve selection if still present, else select first variant
+        const firstId = lib.characters[0]?.skins[0]?.variants[0]?.id ?? null;
+        setSelectedVariantId((prev) => {
+          if (
+            prev &&
+            lib.characters.some((c) =>
+              c.skins.some((s) => s.variants.some((v) => v.id === prev)),
+            )
+          ) {
+            return prev;
+          }
+          return firstId;
+        });
+        if (!silent) {
+          pushToast('success', '已连接本地模型仓库服务');
+        }
+      } catch (err) {
+        if (err instanceof ApiUnavailableError) {
+          setOfflineDemo(true);
+          const demoLib = vaultApi.demo.library();
+          setLibrary(demoLib);
+          setSettings(vaultApi.demo.settings());
+          const firstDemo = demoLib.characters[0]?.skins[2]?.variants[0]?.id ??
+            demoLib.characters[0]?.skins[0]?.variants[0]?.id ?? null;
+          setSelectedVariantId((prev) => prev ?? firstDemo);
+        } else {
+          pushToast(
+            'error',
+            '加载模型库失败',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    },
+    [pushToast],
+  );
+
+  useEffect(() => {
+    void loadLibraryAndSettings(true);
+  }, [loadLibraryAndSettings]);
+
+  // Fetch variant detail whenever selectedVariantId changes
+  const loadVariantDetail = useCallback(
+    async (variant: VariantSummary | null) => {
+      if (!variant) {
+        setVariantDetail(null);
+        setSelectedVersionId(null);
+        return;
+      }
+
+      if (offlineDemo) {
+        const demo = vaultApi.demo.variantDetail(variant.id);
+        setVariantDetail(demo);
+        setSelectedVersionId(demo?.variant.activeVersionId ?? demo?.versions[0]?.id ?? null);
+        return;
+      }
+
+      setDetailLoading(true);
+      try {
+        const detail = await vaultApi.getVariantDetail(variant.id, variant);
+        setVariantDetail(detail);
+        setSelectedVersionId((prev) => {
+          if (prev && detail.versions.some((v) => v.id === prev)) return prev;
+          return detail.variant.activeVersionId ?? detail.versions[0]?.id ?? null;
+        });
+      } catch (err) {
+        pushToast(
+          'error',
+          '加载变体详情失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  useEffect(() => {
+    setCompareSelection([]);
+    void loadVariantDetail(selectedVariant);
+  }, [selectedVariant?.id, offlineDemo]);
+
+  // Filtered & sorted variants for Center Grid
+  const { visibleVariants, breadcrumb } = useMemo(() => {
+    let pool: VariantSummary[] = [];
+    let crumbs: string[] = ['全部模型'];
+
+    if (navSelection.type === 'all') {
+      pool = allVariants;
+    } else if (navSelection.type === 'character') {
+      const ch = library.characters.find((c) => c.id === navSelection.characterId);
+      if (ch) {
+        crumbs = [ch.name];
+        pool = ch.skins.flatMap((s) => s.variants);
+      }
+    } else {
+      const ch = library.characters.find((c) => c.id === navSelection.characterId);
+      const sk = ch?.skins.find((s) => s.id === navSelection.skinId);
+      if (ch && sk) {
+        crumbs = [ch.name, sk.name];
+        pool = sk.variants;
+      }
+    }
+
+    // Apply quick filter
+    pool = pool.filter((v) => {
+      if (quickFilter === 'hasPmx') return v.fileCounts.pmx > 0 || v.pmxStats != null;
+      if (quickFilter === 'hasBlend') return v.fileCounts.blend > 0;
+      if (quickFilter === 'releaseOnly') return v.isRelease;
+      if (quickFilter === 'hasSavePoints') return v.hasSavePoints || v.savePointsCount > 0;
+      return true;
+    });
+
+    // Apply instant search
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      pool = pool.filter((v) => {
+        const haystack = [
+          v.name,
+          v.characterName,
+          v.skinName,
+          v.workDir,
+          v.latestMessage ?? '',
+          v.currentVersionLabel ?? '',
+          ...v.tags,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(q);
+      });
+    }
+
+    // Apply sort
+    const sorted = [...pool].sort((a, b) => {
+      if (sortKey === 'name') return a.name.localeCompare(b.name, 'zh-CN');
+      if (sortKey === 'versionCount') return b.versionCount - a.versionCount;
+      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+    });
+
+    return { visibleVariants: sorted, breadcrumb: crumbs };
+  }, [allVariants, library.characters, navSelection, quickFilter, searchQuery, sortKey]);
+
+  // ---------- Handlers ----------
+
+  const handleReconnect = async () => {
+    setReconnecting(true);
+    try {
+      await loadLibraryAndSettings(false);
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  const handleScanWorkspace = async () => {
+    if (offlineDemo) {
+      pushToast('info', '当前处于离线预览模式', '启动本地后端服务后即可扫描真实工作区目录');
+      return;
+    }
+    setScanning(true);
+    try {
+      const summary = await vaultApi.scanWorkspace();
+      await loadLibraryAndSettings(true);
+      if (selectedVariant) {
+        await loadVariantDetail(selectedVariant);
+      }
+      pushToast(
+        'success',
+        '工作区扫描完成',
+        `发现 ${summary.charactersFound} 角色 · ${summary.variantsFound} 变体（新增 ${summary.newVariants}），索引 ${summary.filesIndexed} 个文件`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '扫描工作区失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleRefreshThumbnails = async () => {
+    if (offlineDemo) {
+      pushToast('info', '离线预览模式', '连接本地后端后可从 .blend / Blender 渲染提取缩略图');
+      return;
+    }
+    setGeneratingThumbs(true);
+    try {
+      const res = await vaultApi.generateThumbnails();
+      await loadLibraryAndSettings(true);
+      pushToast(
+        'success',
+        '缩略图刷新完成',
+        `新生成 ${res.generated} 张，跳过 ${res.skipped} 张${res.failed > 0 ? `，失败 ${res.failed} 张` : ''}`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '生成缩略图失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setGeneratingThumbs(false);
+    }
+  };
+
+  const handlePushVersionToNas = useCallback(
+    async (version: VersionRecord) => {
+      if (!settings.remoteVaultUrl?.trim()) {
+        pushToast('info', '尚未配置 NAS 远程地址', '请在「仓库与软件设置」中填写 NAS 服务地址');
+        return;
+      }
+      if (offlineDemo) {
+        pushToast(
+          'success',
+          `离线演示：已模拟推送 ${version.versionLabel} 至 NAS`,
+          '上传 1 个变更对象块 (6.1 MB)，跳过 8 个未改动贴图块，节省传输 22.3 MB',
+        );
+        return;
+      }
+      setPushingToNas(true);
+      try {
+        const res = await vaultApi.pushVersionToNas(
+          version.id,
+          settings.remoteVaultUrl,
+          settings.remoteApiToken,
+        );
+        pushToast(
+          'success',
+          `已推送 ${version.versionLabel} 至 NAS`,
+          `上传 ${res.uploadedBlobs} 个新块 (${formatBytes(res.uploadedBytes)})，跳过 ${res.skippedBlobs} 个未改动块，节省传输 ${formatBytes(res.savedBytes)}`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          `推送 ${version.versionLabel} 至 NAS 失败`,
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setPushingToNas(false);
+      }
+    },
+    [offlineDemo, pushToast, settings.remoteApiToken, settings.remoteVaultUrl],
+  );
+
+  const handleTestNasConnection = async (remoteUrl: string, apiToken?: string) => {
+    const trimmed = remoteUrl.trim();
+    if (!trimmed) return;
+    if (offlineDemo) {
+      setNasTestResult({
+        ok: true,
+        latencyMs: 12,
+        remoteStats: library.stats,
+        error: null,
+      });
+      return;
+    }
+    setTestingNas(true);
+    try {
+      const res = await vaultApi.testNasConnection(trimmed, apiToken);
+      setNasTestResult(res);
+      pushToast(
+        res.ok ? 'success' : 'error',
+        res.ok ? `NAS 连接成功 (${res.latencyMs} ms)` : 'NAS 连接失败',
+        res.ok ? trimmed : res.error || undefined,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNasTestResult({ ok: false, latencyMs: 0, remoteStats: null, error: msg });
+      pushToast('error', 'NAS 连接测试失败', msg);
+    } finally {
+      setTestingNas(false);
+    }
+  };
+
+  const handleCreateSnapshot = async (req: CreateVersionRequest, pushToNas: boolean) => {
+    if (!selectedVariant) return;
+    setSnapshotSubmitting(true);
+    try {
+      if (offlineDemo) {
+        const newVer: VersionRecord = {
+          id: `demo-ver-${Date.now()}`,
+          variantId: selectedVariant.id,
+          parentVersionId: variantDetail?.versions[0]?.id ?? null,
+          branchName: req.branchName,
+          versionLabel: req.versionLabel || 'v1.5',
+          message: req.message,
+          isRelease: req.isRelease,
+          sourceType: 'snapshot',
+          sourceRef: null,
+          thumbnailPath: null,
+          totalRawSize: 176_100_000,
+          totalStoredSize: 54_800_000,
+          fileCount: activeFiles.length || 9,
+          pmxStats: selectedVariant.pmxStats,
+          createdAt: new Date().toISOString(),
+        };
+        setVariantDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                variant: {
+                  ...prev.variant,
+                  activeVersionId: newVer.id,
+                  currentVersionLabel: newVer.versionLabel,
+                  isRelease: newVer.isRelease || prev.variant.isRelease,
+                  versionCount: prev.versions.length + 1,
+                },
+                versions: [newVer, ...prev.versions],
+              }
+            : prev,
+        );
+        setSelectedVersionId(newVer.id);
+        setSnapshotOpen(false);
+        pushToast(
+          'success',
+          `离线演示：已创建快照 ${newVer.versionLabel}`,
+          pushToNas ? '已模拟同步至 NAS 远程历史仓库' : undefined,
+        );
+        return;
+      }
+
+      const created = await vaultApi.createVersion(selectedVariant.id, req);
+      setSnapshotOpen(false);
+      await loadLibraryAndSettings(true);
+      await loadVariantDetail(selectedVariant);
+      setSelectedVersionId(created.id);
+      pushToast(
+        'success',
+        `快照 ${created.versionLabel} 创建成功`,
+        `${created.fileCount} 个文件已通过 BLAKE3 去重归档`,
+      );
+      if (pushToNas && settings.remoteVaultUrl?.trim()) {
+        await handlePushVersionToNas(created);
+      }
+    } catch (err) {
+      pushToast(
+        'error',
+        '创建版本快照失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setSnapshotSubmitting(false);
+    }
+  };
+
+  const runCompare = useCallback(
+    async (fromId: string, toId: string) => {
+      setComparePair({ fromId, toId });
+      setCompareError(null);
+
+      if (!fromId || !toId || fromId === toId) {
+        setCompareResult(null);
+        setCompareError('请选择两个不同的版本进行对比');
+        return;
+      }
+
+      if (offlineDemo) {
+        const versions = variantDetail?.versions ?? [];
+        const a = versions.find((v) => v.id === fromId);
+        const b = versions.find((v) => v.id === toId);
+        if (a && b) {
+          setCompareResult(vaultApi.demo.compare(a, b));
+        }
+        return;
+      }
+
+      setCompareLoading(true);
+      try {
+        const res = await vaultApi.compareVersions(fromId, toId);
+        setCompareResult(res);
+      } catch (err) {
+        setCompareResult(null);
+        setCompareError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setCompareLoading(false);
+      }
+    },
+    [offlineDemo, variantDetail?.versions],
+  );
+
+  const handleOpenCompare = (fromId: string, toId: string) => {
+    setCompareOpen(true);
+    void runCompare(fromId, toId);
+  };
+
+  const handleRestoreSubmit = async (req: RestoreVersionRequest) => {
+    if (!restoreTarget) return;
+    setRestoreSubmitting(true);
+    try {
+      if (offlineDemo) {
+        setRestoreTarget(null);
+        pushToast(
+          'success',
+          `离线演示：已模拟恢复 ${restoreTarget.versionLabel}`,
+          req.createSafetyBackup ? '已模拟生成 safety-backup 安全备份' : undefined,
+        );
+        return;
+      }
+
+      const res = await vaultApi.restoreVersion(restoreTarget.id, req);
+      setRestoreTarget(null);
+      await loadLibraryAndSettings(true);
+      if (selectedVariant) await loadVariantDetail(selectedVariant);
+      pushToast(
+        'success',
+        `已恢复 ${res.restoredFiles} 个文件`,
+        res.safetyBackupLabel
+          ? `已先自动创建备份 ${res.safetyBackupLabel}，还原至 ${res.targetDir}`
+          : `还原至 ${res.targetDir}`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '恢复版本失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setRestoreSubmitting(false);
+    }
+  };
+
+  const handleToggleRelease = async (version: VersionRecord) => {
+    const nextState = !version.isRelease;
+    try {
+      if (offlineDemo) {
+        setVariantDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                versions: prev.versions.map((v) =>
+                  v.id === version.id ? { ...v, isRelease: nextState } : v,
+                ),
+              }
+            : prev,
+        );
+        pushToast(
+          'success',
+          nextState ? `已将 ${version.versionLabel} 标记为正式版` : `已取消 ${version.versionLabel} 的正式版标记`,
+        );
+        return;
+      }
+
+      await vaultApi.setVersionRelease(version.id, nextState);
+      await loadLibraryAndSettings(true);
+      if (selectedVariant) await loadVariantDetail(selectedVariant);
+      pushToast(
+        'success',
+        nextState ? `已将 ${version.versionLabel} 设为正式版` : `已取消 ${version.versionLabel} 正式版标记`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '更新正式版状态失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const handleImportSavePoints = async () => {
+    if (!selectedVariant) return;
+    if (offlineDemo) {
+      pushToast('info', '离线预览模式', '连接本地后端后可自动导入 SavePoints 历史快照');
+      return;
+    }
+    setImportingSavePoints(true);
+    try {
+      const res = await vaultApi.importSavePoints(selectedVariant.id);
+      await loadLibraryAndSettings(true);
+      await loadVariantDetail(selectedVariant);
+      pushToast(
+        'success',
+        'SavePoints 导入完成',
+        `新导入 ${res.importedCount} 条历史快照，跳过已存在 ${res.skippedCount} 条`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '导入 SavePoints 失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setImportingSavePoints(false);
+    }
+  };
+
+  const handleOpenTextures = async () => {
+    setTexturesOpen(true);
+    if (offlineDemo) {
+      setTextures(vaultApi.demo.textures());
+      return;
+    }
+
+    if (!selectedVersion) {
+      const workingTextures: TextureItem[] = activeFiles
+        .filter((f) => f.role === 'texture')
+        .map((f) => ({
+          relPath: f.relPath,
+          absSourcePath: f.absSourcePath,
+          blake3Hash: f.blake3Hash,
+          rawSize: f.rawSize,
+          width: null,
+          height: null,
+          format: null,
+        }));
+      setTextures(workingTextures);
+      return;
+    }
+
+    setTexturesLoading(true);
+    try {
+      const items = await vaultApi.getVersionTextures(selectedVersion.id);
+      setTextures(items);
+    } catch (err) {
+      pushToast(
+        'error',
+        '读取贴图列表失败',
+        err instanceof Error ? err.message : String(err),
+      );
+      setTextures([]);
+    } finally {
+      setTexturesLoading(false);
+    }
+  };
+
+  const handleExportSubmit = async (req: ExportReleaseRequest) => {
+    if (!selectedVersion) return;
+    setExportSubmitting(true);
+    try {
+      if (offlineDemo) {
+        setExportResult({
+          outputPath: req.asZip ? `${req.outputDir}.zip` : req.outputDir,
+          fileCount: activeFiles.length || 6,
+          totalBytes: 24_800_000,
+          isZip: req.asZip,
+        });
+        pushToast('success', '离线演示：发布包预览生成成功');
+        return;
+      }
+
+      const res = await vaultApi.exportReleasePackage(selectedVersion.id, req);
+      setExportResult(res);
+      pushToast('success', '发布包导出成功', res.outputPath);
+    } catch (err) {
+      pushToast(
+        'error',
+        '导出发布包失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setExportSubmitting(false);
+    }
+  };
+
+  const handleLaunchApp = async (app: ExternalApp, targetPath: string) => {
+    if (!targetPath) return;
+    if (!canLaunchDesktop) {
+      if (app === 'explorer') {
+        await handleCopyPath(targetPath);
+      } else {
+        pushToast('info', '当前为 NAS 网页模式', '请在本地电脑客户端中启动外部 3D 软件');
+      }
+      return;
+    }
+    if (offlineDemo) {
+      pushToast('info', `离线预览：将使用 ${app} 打开`, targetPath);
+      return;
+    }
+    try {
+      await vaultApi.launchExternalApp(app, targetPath);
+      const appNames: Record<ExternalApp, string> = {
+        blender: 'Blender',
+        pmxeditor: 'PmxEditor',
+        md: 'Marvelous Designer',
+        explorer: '资源管理器',
+      };
+      pushToast('success', `已启动 ${appNames[app]}`, targetPath);
+    } catch (err) {
+      if (app === 'explorer') {
+        await handleCopyPath(targetPath);
+        return;
+      }
+      pushToast(
+        'error',
+        '启动外部程序失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const handleCopyPath = async (path: string) => {
+    try {
+      await navigator.clipboard.writeText(path);
+      pushToast('info', '已复制目录路径', path);
+    } catch {
+      pushToast('info', '工作目录路径', path);
+    }
+  };
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    setSettingsSaving(true);
+    try {
+      if (offlineDemo) {
+        setSettings(next);
+        setSettingsOpen(false);
+        pushToast('success', '离线预览：配置已暂存');
+        return;
+      }
+      const saved = await vaultApi.updateSettings(next);
+      setSettings(saved);
+      setSettingsOpen(false);
+      await loadLibraryAndSettings(true);
+      pushToast('success', '仓库与软件设置已保存');
+    } catch (err) {
+      pushToast(
+        'error',
+        '保存设置失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+
+  const handleVerifyVault = async () => {
+    if (offlineDemo) {
+      setVerifyResult({
+        ok: true,
+        checkedBlobs: library.stats.totalBlobs,
+        corruptedBlobs: [],
+        missingBlobs: [],
+        unreferencedBlobs: 0,
+        stats: library.stats,
+      });
+      return;
+    }
+    setVaultVerifying(true);
+    try {
+      const res = await vaultApi.verifyVault();
+      setVerifyResult(res);
+      setLibrary((prev) => ({ ...prev, stats: res.stats }));
+      pushToast(
+        res.ok ? 'success' : 'error',
+        res.ok ? '仓库完整性校验通过' : '检测到仓库对象异常',
+        `共校验 ${res.checkedBlobs} 个 BLAKE3 对象块`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '校验仓库失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setVaultVerifying(false);
+    }
+  };
+
+  const toggleCompareSelection = (versionId: string) => {
+    setCompareSelection((prev) => {
+      if (prev.includes(versionId)) return prev.filter((id) => id !== versionId);
+      if (prev.length >= 2) return [prev[1], versionId];
+      return [...prev, versionId];
+    });
+  };
+
+  return (
+    <div className="h-screen w-screen bg-[#0F1115] text-[#ECEEF2] flex flex-col overflow-hidden">
+      {/* Offline Fallback Banner (ONLY shown when backend is unreachable) */}
+      {offlineDemo && (
+        <div className="h-8 shrink-0 bg-amber-500/15 border-b border-amber-500/35 px-4 flex items-center justify-between text-[12px] text-amber-200 select-none">
+          <div className="flex items-center gap-2 min-w-0">
+            <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="truncate">
+              <strong>后端未连接 — 显示离线预览数据</strong>
+              <span className="hidden sm:inline text-amber-200/80 ml-2">
+                （等待本地服务 http://127.0.0.1:17420 启动）
+              </span>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleReconnect}
+            disabled={reconnecting}
+            className="h-6 px-2.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
+            <span>{reconnecting ? '连接中...' : '重新连接'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* 1. Top Header Bar */}
+      <TopHeader
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        quickFilter={quickFilter}
+        onQuickFilterChange={setQuickFilter}
+        stats={library.stats}
+        scanning={scanning}
+        onScanWorkspace={handleScanWorkspace}
+        onOpenSettings={() => {
+          setVerifyResult(null);
+          setNasTestResult(null);
+          setSettingsOpen(true);
+        }}
+        onOpenSnapshot={() => setSnapshotOpen(true)}
+        canCreateSnapshot={Boolean(selectedVariant)}
+      />
+
+      {/* 2+3+4. Main 3-Pane Studio Workspace */}
+      <main className="flex-1 min-h-0 flex overflow-hidden">
+        <Sidebar
+          characters={library.characters}
+          stats={library.stats}
+          selection={navSelection}
+          onSelect={setNavSelection}
+          onOpenSettings={() => {
+            setVerifyResult(null);
+            setSettingsOpen(true);
+          }}
+        />
+
+        <ModelGrid
+          breadcrumb={breadcrumb}
+          variants={visibleVariants}
+          selectedVariantId={selectedVariantId}
+          onSelectVariant={(v) => setSelectedVariantId(v.id)}
+          sortKey={sortKey}
+          onSortChange={setSortKey}
+          cardSize={cardSize}
+          onCardSizeChange={setCardSize}
+          workspaceRoot={settings.workspaceRoot}
+          scanning={scanning}
+          generatingThumbs={generatingThumbs}
+          onScanWorkspace={handleScanWorkspace}
+          onRefreshThumbnails={handleRefreshThumbnails}
+          hasActiveSearchOrFilter={searchQuery.trim().length > 0 || quickFilter !== 'all'}
+          onResetFilters={() => {
+            setSearchQuery('');
+            setQuickFilter('all');
+          }}
+        />
+
+        <VersionInspector
+          variant={selectedVariant}
+          detail={variantDetail}
+          loading={detailLoading}
+          selectedVersionId={selectedVersion?.id ?? null}
+          onSelectVersion={setSelectedVersionId}
+          compareSelection={compareSelection}
+          onToggleCompareSelection={toggleCompareSelection}
+          onClearCompareSelection={() => setCompareSelection([])}
+          onOpenCompare={handleOpenCompare}
+          onOpenRestore={(ver) => setRestoreTarget(ver)}
+          onToggleRelease={handleToggleRelease}
+          onImportSavePoints={handleImportSavePoints}
+          importingSavePoints={importingSavePoints}
+          nasConfigured={nasConfigured}
+          pushingToNas={pushingToNas}
+          onPushToNas={(ver) => void handlePushVersionToNas(ver)}
+          onOpenSnapshot={() => setSnapshotOpen(true)}
+          onOpenFolder={(p) => handleLaunchApp('explorer', p)}
+          onCopyPath={handleCopyPath}
+        />
+      </main>
+
+      {/* 5. Bottom Software & Action Dock */}
+      <BottomDock
+        variant={selectedVariant}
+        selectedVersion={selectedVersion}
+        files={activeFiles}
+        canLaunchDesktop={canLaunchDesktop}
+        onLaunchApp={handleLaunchApp}
+        onCopyPath={handleCopyPath}
+        onOpenTextures={handleOpenTextures}
+        onOpenExport={() => {
+          setExportResult(null);
+          setExportOpen(true);
+        }}
+      />
+
+      {/* 6. Rich Modals */}
+      <SnapshotModal
+        open={snapshotOpen}
+        onClose={() => setSnapshotOpen(false)}
+        variant={selectedVariant}
+        detail={variantDetail}
+        submitting={snapshotSubmitting}
+        nasConfigured={nasConfigured}
+        nasUrl={settings.remoteVaultUrl}
+        defaultAutoPushToNas={Boolean(settings.autoPushToNas)}
+        onSubmit={handleCreateSnapshot}
+      />
+
+      <CompareModal
+        open={compareOpen}
+        onClose={() => setCompareOpen(false)}
+        variantName={selectedVariant?.name ?? ''}
+        versions={variantDetail?.versions ?? []}
+        fromVersionId={comparePair.fromId}
+        toVersionId={comparePair.toId}
+        onChangePair={(a, b) => void runCompare(a, b)}
+        compareResult={compareResult}
+        loading={compareLoading}
+        error={compareError}
+      />
+
+      <RestoreModal
+        open={Boolean(restoreTarget)}
+        onClose={() => setRestoreTarget(null)}
+        variant={selectedVariant}
+        version={restoreTarget}
+        defaultAutoBackup={settings.autoSafetyBackup}
+        submitting={restoreSubmitting}
+        onSubmit={handleRestoreSubmit}
+      />
+
+      <TextureBrowserModal
+        open={texturesOpen}
+        onClose={() => setTexturesOpen(false)}
+        titleSubtitle={
+          selectedVariant
+            ? `${selectedVariant.name}${selectedVersion ? ` · ${selectedVersion.versionLabel}` : ''}`
+            : ''
+        }
+        textures={textures}
+        loading={texturesLoading}
+      />
+
+      <ExportModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        variant={selectedVariant}
+        version={selectedVersion}
+        files={activeFiles}
+        vaultRoot={settings.vaultRoot}
+        submitting={exportSubmitting}
+        result={exportResult}
+        onSubmit={handleExportSubmit}
+        onOpenFolder={(p) => handleLaunchApp('explorer', p)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        stats={library.stats}
+        saving={settingsSaving}
+        verifying={vaultVerifying}
+        verifyResult={verifyResult}
+        testingNas={testingNas}
+        nasTestResult={nasTestResult}
+        onSave={handleSaveSettings}
+        onVerifyVault={handleVerifyVault}
+        onTestNas={handleTestNasConnection}
+      />
+
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,69 @@
+# ==============================================================================
+# .gitignore — 3D Character Model Version Manager (mmd-vault)
+# ==============================================================================
+
+# Rust build outputs & debug symbols
+target/
+**/target/
+**/*.rs.bk
+*.exe
+*.pdb
+*.dll
+
+# Node / frontend dependencies & build outputs
+node_modules/
+**/node_modules/
+dist/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Tauri generated artifacts
+src-tauri/gen/
+
+# Python caches, test caches & virtual environments
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+.pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local runtime vault data, mounted NAS volumes & exported archives
+.vault/
+vault/
+data/
+models/
+deploy/out/
+
+# Local machine discovery & private import plans (contains user's local directory inventory)
+docs/workspace-discovery.md
+docs/version-import-plan.json
+
+# Secrets & local environment overrides
+.env
+.env.*
+!.env.example
+
+# Logs, archives & temporary files
+*.log
+*.zip
+*.tar
+*.tar.*
+*.tgz
+*.7z
+*.rar
+*.sha256
+*.tmp
+*.bak
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

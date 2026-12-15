@@ -1,0 +1,322 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Camera, CloudUpload, GitBranch, Loader2, Star } from 'lucide-react';
+import type {
+  CreateVersionRequest,
+  VariantDetailResponse,
+  VariantSummary,
+  VersionFile,
+} from '../../types/models';
+import { FILE_ROLE_META, formatBytes, suggestNextVersionLabel } from '../../utils/format';
+import { ModalShell } from './ModalShell';
+
+interface SnapshotModalProps {
+  open: boolean;
+  onClose: () => void;
+  variant: VariantSummary | null;
+  detail: VariantDetailResponse | null;
+  submitting: boolean;
+  nasConfigured: boolean;
+  nasUrl?: string;
+  defaultAutoPushToNas: boolean;
+  onSubmit: (req: CreateVersionRequest, pushToNas: boolean) => Promise<void>;
+}
+
+type ChangeState = 'added' | 'modified' | 'unchanged';
+
+export function SnapshotModal({
+  open,
+  onClose,
+  variant,
+  detail,
+  submitting,
+  nasConfigured,
+  nasUrl,
+  defaultAutoPushToNas,
+  onSubmit,
+}: SnapshotModalProps) {
+  const [branchName, setBranchName] = useState('main');
+  const [versionLabel, setVersionLabel] = useState('v1.0');
+  const [message, setMessage] = useState('');
+  const [isRelease, setIsRelease] = useState(false);
+  const [pushToNas, setPushToNas] = useState(false);
+
+  const versions = detail?.versions ?? [];
+
+  const existingBranches = useMemo(() => {
+    const set = new Set<string>(['main']);
+    for (const v of versions) {
+      if (v.branchName && v.branchName !== 'safety-backup') set.add(v.branchName);
+    }
+    return Array.from(set);
+  }, [versions]);
+
+  useEffect(() => {
+    if (!open) return;
+    const defaultBranch = versions[0]?.branchName && versions[0].branchName !== 'safety-backup'
+      ? versions[0].branchName
+      : 'main';
+    setBranchName(defaultBranch);
+    setVersionLabel(suggestNextVersionLabel(versions, defaultBranch));
+    setMessage('');
+    setIsRelease(false);
+    setPushToNas(nasConfigured && defaultAutoPushToNas);
+  }, [open, variant?.id, nasConfigured, defaultAutoPushToNas]);
+
+  const filePreview = useMemo(() => {
+    const working = detail?.workingFiles ?? [];
+    const current = detail?.currentFiles ?? [];
+    const sourceList: VersionFile[] = working.length > 0 ? working : current;
+    const prevByPath = new Map<string, VersionFile>();
+    for (const f of current) prevByPath.set(f.relPath, f);
+
+    return sourceList.map((file) => {
+      const prev = prevByPath.get(file.relPath);
+      let state: ChangeState = 'unchanged';
+      if (!prev) {
+        state = current.length === 0 ? 'added' : 'added';
+      } else if (
+        (file.blake3Hash && prev.blake3Hash && file.blake3Hash !== prev.blake3Hash) ||
+        file.rawSize !== prev.rawSize
+      ) {
+        state = 'modified';
+      }
+      return { file, state };
+    });
+  }, [detail]);
+
+  const changedCount = filePreview.filter((i) => i.state !== 'unchanged').length;
+  const totalSize = filePreview.reduce((s, i) => s + i.file.rawSize, 0);
+
+  const handleBranchPick = (b: string) => {
+    setBranchName(b);
+    setVersionLabel(suggestNextVersionLabel(versions, b));
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!variant) return;
+    await onSubmit(
+      {
+        versionLabel: versionLabel.trim() || undefined,
+        branchName: branchName.trim() || 'main',
+        message: message.trim() || `快照 ${versionLabel.trim() || '新版本'}`,
+        isRelease,
+      },
+      nasConfigured && pushToNas,
+    );
+  };
+
+  return (
+    <ModalShell
+      open={open && Boolean(variant)}
+      onClose={onClose}
+      title="新建版本快照"
+      subtitle={
+        variant
+          ? `${variant.characterName} / ${variant.skinName} · ${variant.name}`
+          : undefined
+      }
+      icon={
+        <div className="w-8 h-8 rounded-lg bg-[#4F8CFF]/15 border border-[#4F8CFF]/35 flex items-center justify-center">
+          <Camera className="w-4 h-4 text-[#5E9BFF]" />
+        </div>
+      }
+      maxWidthClass="max-w-xl"
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="h-8.5 px-3.5 rounded-lg bg-[#1D222E] hover:bg-[#252C3B] text-[12.5px] text-[#CBD3E1] transition cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            form="snapshot-create-form"
+            disabled={submitting}
+            className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12.5px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+          >
+            {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{submitting ? '正在归档去重...' : '创建版本快照'}</span>
+          </button>
+        </>
+      }
+    >
+      <form id="snapshot-create-form" onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <label className="block text-[12px] font-medium text-[#C5CEDE]">版本号</label>
+            <input
+              type="text"
+              value={versionLabel}
+              onChange={(e) => setVersionLabel(e.target.value)}
+              placeholder="例如 v1.5"
+              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[13px] text-white focus:outline-none focus:border-[#4F8CFF]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-[12px] font-medium text-[#C5CEDE] flex items-center gap-1">
+              <GitBranch className="w-3.5 h-3.5 text-[#5E9BFF]" />
+              <span>分支名称</span>
+            </label>
+            <input
+              type="text"
+              value={branchName}
+              onChange={(e) => setBranchName(e.target.value)}
+              placeholder="main"
+              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[13px] text-white focus:outline-none focus:border-[#4F8CFF]"
+            />
+            {existingBranches.length > 1 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {existingBranches.map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    onClick={() => handleBranchPick(b)}
+                    className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono-num cursor-pointer transition ${
+                      branchName === b
+                        ? 'bg-[#26344E] text-[#8AB4FF]'
+                        : 'bg-[#1A1F29] text-[#8C96A8] hover:text-white'
+                    }`}
+                  >
+                    {b}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Changelog */}
+        <div className="space-y-1.5">
+          <label className="block text-[12px] font-medium text-[#C5CEDE]">版本备注 / 变更说明</label>
+          <textarea
+            rows={3}
+            value={message}
+            onChange={(e) => setMessage(e.target.value)}
+            placeholder="例如：腰部物理阻尼调校、修复五圈裙摆穿插、更新丝绸反光贴图..."
+            className="w-full p-3 rounded-lg bg-[#0F1218] border border-[#2A3140] text-[12.5px] text-white placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF] resize-none"
+          />
+        </div>
+
+        {/* Release Toggle */}
+        <label className="flex items-center justify-between p-3 rounded-xl bg-[#10141C] border border-[#252C3A] cursor-pointer hover:border-[#364054] transition">
+          <div className="flex items-center gap-2.5">
+            <Star
+              className={`w-4 h-4 ${
+                isRelease ? 'fill-[#F5B942] text-[#F5B942]' : 'text-[#7C869A]'
+              }`}
+            />
+            <div>
+              <div className="text-[12.5px] font-medium text-[#E8EDF7]">标记为正式版</div>
+              <div className="text-[11px] text-[#7D879B]">
+                正式版会在网格与时间线中高亮金色徽章，便于筛选与发布导出
+              </div>
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={isRelease}
+            onChange={(e) => setIsRelease(e.target.checked)}
+            className="w-4 h-4 accent-[#F5B942] cursor-pointer"
+          />
+        </label>
+
+        {/* Optional Sync to NAS Toggle (only when NAS remoteVaultUrl is configured) */}
+        {nasConfigured && (
+          <label className="flex items-center justify-between p-3 rounded-xl bg-[#101622] border border-[#283B5E] cursor-pointer hover:border-[#3D598C] transition">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <CloudUpload
+                className={`w-4 h-4 shrink-0 ${
+                  pushToNas ? 'text-[#5E9BFF]' : 'text-[#7C869A]'
+                }`}
+              />
+              <div className="min-w-0">
+                <div className="text-[12.5px] font-medium text-[#E8EDF7]">
+                  保存后同步到 NAS
+                </div>
+                <div className="text-[11px] text-[#7D8BA6] truncate font-mono-num">
+                  仅增量上传未存在于 {nasUrl || 'NAS'} 的新对象块
+                </div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={pushToNas}
+              onChange={(e) => setPushToNas(e.target.checked)}
+              className="w-4 h-4 accent-[#4F8CFF] cursor-pointer shrink-0"
+            />
+          </label>
+        )}
+
+        {/* File Preview List */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span className="font-medium text-[#C4CDDD]">
+              待快照文件预览 ({filePreview.length} 个文件 · {formatBytes(totalSize)})
+            </span>
+            <span className="text-[#8893A7]">
+              {changedCount > 0 ? (
+                <span className="text-amber-300 font-medium">{changedCount} 项较上版有变更</span>
+              ) : (
+                <span>未变更文件将通过 BLAKE3 自动去重秒存</span>
+              )}
+            </span>
+          </div>
+
+          <div className="max-h-48 overflow-y-auto rounded-xl bg-[#0E1117] border border-[#232936] divide-y divide-[#1A1F29]">
+            {filePreview.length === 0 ? (
+              <div className="p-4 text-center text-[12px] text-[#737D91]">
+                后端将在创建快照时直接扫描工作目录并索引关联文件
+              </div>
+            ) : (
+              filePreview.map(({ file, state }) => {
+                const roleMeta = FILE_ROLE_META[file.role];
+                return (
+                  <div
+                    key={file.id}
+                    className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11.5px]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`px-1.5 py-0.2 rounded border text-[9.5px] font-mono-num font-semibold shrink-0 ${roleMeta.pillClass}`}
+                      >
+                        {roleMeta.code}
+                      </span>
+                      <span className="truncate font-mono-num text-[#CBD3E1]" title={file.relPath}>
+                        {file.relPath}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono-num text-[11px] text-[#7A8499]">
+                        {formatBytes(file.rawSize)}
+                      </span>
+                      {state === 'added' && (
+                        <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                          新增
+                        </span>
+                      )}
+                      {state === 'modified' && (
+                        <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 text-[10px]">
+                          已修改
+                        </span>
+                      )}
+                      {state === 'unchanged' && (
+                        <span className="px-1.5 py-0.2 rounded bg-slate-500/15 text-[#7F899D] text-[10px]">
+                          复用去重
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}

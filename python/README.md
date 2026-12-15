@@ -1,0 +1,147 @@
+# `model-vault-worker` (Python Sidecar, Thumbnail Pipeline & MCP Server)
+
+Python sidecar package for the local **3D Character Model Version Manager** (`f:\blender\model-manager`).
+
+- **Strictly read-only** on all `.blend`, `.pmx`, and texture files in your workspace.
+- Thumbnails are written **only** to the explicit `--out` path passed by the caller.
+- Zero mandatory third-party dependencies (uses `Pillow` and `zstandard` when installed, with pure-Python fallbacks for PNG writing and image metadata).
+
+---
+
+## Installation (Editable / Local)
+
+```powershell
+cd f:\blender\model-manager\python
+pip install -e ".[full]"
+```
+
+Or run directly without installing by setting `PYTHONPATH=f:\blender\model-manager\python`.
+
+---
+
+## CLI Usage (`python -m model_vault_worker`)
+
+All commands emit UTF-8 camelCase JSON to `stdout`.
+
+### 1. Health Check
+
+```powershell
+python -m model_vault_worker health
+```
+
+Example output:
+```json
+{
+  "ok": true,
+  "workerVersion": "0.1.0",
+  "pythonVersion": "3.13.2",
+  "pythonExecutable": "C:\\Users\\aimidi\\miniconda3\\python.exe",
+  "pillowAvailable": true,
+  "pillowVersion": "12.1.0",
+  "zstandardAvailable": true,
+  "zstandardVersion": "0.23.0",
+  "mcpSdkAvailable": false,
+  "blenderAvailable": true,
+  "blenderPath": "E:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe",
+  "blenderVersion": "Blender 5.3.1"
+}
+```
+
+### 2. Smart Thumbnail Pipeline (`thumb`)
+
+```powershell
+python -m model_vault_worker thumb `
+  --work-dir "F:\blender\安克雷奇_正式版1" `
+  --out "F:\vault\cache\thumbnails\anchorage.png" `
+  --mode auto `
+  --width 512 `
+  --height 512
+```
+
+Options:
+- `--work-dir <dir>`: Variant folder to inspect.
+- `--out <png>`: Destination PNG path (created along with parent folders).
+- `--blend <path>`: Optional explicit `.blend` file path.
+- `--blender-exe <path>`: Optional explicit `blender.exe` path (also respects `MODEL_VAULT_BLENDER_PATH` / `BLENDER_EXE`).
+- `--mode auto|fast|blender`:
+  - `auto` (default): (a) existing non-UV preview image (`preview.png`, `render*.png`, etc.) → (b) fast `.blend` embedded `TEST` block extraction (supports raw, gzip, and zstd `.blend`, millisecond latency, no Blender launch) → (c) Blender background studio render (`blender -b --factory-startup`) → (d) `{ "ok": true, "source": "none", ... }`.
+  - `fast`: only (a) existing preview and (b) `.blend` embedded thumbnail; never launches Blender.
+  - `blender`: forces a fresh front-3/4 Blender background studio render without saving or mutating the `.blend` file.
+- `--fit contain|cover|native`: Resize strategy (default: `contain`).
+- `--engine auto|workbench|eevee`: Render engine for Blender background renders (default: `auto` → `BLENDER_WORKBENCH` with Studio lighting & texture shading).
+
+Output JSON contract:
+```json
+{
+  "ok": true,
+  "source": "blend_embedded",
+  "sourcePath": "F:\\blender\\...\\model.blend",
+  "outputPath": "F:\\vault\\cache\\thumbnails\\anchorage.png",
+  "width": 512,
+  "height": 512
+}
+```
+(`source` is one of `"existing_preview" | "blend_embedded" | "blender_render" | "none"`.)
+
+### 3. Texture / Image Inspection (`texture-info`)
+
+```powershell
+python -m model_vault_worker texture-info --path "F:\blender\...\tex\face.png"
+```
+
+Output JSON:
+```json
+{
+  "ok": true,
+  "path": "F:\\blender\\...\\tex\\face.png",
+  "width": 2048,
+  "height": 2048,
+  "format": "PNG",
+  "mode": "RGBA",
+  "fileSize": 1842310
+}
+```
+
+---
+
+## MCP Server Configuration (`mcp_server.py`)
+
+Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server bridging AI agents to the local Model Manager HTTP API (`http://127.0.0.1:17420`).
+
+### Exposed MCP Tools
+| Tool | Backend Endpoint | Purpose |
+| --- | --- | --- |
+| `list_models` | `GET /api/library` | List characters, skins, variants, and dedup stats |
+| `scan_workspace` | `POST /api/scan` | Trigger read-only workspace scan |
+| `get_variant_versions` | `GET /api/variants/:id` | Inspect variant version timeline & files |
+| `create_version_snapshot` | `POST /api/variants/:id/versions` | Create CAS snapshot, changelog, and release flag |
+| `compare_model_versions` | `POST /api/versions/compare` | Structured PMX diff & BLAKE3 file diff |
+| `generate_preview_thumbnail` | `POST /api/thumbnails/generate` | Generate or refresh preview thumbnails |
+| `export_release_package` | `POST /api/versions/:id/export` | Export PMX + textures + README (folder or ZIP) |
+
+### Example MCP Client Config (`mcp_config.json` / Claude / Antigravity)
+
+```json
+{
+  "mcpServers": {
+    "model-vault": {
+      "command": "python",
+      "args": ["-m", "model_vault_worker.mcp_server"],
+      "env": {
+        "PYTHONPATH": "f:\\blender\\model-manager\\python",
+        "MODEL_VAULT_API_URL": "http://127.0.0.1:17420",
+        "MODEL_VAULT_API_TOKEN": ""
+      }
+    }
+  }
+}
+```
+
+---
+
+## Running Tests
+
+```powershell
+cd f:\blender\model-manager\python
+pytest -v
+```

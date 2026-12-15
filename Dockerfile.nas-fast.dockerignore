@@ -1,0 +1,72 @@
+# ==============================================================================
+# Dockerfile.nas-fast.dockerignore — Build Context for 2-Stage Fast NAS Build
+#
+# Automatically loaded by Docker BuildKit when building `-f Dockerfile.nas-fast`.
+# Keeps prebuilt `dist/` in the context while excluding frontend source,
+# node_modules, Rust target caches, local vault data, docs, and tests.
+# ==============================================================================
+
+# Version control & IDE metadata
+.git/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Rust build artifacts (rebuilt cleanly inside the Linux builder stage)
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Frontend dev files not needed when copying prebuilt dist/
+node_modules/
+**/node_modules/
+src/
+public/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Tauri generated artifacts not needed for headless vault-server
+src-tauri/gen/
+
+# Python caches, virtualenvs & test suites (only python/model_vault_worker is needed)
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+.pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+python/tests/
+
+# Local runtime vault data, mounted volumes & exported image archives
+.vault/
+vault/
+data/
+models/
+deploy/
+
+# Documentation & Docker orchestration files
+docs/
+docker-compose*.yml
+Dockerfile*
+README.md
+
+# Logs, archives & temporary files
+*.log
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.tmp
+*.bak
