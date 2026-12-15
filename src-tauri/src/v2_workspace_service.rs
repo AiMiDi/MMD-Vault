@@ -447,6 +447,12 @@ pub struct SyncFinalizeRequest {
     pub message: String,
     #[serde(default)]
     pub is_release: bool,
+    #[serde(default)]
+    pub pmx_stats: Option<vault_core::PmxQuickStats>,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub files: Vec<SyncFinalizeFileItem>,
 }
 
@@ -1649,7 +1655,13 @@ pub fn handle_sync_finalize_preverified(
     }
 
     // Publish commit atomically inside SQLite transaction!
-    let now = Utc::now().to_rfc3339();
+    let now = req
+        .created_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
     let total_raw_size: u64 = req.files.iter().map(|f| f.raw_size).sum();
     let parent_single = req.parent_commit_ids.first().cloned();
     let version = Version {
@@ -1662,11 +1674,11 @@ pub fn handle_sync_finalize_preverified(
         is_release: req.is_release,
         source_type: SourceType::Snapshot,
         source_ref: Some("v2-sync".to_string()),
-        thumbnail_path: None,
+        thumbnail_path: req.thumbnail_path.clone(),
         total_raw_size,
         total_stored_size: 0,
         file_count: req.files.len() as u64,
-        pmx_stats: None,
+        pmx_stats: req.pmx_stats.clone(),
         created_at: now,
     };
 
@@ -1741,9 +1753,12 @@ pub fn handle_sync_finalize_preverified(
             }
         }
         if branch_name == vault_core::DEFAULT_BRANCH {
-            engine
-                .db()
-                .update_variant_active_version(&variant_id, Some(&version.id), None, None)?;
+            engine.db().update_variant_active_version(
+                &variant_id,
+                Some(&version.id),
+                req.pmx_stats.as_ref(),
+                req.thumbnail_path.as_deref(),
+            )?;
         }
         Ok(())
     })();

@@ -61,6 +61,29 @@ struct JobsListQuery {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ThumbnailSlotQuery {
+    slot: Option<u8>,
+}
+
+fn extract_codec_headers(headers: &HeaderMap) -> Result<(Option<String>, Option<u64>), ApiError> {
+    let codec = headers
+        .get("x-vault-codec")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let raw_size = match headers.get("x-vault-raw-size").and_then(|v| v.to_str().ok()) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                ApiError::bad_request(format!("Invalid X-Vault-Raw-Size header: '{raw}'"))
+            })?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+    Ok((codec, raw_size))
+}
+
 async fn run_blocking<F, T>(f: F) -> Result<T, ApiError>
 where
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
@@ -160,7 +183,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         )
         .route(
             "/api/variants/:id/thumbnail",
-            put(handle_upload_variant_thumbnail),
+            put(handle_upload_variant_thumbnail).delete(handle_delete_variant_thumbnail),
         )
         .layer(DefaultBodyLimit::disable());
 
@@ -196,6 +219,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/sync/receive-version", post(handle_receive_version))
         .route("/api/sync/test", post(handle_sync_test))
         .route("/api/sync/push", post(handle_sync_push))
+        .route("/api/sync/push-async", post(handle_sync_push_async))
         .route("/api/sync/pull", post(handle_sync_pull))
         // M1 / M2 v2 Endpoints (Assets, Explicit Refs, Multi-Parent DAG, Merge, Offline Downloads, Safe Restore)
         .route("/api/v2/capabilities", get(handle_v2_capabilities))
@@ -545,9 +569,14 @@ async fn handle_check_blobs(
 async fn handle_put_blob(
     State(state): State<Arc<AppState>>,
     AxumPath(hash): AxumPath<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let res = run_blocking(move || state.put_verified_blob(&hash, &body)).await?;
+    let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
+    let res = run_blocking(move || {
+        state.put_verified_blob_with_codec(&hash, &body, codec.as_deref(), expected_raw_size)
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -576,6 +605,14 @@ async fn handle_sync_push(
     Ok(Json(res))
 }
 
+async fn handle_sync_push_async(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SyncPushRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = sync_client::start_push_version_to_nas_async(state, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
 async fn handle_sync_pull(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SyncPullRequest>,
@@ -596,17 +633,29 @@ async fn handle_update_variant(
 async fn handle_upload_variant_thumbnail(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<ThumbnailSlotQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
+    let slot = query.slot.unwrap_or(0);
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
     let res = run_blocking(move || {
-        state.upload_variant_thumbnail(&id, &body, content_type.as_deref())
+        state.upload_variant_thumbnail(&id, &body, content_type.as_deref(), slot)
     })
     .await?;
+    Ok(Json(res))
+}
+
+async fn handle_delete_variant_thumbnail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ThumbnailSlotQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let slot = query.slot.unwrap_or(1);
+    let res = run_blocking(move || state.delete_variant_thumbnail(&id, slot)).await?;
     Ok(Json(res))
 }
 
@@ -978,10 +1027,21 @@ async fn handle_v2_put_chunk(
     State(state): State<Arc<AppState>>,
     AxumPath(hash): AxumPath<String>,
     Query(query): Query<PutChunkQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let try_compress = !query.raw;
-    let res = run_blocking(move || state.put_verified_chunk_v2(&hash, &body, try_compress)).await?;
+    let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
+    let res = run_blocking(move || {
+        state.put_verified_chunk_v2_with_codec(
+            &hash,
+            &body,
+            try_compress,
+            codec.as_deref(),
+            expected_raw_size,
+        )
+    })
+    .await?;
     Ok(Json(res))
 }
 

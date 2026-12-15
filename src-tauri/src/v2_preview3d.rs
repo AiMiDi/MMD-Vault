@@ -2,7 +2,7 @@ use crate::python_bridge::run_python_export_glb;
 use crate::service::ApiError;
 use scanner_pmx::pmx_codec::{parse_full_pmx_bytes, FullPmxDocument};
 use scanner_pmx::pmx_preview::{
-    compute_vertex_diff_mask, extract_pmx_preview_mesh, PreviewMeshOptions, PREVIEW_3D_DISCLAIMER,
+    compute_vertex_diff_mask, extract_pmx_preview_mesh, PreviewMeshOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,7 +26,22 @@ pub struct Preview3dSubmeshDto {
     pub material_index: usize,
     pub material_name: String,
     pub diffuse: [f32; 4],
+    pub specular: [f32; 3],
+    pub specular_power: f32,
+    pub ambient: [f32; 3],
+    pub edge_enabled: bool,
+    pub edge_color: [f32; 4],
+    pub edge_scale: f32,
+    pub double_sided: bool,
     pub texture_path: Option<String>,
+    pub texture_url: Option<String>,
+    pub sphere_texture_path: Option<String>,
+    pub sphere_texture_url: Option<String>,
+    pub sphere_mode: u8,
+    pub toon_texture_path: Option<String>,
+    pub toon_texture_url: Option<String>,
+    pub is_shared_toon: bool,
+    pub shared_toon_index: i32,
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub uvs: Vec<f32>,
@@ -127,15 +142,149 @@ fn select_preview_file<'a>(
         })
 }
 
+fn collapse_rel_segments(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            let _ = parts.pop();
+        } else {
+            parts.push(s);
+        }
+    }
+    parts.join("/")
+}
+
+/// Resolves a PMX material texture reference (`texturePath` / `sphereTexturePath` / `toonTexturePath`)
+/// against the commit's archived `version_files` into an offline-safe CAS blob URL (`/api/blobs/<hash>`).
+pub(crate) fn resolve_commit_texture_url(
+    pmx_rel_path: &str,
+    tex_rel_path: &str,
+    commit_files: &[VersionFile],
+) -> Option<String> {
+    let clean_tex = collapse_rel_segments(tex_rel_path);
+    if clean_tex.is_empty() {
+        return None;
+    }
+
+    let pmx_norm = collapse_rel_segments(pmx_rel_path);
+    let pmx_dir = pmx_norm
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+
+    let cand_rel = if pmx_dir.is_empty() {
+        clean_tex.clone()
+    } else {
+        collapse_rel_segments(&format!("{pmx_dir}/{clean_tex}"))
+    };
+    let cand_rel_lower = cand_rel.to_ascii_lowercase();
+    let cand_root_lower = clean_tex.to_ascii_lowercase();
+
+    let norm_files: Vec<(&VersionFile, String, String)> = commit_files
+        .iter()
+        .map(|f| {
+            let norm = collapse_rel_segments(&f.rel_path);
+            let lower = norm.to_ascii_lowercase();
+            (f, norm, lower)
+        })
+        .collect();
+
+    // 1. Exact case-sensitive match (relative to PMX dir first, then commit root)
+    if let Some((f, _, _)) = norm_files
+        .iter()
+        .find(|(_, norm, _)| norm == &cand_rel || norm == &clean_tex)
+    {
+        return Some(format!("/api/blobs/{}", f.blake3_hash));
+    }
+
+    // 2. Case-insensitive path match (relative to PMX dir first, then commit root)
+    if let Some((f, _, _)) = norm_files
+        .iter()
+        .find(|(_, _, lower)| lower == &cand_rel_lower)
+    {
+        return Some(format!("/api/blobs/{}", f.blake3_hash));
+    }
+    if let Some((f, _, _)) = norm_files
+        .iter()
+        .find(|(_, _, lower)| lower == &cand_root_lower)
+    {
+        return Some(format!("/api/blobs/{}", f.blake3_hash));
+    }
+
+    // 3. Unique case-insensitive suffix match (`/.../<clean_tex>`)
+    let suffix = format!("/{cand_root_lower}");
+    let suffix_matches: Vec<&VersionFile> = norm_files
+        .iter()
+        .filter(|(_, _, lower)| lower.ends_with(&suffix))
+        .map(|(f, _, _)| *f)
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Some(format!("/api/blobs/{}", suffix_matches[0].blake3_hash));
+    }
+
+    // 4. Unique case-insensitive basename fallback
+    let target_basename = clean_tex
+        .rsplit('/')
+        .next()
+        .unwrap_or(&clean_tex)
+        .to_ascii_lowercase();
+    if !target_basename.is_empty() {
+        let base_matches: Vec<&VersionFile> = norm_files
+            .iter()
+            .filter(|(_, _, lower)| {
+                lower
+                    .rsplit('/')
+                    .next()
+                    .map(|b| b == target_basename)
+                    .unwrap_or(false)
+            })
+            .map(|(f, _, _)| *f)
+            .collect();
+        if base_matches.len() == 1 {
+            return Some(format!("/api/blobs/{}", base_matches[0].blake3_hash));
+        }
+    }
+
+    None
+}
+
+fn attach_commit_texture_urls(
+    submeshes: &mut [Preview3dSubmeshDto],
+    pmx_rel_path: &str,
+    commit_files: &[VersionFile],
+) {
+    for sub in submeshes {
+        sub.texture_url = sub
+            .texture_path
+            .as_deref()
+            .and_then(|p| resolve_commit_texture_url(pmx_rel_path, p, commit_files));
+        sub.sphere_texture_url = sub
+            .sphere_texture_path
+            .as_deref()
+            .and_then(|p| resolve_commit_texture_url(pmx_rel_path, p, commit_files));
+        sub.toon_texture_url = sub
+            .toon_texture_path
+            .as_deref()
+            .and_then(|p| resolve_commit_texture_url(pmx_rel_path, p, commit_files));
+    }
+}
+
 fn build_pmx_preview_cached(
     engine: &VaultEngine,
     commit_id: &str,
     version_label: Option<String>,
     vf: &VersionFile,
+    commit_files: &[VersionFile],
 ) -> Result<(Preview3dMeshPayloadDto, Vec<usize>, Option<FullPmxDocument>), ApiError> {
     let cache_dir = engine.vault_root().join("cache").join("previews");
     let _ = fs::create_dir_all(&cache_dir);
-    let cache_path = cache_dir.join(format!("pmx_{}.json", vf.blake3_hash));
+    // Versioned cache key (`v2-mmd-tex`) invalidates legacy untextured clay preview caches automatically.
+    let cache_path = cache_dir.join(format!("pmx_v2_mmd_tex_{}.json", vf.blake3_hash));
 
     let file_name = Path::new(&vf.rel_path)
         .file_name()
@@ -145,7 +294,8 @@ fn build_pmx_preview_cached(
 
     if cache_path.is_file() {
         if let Ok(raw) = fs::read(&cache_path) {
-            if let Ok(cached) = serde_json::from_slice::<CachedPmxPreview>(&raw) {
+            if let Ok(mut cached) = serde_json::from_slice::<CachedPmxPreview>(&raw) {
+                attach_commit_texture_urls(&mut cached.submeshes, &vf.rel_path, commit_files);
                 return Ok((
                     Preview3dMeshPayloadDto {
                         commit_id: commit_id.to_string(),
@@ -213,7 +363,22 @@ fn build_pmx_preview_cached(
                 sub.name.clone()
             },
             diffuse: sub.diffuse,
+            specular: sub.specular,
+            specular_power: sub.specular_power,
+            ambient: sub.ambient,
+            edge_enabled: sub.edge_enabled,
+            edge_color: sub.edge_color,
+            edge_scale: sub.edge_scale,
+            double_sided: sub.double_sided,
             texture_path: sub.texture_path.clone(),
+            texture_url: None,
+            sphere_texture_path: sub.sphere_texture_path.clone(),
+            sphere_texture_url: None,
+            sphere_mode: sub.sphere_mode,
+            toon_texture_path: sub.toon_texture_path.clone(),
+            toon_texture_url: None,
+            is_shared_toon: sub.is_shared_toon,
+            shared_toon_index: sub.shared_toon_index,
             positions,
             normals,
             uvs,
@@ -251,6 +416,7 @@ fn build_pmx_preview_cached(
         })
         .collect();
 
+    // Cache commit-agnostic geometry + raw PMX material fields, then attach commit-specific CAS texture URLs!
     let cached = CachedPmxPreview {
         vertex_count: payload.vertex_count,
         face_count: payload.face_count,
@@ -262,6 +428,8 @@ fn build_pmx_preview_cached(
     if let Ok(encoded) = serde_json::to_vec(&cached) {
         let _ = fs::write(&cache_path, encoded);
     }
+
+    attach_commit_texture_urls(&mut submeshes, &vf.rel_path, commit_files);
 
     Ok((
         Preview3dMeshPayloadDto {
@@ -439,6 +607,7 @@ pub fn get_commit_preview_3d_v2(
             commit_id,
             Some(ver.version_label.clone()),
             primary_vf,
+            &files,
         )?
     } else {
         let p = build_blend_preview_cached(
@@ -469,6 +638,7 @@ pub fn get_commit_preview_3d_v2(
                     cmp_cid,
                     Some(cmp_ver.version_label.clone()),
                     cmp_vf,
+                    &cmp_files,
                 )?;
                 compare_payload = Some(cmp_dto);
 
@@ -528,9 +698,6 @@ pub fn get_commit_preview_3d_v2(
         primary,
         compare: compare_payload,
         vertex_diff,
-        disclaimer: format!(
-            "预览器仅展示几何、材质分区、骨架与刚体结构；未复现 MMD 专属着色器、驱动与物理模拟。（{}）",
-            PREVIEW_3D_DISCLAIMER
-        ),
+        disclaimer: "支持 MMD 贴图、Toon、SPA/SPH 与描边近似预览；高级 MME 特效、驱动器与动态物理需在 MMD/PE 实测".to_string(),
     })
 }

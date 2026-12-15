@@ -8,7 +8,7 @@ use crate::pmx::{normalize_pmx_rel_path, PmxPhysicsMode, PmxRigidBodyShape, PmxW
 use crate::pmx_codec::{parse_full_pmx_bytes, parse_full_pmx_file, FullPmxDocument};
 
 pub const PREVIEW_3D_DISCLAIMER: &str =
-    "WebGL 3D preview approximates diffuse materials only; MMD Toon/Sphere/MME shaders, drivers, and dynamic physics simulation are not executed.";
+    "WebGL 3D preview approximates MMD textures, Toon, SPA/SPH sphere maps, and edge outlines; advanced MME shaders, drivers, and dynamic physics require independent verification in MMD/PmxEditor.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,15 +26,39 @@ impl Default for PreviewMeshOptions {
     }
 }
 
+/// Material & geometry slice for a single PMX material submesh.
+///
+/// Coordinate system note: `PmxPreviewPayload` outputs raw PMX DirectX Left-Handed coordinates
+/// (`-Z` front, clockwise triangle winding) untouched across positions, normals, indices,
+/// skeleton bone segments, and rigid bodies so downstream Three.js renderers can apply one
+/// single consistent LH -> RH conversion (`z = -z`, `nz = -nz`, swap winding `(i0, i2, i1)`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewSubmesh {
     pub material_index: usize,
     pub name: String,
     pub diffuse: [f32; 4],
+    pub specular: [f32; 3],
+    pub specular_power: f32,
+    pub ambient: [f32; 3],
+    /// Material draw flag bit 4 (`0x10`): whether MMD edge outline is enabled.
+    pub edge_enabled: bool,
+    pub edge_color: [f32; 4],
+    pub edge_scale: f32,
+    /// Material draw flag bit 0 (`0x01`): double-sided rendering (no back-face culling).
+    pub double_sided: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture_path: Option<String>,
-    pub double_sided: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sphere_texture_path: Option<String>,
+    /// `0 = none`, `1 = multiply (.sph)`, `2 = add (.spa)`, `3 = sub-texture`.
+    pub sphere_mode: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toon_texture_path: Option<String>,
+    /// `true` when PMX material `toon_flag == 1` (built-in shared `toon01.bmp..toon10.bmp`).
+    pub is_shared_toon: bool,
+    /// Shared toon index (`0..=9`) when `is_shared_toon == true`, otherwise `-1`.
+    pub shared_toon_index: i32,
     pub indices: Vec<u32>,
     pub face_count: usize,
 }
@@ -120,8 +144,13 @@ pub fn extract_pmx_preview_bytes(
     Ok(extract_pmx_preview_mesh(&doc, options))
 }
 
-/// Extracts Three.js-ready flat buffers (positions, normals, UVs), material submeshes,
+/// Extracts Three.js-ready flat buffers (positions, normals, UVs), full MMD material submeshes,
 /// skeleton bone lines, and rigid body collider transforms from a `FullPmxDocument`.
+///
+/// All spatial coordinates (`positions`, `normals`, triangle `indices`, `skeleton` endpoints,
+/// `rigid_bodies` positions/rotations) are emitted in raw PMX Left-Handed DirectX space (`-Z` front,
+/// clockwise winding) without partial flipping, so consumers can perform a single unified LH->RH
+/// conversion across geometry, skeleton, and colliders.
 pub fn extract_pmx_preview_mesh(
     doc: &FullPmxDocument,
     options: &PreviewMeshOptions,
@@ -165,26 +194,47 @@ pub fn extract_pmx_preview_mesh(
     let dz = bmax[2] - bmin[2];
     let bounds_radius = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
 
+    let resolve_tex = |idx: i32| -> Option<String> {
+        if idx >= 0 {
+            doc.textures
+                .get(idx as usize)
+                .map(|raw| normalize_pmx_rel_path(raw))
+                .filter(|p| !p.is_empty())
+        } else {
+            None
+        }
+    };
+
     let mat_ranges = doc.material_index_ranges();
     let mut submeshes = Vec::with_capacity(doc.materials.len());
     for (mi, mat) in doc.materials.iter().enumerate() {
         let (s, e) = mat_ranges[mi];
         let indices = doc.indices[s..e].to_vec();
         let face_count = indices.len() / 3;
-        let texture_path = if mat.texture_index >= 0 {
-            doc.textures
-                .get(mat.texture_index as usize)
-                .map(|raw| normalize_pmx_rel_path(raw))
-                .filter(|p| !p.is_empty())
+        let texture_path = resolve_tex(mat.texture_index);
+        let sphere_texture_path = resolve_tex(mat.sphere_texture_index);
+        let (toon_texture_path, shared_toon_index) = if mat.toon_is_internal {
+            (None, mat.toon_index)
         } else {
-            None
+            (resolve_tex(mat.toon_index), -1)
         };
         submeshes.push(PreviewSubmesh {
             material_index: mi,
             name: display_name(&mat.name_jp, &mat.name_en),
             diffuse: mat.diffuse,
-            texture_path,
+            specular: mat.specular,
+            specular_power: mat.specular_strength,
+            ambient: mat.ambient,
+            edge_enabled: (mat.draw_flags & 0x10) != 0,
+            edge_color: mat.edge_color,
+            edge_scale: mat.edge_scale,
             double_sided: (mat.draw_flags & 0x01) != 0,
+            texture_path,
+            sphere_texture_path,
+            sphere_mode: mat.sphere_mode,
+            toon_texture_path,
+            is_shared_toon: mat.toon_is_internal,
+            shared_toon_index,
             indices,
             face_count,
         });
@@ -501,9 +551,62 @@ mod tests {
         assert_eq!(preview.normals.len(), 9);
         assert_eq!(preview.uvs.len(), 6);
         assert_eq!(preview.submeshes.len(), 1);
-        assert_eq!(preview.submeshes[0].texture_path.as_deref(), Some("tex/Body.png"));
+        let sm = &preview.submeshes[0];
+        assert_eq!(sm.texture_path.as_deref(), Some("tex/Body.png"));
+        assert_eq!(sm.specular, [0.2, 0.2, 0.2]);
+        assert!((sm.specular_power - 5.0).abs() < 1e-6);
+        assert_eq!(sm.ambient, [0.5, 0.5, 0.5]);
+        assert!(!sm.edge_enabled); // draw_flags 0x0F has bit 4 clear
+        assert!(sm.double_sided); // bit 0 set
+        assert_eq!(sm.edge_color, [0.0, 0.0, 0.0, 1.0]);
+        assert!((sm.edge_scale - 1.0).abs() < 1e-6);
+        assert_eq!(sm.sphere_texture_path, None);
+        assert_eq!(sm.sphere_mode, 0);
+        assert_eq!(sm.toon_texture_path, None);
+        assert!(sm.is_shared_toon);
+        assert_eq!(sm.shared_toon_index, 0);
         assert_eq!(preview.skeleton.len(), 2);
         assert_eq!(preview.rigid_bodies.len(), 2);
+
+        // Verify custom toon texture, sphere map (.spa), and edge outline bit 0x10
+        let mut doc_mmd = doc_a.clone();
+        doc_mmd.textures.push(r"Cel\hair_spa.spa".to_string());
+        doc_mmd.textures.push(r"Cel\skin_toon.bmp".to_string());
+        let mat0 = &mut doc_mmd.materials[0];
+        mat0.draw_flags |= 0x10;
+        mat0.edge_color = [0.25, 0.1, 0.1, 1.0];
+        mat0.edge_scale = 0.75;
+        mat0.sphere_texture_index = 1;
+        mat0.sphere_mode = 2; // add (.spa)
+        mat0.toon_is_internal = false;
+        mat0.toon_index = 2;
+
+        let mmd_preview = extract_pmx_preview_mesh(&doc_mmd, &PreviewMeshOptions::default());
+        let msm = &mmd_preview.submeshes[0];
+        assert!(msm.edge_enabled);
+        assert_eq!(msm.edge_color, [0.25, 0.1, 0.1, 1.0]);
+        assert!((msm.edge_scale - 0.75).abs() < 1e-6);
+        assert_eq!(msm.sphere_texture_path.as_deref(), Some("Cel/hair_spa.spa"));
+        assert_eq!(msm.sphere_mode, 2);
+        assert_eq!(msm.toon_texture_path.as_deref(), Some("Cel/skin_toon.bmp"));
+        assert!(!msm.is_shared_toon);
+        assert_eq!(msm.shared_toon_index, -1);
+
+        // Verify exact camelCase JSON contract
+        let json = serde_json::to_value(msm).unwrap();
+        assert!(json.get("specular").is_some());
+        assert!(json.get("specularPower").is_some());
+        assert!(json.get("ambient").is_some());
+        assert!(json.get("edgeEnabled").is_some());
+        assert!(json.get("edgeColor").is_some());
+        assert!(json.get("edgeScale").is_some());
+        assert!(json.get("doubleSided").is_some());
+        assert!(json.get("texturePath").is_some());
+        assert!(json.get("sphereTexturePath").is_some());
+        assert!(json.get("sphereMode").is_some());
+        assert!(json.get("toonTexturePath").is_some());
+        assert!(json.get("isSharedToon").is_some());
+        assert!(json.get("sharedToonIndex").is_some());
 
         let diff_ok = compute_vertex_diff_mask(&doc_a, &doc_b);
         assert!(diff_ok.topology_matched);
@@ -550,5 +653,18 @@ mod tests {
         let matched = compute_vertex_diff_mask(&full, &fixed);
         assert!(matched.topology_matched);
         assert_eq!(matched.mask.len(), 48_384);
+
+        // Real Toon/SPA model check (08_Moon_33 has Cel/ toon & spa maps!)
+        let moon33_path =
+            Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\08_Moon_33\Anchorage_Moon_33_v1.pmx");
+        if moon33_path.is_file() {
+            let m33 = parse_full_pmx_file(moon33_path).unwrap();
+            let p33 = extract_pmx_preview_mesh(&m33, &PreviewMeshOptions::default());
+            assert!(p33.submeshes.iter().any(|s| s.texture_path.is_some()));
+            assert!(
+                p33.submeshes.iter().any(|s| s.toon_texture_path.is_some() || s.sphere_texture_path.is_some()),
+                "Expected real 08_Moon_33 model to expose custom toon/sphere texture paths"
+            );
+        }
     }
 }

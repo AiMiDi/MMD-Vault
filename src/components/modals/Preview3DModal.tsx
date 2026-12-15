@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bone,
   Box,
+  Camera,
   Columns2,
   Eye,
   EyeOff,
@@ -10,11 +11,19 @@ import {
   Grid3X3,
   Layers,
   Loader2,
+  Palette,
+  PenTool,
+  RotateCcw,
   Shield,
 } from 'lucide-react';
 import type { Preview3dResponse } from '../../types/models';
 import { formatNumber } from '../../utils/format';
-import type { CameraSyncPose } from '../ModelViewer3D';
+import type {
+  CameraPresetCommand,
+  CameraPresetView,
+  CameraSyncPose,
+  ShadingMode,
+} from '../ModelViewer3D';
 import { ModalShell } from './ModalShell';
 
 const LazyModelViewer3D = lazy(() => import('../ModelViewer3D'));
@@ -30,6 +39,20 @@ interface Preview3DModalProps {
 
 type ViewLayoutMode = 'single' | 'dual' | 'overlay';
 
+const SHADING_OPTIONS: Array<{ key: ShadingMode; label: string; title: string }> = [
+  { key: 'mmd', label: 'MMD 卡通', title: '启用贴图 + MMD Toon 阴影 + SPA/SPH 球面反射近似渲染' },
+  { key: 'standard', label: '贴图标准', title: '启用标准 PBR 贴图渲染（无卡通阶梯化）' },
+  { key: 'clay', label: '素模白模', title: '隐藏贴图，仅检视纯几何拓扑与平滑法线' },
+];
+
+const CAMERA_PRESETS: Array<{ key: CameraPresetView; label: string }> = [
+  { key: 'front', label: '正面' },
+  { key: 'back', label: '背面' },
+  { key: 'left', label: '左侧' },
+  { key: 'right', label: '右侧' },
+  { key: 'reset', label: '重置' },
+];
+
 export function Preview3DModal({
   open,
   onClose,
@@ -39,11 +62,14 @@ export function Preview3DModal({
   error,
 }: Preview3DModalProps) {
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('single');
+  const [shadingMode, setShadingMode] = useState<ShadingMode>('mmd');
+  const [showOutline, setShowOutline] = useState(false);
   const [wireframe, setWireframe] = useState(false);
   const [showBones, setShowBones] = useState(false);
   const [showRigidBodies, setShowRigidBodies] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(false);
   const [hiddenMaterials, setHiddenMaterials] = useState<Record<string, boolean>>({});
+  const [cameraPreset, setCameraPreset] = useState<CameraPresetCommand | null>(null);
   const [syncedCameraA, setSyncedCameraA] = useState<CameraSyncPose | null>(null);
   const [syncedCameraB, setSyncedCameraB] = useState<CameraSyncPose | null>(null);
 
@@ -53,11 +79,14 @@ export function Preview3DModal({
   useEffect(() => {
     if (!open) return;
     setLayoutMode(data?.compare ? 'dual' : 'single');
+    setShadingMode('mmd');
+    setShowOutline(false);
     setWireframe(false);
     setShowBones(false);
     setShowRigidBodies(false);
     setShowHeatmap(Boolean(data?.compare && data?.vertexDiff?.topologyMatched));
     setHiddenMaterials({});
+    setCameraPreset(null);
   }, [open, data?.primary.commitId, data?.compare?.commitId, data?.vertexDiff?.topologyMatched]);
 
   const materialNames = useMemo(
@@ -65,8 +94,17 @@ export function Preview3DModal({
     [data?.primary.submeshes],
   );
 
+  const texturedMaterialCount = useMemo(
+    () => (data?.primary.submeshes ?? []).filter((s) => Boolean(s.textureUrl)).length,
+    [data?.primary.submeshes],
+  );
+
   const toggleMaterial = (name: string) => {
     setHiddenMaterials((prev) => ({ ...prev, [name]: !prev[name] }));
+  };
+
+  const triggerCameraPreset = (view: CameraPresetView) => {
+    setCameraPreset((prev) => ({ view, seq: (prev?.seq ?? 0) + 1 }));
   };
 
   return (
@@ -87,8 +125,7 @@ export function Preview3DModal({
             data-testid="preview3d-disclaimer"
             className="text-[11px] text-[#7E899E]"
           >
-            {data?.disclaimer ??
-              '预览器未复现 MMD 专属着色器、Blender 驱动与物理求解，物理效果请以实测为准。'}
+            支持 MMD 贴图、Toon、SPA/SPH 与描边近似预览；高级 MME 特效、驱动器与动态物理需在 MMD/PE 实测。
           </span>
           <button
             type="button"
@@ -100,8 +137,8 @@ export function Preview3DModal({
         </div>
       }
     >
-      <div className="space-y-3.5">
-        {/* Control Toolbar */}
+      <div className="space-y-3">
+        {/* Control Toolbar Row 1: Layout + Shading Mode + Overlays */}
         <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[#0F1218] border border-[#242B39]">
           {/* View Mode Switch */}
           <div className="flex items-center gap-1 bg-[#161B24] p-1 rounded-lg border border-[#242B39]">
@@ -144,8 +181,49 @@ export function Preview3DModal({
             </button>
           </div>
 
+          {/* Shading Mode Switcher (MMD 卡通 | 贴图标准 | 素模白模) */}
+          <div
+            aria-label="着色模式切换"
+            className="flex items-center gap-1 bg-[#161B24] p-1 rounded-lg border border-[#242B39]"
+          >
+            <Palette className="w-3.5 h-3.5 text-[#7EA8F8] ml-1.5 mr-0.5 shrink-0" />
+            {SHADING_OPTIONS.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                title={opt.title}
+                onClick={() => {
+                  setShadingMode(opt.key);
+                  if (showHeatmap) setShowHeatmap(false);
+                }}
+                className={`px-2.5 py-1 rounded text-[11.5px] font-medium cursor-pointer transition ${
+                  shadingMode === opt.key && !showHeatmap
+                    ? 'bg-[#25324A] text-[#9AC0FF]'
+                    : 'text-[#8E98AC] hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           {/* Overlay Toggles */}
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={shadingMode !== 'mmd' || showHeatmap}
+              onClick={() => setShowOutline((o) => !o)}
+              title="切换 MMD 卡通外轮廓描边（按 PMX 材质 edgeEnabled / edgeScale 渲染）"
+              className={`h-7.5 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                showOutline && shadingMode === 'mmd' && !showHeatmap
+                  ? 'bg-pink-500/20 border-pink-400/50 text-pink-200'
+                  : 'bg-[#161B24] border-[#293142] text-[#A2ACB9]'
+              }`}
+            >
+              <PenTool className="w-3.5 h-3.5" />
+              <span>描边</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setWireframe((w) => !w)}
@@ -208,6 +286,39 @@ export function Preview3DModal({
           </div>
         </div>
 
+        {/* Control Toolbar Row 2: Camera Presets & Texture Status */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#10131A] border border-[#222836]">
+          <div aria-label="快捷视角切换" className="flex items-center gap-1.5">
+            <span className="text-[11px] text-[#7D879B] flex items-center gap-1 mr-1">
+              <Camera className="w-3.5 h-3.5 text-[#5E9BFF]" />
+              <span>视角</span>
+            </span>
+            {CAMERA_PRESETS.map((preset) => (
+              <button
+                key={preset.key}
+                type="button"
+                onClick={() => triggerCameraPreset(preset.key)}
+                className={`h-6.5 px-2.5 rounded-md border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                  cameraPreset?.view === preset.key
+                    ? 'bg-[#212D44] border-[#4F8CFF]/50 text-[#9EC3FF]'
+                    : 'bg-[#161B24] border-[#272F40] text-[#B6C0D2] hover:text-white hover:border-[#37435C]'
+                }`}
+              >
+                {preset.key === 'reset' && <RotateCcw className="w-3 h-3" />}
+                <span>{preset.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {data && (
+            <div className="text-[11px] font-mono-num text-[#8792A7]">
+              已匹配贴图材质 {texturedMaterialCount} / {data.primary.submeshes.length}
+              <span className="mx-1.5 text-[#4B5467]">·</span>
+              坐标系：PMX(LH) → Three.js(RH 正面朝前)
+            </div>
+          )}
+        </div>
+
         {/* Topology Mismatch Guard Banner (§7) */}
         {data?.vertexDiff && !data.vertexDiff.topologyMatched && (
           <div
@@ -232,7 +343,7 @@ export function Preview3DModal({
         {loading ? (
           <div className="py-20 flex flex-col items-center justify-center gap-2.5 text-[#8892A6]">
             <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
-            <span className="text-[12.5px]">正在提取 PMX 几何、骨架与刚体 3D 预览数据...</span>
+            <span className="text-[12.5px]">正在提取 PMX 几何、材质贴图、骨架与刚体 3D 预览数据...</span>
           </div>
         ) : data ? (
           <div className="flex flex-col lg:flex-row gap-3.5">
@@ -240,9 +351,9 @@ export function Preview3DModal({
             <div className="flex-1 min-w-0 flex flex-col sm:flex-row gap-3">
               <Suspense
                 fallback={
-                  <div className="flex-1 min-h-[360px] rounded-xl bg-[#0D1016] border border-[#242B39] flex items-center justify-center text-[#8892A6] gap-2">
-                    <Loader2 className="w-5 h-5 animate-spin text-[#5E9BFF]" />
-                    <span>正在按需加载 Three.js 渲染器...</span>
+                  <div className="flex-1 min-h-[380px] rounded-xl bg-[#0D1016] border border-[#242B39] flex items-center justify-center text-[12.5px] text-[#8892A6] gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#5E9BFF]" />
+                    <span>正在加载 Three.js 3D 渲染器...</span>
                   </div>
                 }
               >
@@ -253,11 +364,14 @@ export function Preview3DModal({
                   wireframe={wireframe}
                   showBones={showBones}
                   showRigidBodies={showRigidBodies}
-                  showHeatmap={showHeatmap}
+                  showHeatmap={showHeatmap && topologyMatched}
+                  shadingMode={shadingMode}
+                  showOutline={showOutline}
+                  cameraPreset={cameraPreset}
                   hiddenMaterials={hiddenMaterials}
                   externalCamera={layoutMode === 'dual' ? syncedCameraA : null}
                   onCameraChange={layoutMode === 'dual' ? setSyncedCameraB : undefined}
-                  label={`${data.primary.versionLabel ?? '主版本'} · ${data.primary.fileName}`}
+                  label={`${data.primary.versionLabel ?? '当前'} · ${data.primary.fileName}`}
                 />
 
                 {layoutMode === 'dual' && data.compare && (
@@ -267,63 +381,103 @@ export function Preview3DModal({
                     showBones={showBones}
                     showRigidBodies={showRigidBodies}
                     showHeatmap={false}
+                    shadingMode={shadingMode}
+                    showOutline={showOutline}
+                    cameraPreset={cameraPreset}
                     hiddenMaterials={hiddenMaterials}
                     externalCamera={syncedCameraB}
                     onCameraChange={setSyncedCameraA}
-                    label={`对比版 ${data.compare.versionLabel ?? ''} · ${data.compare.fileName}`}
+                    label={`${data.compare.versionLabel ?? '对比'} · ${data.compare.fileName}`}
                   />
                 )}
               </Suspense>
             </div>
 
-            {/* Right Material/Part Toggle & Diff Stats Rail */}
-            <div className="w-full lg:w-[230px] shrink-0 rounded-xl bg-[#0F1218] border border-[#242B39] p-3 space-y-3 flex flex-col">
-              <div className="text-[11.5px] font-semibold text-[#DDE4F0]">
-                材质/部件显示开关 ({materialNames.length})
-              </div>
-              <div className="flex-1 max-h-56 overflow-y-auto space-y-1">
-                {materialNames.map((name) => {
-                  const hidden = Boolean(hiddenMaterials[name]);
-                  return (
-                    <button
-                      key={name}
-                      type="button"
-                      onClick={() => toggleMaterial(name)}
-                      className={`w-full px-2 py-1.5 rounded-lg flex items-center justify-between gap-2 text-[11.5px] font-mono-num cursor-pointer transition ${
-                        hidden
-                          ? 'bg-[#12151C] text-[#636D80] line-through'
-                          : 'bg-[#171C26] text-[#DCE2EE] hover:bg-[#1E2533]'
-                      }`}
-                    >
-                      <span className="truncate">{name}</span>
-                      {hidden ? (
-                        <EyeOff className="w-3.5 h-3.5 shrink-0" />
-                      ) : (
-                        <Eye className="w-3.5 h-3.5 text-[#5E9BFF] shrink-0" />
-                      )}
-                    </button>
-                  );
-                })}
+            {/* Right Material Visibility & Telemetry Sidebar */}
+            <div className="w-full lg:w-[250px] shrink-0 rounded-xl bg-[#0F1218] border border-[#242B39] p-3 flex flex-col gap-3 max-h-[440px]">
+              <div className="space-y-1">
+                <div className="text-[11.5px] font-semibold text-[#DDE4F0]">模型结构概览</div>
+                <div className="text-[11px] font-mono-num text-[#8C96A8] space-y-0.5">
+                  <div>
+                    顶点：{formatNumber(data.primary.vertexCount)} · 面：
+                    {formatNumber(data.primary.faceCount)}
+                  </div>
+                  <div>
+                    材质：{data.primary.submeshes.length} · 骨骼：{data.primary.bones.length} ·
+                    刚体：{data.primary.rigidBodies.length}
+                  </div>
+                </div>
               </div>
 
               {data.vertexDiff && data.vertexDiff.topologyMatched && (
-                <div className="pt-2.5 border-t border-[#202634] space-y-1 text-[11px] font-mono-num">
-                  <div className="text-[#CBD3E1] font-sans font-semibold text-[11.5px]">
-                    顶点差异统计
-                  </div>
-                  <div className="flex justify-between text-rose-300">
-                    <span>位置变动顶点</span>
+                <div className="p-2 rounded-lg bg-[#161B24] border border-[#262E40] text-[11px] space-y-1">
+                  <div className="font-semibold text-[#DCE2EE]">逐点变化分布</div>
+                  <div className="flex items-center justify-between text-rose-300 font-mono-num">
+                    <span>● 位置位移</span>
                     <span>{formatNumber(data.vertexDiff.positionChangedCount)}</span>
                   </div>
-                  <div className="flex justify-between text-amber-300">
-                    <span>权重变动顶点</span>
+                  <div className="flex items-center justify-between text-amber-300 font-mono-num">
+                    <span>● 权重变化</span>
                     <span>{formatNumber(data.vertexDiff.weightChangedCount)}</span>
                   </div>
                 </div>
               )}
+
+              <div className="flex-1 min-h-0 flex flex-col">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11.5px] font-semibold text-[#DDE4F0]">
+                    材质显隐 ({materialNames.length})
+                  </span>
+                  {Object.values(hiddenMaterials).some(Boolean) && (
+                    <button
+                      type="button"
+                      onClick={() => setHiddenMaterials({})}
+                      className="text-[10.5px] text-[#7CA8FF] hover:underline cursor-pointer"
+                    >
+                      全部显示
+                    </button>
+                  )}
+                </div>
+                <div className="flex-1 overflow-y-auto space-y-1 pr-1">
+                  {data.primary.submeshes.map((sub) => {
+                    const hidden = Boolean(hiddenMaterials[sub.materialName]);
+                    return (
+                      <button
+                        key={`${sub.materialIndex}-${sub.materialName}`}
+                        type="button"
+                        onClick={() => toggleMaterial(sub.materialName)}
+                        className={`w-full px-2 py-1.5 rounded-lg border text-left flex items-center justify-between gap-2 text-[11.5px] transition cursor-pointer ${
+                          hidden
+                            ? 'bg-[#12151C] border-[#202633] text-[#667084] line-through'
+                            : 'bg-[#161B24] border-[#262E3F] text-[#DCE2EE] hover:border-[#3A4660]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate font-mono-num">{sub.materialName}</span>
+                          {sub.textureUrl && (
+                            <span
+                              title={sub.texturePath || '已绑定贴图'}
+                              className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                            />
+                          )}
+                        </span>
+                        {hidden ? (
+                          <EyeOff className="w-3.5 h-3.5 shrink-0 text-[#667084]" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5 shrink-0 text-[#7CA8FF]" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
-        ) : null}
+        ) : (
+          <div className="py-16 text-center text-[12.5px] text-[#7D879B]">
+            暂无可预览的 3D 几何数据
+          </div>
+        )}
       </div>
     </ModalShell>
   );

@@ -172,7 +172,7 @@ pub fn content_type_for_path(path: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
-        "bmp" => "image/bmp",
+        "bmp" | "spa" | "sph" => "image/bmp",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
         "tga" => "image/x-tga",
@@ -194,11 +194,35 @@ pub fn sniff_content_type(bytes: &[u8]) -> &'static str {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return "image/webp";
     }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return "image/gif";
+    }
     if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
         return "image/bmp";
     }
     if bytes.len() >= 4 && &bytes[0..4] == b"DDS " {
         return "image/vnd-ms.dds";
+    }
+    // TGA footer signature ("TRUEVISION-XFILE.\0") or valid uncompressed/RLE TGA header heuristic
+    if bytes.len() >= 26 && &bytes[bytes.len() - 18..] == b"TRUEVISION-XFILE.\0" {
+        return "image/x-tga";
+    }
+    if bytes.len() >= 18 {
+        let color_map_type = bytes[1];
+        let image_type = bytes[2];
+        let width = u16::from_le_bytes([bytes[12], bytes[13]]);
+        let height = u16::from_le_bytes([bytes[14], bytes[15]]);
+        let pixel_depth = bytes[16];
+        if color_map_type <= 1
+            && matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11)
+            && width > 0
+            && height > 0
+            && width <= 16384
+            && height <= 16384
+            && matches!(pixel_depth, 8 | 15 | 16 | 24 | 32)
+        {
+            return "image/x-tga";
+        }
     }
     "application/octet-stream"
 }

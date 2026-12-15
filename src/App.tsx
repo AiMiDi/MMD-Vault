@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, WifiOff } from 'lucide-react';
 import {
+  ApiHttpError,
   ApiUnavailableError,
   HeadMovedError,
   V1_FALLBACK_CAPABILITIES,
@@ -64,6 +65,7 @@ import type {
   LibraryTreeResponse,
   MediaTracksResponse,
   MergeCommitRequest,
+  NasPushTelemetry,
   NasTestResponse,
   PartItem,
   Preview3dResponse,
@@ -197,6 +199,9 @@ export function App() {
   const [generatingThumbs, setGeneratingThumbs] = useState(false);
   const [importingSavePoints, setImportingSavePoints] = useState(false);
   const [pushingToNas, setPushingToNas] = useState(false);
+  const [nasPushProgress, setNasPushProgress] = useState<NasPushTelemetry | null>(null);
+  const nasPushPollTimerRef = useRef<number | null>(null);
+  const [uploadingThumbSlot, setUploadingThumbSlot] = useState<0 | 1 | null>(null);
 
   // Modal states
   const [snapshotOpen, setSnapshotOpen] = useState(false);
@@ -713,6 +718,132 @@ export function App() {
     }
   };
 
+  const stopNasPushPolling = useCallback(() => {
+    if (nasPushPollTimerRef.current != null) {
+      window.clearInterval(nasPushPollTimerRef.current);
+      nasPushPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopNasPushPolling(), [stopNasPushPolling]);
+
+  const handleUploadVariantThumbnail = useCallback(
+    async (variantId: string, file: File, slot: 0 | 1) => {
+      setUploadingThumbSlot(slot);
+      try {
+        if (offlineDemo) {
+          const objectUrl = URL.createObjectURL(file);
+          setLibrary((prev) => ({
+            ...prev,
+            characters: prev.characters.map((ch) => ({
+              ...ch,
+              skins: ch.skins.map((sk) => ({
+                ...sk,
+                variants: sk.variants.map((v) => {
+                  if (v.id !== variantId) return v;
+                  const next0 = slot === 0 ? objectUrl : v.thumbnailPath;
+                  const next1 = slot === 1 ? objectUrl : v.secondaryThumbnailPath ?? null;
+                  const nextList = [next0, next1].filter((s): s is string => Boolean(s));
+                  return {
+                    ...v,
+                    thumbnailPath: next0,
+                    secondaryThumbnailPath: next1,
+                    previewImages: nextList,
+                  };
+                }),
+              })),
+            })),
+          }));
+          pushToast('success', `离线演示：已更新预览图 ${slot + 1}`);
+          return;
+        }
+        await vaultApi.uploadVariantThumbnail(variantId, file, slot);
+        await loadLibraryAndSettings(true);
+        if (selectedVariant && selectedVariant.id === variantId) {
+          await loadVariantDetail(selectedVariant);
+        }
+        pushToast('success', `预览图 ${slot + 1} 上传成功`);
+      } catch (err) {
+        pushToast(
+          'error',
+          `上传预览图 ${slot + 1} 失败`,
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setUploadingThumbSlot(null);
+      }
+    },
+    [offlineDemo, loadLibraryAndSettings, loadVariantDetail, selectedVariant, pushToast],
+  );
+
+  const handleDeleteVariantThumbnail = useCallback(
+    async (variantId: string, slot: 0 | 1) => {
+      setUploadingThumbSlot(slot);
+      try {
+        if (offlineDemo) {
+          setLibrary((prev) => ({
+            ...prev,
+            characters: prev.characters.map((ch) => ({
+              ...ch,
+              skins: ch.skins.map((sk) => ({
+                ...sk,
+                variants: sk.variants.map((v) => {
+                  if (v.id !== variantId) return v;
+                  const next0 = slot === 0 ? null : v.thumbnailPath;
+                  const next1 = slot === 1 ? null : v.secondaryThumbnailPath ?? null;
+                  return {
+                    ...v,
+                    thumbnailPath: next0,
+                    secondaryThumbnailPath: next1,
+                    previewImages: [next0, next1].filter((s): s is string => Boolean(s)),
+                  };
+                }),
+              })),
+            })),
+          }));
+          pushToast('info', `已移除预览图 ${slot + 1}`);
+          return;
+        }
+        await vaultApi.deleteVariantThumbnail(variantId, slot);
+        await loadLibraryAndSettings(true);
+        pushToast('info', `已清除预览图 ${slot + 1}`);
+      } catch (err) {
+        pushToast(
+          'error',
+          `清除预览图 ${slot + 1} 失败`,
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setUploadingThumbSlot(null);
+      }
+    },
+    [offlineDemo, loadLibraryAndSettings, pushToast],
+  );
+
+  const handleCancelNasPush = useCallback(
+    async (jobId: string) => {
+      stopNasPushPolling();
+      setPushingToNas(false);
+      if (offlineDemo) {
+        setNasPushProgress(null);
+        pushToast('info', '已取消 NAS 推送任务');
+        return;
+      }
+      try {
+        await vaultApi.cancelJob(jobId);
+        setNasPushProgress(null);
+        pushToast('info', '已取消 NAS 推送任务');
+      } catch (err) {
+        pushToast(
+          'error',
+          '取消推送失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, stopNasPushPolling, pushToast],
+  );
+
   const handlePushVersionToNas = useCallback(
     async (version: VersionRecord) => {
       if (!settings.remoteVaultUrl?.trim()) {
@@ -727,29 +858,154 @@ export function App() {
         );
         return;
       }
+      stopNasPushPolling();
       setPushingToNas(true);
+      setNasPushProgress({
+        jobId: '',
+        versionLabel: version.versionLabel,
+        status: 'running',
+        progressPct: 3,
+        stage: 'prepare',
+        message: '正在检测 NAS 缺块清单...',
+        uploadedItems: 0,
+        totalItems: 0,
+        skippedItems: 0,
+        uploadedBytes: 0,
+        totalUploadBytes: 0,
+        savedBytes: 0,
+        speedBytesPerSec: 0,
+      });
+
       try {
-        const res = await vaultApi.pushVersionToNas(
-          version.id,
-          settings.remoteVaultUrl,
-          settings.remoteApiToken,
-        );
-        pushToast(
-          'success',
-          `已推送 ${version.versionLabel} 至 NAS`,
-          `上传 ${res.uploadedBlobs} 个新块 (${formatBytes(res.uploadedBytes)})，跳过 ${res.skippedBlobs} 个未改动块，节省传输 ${formatBytes(res.savedBytes)}`,
-        );
+        let jobId = '';
+        let fallbackToSync = false;
+        try {
+          const started = await vaultApi.startPushVersionToNas(
+            version.id,
+            settings.remoteVaultUrl,
+            settings.remoteApiToken,
+          );
+          jobId = started.jobId;
+        } catch (startErr) {
+          if (
+            startErr instanceof ApiHttpError &&
+            (startErr.status === 404 || startErr.status === 405 || startErr.status === 501)
+          ) {
+            fallbackToSync = true;
+          } else {
+            throw startErr;
+          }
+        }
+
+        if (fallbackToSync || !jobId) {
+          const res = await vaultApi.pushVersionToNas(
+            version.id,
+            settings.remoteVaultUrl,
+            settings.remoteApiToken,
+          );
+          setNasPushProgress(null);
+          setPushingToNas(false);
+          pushToast(
+            'success',
+            `已推送 ${version.versionLabel} 至 NAS`,
+            `上传 ${res.uploadedBlobs} 个新块 (${formatBytes(res.uploadedBytes)})，跳过 ${res.skippedBlobs} 个未改动块，节省传输 ${formatBytes(res.savedBytes)}`,
+          );
+          return;
+        }
+
+        setNasPushProgress((prev) => (prev ? { ...prev, jobId } : prev));
+
+        const pollOnce = async () => {
+          try {
+            const job = await vaultApi.getJob(jobId);
+            const r = (job.result ?? {}) as Record<string, unknown>;
+            const telemetry: NasPushTelemetry = {
+              jobId: job.id,
+              versionLabel: version.versionLabel,
+              status: job.status,
+              progressPct: job.progress,
+              stage: job.stage || String(r.phase ?? 'uploading'),
+              phase: r.phase ? String(r.phase) : undefined,
+              message: job.message,
+              uploadedItems: Number(r.uploadedItems ?? 0),
+              totalItems: Number(r.totalItems ?? 0),
+              skippedItems: Number(r.skippedItems ?? 0),
+              uploadedBytes: Number(r.uploadedBytes ?? 0),
+              totalUploadBytes: Number(r.totalUploadBytes ?? 0),
+              savedBytes: Number(r.savedBytes ?? 0),
+              speedBytesPerSec: Number(r.speedBytesPerSec ?? 0),
+              currentItem: r.currentItem ? String(r.currentItem) : null,
+              errorDetail: job.errorDetail ?? null,
+            };
+            setNasPushProgress(telemetry);
+
+            if (job.status === 'succeeded') {
+              stopNasPushPolling();
+              setPushingToNas(false);
+              const finalRes = (r.result && typeof r.result === 'object'
+                ? r.result
+                : r) as Record<string, unknown>;
+              const upItems = Number(finalRes.uploadedBlobs ?? finalRes.uploadedItems ?? telemetry.uploadedItems);
+              const skipItems = Number(finalRes.skippedBlobs ?? finalRes.skippedItems ?? telemetry.skippedItems);
+              const upBytes = Number(finalRes.uploadedBytes ?? telemetry.uploadedBytes);
+              const savedB = Number(finalRes.savedBytes ?? telemetry.savedBytes);
+              pushToast(
+                'success',
+                `已推送 ${version.versionLabel} 至 NAS`,
+                `上传 ${upItems} 块 (${formatBytes(upBytes)})，跳过 ${skipItems} 块，节省 ${formatBytes(savedB)}`,
+              );
+              window.setTimeout(() => {
+                setNasPushProgress((cur) => (cur?.jobId === jobId ? null : cur));
+              }, 1600);
+            } else if (job.status === 'failed') {
+              stopNasPushPolling();
+              setPushingToNas(false);
+              pushToast(
+                'error',
+                `推送 ${version.versionLabel} 至 NAS 失败`,
+                job.errorDetail || job.message || '远端推送异常',
+              );
+              setNasPushProgress(null);
+            } else if (job.status === 'cancelled') {
+              stopNasPushPolling();
+              setPushingToNas(false);
+              setNasPushProgress(null);
+              pushToast('info', `已取消推送 ${version.versionLabel}`);
+            }
+          } catch (pollErr) {
+            stopNasPushPolling();
+            setPushingToNas(false);
+            setNasPushProgress(null);
+            pushToast(
+              'error',
+              `读取 NAS 推送进度失败`,
+              pollErr instanceof Error ? pollErr.message : String(pollErr),
+            );
+          }
+        };
+
+        void pollOnce();
+        nasPushPollTimerRef.current = window.setInterval(() => {
+          void pollOnce();
+        }, 350);
       } catch (err) {
+        stopNasPushPolling();
+        setPushingToNas(false);
+        setNasPushProgress(null);
         pushToast(
           'error',
           `推送 ${version.versionLabel} 至 NAS 失败`,
           err instanceof Error ? err.message : String(err),
         );
-      } finally {
-        setPushingToNas(false);
       }
     },
-    [offlineDemo, pushToast, settings.remoteApiToken, settings.remoteVaultUrl],
+    [
+      offlineDemo,
+      stopNasPushPolling,
+      pushToast,
+      settings.remoteApiToken,
+      settings.remoteVaultUrl,
+    ],
   );
 
   const handleTestNasConnection = async (remoteUrl: string, apiToken?: string) => {
@@ -2684,7 +2940,12 @@ export function App() {
               importingSavePoints={importingSavePoints}
               nasConfigured={nasConfigured}
               pushingToNas={pushingToNas}
+              nasPushProgress={nasPushProgress}
               onPushToNas={(ver) => void handlePushVersionToNas(ver)}
+              onCancelNasPush={(jobId) => void handleCancelNasPush(jobId)}
+              onUploadThumbnail={handleUploadVariantThumbnail}
+              onDeleteThumbnail={handleDeleteVariantThumbnail}
+              uploadingThumbSlot={uploadingThumbSlot}
               onOpenSnapshot={() => {
                 setHeadConflict(null);
                 setSnapshotOpen(true);

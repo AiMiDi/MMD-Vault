@@ -77,6 +77,7 @@ import type {
   NasPullRequest,
   NasPullResponse,
   NasPushResponse,
+  NasPushStartResponse,
   NasTestResponse,
   OutboxEntry,
   PartItem,
@@ -105,6 +106,7 @@ import type {
   TextureItem,
   UpdateCategoryRequest,
   UpdatePartBindingRequest,
+  UploadThumbnailResponse,
   VariantDetailResponse,
   VariantSummary,
   VaultStats,
@@ -231,11 +233,20 @@ export function setStoredWebApiToken(token: string): void {
 
 export function buildRawFileUrl(path: string | null | undefined): string | null {
   if (!path) return null;
-  if (/^(https?:|data:|blob:)/i.test(path)) return path;
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:|blob:)/i.test(trimmed)) return trimmed;
   const base = getApiBaseUrl();
   const token = getStoredWebApiToken();
+  // Relative API URLs (e.g. /api/blobs/<hash>) must NOT be double-wrapped into /api/files/raw
+  if (trimmed.startsWith('/api/')) {
+    const url = `${base}${trimmed}`;
+    if (!token) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}token=${encodeURIComponent(token)}`;
+  }
   const tokenParam = token ? `&token=${encodeURIComponent(token)}` : '';
-  return `${base}/api/files/raw?path=${encodeURIComponent(path)}${tokenParam}`;
+  return `${base}/api/files/raw?path=${encodeURIComponent(trimmed)}${tokenParam}`;
 }
 
 export function buildBlobUrl(hash: string | null | undefined): string | null {
@@ -457,6 +468,20 @@ function normalizeVariant(
           : 'archived'
         : 'scanned_only';
 
+  const thumbnailPath = raw.thumbnailPath ? String(raw.thumbnailPath) : null;
+  const secondaryThumbnailPath = raw.secondaryThumbnailPath
+    ? String(raw.secondaryThumbnailPath)
+    : null;
+  const explicitPreviews = Array.isArray(raw.previewImages)
+    ? raw.previewImages.map(String).filter((s) => s.trim().length > 0)
+    : [];
+  const fallbackPreviews = [thumbnailPath, secondaryThumbnailPath].filter(
+    (s): s is string => Boolean(s && s.trim().length > 0),
+  );
+  const previewImages = Array.from(
+    new Set(explicitPreviews.length > 0 ? explicitPreviews : fallbackPreviews),
+  );
+
   return {
     id: String(raw.id ?? ''),
     assetId: raw.assetId ? String(raw.assetId) : undefined,
@@ -472,7 +497,9 @@ function normalizeVariant(
     versionCount,
     savePointsCount,
     hasSavePoints: Boolean(raw.hasSavePoints ?? savePointsCount > 0),
-    thumbnailPath: raw.thumbnailPath ? String(raw.thumbnailPath) : null,
+    thumbnailPath,
+    secondaryThumbnailPath,
+    previewImages,
     tags: normalizeTags(raw.tags ?? raw.tagsJson),
     pmxStats,
     fileCounts,
@@ -1020,6 +1047,87 @@ export const vaultApi = {
       skippedBlobs: Number(data.skippedBlobs ?? 0),
       uploadedBytes: Number(data.uploadedBytes ?? 0),
       savedBytes: Number(data.savedBytes ?? 0),
+    };
+  },
+
+  async startPushVersionToNas(
+    versionId: string,
+    remoteUrl?: string,
+    apiToken?: string,
+  ): Promise<NasPushStartResponse> {
+    const body = {
+      versionId,
+      ...(remoteUrl?.trim() ? { remoteUrl: remoteUrl.trim() } : {}),
+      ...(apiToken?.trim() ? { apiToken: apiToken.trim() } : {}),
+    };
+    const data = await callBackend<Record<string, unknown>>(
+      'start_push_version_to_nas',
+      body,
+      'POST',
+      '/api/sync/push-async',
+      body,
+    );
+    return {
+      jobId: String(data.jobId ?? data.id ?? ''),
+    };
+  },
+
+  async uploadVariantThumbnail(
+    variantId: string,
+    file: Blob,
+    slot: 0 | 1 = 0,
+  ): Promise<UploadThumbnailResponse> {
+    const url = `${getApiBaseUrl()}/api/variants/${encodeURIComponent(variantId)}/thumbnail?slot=${slot}`;
+    const headers: Record<string, string> = {
+      'Content-Type': file.type || 'image/png',
+    };
+    const webToken = getStoredWebApiToken();
+    if (webToken) {
+      headers['X-Vault-Token'] = webToken;
+    }
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'PUT',
+        headers,
+        body: file,
+      });
+    } catch (err) {
+      throw new ApiUnavailableError(
+        err instanceof Error ? err.message : '无法连接到模型仓库服务',
+      );
+    }
+    if (!response.ok) {
+      const msg = await response.text().catch(() => '');
+      throw new ApiHttpError(
+        msg || `上传预览图失败 (HTTP ${response.status})`,
+        response.status,
+      );
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    return {
+      variantId: String(data.variantId ?? variantId),
+      slot: Number(data.slot ?? slot),
+      thumbnailPath: String(data.thumbnailPath ?? ''),
+      previewImages: Array.isArray(data.previewImages) ? data.previewImages.map(String) : [],
+      sizeBytes: Number(data.sizeBytes ?? file.size ?? 0),
+    };
+  },
+
+  async deleteVariantThumbnail(
+    variantId: string,
+    slot: 0 | 1 = 1,
+  ): Promise<{ variantId: string; slot: number; previewImages: string[] }> {
+    const data = await callBackend<Record<string, unknown> | undefined>(
+      'delete_variant_thumbnail',
+      { variantId, slot },
+      'DELETE',
+      `/api/variants/${encodeURIComponent(variantId)}/thumbnail?slot=${slot}`,
+    );
+    return {
+      variantId: String(data?.variantId ?? variantId),
+      slot: Number(data?.slot ?? slot),
+      previewImages: Array.isArray(data?.previewImages) ? data!.previewImages.map(String) : [],
     };
   },
 
@@ -2223,19 +2331,25 @@ export const vaultApi = {
       `/api/v2/jobs/${encodeURIComponent(jobId)}`,
     );
     const rawUrl = data.downloadUrl ? String(data.downloadUrl) : null;
+    const rawProgress = Number(data.progress ?? 0);
+    const normalizedProgress =
+      rawProgress >= 0 && rawProgress <= 1 ? Math.round(rawProgress * 100) : Math.round(rawProgress);
+    const rawResult =
+      (data.result && typeof data.result === 'object'
+        ? data.result
+        : data.resultJson && typeof data.resultJson === 'object'
+          ? data.resultJson
+          : null) as Record<string, unknown> | null;
     return {
       id: String(data.id ?? jobId),
       kind: String(data.kind ?? 'assembly'),
       status: (String(data.status ?? 'running') as JobStatusRecord['status']) || 'running',
-      progress: Number(data.progress ?? 0),
+      progress: Math.min(100, Math.max(0, normalizedProgress)),
       stage: String(data.stage ?? ''),
       message: String(data.message ?? ''),
       errorCode: data.errorCode ? String(data.errorCode) : null,
       errorDetail: data.errorDetail ? String(data.errorDetail) : null,
-      result:
-        data.result && typeof data.result === 'object'
-          ? (data.result as Record<string, unknown>)
-          : null,
+      result: rawResult,
       artifactPath: data.artifactPath ? String(data.artifactPath) : null,
       downloadUrl: rawUrl ? buildDownloadContentUrl(rawUrl) : null,
       createdAt: String(data.createdAt ?? new Date().toISOString()),
@@ -2606,6 +2720,43 @@ function normalizePreview3dPayload(
       Number(diffuseArr[2] ?? 0.9),
       Number(diffuseArr[3] ?? 1),
     ];
+    const specArr = Array.isArray(so.specular) ? (so.specular as number[]) : null;
+    const specular: [number, number, number] | undefined = specArr
+      ? [Number(specArr[0] ?? 0), Number(specArr[1] ?? 0), Number(specArr[2] ?? 0)]
+      : undefined;
+    const ambArr = Array.isArray(so.ambient) ? (so.ambient as number[]) : null;
+    const ambient: [number, number, number] | undefined = ambArr
+      ? [Number(ambArr[0] ?? 0.5), Number(ambArr[1] ?? 0.5), Number(ambArr[2] ?? 0.5)]
+      : undefined;
+    const edgeArr = Array.isArray(so.edgeColor) ? (so.edgeColor as number[]) : null;
+    const edgeColor: [number, number, number, number] | undefined = edgeArr
+      ? [
+          Number(edgeArr[0] ?? 0),
+          Number(edgeArr[1] ?? 0),
+          Number(edgeArr[2] ?? 0),
+          Number(edgeArr[3] ?? 1),
+        ]
+      : undefined;
+
+    const mmdExtras = {
+      specular,
+      specularPower: so.specularPower != null ? Number(so.specularPower) : undefined,
+      ambient,
+      edgeEnabled: typeof so.edgeEnabled === 'boolean' ? so.edgeEnabled : undefined,
+      edgeColor,
+      edgeScale: so.edgeScale != null ? Number(so.edgeScale) : undefined,
+      doubleSided: typeof so.doubleSided === 'boolean' ? so.doubleSided : undefined,
+      texturePath: so.texturePath ? String(so.texturePath) : null,
+      textureUrl: so.textureUrl ? buildRawFileUrl(String(so.textureUrl)) : null,
+      sphereTexturePath: so.sphereTexturePath ? String(so.sphereTexturePath) : null,
+      sphereTextureUrl: so.sphereTextureUrl ? buildRawFileUrl(String(so.sphereTextureUrl)) : null,
+      sphereMode: so.sphereMode != null ? Number(so.sphereMode) : 0,
+      toonTexturePath: so.toonTexturePath ? String(so.toonTexturePath) : null,
+      toonTextureUrl: so.toonTextureUrl ? buildRawFileUrl(String(so.toonTextureUrl)) : null,
+      isSharedToon: typeof so.isSharedToon === 'boolean' ? so.isSharedToon : undefined,
+      sharedToonIndex: so.sharedToonIndex != null ? Number(so.sharedToonIndex) : undefined,
+    };
+
     const rawIndices = Array.isArray(so.indices) ? (so.indices as number[]) : [];
     const ownPositions = Array.isArray(so.positions) ? (so.positions as number[]) : [];
     const ownNormals = Array.isArray(so.normals) ? (so.normals as number[]) : [];
@@ -2649,7 +2800,7 @@ function normalizePreview3dPayload(
         materialIndex: Number(so.materialIndex ?? idx),
         materialName,
         diffuse,
-        texturePath: so.texturePath ? String(so.texturePath) : null,
+        ...mmdExtras,
         positions,
         normals,
         uvs: uvs.length > 0 ? uvs : undefined,
@@ -2661,7 +2812,7 @@ function normalizePreview3dPayload(
       materialIndex: Number(so.materialIndex ?? idx),
       materialName,
       diffuse,
-      texturePath: so.texturePath ? String(so.texturePath) : null,
+      ...mmdExtras,
       positions: ownPositions,
       normals: ownNormals,
       uvs: ownUvs,

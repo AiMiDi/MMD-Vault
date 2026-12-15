@@ -5,10 +5,10 @@ use crate::api_types::{
     GenerateThumbnailsRequest, GenerateThumbnailsResponse, ImportSavePointsResponse,
     LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
     RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
-    SetAssetCategoriesHttpResponse, StorageEstimateHttpRequest, StorageEstimateHttpResponse,
-    StorageStatsHttpResponse, SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse,
-    SyncTestRequest, SyncTestResponse, TextureItemDto, UpdateVariantHttpRequest,
-    VaultVerifyResponse,
+    SetAssetCategoriesHttpResponse, StartAsyncPushResponse, StorageEstimateHttpRequest,
+    StorageEstimateHttpResponse, StorageStatsHttpResponse, SyncPullRequest, SyncPullResponse,
+    SyncPushRequest, SyncPushResponse, SyncTestRequest, SyncTestResponse, TextureItemDto,
+    UpdateVariantHttpRequest, VaultVerifyResponse,
 };
 use crate::service::{AppState, VariantDetailResponse, VersionCompareResponse};
 use crate::sync_client;
@@ -237,6 +237,26 @@ pub async fn push_version_to_nas(
 ) -> Result<SyncPushResponse, String> {
     let s = Arc::clone(state.inner());
     sync_client::push_version_to_nas(
+        s,
+        SyncPushRequest {
+            version_id,
+            remote_url,
+            api_token,
+        },
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn start_push_version_to_nas(
+    state: State<'_, Arc<AppState>>,
+    version_id: String,
+    remote_url: Option<String>,
+    api_token: Option<String>,
+) -> Result<StartAsyncPushResponse, String> {
+    let s = Arc::clone(state.inner());
+    sync_client::start_push_version_to_nas_async(
         s,
         SyncPushRequest {
             version_id,

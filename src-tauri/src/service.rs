@@ -2,15 +2,15 @@ use crate::api_types::{
     BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, ChunkCheckRequest,
     ChunkCheckResponse, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
     CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
-    DeleteVariantResponse, ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto,
-    FileDiffSummaryDto, FileEntryDto, GcV2HttpRequest, GenerateThumbnailsRequest,
-    GenerateThumbnailsResponse, HealthResponse, ImportSavePointsResponse, LaunchExternalRequest,
-    LaunchExternalResponse, MergePreviewV2Request, PutBlobResponse, PutChunkResponse,
-    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
-    SetAssetCategoriesHttpResponse, StorageCharacterBreakdownDto,
-    StorageEstimateHttpRequest, StorageEstimateHttpResponse, StorageStatsHttpResponse,
-    TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse, VaultVerifyResponse,
-    VersionBundleResponse,
+    DeleteThumbnailResponse, DeleteVariantResponse, ExportReleaseHttpRequest,
+    ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto, FileEntryDto, GcV2HttpRequest,
+    GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
+    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
+    MergePreviewV2Request, PutBlobResponse, PutChunkResponse, RestoreVersionHttpRequest,
+    ScanSummaryResponse, ScanWorkspaceRequest, SetAssetCategoriesHttpResponse,
+    StorageCharacterBreakdownDto, StorageEstimateHttpRequest, StorageEstimateHttpResponse,
+    StorageStatsHttpResponse, TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse,
+    VaultVerifyResponse, VersionBundleResponse,
 };
 use crate::defaults::{discover_default_settings, resolve_api_token};
 use crate::image_meta::{content_type_for_path, probe_image_bytes, probe_image_file, sniff_content_type};
@@ -336,9 +336,15 @@ impl std::fmt::Display for ApiError {
 
 pub struct V2SyncBundle {
     pub asset_id: String,
+    pub branch_name: String,
+    pub parent_commit_ids: Vec<String>,
+    pub total_files: u64,
     pub prepare_files: Vec<serde_json::Value>,
     pub finalize_payload: serde_json::Value,
     pub chunked_file_hashes: HashSet<String>,
+    pub chunk_raw_sizes: HashMap<String, u64>,
+    pub file_raw_sizes: HashMap<String, u64>,
+    pub label_by_hash: HashMap<String, String>,
 }
 
 pub struct AppState {
@@ -1312,9 +1318,39 @@ impl AppState {
         expected_hash: &str,
         data: &[u8],
     ) -> Result<PutBlobResponse, ApiError> {
-        // Phase 1: BLAKE3 verify + Zstd compress + atomic disk write 100% LOCK-FREE!
+        self.put_verified_blob_with_codec(expected_hash, data, None, None)
+    }
+
+    pub fn put_verified_blob_with_codec(
+        &self,
+        expected_hash: &str,
+        data: &[u8],
+        codec: Option<&str>,
+        expected_raw_size: Option<u64>,
+    ) -> Result<PutBlobResponse, ApiError> {
+        // Phase 1: BLAKE3 verify (+ optional Zstd compress OR streaming Zstd verify) + atomic disk write 100% LOCK-FREE!
         let cas = self.cas_snapshot()?;
-        let info = cas.put_bytes_verified(expected_hash, data)?;
+        let info = match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+            Some("zstd") => {
+                cas.put_blob_precompressed_zstd_verified(expected_hash, data, expected_raw_size)?
+            }
+            Some("") | Some("none") | Some("raw") | None => {
+                if let Some(exp) = expected_raw_size {
+                    if data.len() as u64 != exp {
+                        return Err(ApiError::bad_request(format!(
+                            "Raw size mismatch: expected {exp}, got {}",
+                            data.len()
+                        )));
+                    }
+                }
+                cas.put_bytes_verified(expected_hash, data)?
+            }
+            Some(other) => {
+                return Err(ApiError::bad_request(format!(
+                    "Unsupported X-Vault-Codec '{other}' (expected 'zstd' or 'none')"
+                )));
+            }
+        };
 
         // Phase 2: Sub-millisecond SQLite metadata upsert ONLY
         let db_existed = {
@@ -1333,6 +1369,24 @@ impl AppState {
             stored_size: info.stored_size,
             existed,
         })
+    }
+
+    /// Lock-free read of the raw on-disk CAS blob bytes (`.zst` or `.raw`) for pre-compressed push.
+    pub fn read_raw_blob_on_disk(
+        &self,
+        hash: &str,
+    ) -> Result<Option<(Vec<u8>, vault_core::CompressionKind)>, ApiError> {
+        let cas = self.cas_snapshot()?;
+        Ok(cas.read_raw_blob_on_disk(hash)?)
+    }
+
+    /// Lock-free read of the raw on-disk CAS chunk bytes (`.zst` or `.raw`) for pre-compressed push.
+    pub fn read_raw_chunk_on_disk(
+        &self,
+        hash: &str,
+    ) -> Result<Option<(Vec<u8>, vault_core::CompressionKind)>, ApiError> {
+        let cas = self.cas_snapshot()?;
+        Ok(cas.read_raw_chunk_on_disk(hash)?)
     }
 
     pub fn receive_synced_version(
@@ -1407,7 +1461,13 @@ impl AppState {
         variant_id: &str,
         bytes: &[u8],
         content_type: Option<&str>,
+        slot: u8,
     ) -> Result<UploadThumbnailResponse, ApiError> {
+        if slot > 1 {
+            return Err(ApiError::bad_request(
+                "Invalid thumbnail slot: expected 0 (primary) or 1 (secondary)",
+            ));
+        }
         if bytes.is_empty() {
             return Err(ApiError::bad_request("Thumbnail image payload cannot be empty"));
         }
@@ -1424,6 +1484,11 @@ impl AppState {
         if safe_stem.is_empty() {
             return Err(ApiError::bad_request("Invalid variant ID"));
         }
+        let file_stem = if slot == 1 {
+            format!("{safe_stem}_2")
+        } else {
+            safe_stem
+        };
 
         // Verify variant exists under brief lock before touching disk
         {
@@ -1435,16 +1500,16 @@ impl AppState {
         let thumbs_dir = self.cas_snapshot()?.thumbnails_dir();
         fs::create_dir_all(&thumbs_dir).map_err(|e| ApiError::internal(e.to_string()))?;
 
-        // Clean up any older thumbnail with a different image extension for this variant
+        // Clean up any older thumbnail with a different image extension for this slot
         for old_ext in ["png", "jpg", "webp"] {
             if old_ext != ext {
-                let old_path = thumbs_dir.join(format!("{safe_stem}.{old_ext}"));
+                let old_path = thumbs_dir.join(format!("{file_stem}.{old_ext}"));
                 let _ = fs::remove_file(old_path);
             }
         }
 
-        let target_path = thumbs_dir.join(format!("{safe_stem}.{ext}"));
-        let tmp_path = thumbs_dir.join(format!(".tmp-{safe_stem}-{}.{ext}", uuid::Uuid::new_v4()));
+        let target_path = thumbs_dir.join(format!("{file_stem}.{ext}"));
+        let tmp_path = thumbs_dir.join(format!(".tmp-{file_stem}-{}.{ext}", uuid::Uuid::new_v4()));
         fs::write(&tmp_path, bytes).map_err(|e| ApiError::internal(e.to_string()))?;
         if target_path.exists() {
             let _ = fs::remove_file(&target_path);
@@ -1455,15 +1520,76 @@ impl AppState {
         })?;
 
         let path_str = target_path.to_string_lossy().to_string();
-        {
+        let preview_images = {
             let engine = self.lock_engine()?;
-            engine.db().update_variant_thumbnail(variant_id, &path_str)?;
-        }
+            if slot == 1 {
+                engine
+                    .db()
+                    .update_variant_secondary_thumbnail(variant_id, Some(&path_str))?;
+            } else {
+                engine.db().update_variant_thumbnail(variant_id, &path_str)?;
+            }
+            engine.db().get_variant_summary(variant_id)?.preview_images
+        };
 
         Ok(UploadThumbnailResponse {
             variant_id: variant_id.to_string(),
+            slot,
             thumbnail_path: path_str,
+            preview_images,
             size_bytes: bytes.len() as u64,
+        })
+    }
+
+    pub fn delete_variant_thumbnail(
+        &self,
+        variant_id: &str,
+        slot: u8,
+    ) -> Result<DeleteThumbnailResponse, ApiError> {
+        if slot > 1 {
+            return Err(ApiError::bad_request(
+                "Invalid thumbnail slot: expected 0 (primary) or 1 (secondary)",
+            ));
+        }
+
+        let safe_stem: String = variant_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let file_stem = if slot == 1 {
+            format!("{safe_stem}_2")
+        } else {
+            safe_stem
+        };
+
+        // Verify variant exists and clear DB field under short lock
+        let preview_images = {
+            let engine = self.lock_engine()?;
+            let _ = engine.db().get_variant(variant_id)?;
+            if slot == 1 {
+                engine
+                    .db()
+                    .update_variant_secondary_thumbnail(variant_id, None)?;
+            } else {
+                engine.db().clear_variant_primary_thumbnail(variant_id)?;
+            }
+            engine.db().get_variant_summary(variant_id)?.preview_images
+        };
+
+        // Remove cached slot image files from disk lock-free
+        let thumbs_dir = self.cas_snapshot()?.thumbnails_dir();
+        for ext in ["png", "jpg", "webp"] {
+            let p = thumbs_dir.join(format!("{file_stem}.{ext}"));
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+
+        Ok(DeleteThumbnailResponse {
+            deleted: true,
+            variant_id: variant_id.to_string(),
+            slot,
+            preview_images,
         })
     }
 
@@ -1895,9 +2021,43 @@ impl AppState {
         raw_data: &[u8],
         try_compress: bool,
     ) -> Result<PutChunkResponse, ApiError> {
-        // Phase 1: BLAKE3 verify + Zstd compress + atomic disk write 100% LOCK-FREE!
+        self.put_verified_chunk_v2_with_codec(expected_hash, raw_data, try_compress, None, None)
+    }
+
+    pub fn put_verified_chunk_v2_with_codec(
+        &self,
+        expected_hash: &str,
+        data: &[u8],
+        try_compress: bool,
+        codec: Option<&str>,
+        expected_raw_size: Option<u64>,
+    ) -> Result<PutChunkResponse, ApiError> {
+        // Phase 1: BLAKE3 verify (+ optional Zstd compress OR streaming Zstd verify) + atomic disk write 100% LOCK-FREE!
         let cas = self.cas_snapshot()?;
-        let info = cas.put_chunk_verified(expected_hash, raw_data, try_compress)?;
+        let info = match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+            Some("zstd") => {
+                cas.put_chunk_precompressed_zstd_verified(expected_hash, data, expected_raw_size)?
+            }
+            Some("") | Some("none") | Some("raw") | None => {
+                if let Some(exp) = expected_raw_size {
+                    if data.len() as u64 != exp {
+                        return Err(ApiError::from(VaultError::CorruptChunk {
+                            hash: expected_hash.trim().to_ascii_lowercase(),
+                            reason: format!(
+                                "Raw size mismatch: expected {exp}, got {}",
+                                data.len()
+                            ),
+                        }));
+                    }
+                }
+                cas.put_chunk_verified(expected_hash, data, try_compress)?
+            }
+            Some(other) => {
+                return Err(ApiError::bad_request(format!(
+                    "Unsupported X-Vault-Codec '{other}' (expected 'zstd' or 'none')"
+                )));
+            }
+        };
 
         // Phase 2: Sub-millisecond SQLite metadata upsert ONLY
         let db_existed = {
@@ -2536,19 +2696,41 @@ impl AppState {
         let mut prepare_files = Vec::with_capacity(files.len());
         let mut finalize_files = Vec::with_capacity(files.len());
         let mut chunked_file_hashes = HashSet::new();
+        let mut chunk_raw_sizes = HashMap::new();
+        let mut file_raw_sizes = HashMap::new();
+        let mut label_by_hash = HashMap::new();
 
         for vf in &files {
+            let fh_lower = vf.blake3_hash.to_ascii_lowercase();
+            file_raw_sizes.entry(fh_lower.clone()).or_insert(vf.raw_size);
+            label_by_hash
+                .entry(fh_lower.clone())
+                .or_insert_with(|| vf.rel_path.clone());
+
             let layout = engine.db().get_file_layout(&vf.blake3_hash)?;
             let is_chunked = layout
                 .as_ref()
                 .map(|l| l.layout_kind == vault_core::LayoutKind::Chunked)
                 .unwrap_or(false);
             let chunks = if is_chunked {
-                chunked_file_hashes.insert(vf.blake3_hash.clone());
+                chunked_file_hashes.insert(fh_lower.clone());
                 engine.db().list_file_chunks(&vf.blake3_hash)?
             } else {
                 Vec::new()
             };
+            let total_chunks_for_file = chunks.len();
+            for c in &chunks {
+                let ch_lower = c.chunk_hash.to_ascii_lowercase();
+                chunk_raw_sizes.entry(ch_lower.clone()).or_insert(c.raw_size);
+                label_by_hash.entry(ch_lower).or_insert_with(|| {
+                    format!(
+                        "{} (#{}/{})",
+                        vf.rel_path,
+                        c.ordinal + 1,
+                        total_chunks_for_file
+                    )
+                });
+            }
             let chunk_hashes: Vec<String> = chunks.iter().map(|c| c.chunk_hash.clone()).collect();
             prepare_files.push(serde_json::json!({
                 "relPath": vf.rel_path,
@@ -2593,14 +2775,23 @@ impl AppState {
             "versionLabel": ver.version_label,
             "message": ver.message,
             "isRelease": ver.is_release,
+            "pmxStats": ver.pmx_stats,
+            "thumbnailPath": ver.thumbnail_path.or(summary.thumbnail_path),
+            "createdAt": ver.created_at,
             "files": finalize_files,
         });
 
         Ok(V2SyncBundle {
             asset_id,
+            branch_name: branch_name.to_string(),
+            parent_commit_ids: parents,
+            total_files: files.len() as u64,
             prepare_files,
             finalize_payload,
             chunked_file_hashes,
+            chunk_raw_sizes,
+            file_raw_sizes,
+            label_by_hash,
         })
     }
 
@@ -2765,6 +2956,125 @@ impl AppState {
     pub fn cancel_job_v2(&self, job_id: &str) -> Result<JobStatusDto, ApiError> {
         let engine = self.lock_engine()?;
         cancel_job_v2(&engine, &self.job_cancel, job_id)
+    }
+
+    /// Creates a running `nas_push` job row (`progress: 0.0`, `stage: "prepare"`) for async push tracking.
+    pub fn create_nas_push_job(&self, version_id: &str) -> Result<vault_core::JobRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        let now = chrono::Utc::now();
+        let now_str = now.to_rfc3339();
+        let job = vault_core::JobRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: "nas_push".to_string(),
+            input_hash: version_id.to_string(),
+            status: "running".to_string(),
+            progress: 0.0,
+            stage: "prepare".to_string(),
+            message: "正在检查 NAS 能力与去重缺块...".to_string(),
+            error_code: None,
+            error_detail: None,
+            result: Some(serde_json::json!({
+                "phase": "prepare",
+                "uploadedItems": 0,
+                "totalItems": 0,
+                "skippedItems": 0,
+                "uploadedBytes": 0,
+                "totalUploadBytes": 0,
+                "savedBytes": 0,
+                "speedBytesPerSec": 0,
+                "currentItem": "",
+            })),
+            artifact_path: None,
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        };
+        engine.db().insert_job(&job)?;
+        Ok(job)
+    }
+
+    pub fn update_nas_push_job_progress(
+        &self,
+        job_id: &str,
+        progress: f64,
+        stage: &str,
+        message: &str,
+        result: Option<serde_json::Value>,
+    ) -> Result<(), ApiError> {
+        let engine = self.lock_engine()?;
+        let mut job = engine.db().get_job(job_id)?;
+        if job.status == "cancelled" || job.status == "succeeded" || job.status == "failed" {
+            return Ok(());
+        }
+        job.progress = progress.clamp(0.0, 1.0);
+        job.stage = stage.to_string();
+        job.message = message.to_string();
+        if let Some(val) = result {
+            job.result = Some(val);
+        }
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        engine.db().update_job(&job)?;
+        Ok(())
+    }
+
+    pub fn complete_nas_push_job(
+        &self,
+        job_id: &str,
+        message: &str,
+        result: serde_json::Value,
+    ) -> Result<(), ApiError> {
+        self.job_cancel.clear(job_id);
+        let engine = self.lock_engine()?;
+        let mut job = engine.db().get_job(job_id)?;
+        job.status = "succeeded".to_string();
+        job.progress = 1.0;
+        job.stage = "done".to_string();
+        job.message = message.to_string();
+        job.result = Some(result);
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        engine.db().update_job(&job)?;
+        let _ = engine.db().delete_leases_for_job(&job.id);
+        Ok(())
+    }
+
+    pub fn fail_nas_push_job(
+        &self,
+        job_id: &str,
+        error_code: &str,
+        error_detail: &str,
+    ) -> Result<(), ApiError> {
+        self.job_cancel.clear(job_id);
+        let engine = self.lock_engine()?;
+        let job = engine.db().get_job(job_id)?;
+        if job.status == "cancelled" {
+            return Ok(());
+        }
+        let _ = crate::v2_jobs::fail_job(&engine, job, error_code, error_detail)?;
+        Ok(())
+    }
+
+    pub fn mark_nas_push_job_cancelled(
+        &self,
+        job_id: &str,
+        message: &str,
+        result: Option<serde_json::Value>,
+    ) -> Result<(), ApiError> {
+        self.job_cancel.clear(job_id);
+        let engine = self.lock_engine()?;
+        let mut job = engine.db().get_job(job_id)?;
+        job.status = "cancelled".to_string();
+        job.stage = "cancelled".to_string();
+        job.message = message.to_string();
+        if let Some(val) = result {
+            job.result = Some(val);
+        }
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        engine.db().update_job(&job)?;
+        let _ = engine.db().delete_leases_for_job(&job.id);
+        Ok(())
+    }
+
+    pub fn is_job_cancelled(&self, job_id: &str) -> bool {
+        self.job_cancel.is_cancelled(job_id)
     }
 
     // -------------------------------------------------------------------------

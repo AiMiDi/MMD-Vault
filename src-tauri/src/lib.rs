@@ -105,6 +105,7 @@ pub fn run_tauri_desktop(
             tauri_commands::generate_thumbnails,
             tauri_commands::test_nas_connection,
             tauri_commands::push_version_to_nas,
+            tauri_commands::start_push_version_to_nas,
             tauri_commands::pull_version_from_nas,
             tauri_commands::update_variant,
             tauri_commands::delete_variant,
@@ -2868,5 +2869,515 @@ mod tests {
             completed_while_uploading > 0,
             "Expected GET /api/library calls to complete concurrently while uploads were in flight"
         );
+    }
+
+    /// Builds a minimal PMX 2.0 binary with albedo, SPA sphere map (mode 2), custom toon BMP,
+    /// double-sided (0x01) + edge enabled (0x10) flags for testing #156/#157 MMD shader payloads.
+    fn build_mmd_textured_pmx() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PMX ");
+        buf.extend_from_slice(&2.0f32.to_le_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&[1, 0, 2, 1, 1, 1, 1, 1]); // utf8, add_uv=0, vert_idx=2, others=1
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            b.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+
+        write_str(&mut buf, "MMDShaded");
+        write_str(&mut buf, "MMDShadedEn");
+        write_str(&mut buf, "Comment");
+        write_str(&mut buf, "CommentEn");
+
+        // 3 vertices
+        buf.extend_from_slice(&3i32.to_le_bytes());
+        for i in 0..3 {
+            let x = i as f32;
+            buf.extend_from_slice(&x.to_le_bytes());
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.extend_from_slice(&(-0.5f32).to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&(-1.0f32).to_le_bytes());
+            buf.extend_from_slice(&0.25f32.to_le_bytes());
+            buf.extend_from_slice(&0.75f32.to_le_bytes());
+            buf.push(0); // BDEF1
+            buf.push(0); // bone 0
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+
+        // 3 indices (1 triangle)
+        buf.extend_from_slice(&3i32.to_le_bytes());
+        for idx in [0u16, 1u16, 2u16] {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        // 3 textures: 0=albedo, 1=spa sphere, 2=custom toon
+        buf.extend_from_slice(&3i32.to_le_bytes());
+        write_str(&mut buf, r"TEX\body.png");
+        write_str(&mut buf, r"TEX\hair.spa");
+        write_str(&mut buf, r"TEX\toon01.bmp");
+
+        // 1 material with full MMD shader fields
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        write_str(&mut buf, "HairMat");
+        write_str(&mut buf, "HairMatEn");
+        for v in [0.9f32, 0.8, 0.7, 1.0] {
+            buf.extend_from_slice(&v.to_le_bytes()); // diffuse
+        }
+        for v in [0.6f32, 0.5, 0.4] {
+            buf.extend_from_slice(&v.to_le_bytes()); // specular
+        }
+        buf.extend_from_slice(&12.5f32.to_le_bytes()); // specular_strength
+        for v in [0.3f32, 0.25, 0.2] {
+            buf.extend_from_slice(&v.to_le_bytes()); // ambient
+        }
+        buf.push(0x01 | 0x10); // draw_flags: double-sided + edge enabled
+        for v in [0.1f32, 0.1, 0.15, 0.9] {
+            buf.extend_from_slice(&v.to_le_bytes()); // edge_color
+        }
+        buf.extend_from_slice(&1.25f32.to_le_bytes()); // edge_scale
+        buf.push(0); // texture_index = 0
+        buf.push(1); // sphere_texture_index = 1
+        buf.push(2); // sphere_mode = 2 (Add/.spa)
+        buf.push(0); // toon_flag = 0 (custom texture)
+        buf.push(2); // toon_index = 2 (TEX/toon01.bmp)
+        write_str(&mut buf, "memo");
+        buf.extend_from_slice(&3i32.to_le_bytes()); // surface_count
+
+        // 1 bone
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        write_str(&mut buf, "センター");
+        write_str(&mut buf, "Center");
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        buf.push(0xFF);
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+
+        // 0 morphs, 0 display frames, 0 rigid bodies, 0 joints
+        for _ in 0..4 {
+            buf.extend_from_slice(&0i32.to_le_bytes());
+        }
+        buf
+    }
+
+    fn minimal_bmp_bytes() -> Vec<u8> {
+        let mut bmp = vec![0u8; 58];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dual_thumbnails_mmd_textured_preview_zstd_codec_and_async_m3_push() {
+        let tmp = TempDir::new().unwrap();
+        let pc_vault = tmp.path().join("pc_vault");
+        let pc_ws = tmp.path().join("pc_ws");
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        fs::create_dir_all(&nas_ws).unwrap();
+
+        let char_dir = pc_ws.join("安克雷奇").join("晚礼服").join("主版");
+        fs::create_dir_all(char_dir.join("TEX")).unwrap();
+        fs::create_dir_all(char_dir.join("preview")).unwrap();
+
+        let pmx_bytes = build_mmd_textured_pmx();
+        let body_png_v1 = minimal_png_bytes(64, 64);
+        let hair_spa_bmp = minimal_bmp_bytes();
+        let toon_bmp = minimal_bmp_bytes();
+        let preview_render_a = minimal_png_bytes(128, 128);
+        let preview_render_b = minimal_png_bytes(256, 256);
+
+        // Multi-frame Zstd .blend triggers M3 chunked storage!
+        let mut blend_v1 = Vec::new();
+        for f in 0..3u8 {
+            let raw = vec![f + 11; 48 * 1024];
+            let h = vault_core::CasStore::hash_bytes(&raw);
+            let enc = vault_chunks::encode_raw_chunk(h, &raw, true, 3).unwrap();
+            blend_v1.extend_from_slice(&enc.payload);
+        }
+
+        fs::write(char_dir.join("model.pmx"), &pmx_bytes).unwrap();
+        fs::write(char_dir.join("TEX/body.png"), &body_png_v1).unwrap();
+        fs::write(char_dir.join("TEX/hair.spa"), &hair_spa_bmp).unwrap();
+        fs::write(char_dir.join("TEX/toon01.bmp"), &toon_bmp).unwrap();
+        fs::write(char_dir.join("preview/render_front.png"), &preview_render_a).unwrap();
+        fs::write(char_dir.join("preview/render_back.png"), &preview_render_b).unwrap();
+        fs::write(char_dir.join("scene.blend"), &blend_v1).unwrap();
+
+        let pc_state = Arc::new(
+            AppState::initialize_with_options(Some(&pc_vault), Some(&pc_ws), None, "desktop")
+                .unwrap(),
+        );
+        let pc_app = http_server::build_router(Arc::clone(&pc_state), None);
+
+        // Start real mock NAS server
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&nas_vault),
+                Some(&nas_ws),
+                Some("secret-tok".to_string()),
+                "docker",
+            )
+            .unwrap(),
+        );
+        let nas_router = http_server::build_router(Arc::clone(&nas_state), None);
+        let nas_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_addr = nas_listener.local_addr().unwrap();
+        let nas_url = format!("http://{nas_addr}");
+        let nas_task = tokio::spawn(async move {
+            let _ = axum::serve(nas_listener, nas_router).await;
+        });
+
+        // 1. Scan & create M3 v2 commit
+        let (st, _) = json_request(&pc_app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, lib0) = json_request(&pc_app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let variant_id = lib0["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st, c1) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/assets/{variant_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": "",
+                "versionLabel": "v1.0",
+                "message": "MMD textured + chunked blend"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "commit 1 failed: {c1}");
+        let c1_id = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        // 2. Dual Preview Images (#157-1): upload slot 0 & slot 1, verify previewImages, delete slot 1 -> fallback to archived thumbnail blob!
+        let up0 = pc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/variants/{variant_id}/thumbnail?slot=0"))
+                    .header("Content-Type", "image/png")
+                    .body(Body::from(minimal_png_bytes(100, 100)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up0.status(), StatusCode::OK);
+        let up0_json: Value = serde_json::from_slice(
+            &up0.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(up0_json["slot"], 0);
+        assert!(up0_json["previewImages"].as_array().unwrap().len() >= 1);
+
+        let up1 = pc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/variants/{variant_id}/thumbnail?slot=1"))
+                    .header("Content-Type", "image/png")
+                    .body(Body::from(minimal_png_bytes(120, 120)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up1.status(), StatusCode::OK);
+        let up1_json: Value = serde_json::from_slice(
+            &up1.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(up1_json["slot"], 1);
+        assert_eq!(up1_json["previewImages"].as_array().unwrap().len(), 2);
+        assert!(up1_json["thumbnailPath"].as_str().unwrap().contains("_2.png"));
+
+        let (st, asset_rec) =
+            json_request(&pc_app, "GET", &format!("/api/v2/assets/{variant_id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(asset_rec["secondaryThumbnailPath"].as_str().is_some());
+        assert_eq!(asset_rec["previewImages"].as_array().unwrap().len(), 2);
+
+        // Delete slot 1 -> secondaryThumbnailPath becomes null, previewImages auto-fills slot 2 from archived thumbnail blob!
+        let (st, del1) = json_request(
+            &pc_app,
+            "DELETE",
+            &format!("/api/variants/{variant_id}/thumbnail?slot=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del1["deleted"], true);
+        let imgs_after_del = del1["previewImages"].as_array().unwrap();
+        assert_eq!(imgs_after_del.len(), 2);
+        assert!(
+            imgs_after_del[1].as_str().unwrap().starts_with("/api/blobs/"),
+            "Expected archived thumbnail CAS blob fallback in previewImages[1]: {del1}"
+        );
+
+        // 3. MMD Textured 3D Preview (#157-2) + BMP/SPA MIME sniffing + Cache-Control
+        let (st, p3d) = json_request(
+            &pc_app,
+            "GET",
+            &format!("/api/v2/commits/{c1_id}/preview-3d"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "preview-3d failed: {p3d}");
+        let sub0 = &p3d["primary"]["submeshes"][0];
+        assert_eq!(sub0["doubleSided"], true);
+        assert_eq!(sub0["edgeEnabled"], true);
+        assert_eq!(sub0["sphereMode"], 2);
+        assert_eq!(sub0["isSharedToon"], false);
+        assert_eq!(sub0["sharedToonIndex"], -1);
+        assert!((sub0["specularPower"].as_f64().unwrap() - 12.5).abs() < 0.01);
+
+        let tex_url = sub0["textureUrl"].as_str().expect("textureUrl missing");
+        let sph_url = sub0["sphereTextureUrl"]
+            .as_str()
+            .expect("sphereTextureUrl missing");
+        let toon_url = sub0["toonTextureUrl"]
+            .as_str()
+            .expect("toonTextureUrl missing");
+        assert!(tex_url.starts_with("/api/blobs/"));
+        assert!(sph_url.starts_with("/api/blobs/"));
+        assert!(toon_url.starts_with("/api/blobs/"));
+
+        // Fetch SPA (BMP) blob and verify Content-Type + immutable cache header
+        let spa_resp = pc_app
+            .clone()
+            .oneshot(Request::builder().uri(sph_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+        assert_eq!(
+            spa_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            "image/bmp"
+        );
+        assert!(spa_resp
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("immutable"));
+
+        // Update ONLY TEX/body.png in commit 2 (same PMX hash!) -> preview-3d MUST resolve new textureUrl despite PMX cache!
+        let body_png_v2 = minimal_png_bytes(96, 96);
+        fs::write(char_dir.join("TEX/body.png"), &body_png_v2).unwrap();
+        // Also change 1 frame of blend_v1 -> blend_v2 to test M3 chunked dedup on push!
+        let mut blend_v2 = Vec::new();
+        for f in 0..3u8 {
+            let raw = vec![if f == 2 { 99 } else { f + 11 }; 48 * 1024];
+            let h = vault_core::CasStore::hash_bytes(&raw);
+            let enc = vault_chunks::encode_raw_chunk(h, &raw, true, 3).unwrap();
+            blend_v2.extend_from_slice(&enc.payload);
+        }
+        fs::write(char_dir.join("scene.blend"), &blend_v2).unwrap();
+
+        let (st, c2) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/v2/assets/{variant_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": c1_id,
+                "versionLabel": "v1.1",
+                "message": "Updated texture + 1 blend frame"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "commit 2 failed: {c2}");
+        let c2_id = c2["commit"]["id"].as_str().unwrap().to_string();
+
+        let (st, p3d_v2) = json_request(
+            &pc_app,
+            "GET",
+            &format!("/api/v2/commits/{c2_id}/preview-3d"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let tex_url_v2 = p3d_v2["primary"]["submeshes"][0]["textureUrl"]
+            .as_str()
+            .unwrap();
+        assert_ne!(
+            tex_url, tex_url_v2,
+            "Texture-only commit MUST resolve updated CAS blob URL even with cached PMX geometry!"
+        );
+
+        // 4. Direct X-Vault-Codec: zstd verification & corruption rejection (#159-1)
+        let raw_payload = vec![0x42u8; 64 * 1024];
+        let raw_hash = vault_core::CasStore::hash_bytes(&raw_payload);
+        let zstd_payload = vault_chunks::encode_raw_chunk(raw_hash.clone(), &raw_payload, true, 3)
+            .unwrap()
+            .payload;
+
+        // Corrupt zstd chunk -> MUST be rejected (422)
+        let bad_zstd_chunk = pc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{raw_hash}"))
+                    .header("X-Vault-Codec", "zstd")
+                    .header("X-Vault-Raw-Size", raw_payload.len().to_string())
+                    .body(Body::from(b"NOT_VALID_ZSTD_BYTES".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_zstd_chunk.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Wrong raw size header on blob -> MUST be rejected (400)
+        let bad_size_blob = pc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{raw_hash}"))
+                    .header("X-Vault-Codec", "zstd")
+                    .header("X-Vault-Raw-Size", "12345")
+                    .body(Body::from(zstd_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_size_blob.status(), StatusCode::BAD_REQUEST);
+
+        // Valid pre-compressed zstd chunk -> 200 OK and reads back exact uncompressed bytes!
+        let ok_zstd_chunk = pc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{raw_hash}"))
+                    .header("X-Vault-Codec", "zstd")
+                    .header("X-Vault-Raw-Size", raw_payload.len().to_string())
+                    .body(Body::from(zstd_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_zstd_chunk.status(), StatusCode::OK);
+        let read_back = pc_state.read_chunk_raw_v2(&raw_hash).unwrap();
+        assert_eq!(read_back, raw_payload);
+
+        // Valid pre-compressed zstd blob -> 200 OK and reads back exact uncompressed bytes!
+        let ok_zstd_blob = pc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{raw_hash}"))
+                    .header("X-Vault-Codec", "zstd")
+                    .header("X-Vault-Raw-Size", raw_payload.len().to_string())
+                    .body(Body::from(zstd_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_zstd_blob.status(), StatusCode::OK);
+        assert_eq!(pc_state.read_blob_bytes(&raw_hash).unwrap(), raw_payload);
+
+        // 5. Async NAS Push (#159-2): push Commit 1 then Commit 2 via POST /api/sync/push-async & poll /api/v2/jobs/:id!
+        let (st, job1_start) = json_request(
+            &pc_app,
+            "POST",
+            "/api/sync/push-async",
+            Some(json!({
+                "versionId": c1_id,
+                "remoteUrl": nas_url,
+                "apiToken": "secret-tok"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "push-async 1 failed: {job1_start}");
+        let job1_id = job1_start["jobId"].as_str().unwrap().to_string();
+
+        let mut job1_final = Value::Null;
+        for _ in 0..80 {
+            let (st, j) =
+                json_request(&pc_app, "GET", &format!("/api/v2/jobs/{job1_id}"), None).await;
+            assert_eq!(st, StatusCode::OK);
+            let status = j["status"].as_str().unwrap_or("");
+            if status == "succeeded" || status == "failed" || status == "cancelled" {
+                job1_final = j;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            job1_final["status"], "succeeded",
+            "Async push job 1 did not succeed: {job1_final}"
+        );
+        assert_eq!(job1_final["progress"], 1.0);
+        assert_eq!(job1_final["result"]["phase"], "done");
+        assert!(job1_final["result"]["result"]["uploadedBlobs"].as_u64().unwrap() > 0);
+
+        // Push Commit 2 -> M3 chunked dedup skips shared chunks + unchanged textures!
+        let (st, job2_start) = json_request(
+            &pc_app,
+            "POST",
+            "/api/sync/push-async",
+            Some(json!({
+                "versionId": c2_id,
+                "remoteUrl": nas_url,
+                "apiToken": "secret-tok"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let job2_id = job2_start["jobId"].as_str().unwrap().to_string();
+
+        let mut job2_final = Value::Null;
+        for _ in 0..80 {
+            let (st, j) =
+                json_request(&pc_app, "GET", &format!("/api/v2/jobs/{job2_id}"), None).await;
+            assert_eq!(st, StatusCode::OK);
+            let status = j["status"].as_str().unwrap_or("");
+            if status == "succeeded" || status == "failed" || status == "cancelled" {
+                job2_final = j;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            job2_final["status"], "succeeded",
+            "Async push job 2 did not succeed: {job2_final}"
+        );
+        assert!(
+            job2_final["result"]["skippedItems"].as_u64().unwrap() >= 4,
+            "Expected M3 chunked push to skip unchanged chunks & textures: {job2_final}"
+        );
+        assert!(
+            job2_final["result"]["savedBytes"].as_u64().unwrap() > 0,
+            "Expected positive savedBytes from M3 dedup: {job2_final}"
+        );
+
+        // Verify NAS actually stored Commit 2 cleanly
+        let nas_tree = nas_state.get_library_tree().unwrap();
+        assert_eq!(nas_tree.characters.len(), 1);
+        assert_eq!(nas_tree.characters[0].skins[0].variants[0].version_count, 2);
+
+        nas_task.abort();
     }
 }

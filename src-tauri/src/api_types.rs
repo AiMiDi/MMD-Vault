@@ -271,6 +271,12 @@ pub struct SyncPushRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StartAsyncPushResponse {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncPushResponse {
     pub version_id: String,
     pub total_files: u64,
@@ -325,8 +331,19 @@ pub struct UpdateVariantHttpRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UploadThumbnailResponse {
     pub variant_id: String,
+    pub slot: u8,
     pub thumbnail_path: String,
+    pub preview_images: Vec<String>,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteThumbnailResponse {
+    pub deleted: bool,
+    pub variant_id: String,
+    pub slot: u8,
+    pub preview_images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

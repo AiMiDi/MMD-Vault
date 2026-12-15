@@ -207,6 +207,8 @@ pub struct Variant {
     pub work_dir: String,
     pub active_version_id: Option<String>,
     pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub secondary_thumbnail_path: Option<String>,
     pub tags: Vec<String>,
     pub pmx_stats: Option<PmxQuickStats>,
     pub file_counts: FileRoleCounts,
@@ -231,6 +233,10 @@ pub struct VariantSummary {
     pub has_release: bool,
     pub version_count: u64,
     pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub secondary_thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub preview_images: Vec<String>,
     pub tags: Vec<String>,
     pub pmx_stats: Option<PmxQuickStats>,
     pub file_counts: FileRoleCounts,
@@ -608,6 +614,10 @@ pub struct AssetRecord {
     pub skin_name: Option<String>,
     pub work_dir: Option<String>,
     pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub secondary_thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub preview_images: Vec<String>,
     pub tags: Vec<String>,
     pub pmx_stats: Option<PmxQuickStats>,
     pub version_count: u64,

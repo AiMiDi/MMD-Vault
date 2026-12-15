@@ -60,6 +60,8 @@ export interface VariantSummary {
   savePointsCount: number;
   hasSavePoints: boolean;
   thumbnailPath: string | null;
+  secondaryThumbnailPath?: string | null;
+  previewImages?: string[];
   tags: string[];
   pmxStats: PmxQuickStats | null;
   fileCounts: FileCounts;
@@ -261,6 +263,37 @@ export interface NasPushResponse {
   savedBytes: number;
 }
 
+export interface NasPushStartResponse {
+  jobId: string;
+}
+
+export interface NasPushTelemetry {
+  jobId: string;
+  versionLabel: string;
+  status: JobStatusRecord['status'];
+  progressPct: number; // 0..100
+  stage: string;
+  phase?: string;
+  message: string;
+  uploadedItems: number;
+  totalItems: number;
+  skippedItems: number;
+  uploadedBytes: number;
+  totalUploadBytes: number;
+  savedBytes: number;
+  speedBytesPerSec: number;
+  currentItem?: string | null;
+  errorDetail?: string | null;
+}
+
+export interface UploadThumbnailResponse {
+  variantId: string;
+  slot: number;
+  thumbnailPath: string;
+  previewImages: string[];
+  sizeBytes: number;
+}
+
 export interface NasPullRequest {
   remoteVersionId: string;
   remoteUrl?: string;
@@ -324,6 +357,9 @@ export interface AssetRecord {
   workspaceId: string | null;
   workDir?: string | null;
   availability?: AssetAvailability;
+  thumbnailPath?: string | null;
+  secondaryThumbnailPath?: string | null;
+  previewImages?: string[];
   categoryIds?: string[];
   createdAt: string;
   updatedAt: string;
@@ -1062,7 +1098,22 @@ export interface Preview3dSubmesh {
   materialIndex: number;
   materialName: string;
   diffuse: [number, number, number, number];
+  specular?: [number, number, number];
+  specularPower?: number;
+  ambient?: [number, number, number];
+  edgeEnabled?: boolean;
+  edgeColor?: [number, number, number, number];
+  edgeScale?: number;
+  doubleSided?: boolean;
   texturePath?: string | null;
+  textureUrl?: string | null;
+  sphereTexturePath?: string | null;
+  sphereTextureUrl?: string | null;
+  sphereMode?: number;
+  toonTexturePath?: string | null;
+  toonTextureUrl?: string | null;
+  isSharedToon?: boolean;
+  sharedToonIndex?: number;
   positions: number[];
   normals: number[];
   uvs?: number[];

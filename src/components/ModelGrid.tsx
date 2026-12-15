@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Box,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CloudOff,
   FolderSearch,
   History,
@@ -92,8 +94,32 @@ function AvailabilityBadge({ availability }: { availability: AssetAvailability }
 }
 
 function VariantThumbnail({ variant }: { variant: VariantSummary }) {
-  const [imgError, setImgError] = useState(false);
-  const imgUrl = !imgError ? buildRawFileUrl(variant.thumbnailPath) : null;
+  const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const previewUrls = useMemo(() => {
+    const rawList =
+      variant.previewImages && variant.previewImages.length > 0
+        ? variant.previewImages
+        : [variant.thumbnailPath, variant.secondaryThumbnailPath].filter(
+            (p): p is string => Boolean(p),
+          );
+    const resolved = rawList
+      .map((p) => buildRawFileUrl(p))
+      .filter((u): u is string => Boolean(u));
+    return Array.from(new Set(resolved)).slice(0, 2);
+  }, [variant.previewImages, variant.thumbnailPath, variant.secondaryThumbnailPath]);
+
+  const validUrls = useMemo(
+    () => previewUrls.filter((u) => !failedUrls[u]),
+    [previewUrls, failedUrls],
+  );
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [variant.id, validUrls.length]);
+
+  const safeIndex = validUrls.length > 0 ? activeIndex % validUrls.length : 0;
 
   // Deterministic subtle studio hue per character name
   const charHash = Array.from(variant.characterName || variant.name).reduce(
@@ -108,15 +134,71 @@ function VariantThumbnail({ variant }: { variant: VariantSummary }) {
   ];
   const gradient = gradients[charHash % gradients.length];
 
-  if (imgUrl) {
+  if (validUrls.length > 0) {
     return (
-      <img
-        src={imgUrl}
-        alt={variant.name}
-        loading="lazy"
-        onError={() => setImgError(true)}
-        className="w-full h-full object-cover object-top group-hover:scale-[1.03] transition-transform duration-300"
-      />
+      <div className="relative w-full h-full">
+        {validUrls.map((url, idx) => (
+          <img
+            key={url}
+            src={url}
+            alt={`${variant.name} 预览图 ${idx + 1}`}
+            loading="lazy"
+            onError={() => setFailedUrls((prev) => ({ ...prev, [url]: true }))}
+            className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-200 ${
+              idx === safeIndex ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            } group-hover:scale-[1.03] transition-transform duration-300`}
+          />
+        ))}
+
+        {/* Two Preview Images Switcher (#158) */}
+        {validUrls.length >= 2 && (
+          <div
+            data-testid={`card-preview-switcher-${variant.id}`}
+            onClick={(e) => e.stopPropagation()}
+            className="absolute inset-x-0 top-1/2 -translate-y-1/2 z-20 px-1.5 flex items-center justify-between pointer-events-none opacity-85 group-hover:opacity-100 transition-opacity"
+          >
+            <button
+              type="button"
+              aria-label={`上一张预览图 ${variant.name}`}
+              title="切换至上一张预览图"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveIndex((prev) => (prev - 1 + validUrls.length) % validUrls.length);
+              }}
+              className="pointer-events-auto w-6 h-6 rounded-full bg-[#0D1016]/80 hover:bg-[#1E2A40]/95 border border-white/15 text-[#E5ECF7] flex items-center justify-center shadow cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label={`下一张预览图 ${variant.name}`}
+              title="切换至下一张预览图"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveIndex((prev) => (prev + 1) % validUrls.length);
+              }}
+              className="pointer-events-auto w-6 h-6 rounded-full bg-[#0D1016]/80 hover:bg-[#1E2A40]/95 border border-white/15 text-[#E5ECF7] flex items-center justify-center shadow cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {validUrls.length >= 2 && (
+          <button
+            type="button"
+            aria-label={`切换预览图 ${variant.name} (${safeIndex + 1}/${validUrls.length})`}
+            title="点击在两张预览图间切换"
+            onClick={(e) => {
+              e.stopPropagation();
+              setActiveIndex((prev) => (prev + 1) % validUrls.length);
+            }}
+            className="absolute bottom-8 right-2 z-20 px-1.5 py-0.5 rounded-md bg-[#0D1016]/85 hover:bg-[#1E2A40] backdrop-blur-sm border border-white/15 text-[10px] font-mono-num font-semibold text-[#DCE5F5] cursor-pointer transition"
+          >
+            {safeIndex + 1}/{validUrls.length}
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -336,7 +418,7 @@ export function ModelGrid({
                     <VariantThumbnail variant={variant} />
 
                     {/* Top-left Version Pill */}
-                    <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                    <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5">
                       <span className="font-mono-num text-[11px] font-semibold px-2 py-0.5 rounded-md bg-[#0D1016]/85 backdrop-blur-sm border border-white/10 text-[#E6ECF7]">
                         {variant.currentVersionLabel ??
                           (variant.versionCount > 0 ? `v1.${variant.versionCount}` : '未快照')}
@@ -354,14 +436,14 @@ export function ModelGrid({
 
                     {/* Top-right Formal Release Star Badge */}
                     {variant.isRelease && (
-                      <div className="absolute top-2 right-2 px-2 py-0.5 rounded-md bg-[#0D1016]/85 backdrop-blur-sm border border-[#F5B942]/65 text-[#FFD57A] text-[10.5px] font-semibold flex items-center gap-1 shadow-md">
+                      <div className="absolute top-2 right-2 z-10 px-2 py-0.5 rounded-md bg-[#0D1016]/85 backdrop-blur-sm border border-[#F5B942]/65 text-[#FFD57A] text-[10.5px] font-semibold flex items-center gap-1 shadow-md">
                         <Star className="w-3 h-3 fill-[#F5B942] text-[#F5B942]" />
                         <span>正式版</span>
                       </div>
                     )}
 
                     {/* Bottom overlay gradient + availability badge + relative time */}
-                    <div className="absolute inset-x-0 bottom-0 h-9 bg-gradient-to-t from-[#101319]/95 to-transparent flex items-end justify-between gap-1.5 px-2.5 pb-1.5">
+                    <div className="absolute inset-x-0 bottom-0 z-10 h-9 bg-gradient-to-t from-[#101319]/95 to-transparent flex items-end justify-between gap-1.5 px-2.5 pb-1.5">
                       <AvailabilityBadge
                         availability={
                           variant.availability ??

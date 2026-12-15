@@ -1,15 +1,20 @@
 use crate::api_types::{
-    BlobCheckRequest, BlobCheckResponse, RestoreVersionHttpRequest, SyncPullRequest,
-    SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest, SyncTestResponse,
-    VersionBundleResponse,
+    BlobCheckRequest, BlobCheckResponse, RestoreVersionHttpRequest, StartAsyncPushResponse,
+    SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest,
+    SyncTestResponse, VersionBundleResponse,
 };
 use crate::service::{ApiError, AppState};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use vault_core::{
-    LibraryTree, SyncReceiveVersionPayload, SyncReceiveVersionResult, SyncVersionFilePayload,
+    CompressionKind, LibraryTree, SyncReceiveVersionPayload, SyncReceiveVersionResult,
+    SyncVersionFilePayload,
 };
+
+const MAX_CONCURRENT_UPLOADS: usize = 4;
 
 fn build_http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
@@ -157,11 +162,299 @@ pub async fn test_nas_connection(
     })
 }
 
-/// Pushes a local version snapshot to a remote NAS vault with Git-style BLAKE3 deduplication:
-/// checks which blobs already exist on NAS, uploads ONLY missing blobs, then sends version metadata.
-pub async fn push_version_to_nas(
+#[derive(Debug, Clone)]
+enum UploadWorkItem {
+    Chunk {
+        hash: String,
+        raw_size: u64,
+        label: String,
+    },
+    Blob {
+        hash: String,
+        raw_size: u64,
+        label: String,
+        allow_zstd_codec: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PushTelemetry {
+    phase: &'static str,
+    uploaded_items: u64,
+    total_items: u64,
+    skipped_items: u64,
+    uploaded_bytes: u64,
+    total_upload_bytes: u64,
+    saved_bytes: u64,
+    speed_bytes_per_sec: u64,
+    current_item: String,
+}
+
+impl PushTelemetry {
+    fn to_json(&self, final_result: Option<&SyncPushResponse>) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "phase": self.phase,
+            "uploadedItems": self.uploaded_items,
+            "totalItems": self.total_items,
+            "skippedItems": self.skipped_items,
+            "uploadedBytes": self.uploaded_bytes,
+            "totalUploadBytes": self.total_upload_bytes,
+            "savedBytes": self.saved_bytes,
+            "speedBytesPerSec": self.speed_bytes_per_sec,
+            "currentItem": self.current_item,
+        });
+        if let Some(res) = final_result {
+            if let Some(map) = obj.as_object_mut() {
+                if let Ok(v) = serde_json::to_value(res) {
+                    map.insert("result".to_string(), v);
+                }
+            }
+        }
+        obj
+    }
+}
+
+async fn report_push_progress(
+    state: &Arc<AppState>,
+    job_id: Option<&str>,
+    progress: f64,
+    stage: &str,
+    message: String,
+    telemetry: &PushTelemetry,
+) {
+    let Some(jid) = job_id else {
+        return;
+    };
+    let st = Arc::clone(state);
+    let jid_owned = jid.to_string();
+    let stage_owned = stage.to_string();
+    let payload = telemetry.to_json(None);
+    let _ = tokio::task::spawn_blocking(move || {
+        st.update_nas_push_job_progress(&jid_owned, progress, &stage_owned, &message, Some(payload))
+    })
+    .await;
+}
+
+async fn probe_remote_supports_chunked_write(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+) -> bool {
+    let Ok(resp) = apply_auth(
+        client
+            .get(format!("{base_url}/api/v2/capabilities"))
+            .timeout(Duration::from_secs(5)),
+        token,
+    )
+    .send()
+    .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    val.get("chunkedWrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+async fn upload_items_concurrently(
+    state: Arc<AppState>,
+    client: reqwest::Client,
+    base_url: String,
+    token: Option<String>,
+    items: Vec<UploadWorkItem>,
+    job_id: Option<String>,
+    telemetry: &mut PushTelemetry,
+) -> Result<(u64, u64, bool), ApiError> {
+    if items.is_empty() {
+        return Ok((0, 0, false));
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
+    let mut join_set: JoinSet<Result<(u64, String), ApiError>> = JoinSet::new();
+    let upload_started = Instant::now();
+
+    for item in items {
+        if let Some(ref jid) = job_id {
+            if state.is_job_cancelled(jid) {
+                join_set.abort_all();
+                return Ok((telemetry.uploaded_items, telemetry.uploaded_bytes, true));
+            }
+        }
+        let permit = Arc::clone(&sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal("Upload semaphore closed"))?;
+        let st = Arc::clone(&state);
+        let cli = client.clone();
+        let url_base = base_url.clone();
+        let tok = token.clone();
+        let jid_for_task = job_id.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            if let Some(ref jid) = jid_for_task {
+                if st.is_job_cancelled(jid) {
+                    return Err(ApiError::conflict("CANCELLED"));
+                }
+            }
+
+            match item {
+                UploadWorkItem::Chunk {
+                    hash,
+                    raw_size,
+                    label,
+                } => {
+                    let h_read = hash.clone();
+                    let st_read = Arc::clone(&st);
+                    let (payload, is_zstd) = tokio::task::spawn_blocking(move || {
+                        if let Some((raw_disk, CompressionKind::Zstd)) =
+                            st_read.read_raw_chunk_on_disk(&h_read)?
+                        {
+                            Ok::<(Vec<u8>, bool), ApiError>((raw_disk, true))
+                        } else {
+                            let plain = st_read.read_chunk_raw_v2(&h_read)?;
+                            Ok((plain, false))
+                        }
+                    })
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+                    let wire_len = payload.len() as u64;
+                    let mut req_builder = cli
+                        .put(format!("{url_base}/api/v2/chunks/{hash}"))
+                        .header("Content-Type", "application/octet-stream");
+                    if is_zstd {
+                        req_builder = req_builder
+                            .header("X-Vault-Codec", "zstd")
+                            .header("X-Vault-Raw-Size", raw_size.to_string());
+                    }
+                    let resp = apply_auth(req_builder.body(payload), tok.as_deref())
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            ApiError::internal(format!("Failed uploading chunk {hash} to NAS: {e}"))
+                        })?;
+
+                    if !resp.status().is_success() {
+                        let code = resp.status().as_u16();
+                        let text = resp.text().await.unwrap_or_default();
+                        return Err(ApiError::internal(format!(
+                            "NAS PUT /api/v2/chunks/{hash} failed (HTTP {code}): {text}"
+                        )));
+                    }
+                    let reported_len = if raw_size > 0 { raw_size } else { wire_len };
+                    Ok((reported_len, label))
+                }
+                UploadWorkItem::Blob {
+                    hash,
+                    raw_size,
+                    label,
+                    allow_zstd_codec,
+                } => {
+                    let h_read = hash.clone();
+                    let st_read = Arc::clone(&st);
+                    let (payload, is_zstd) = tokio::task::spawn_blocking(move || {
+                        if allow_zstd_codec {
+                            if let Some((raw_disk, CompressionKind::Zstd)) =
+                                st_read.read_raw_blob_on_disk(&h_read)?
+                            {
+                                return Ok::<(Vec<u8>, bool), ApiError>((raw_disk, true));
+                            }
+                        }
+                        let plain = st_read.read_blob_bytes(&h_read)?;
+                        Ok((plain, false))
+                    })
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+                    let reported_len = if raw_size > 0 {
+                        raw_size
+                    } else {
+                        payload.len() as u64
+                    };
+                    let mut req_builder = cli
+                        .put(format!("{url_base}/api/blobs/{hash}"))
+                        .header("Content-Type", "application/octet-stream");
+                    if is_zstd {
+                        req_builder = req_builder
+                            .header("X-Vault-Codec", "zstd")
+                            .header("X-Vault-Raw-Size", reported_len.to_string());
+                    }
+                    let resp = apply_auth(req_builder.body(payload), tok.as_deref())
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            ApiError::internal(format!("Failed uploading blob {hash} to NAS: {e}"))
+                        })?;
+
+                    if !resp.status().is_success() {
+                        let code = resp.status().as_u16();
+                        let text = resp.text().await.unwrap_or_default();
+                        return Err(ApiError::internal(format!(
+                            "NAS PUT /api/blobs/{hash} failed (HTTP {code}): {text}"
+                        )));
+                    }
+                    Ok((reported_len, label))
+                }
+            }
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Some(ref jid) = job_id {
+            if state.is_job_cancelled(jid) {
+                join_set.abort_all();
+                return Ok((telemetry.uploaded_items, telemetry.uploaded_bytes, true));
+            }
+        }
+        let item_res = res.map_err(|e| ApiError::internal(format!("Upload task join error: {e}")))?;
+        match item_res {
+            Ok((bytes_done, label)) => {
+                telemetry.uploaded_items += 1;
+                telemetry.uploaded_bytes += bytes_done;
+                telemetry.current_item = label;
+                let elapsed = upload_started.elapsed().as_secs_f64().max(0.001);
+                telemetry.speed_bytes_per_sec = (telemetry.uploaded_bytes as f64 / elapsed) as u64;
+
+                let frac = if telemetry.total_items > 0 {
+                    telemetry.uploaded_items as f64 / telemetry.total_items as f64
+                } else {
+                    1.0
+                };
+                let progress = 0.08 + 0.84 * frac;
+                let msg = format!(
+                    "并发上传中 {}/{} 项 · {:.1} MB/s",
+                    telemetry.uploaded_items,
+                    telemetry.total_items,
+                    telemetry.speed_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                );
+                report_push_progress(&state, job_id.as_deref(), progress, "uploading", msg, telemetry)
+                    .await;
+            }
+            Err(err) => {
+                if err.message == "CANCELLED" {
+                    join_set.abort_all();
+                    return Ok((telemetry.uploaded_items, telemetry.uploaded_bytes, true));
+                }
+                join_set.abort_all();
+                return Err(err);
+            }
+        }
+    }
+
+    Ok((telemetry.uploaded_items, telemetry.uploaded_bytes, false))
+}
+
+async fn execute_push_version_to_nas(
     state: Arc<AppState>,
     req: SyncPushRequest,
+    job_id: Option<String>,
 ) -> Result<SyncPushResponse, ApiError> {
     let (base_url, token) = resolve_remote_endpoint(
         &state,
@@ -175,16 +468,313 @@ pub async fn push_version_to_nas(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))??;
 
-    // Collect unique blob hashes and map each hash -> raw_size
+    let client = build_http_client()?;
+    let supports_chunked_write =
+        probe_remote_supports_chunked_write(&client, &base_url, token.as_deref()).await;
+
+    if supports_chunked_write {
+        // M3 Chunked Push path: sync/prepare -> 4-way concurrent chunk/blob upload (X-Vault-Codec: zstd) -> sync/finalize!
+        let st_v2 = Arc::clone(&state);
+        let ver_id_v2 = bundle.version.id.clone();
+        let branch_v2 = bundle.version.branch_name.clone();
+        let idem_key = format!("nas-push-{}", bundle.version.id);
+        let mut v2_bundle = tokio::task::spawn_blocking(move || {
+            st_v2.build_v2_sync_bundle(&ver_id_v2, &branch_v2, None, Some(idem_key))
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+
+        let mut telemetry = PushTelemetry {
+            phase: "prepare",
+            uploaded_items: 0,
+            total_items: 0,
+            skipped_items: 0,
+            uploaded_bytes: 0,
+            total_upload_bytes: 0,
+            saved_bytes: 0,
+            speed_bytes_per_sec: 0,
+            current_item: String::new(),
+        };
+        report_push_progress(
+            &state,
+            job_id.as_deref(),
+            0.05,
+            "prepare",
+            "正在与 NAS 校验分块去重清单...".to_string(),
+            &telemetry,
+        )
+        .await;
+
+        let prep_resp = apply_auth(
+            client
+                .post(format!("{base_url}/api/v2/sync/prepare"))
+                .json(&serde_json::json!({
+                    "assetId": v2_bundle.asset_id,
+                    "branchName": v2_bundle.branch_name,
+                    "files": v2_bundle.prepare_files,
+                })),
+            token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("NAS /api/v2/sync/prepare failed: {e}")))?;
+
+        if !prep_resp.status().is_success() {
+            let code = prep_resp.status().as_u16();
+            let text = prep_resp.text().await.unwrap_or_default();
+            return Err(ApiError::internal(format!(
+                "NAS POST /api/v2/sync/prepare failed (HTTP {code}): {text}"
+            )));
+        }
+
+        let prep_json: serde_json::Value = prep_resp
+            .json()
+            .await
+            .map_err(|e| ApiError::internal(format!("Invalid /api/v2/sync/prepare response: {e}")))?;
+
+        let existing_chunks: Vec<String> = prep_json
+            .get("existingChunks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing_chunks: Vec<String> = prep_json
+            .get("missingChunks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let existing_files: Vec<String> = prep_json
+            .get("existingFiles")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing_files: Vec<String> = prep_json
+            .get("missingFiles")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut work_items: Vec<UploadWorkItem> = Vec::new();
+        for ch in missing_chunks {
+            let raw_size = v2_bundle.chunk_raw_sizes.get(&ch).copied().unwrap_or(0);
+            let label = v2_bundle
+                .label_by_hash
+                .get(&ch)
+                .cloned()
+                .unwrap_or_else(|| ch.clone());
+            work_items.push(UploadWorkItem::Chunk {
+                hash: ch,
+                raw_size,
+                label,
+            });
+        }
+        for fh in missing_files {
+            if v2_bundle.chunked_file_hashes.contains(&fh) {
+                continue;
+            }
+            let raw_size = v2_bundle.file_raw_sizes.get(&fh).copied().unwrap_or(0);
+            let label = v2_bundle
+                .label_by_hash
+                .get(&fh)
+                .cloned()
+                .unwrap_or_else(|| fh.clone());
+            work_items.push(UploadWorkItem::Blob {
+                hash: fh,
+                raw_size,
+                label,
+                allow_zstd_codec: true,
+            });
+        }
+
+        let mut skipped_items: u64 = 0;
+        let mut saved_bytes: u64 = 0;
+        for ch in &existing_chunks {
+            skipped_items += 1;
+            saved_bytes += v2_bundle.chunk_raw_sizes.get(ch).copied().unwrap_or(0);
+        }
+        for fh in &existing_files {
+            if !v2_bundle.chunked_file_hashes.contains(fh) {
+                skipped_items += 1;
+                saved_bytes += v2_bundle.file_raw_sizes.get(fh).copied().unwrap_or(0);
+            }
+        }
+
+        let total_upload_bytes: u64 = work_items
+            .iter()
+            .map(|w| match w {
+                UploadWorkItem::Chunk { raw_size, .. } | UploadWorkItem::Blob { raw_size, .. } => {
+                    *raw_size
+                }
+            })
+            .sum();
+
+        telemetry.phase = "uploading";
+        telemetry.total_items = work_items.len() as u64;
+        telemetry.skipped_items = skipped_items;
+        telemetry.total_upload_bytes = total_upload_bytes;
+        telemetry.saved_bytes = saved_bytes;
+
+        report_push_progress(
+            &state,
+            job_id.as_deref(),
+            0.08,
+            "uploading",
+            format!(
+                "待上传 {} 项（已去重跳过 {} 项）",
+                telemetry.total_items, telemetry.skipped_items
+            ),
+            &telemetry,
+        )
+        .await;
+
+        let (uploaded_items, uploaded_bytes, cancelled) = upload_items_concurrently(
+            Arc::clone(&state),
+            client.clone(),
+            base_url.clone(),
+            token.clone(),
+            work_items,
+            job_id.clone(),
+            &mut telemetry,
+        )
+        .await?;
+
+        if cancelled {
+            if let Some(ref jid) = job_id {
+                let st_c = Arc::clone(&state);
+                let jid_c = jid.clone();
+                let payload = telemetry.to_json(None);
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_c.mark_nas_push_job_cancelled(&jid_c, "用户已取消 NAS 推送任务", Some(payload))
+                })
+                .await;
+            }
+            return Err(ApiError::conflict("用户已取消 NAS 推送任务"));
+        }
+
+        // Preserve parent ancestry only for parent commits already present on remote NAS (avoids 422 on out-of-order single-version push)
+        let mut remote_existing_parents = Vec::new();
+        for pid in &v2_bundle.parent_commit_ids {
+            if let Ok(r) = apply_auth(
+                client
+                    .get(format!("{base_url}/api/v2/commits/{pid}/manifest"))
+                    .timeout(Duration::from_secs(5)),
+                token.as_deref(),
+            )
+            .send()
+            .await
+            {
+                if r.status().is_success() {
+                    remote_existing_parents.push(pid.clone());
+                }
+            }
+        }
+        if let Some(obj) = v2_bundle.finalize_payload.as_object_mut() {
+            obj.insert(
+                "parentCommitIds".to_string(),
+                serde_json::json!(remote_existing_parents),
+            );
+        }
+
+        telemetry.phase = "finalizing";
+        report_push_progress(
+            &state,
+            job_id.as_deref(),
+            0.94,
+            "finalizing",
+            "正在提交远端版本清单与校验完整性...".to_string(),
+            &telemetry,
+        )
+        .await;
+
+        let fin_resp = apply_auth(
+            client
+                .post(format!("{base_url}/api/v2/sync/finalize"))
+                .json(&v2_bundle.finalize_payload),
+            token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("NAS /api/v2/sync/finalize failed: {e}")))?;
+
+        if !fin_resp.status().is_success() {
+            let code = fin_resp.status().as_u16();
+            let text = fin_resp.text().await.unwrap_or_default();
+            return Err(ApiError::internal(format!(
+                "NAS POST /api/v2/sync/finalize failed (HTTP {code}): {text}"
+            )));
+        }
+
+        let push_res = SyncPushResponse {
+            version_id: bundle.version.id,
+            total_files: v2_bundle.total_files,
+            uploaded_blobs: uploaded_items,
+            skipped_blobs: skipped_items,
+            uploaded_bytes,
+            saved_bytes,
+        };
+
+        telemetry.phase = "done";
+        if let Some(ref jid) = job_id {
+            let st_done = Arc::clone(&state);
+            let jid_done = jid.clone();
+            let final_json = telemetry.to_json(Some(&push_res));
+            let msg = format!(
+                "已推送至 NAS（上传 {} 项，去重跳过 {} 项）",
+                push_res.uploaded_blobs, push_res.skipped_blobs
+            );
+            let _ = tokio::task::spawn_blocking(move || {
+                st_done.complete_nas_push_job(&jid_done, &msg, final_json)
+            })
+            .await;
+        }
+        return Ok(push_res);
+    }
+
+    // Legacy v1 fallback path (still uses 4-way concurrent upload + live progress telemetry!)
     let mut hash_raw_sizes: HashMap<String, u64> = HashMap::new();
+    let mut label_by_hash: HashMap<String, String> = HashMap::new();
     for f in &bundle.files {
-        hash_raw_sizes
-            .entry(f.blake3_hash.to_ascii_lowercase())
-            .or_insert(f.raw_size);
+        let h = f.blake3_hash.to_ascii_lowercase();
+        hash_raw_sizes.entry(h.clone()).or_insert(f.raw_size);
+        label_by_hash.entry(h).or_insert_with(|| f.rel_path.clone());
     }
     let unique_hashes: Vec<String> = hash_raw_sizes.keys().cloned().collect();
 
-    let client = build_http_client()?;
+    let mut telemetry = PushTelemetry {
+        phase: "prepare",
+        uploaded_items: 0,
+        total_items: 0,
+        skipped_items: 0,
+        uploaded_bytes: 0,
+        total_upload_bytes: 0,
+        saved_bytes: 0,
+        speed_bytes_per_sec: 0,
+        current_item: String::new(),
+    };
+    report_push_progress(
+        &state,
+        job_id.as_deref(),
+        0.05,
+        "prepare",
+        "正在向 NAS 校验缺失文件...".to_string(),
+        &telemetry,
+    )
+    .await;
 
     // Step 1: Ask NAS which blobs it already stores
     let check_resp = apply_auth(
@@ -226,43 +816,74 @@ pub async fn push_version_to_nas(
         }
     }
 
-    // Step 2: Upload ONLY missing blobs
-    let mut uploaded_blobs: u64 = 0;
-    let mut uploaded_bytes: u64 = 0;
+    // Step 2: Upload ONLY missing blobs concurrently (4-way)
+    let work_items: Vec<UploadWorkItem> = check_body
+        .missing
+        .into_iter()
+        .map(|h| {
+            let hl = h.to_ascii_lowercase();
+            let raw_size = hash_raw_sizes.get(&hl).copied().unwrap_or(0);
+            let label = label_by_hash.get(&hl).cloned().unwrap_or_else(|| hl.clone());
+            UploadWorkItem::Blob {
+                hash: hl,
+                raw_size,
+                label,
+                allow_zstd_codec: false,
+            }
+        })
+        .collect();
 
-    for missing_hash in check_body.missing {
-        let h = missing_hash.to_ascii_lowercase();
-        let st = Arc::clone(&state);
-        let h_clone = h.clone();
-        let raw_bytes = tokio::task::spawn_blocking(move || st.read_blob_bytes(&h_clone))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))??;
-        let byte_len = raw_bytes.len() as u64;
+    let total_upload_bytes: u64 = work_items
+        .iter()
+        .map(|w| match w {
+            UploadWorkItem::Blob { raw_size, .. } | UploadWorkItem::Chunk { raw_size, .. } => {
+                *raw_size
+            }
+        })
+        .sum();
 
-        let put_resp = apply_auth(
-            client
-                .put(format!("{base_url}/api/blobs/{h}"))
-                .header("Content-Type", "application/octet-stream")
-                .body(raw_bytes),
-            token.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|e| ApiError::internal(format!("Failed uploading blob {h} to NAS: {e}")))?;
+    telemetry.phase = "uploading";
+    telemetry.total_items = work_items.len() as u64;
+    telemetry.skipped_items = skipped_blobs;
+    telemetry.total_upload_bytes = total_upload_bytes;
+    telemetry.saved_bytes = saved_bytes;
 
-        if !put_resp.status().is_success() {
-            let code = put_resp.status().as_u16();
-            let text = put_resp.text().await.unwrap_or_default();
-            return Err(ApiError::internal(format!(
-                "NAS PUT /api/blobs/{h} failed (HTTP {code}): {text}"
-            )));
+    let (uploaded_blobs, uploaded_bytes, cancelled) = upload_items_concurrently(
+        Arc::clone(&state),
+        client.clone(),
+        base_url.clone(),
+        token.clone(),
+        work_items,
+        job_id.clone(),
+        &mut telemetry,
+    )
+    .await?;
+
+    if cancelled {
+        if let Some(ref jid) = job_id {
+            let st_c = Arc::clone(&state);
+            let jid_c = jid.clone();
+            let payload = telemetry.to_json(None);
+            let _ = tokio::task::spawn_blocking(move || {
+                st_c.mark_nas_push_job_cancelled(&jid_c, "用户已取消 NAS 推送任务", Some(payload))
+            })
+            .await;
         }
-
-        uploaded_blobs += 1;
-        uploaded_bytes += byte_len;
+        return Err(ApiError::conflict("用户已取消 NAS 推送任务"));
     }
 
     // Step 3: Commit version manifest idempotently on NAS
+    telemetry.phase = "finalizing";
+    report_push_progress(
+        &state,
+        job_id.as_deref(),
+        0.94,
+        "finalizing",
+        "正在写入远端版本清单...".to_string(),
+        &telemetry,
+    )
+    .await;
+
     let payload = SyncReceiveVersionPayload {
         character_name: bundle.character.name,
         character_notes: bundle.character.notes,
@@ -319,14 +940,83 @@ pub async fn push_version_to_nas(
         .await
         .map_err(|e| ApiError::internal(format!("Invalid receive-version response: {e}")))?;
 
-    Ok(SyncPushResponse {
+    let push_res = SyncPushResponse {
         version_id: bundle.version.id,
         total_files: bundle.files.len() as u64,
         uploaded_blobs,
         skipped_blobs,
         uploaded_bytes,
         saved_bytes,
+    };
+
+    telemetry.phase = "done";
+    if let Some(ref jid) = job_id {
+        let st_done = Arc::clone(&state);
+        let jid_done = jid.clone();
+        let final_json = telemetry.to_json(Some(&push_res));
+        let msg = format!(
+            "已推送至 NAS（上传 {} 个对象，去重跳过 {} 个）",
+            push_res.uploaded_blobs, push_res.skipped_blobs
+        );
+        let _ = tokio::task::spawn_blocking(move || {
+            st_done.complete_nas_push_job(&jid_done, &msg, final_json)
+        })
+        .await;
+    }
+
+    Ok(push_res)
+}
+
+/// Pushes a local version snapshot to a remote NAS vault (auto-upgrading to M3 chunked push,
+/// 4-way concurrent uploads, and `X-Vault-Codec: zstd` passthrough when supported by remote).
+pub async fn push_version_to_nas(
+    state: Arc<AppState>,
+    req: SyncPushRequest,
+) -> Result<SyncPushResponse, ApiError> {
+    execute_push_version_to_nas(state, req, None).await
+}
+
+/// Starts an asynchronous NAS push job with real-time progress & cancellation tracking via `/api/v2/jobs/:id`.
+pub async fn start_push_version_to_nas_async(
+    state: Arc<AppState>,
+    req: SyncPushRequest,
+) -> Result<StartAsyncPushResponse, ApiError> {
+    // Validate remote endpoint & local version upfront so callers get immediate 400/404 if misconfigured
+    let _ = resolve_remote_endpoint(
+        &state,
+        req.remote_url.as_deref(),
+        req.api_token.as_deref(),
+    )?;
+    let vid = req.version_id.clone();
+    let st_check = Arc::clone(&state);
+    let job = tokio::task::spawn_blocking(move || {
+        let _ = st_check.get_version_bundle(&vid)?;
+        st_check.create_nas_push_job(&vid)
     })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    let job_id = job.id.clone();
+    let bg_job_id = job_id.clone();
+    let bg_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Err(err) =
+            execute_push_version_to_nas(Arc::clone(&bg_state), req, Some(bg_job_id.clone())).await
+        {
+            if !bg_state.is_job_cancelled(&bg_job_id) {
+                let code = err.error_code.unwrap_or("NAS_PUSH_FAILED").to_string();
+                let detail = err.message;
+                let st_fail = Arc::clone(&bg_state);
+                let jid_fail = bg_job_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_fail.fail_nas_push_job(&jid_fail, &code, &detail)
+                })
+                .await;
+            }
+        }
+    });
+
+    Ok(StartAsyncPushResponse { job_id })
 }
 
 /// Pulls a version from a remote NAS vault into local CAS (downloading only missing blobs)

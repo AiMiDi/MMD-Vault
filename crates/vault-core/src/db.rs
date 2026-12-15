@@ -499,6 +499,7 @@ impl VaultDb {
         self.ensure_column("categories", "kind", "TEXT NOT NULL DEFAULT 'custom'")?;
         self.ensure_column("categories", "color", "TEXT NOT NULL DEFAULT '#38bdf8'")?;
         self.ensure_column("categories", "icon", "TEXT NOT NULL DEFAULT 'folder'")?;
+        self.ensure_column("variants", "secondary_thumbnail_path", "TEXT")?;
 
         self.run_v2_idempotent_backfills()?;
         Ok(())
@@ -728,7 +729,7 @@ impl VaultDb {
         let existing: Option<Variant> = self
             .conn
             .query_row(
-                "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+                "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at, secondary_thumbnail_path
                  FROM variants WHERE work_dir = ?1",
                 params![work_dir],
                 Self::map_variant,
@@ -737,7 +738,7 @@ impl VaultDb {
             .or(self
                 .conn
                 .query_row(
-                    "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+                    "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at, secondary_thumbnail_path
                      FROM variants WHERE skin_id = ?1 AND name = ?2",
                     params![skin_id, name],
                     Self::map_variant,
@@ -838,6 +839,7 @@ impl VaultDb {
             work_dir: work_dir.to_string(),
             active_version_id: None,
             thumbnail_path: thumbnail_path.map(|s| s.to_string()),
+            secondary_thumbnail_path: None,
             tags: tags_vec,
             pmx_stats: pmx_stats.cloned(),
             file_counts: counts,
@@ -850,7 +852,7 @@ impl VaultDb {
     pub fn get_variant(&self, variant_id: &str) -> VaultResult<Variant> {
         self.conn
             .query_row(
-                "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+                "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at, secondary_thumbnail_path
                  FROM variants WHERE id = ?1",
                 params![variant_id],
                 Self::map_variant,
@@ -946,6 +948,38 @@ impl VaultDb {
              ) AND (cover_path IS NULL OR cover_path = '')",
             params![thumbnail_path, now, variant_id],
         );
+        Ok(())
+    }
+
+    pub fn update_variant_secondary_thumbnail(
+        &self,
+        variant_id: &str,
+        secondary_thumbnail_path: Option<&str>,
+    ) -> VaultResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self.conn.execute(
+            "UPDATE variants SET secondary_thumbnail_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![secondary_thumbnail_path, now, variant_id],
+        )?;
+        if affected == 0 {
+            return Err(VaultError::NotFound(format!(
+                "Variant not found: {variant_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn clear_variant_primary_thumbnail(&self, variant_id: &str) -> VaultResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self.conn.execute(
+            "UPDATE variants SET thumbnail_path = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, variant_id],
+        )?;
+        if affected == 0 {
+            return Err(VaultError::NotFound(format!(
+                "Variant not found: {variant_id}"
+            )));
+        }
         Ok(())
     }
 
@@ -1105,7 +1139,7 @@ impl VaultDb {
 
     pub fn list_variants(&self) -> VaultResult<Vec<Variant>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+            "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at, secondary_thumbnail_path
              FROM variants ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], Self::map_variant)?;
@@ -1138,7 +1172,7 @@ impl VaultDb {
             .collect::<Result<_, _>>()?;
 
         let mut v_stmt = self.conn.prepare(
-            "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+            "SELECT id, skin_id, name, work_dir, active_version_id, thumbnail_path, tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at, secondary_thumbnail_path
              FROM variants ORDER BY updated_at DESC, name ASC",
         )?;
         let variants: Vec<Variant> = v_stmt
@@ -1223,16 +1257,17 @@ impl VaultDb {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
 
-        let active_info: Option<(String, bool, String)> = if let Some(ref active_id) = v.active_version_id {
+        let active_info: Option<(String, String, bool, String)> = if let Some(ref active_id) = v.active_version_id {
             self.conn
                 .query_row(
-                    "SELECT version_label, is_release, message FROM versions WHERE id = ?1",
+                    "SELECT id, version_label, is_release, message FROM versions WHERE id = ?1",
                     params![active_id],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)? != 0,
-                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)? != 0,
+                            row.get::<_, String>(3)?,
                         ))
                     },
                 )
@@ -1240,27 +1275,70 @@ impl VaultDb {
         } else {
             self.conn
                 .query_row(
-                    "SELECT version_label, is_release, message FROM versions WHERE variant_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    "SELECT id, version_label, is_release, message FROM versions WHERE variant_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     params![v.id],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)? != 0,
-                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)? != 0,
+                            row.get::<_, String>(3)?,
                         ))
                     },
                 )
                 .optional()?
         };
 
-        let (current_version_label, is_release, latest_message) = match active_info {
-            Some((label, rel, msg)) => (
+        let (resolved_ver_id, current_version_label, is_release, latest_message) = match active_info {
+            Some((vid, label, rel, msg)) => (
+                Some(vid),
                 Some(label),
                 rel,
                 if msg.is_empty() { None } else { Some(msg) },
             ),
-            None => (None, false, None),
+            None => (None, None, false, None),
         };
+
+        // Aggregate ordered, deduplicated previewImages: [thumbnailPath, secondaryThumbnailPath],
+        // and when < 2 entries, auto-append archived role=='thumbnail' CAS blobs from the active version!
+        let mut preview_images: Vec<String> = Vec::with_capacity(2);
+        if let Some(ref p) = v.thumbnail_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !preview_images.iter().any(|x| x == trimmed) {
+                preview_images.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref p) = v.secondary_thumbnail_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !preview_images.iter().any(|x| x == trimmed) {
+                preview_images.push(trimmed.to_string());
+            }
+        }
+        if preview_images.len() < 2 {
+            if let Some(ref vid) = resolved_ver_id {
+                if let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT blake3_hash FROM version_files
+                     WHERE version_id = ?1 AND role = 'thumbnail'
+                     ORDER BY rel_path ASC LIMIT 4",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![vid], |row| row.get::<_, String>(0)) {
+                        for hash_res in rows.flatten() {
+                            let h = hash_res.trim();
+                            if h.is_empty() {
+                                continue;
+                            }
+                            let url = format!("/api/blobs/{h}");
+                            if !preview_images.iter().any(|x| x == &url) {
+                                preview_images.push(url);
+                            }
+                            if preview_images.len() >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(VariantSummary {
             id: v.id,
@@ -1276,6 +1354,8 @@ impl VaultDb {
             has_release: has_release_int != 0,
             version_count: version_count.max(0) as u64,
             thumbnail_path: v.thumbnail_path,
+            secondary_thumbnail_path: v.secondary_thumbnail_path,
+            preview_images,
             tags: v.tags,
             pmx_stats: v.pmx_stats,
             file_counts: v.file_counts,
@@ -1720,21 +1800,32 @@ impl VaultDb {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
 
-        let (character_name, skin_name, work_dir, thumbnail_path, tags, pmx_stats, version_count) =
-            if let Some(ref vid) = legacy_variant_id {
-                let summary = self.get_variant_summary(vid)?;
-                (
-                    Some(summary.character_name),
-                    Some(summary.skin_name),
-                    Some(summary.work_dir),
-                    summary.thumbnail_path,
-                    summary.tags,
-                    summary.pmx_stats,
-                    summary.version_count,
-                )
-            } else {
-                (None, None, None, None, Vec::new(), None, 0)
-            };
+        let (
+            character_name,
+            skin_name,
+            work_dir,
+            thumbnail_path,
+            secondary_thumbnail_path,
+            preview_images,
+            tags,
+            pmx_stats,
+            version_count,
+        ) = if let Some(ref vid) = legacy_variant_id {
+            let summary = self.get_variant_summary(vid)?;
+            (
+                Some(summary.character_name),
+                Some(summary.skin_name),
+                Some(summary.work_dir),
+                summary.thumbnail_path,
+                summary.secondary_thumbnail_path,
+                summary.preview_images,
+                summary.tags,
+                summary.pmx_stats,
+                summary.version_count,
+            )
+        } else {
+            (None, None, None, None, None, Vec::new(), Vec::new(), None, 0)
+        };
 
         let availability = if version_count > 0 {
             let wd_exists = work_dir
@@ -1770,6 +1861,8 @@ impl VaultDb {
             skin_name,
             work_dir,
             thumbnail_path,
+            secondary_thumbnail_path,
+            preview_images,
             tags,
             pmx_stats,
             version_count,
@@ -4542,6 +4635,7 @@ impl VaultDb {
             work_dir: row.get(3)?,
             active_version_id: row.get(4)?,
             thumbnail_path: row.get(5)?,
+            secondary_thumbnail_path: row.get(12).ok().flatten(),
             tags,
             pmx_stats,
             file_counts,

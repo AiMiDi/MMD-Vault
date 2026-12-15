@@ -9,6 +9,7 @@ import {
 } from '../data/wave3DemoData';
 import { DEMO_LIBRARY, buildDemoVariantDetail, buildDemoAssetGraph } from '../data/demoData';
 import { MediaStudioView } from './MediaStudioView';
+import { ModelGrid } from './ModelGrid';
 import { OutfitBuilderView } from './OutfitBuilderView';
 import { PartsWardrobeView } from './PartsWardrobeView';
 import { Sidebar } from './Sidebar';
@@ -505,5 +506,138 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     );
     expect(screen.queryByRole('button', { name: '测试 NAS 连接' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保存设置' })).not.toBeDisabled();
+  });
+
+  it('Dual Preview Switcher (#158), MMD 3D controls (#158), and live NAS push progress bar (#160)', async () => {
+    const baseVariant = DEMO_LIBRARY.characters[0].skins[2].variants[0];
+    const dualVariant = {
+      ...baseVariant,
+      thumbnailPath: '/api/blobs/cover1hash',
+      secondaryThumbnailPath: '/api/blobs/cover2hash',
+      previewImages: ['/api/blobs/cover1hash', '/api/blobs/cover2hash'],
+    };
+    const onSelectVariant = vi.fn();
+
+    render(
+      <ModelGrid
+        breadcrumb={['安克雷奇', '睡衣']}
+        variants={[dualVariant]}
+        selectedVariantId={null}
+        onSelectVariant={onSelectVariant}
+        sortKey="updatedAt"
+        onSortChange={vi.fn()}
+        cardSize="medium"
+        onCardSizeChange={vi.fn()}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        onScanWorkspace={vi.fn()}
+        onRefreshThumbnails={vi.fn()}
+        hasActiveSearchOrFilter={false}
+        onResetFilters={vi.fn()}
+      />,
+    );
+
+    // Card starts on 1/2 and switches cleanly to 2/2 without triggering card selection click
+    expect(screen.getByText('1/2')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(`下一张预览图 ${dualVariant.name}`));
+    expect(screen.getByText('2/2')).toBeInTheDocument();
+    expect(onSelectVariant).not.toHaveBeenCalled();
+
+    // VersionInspector dual preview upload (slot 0 & slot 1) + live NAS push progress bar + cancel
+    const detail = buildDemoVariantDetail(baseVariant.id)!;
+    const graph = buildDemoAssetGraph(baseVariant.id)!;
+    const onUploadThumbnail = vi.fn().mockResolvedValue(undefined);
+    const onCancelNasPush = vi.fn();
+
+    render(
+      <VersionInspector
+        variant={dualVariant}
+        detail={detail}
+        graph={graph}
+        v2Enabled={true}
+        loading={false}
+        selectedVersionId={detail.versions[0].id}
+        onSelectVersion={vi.fn()}
+        compareSelection={[]}
+        onToggleCompareSelection={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onOpenCompare={vi.fn()}
+        onOpenRestore={vi.fn()}
+        onOpenCreateBranch={vi.fn()}
+        onOpenDownload={vi.fn()}
+        onOpenMerge={vi.fn()}
+        onToggleRelease={vi.fn()}
+        onImportSavePoints={vi.fn()}
+        importingSavePoints={false}
+        nasConfigured={true}
+        pushingToNas={true}
+        nasPushProgress={{
+          jobId: 'job-push-99',
+          versionLabel: 'v1.4',
+          status: 'running',
+          progressPct: 64,
+          stage: 'uploading',
+          message: '正在并发上传缺失块',
+          uploadedItems: 16,
+          totalItems: 25,
+          skippedItems: 12,
+          uploadedBytes: 32_400_000,
+          totalUploadBytes: 85_000_000,
+          savedBytes: 42_000_000,
+          speedBytesPerSec: 28_500_000,
+        }}
+        onPushToNas={vi.fn()}
+        onCancelNasPush={onCancelNasPush}
+        onUploadThumbnail={onUploadThumbnail}
+        onOpenSnapshot={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onCopyPath={vi.fn()}
+      />,
+    );
+
+    const dualCard = screen.getByTestId('inspector-dual-preview');
+    fireEvent.click(within(dualCard).getByRole('button', { name: '图 2' }));
+    const fileSlot1 = new File(['png-bytes'], 'cover2.png', { type: 'image/png' });
+    fireEvent.change(within(dualCard).getByLabelText('选择预览图 2 文件'), {
+      target: { files: [fileSlot1] },
+    });
+    await waitFor(() => {
+      expect(onUploadThumbnail).toHaveBeenCalledWith(dualVariant.id, fileSlot1, 1);
+    });
+
+    const pushBar = screen.getByTestId('nas-push-progress');
+    expect(pushBar).toHaveTextContent('64%');
+    expect(pushBar).toHaveTextContent('并发上传');
+    expect(pushBar).toHaveTextContent('已传 16/25 块');
+    expect(pushBar).toHaveTextContent('跳过 12 块');
+    fireEvent.click(within(pushBar).getByRole('button', { name: '取消' }));
+    expect(onCancelNasPush).toHaveBeenCalledWith('job-push-99');
+
+    // Preview3DModal MMD shading modes + outline + camera preset controls
+    const demo3d = buildDemoPreview3d('ver-ac-14');
+    render(
+      <Preview3DModal
+        open={true}
+        onClose={vi.fn()}
+        titleSubtitle="安克雷奇_睡衣版 · v1.4"
+        data={demo3d}
+        loading={false}
+        error={null}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'MMD 卡通' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '贴图标准' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '素模白模' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '正面' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '背面' })).toBeInTheDocument();
+
+    const outlineBtn = screen.getByRole('button', { name: '描边' });
+    expect(outlineBtn).not.toBeDisabled();
+    fireEvent.click(outlineBtn);
+    fireEvent.click(screen.getByRole('button', { name: '素模白模' }));
+    expect(outlineBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '正面' }));
   });
 });

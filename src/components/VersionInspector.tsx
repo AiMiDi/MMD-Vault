@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Check,
@@ -14,19 +14,26 @@ import {
   GitCompareArrows,
   GitMerge,
   History,
+  Image as ImageIcon,
   Loader2,
+  Maximize2,
   Plus,
   RotateCcw,
   ScanLine,
   Star,
   Tag,
+  Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
+import { buildRawFileUrl } from '../api/vaultApi';
 import type {
   AssetAvailability,
   AssetGraphResponse,
   CategoryRecord,
   FileRole,
   GraphCommitNode,
+  NasPushTelemetry,
   RefKind,
   VariantDetailResponse,
   VariantSummary,
@@ -65,7 +72,12 @@ interface VersionInspectorProps {
   importingSavePoints: boolean;
   nasConfigured: boolean;
   pushingToNas: boolean;
+  nasPushProgress?: NasPushTelemetry | null;
   onPushToNas: (version: VersionRecord) => void;
+  onCancelNasPush?: (jobId: string) => void;
+  onUploadThumbnail?: (variantId: string, file: File, slot: 0 | 1) => Promise<void>;
+  onDeleteThumbnail?: (variantId: string, slot: 0 | 1) => Promise<void>;
+  uploadingThumbSlot?: 0 | 1 | null;
   onOpenSnapshot: () => void;
   onOpenFolder: (path: string) => void;
   onCopyPath: (path: string) => void;
@@ -125,7 +137,12 @@ export function VersionInspector({
   importingSavePoints,
   nasConfigured,
   pushingToNas,
+  nasPushProgress = null,
   onPushToNas,
+  onCancelNasPush,
+  onUploadThumbnail,
+  onDeleteThumbnail,
+  uploadingThumbSlot = null,
   onOpenSnapshot,
   onOpenFolder,
   onCopyPath,
@@ -141,6 +158,25 @@ export function VersionInspector({
   const [draftCategoryIds, setDraftCategoryIds] = useState<string[]>([]);
   const [draftAssetKind, setDraftAssetKind] = useState<string>('model');
   const [savingCategories, setSavingCategories] = useState(false);
+  const [previewSlot, setPreviewSlot] = useState<0 | 1>(0);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const fileInputSlot0Ref = useRef<HTMLInputElement | null>(null);
+  const fileInputSlot1Ref = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setPreviewSlot(0);
+    setLightboxUrl(null);
+  }, [variant?.id]);
+
+  const slot0Raw = variant?.thumbnailPath ?? variant?.previewImages?.[0] ?? null;
+  const slot1Raw =
+    variant?.secondaryThumbnailPath ??
+    (variant?.previewImages && variant.previewImages.length > 1
+      ? variant.previewImages[1]
+      : null);
+  const slot0Url = buildRawFileUrl(slot0Raw);
+  const slot1Url = buildRawFileUrl(slot1Raw);
+  const activePreviewUrl = previewSlot === 0 ? slot0Url : slot1Url;
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     blend: true,
     pmx: true,
@@ -331,6 +367,171 @@ export function VersionInspector({
             )}
           </div>
         </div>
+
+        {/* Dual Preview Card (#158): 图 1 / 图 2 switcher + Lightbox + Slot Upload */}
+        <div
+          data-testid="inspector-dual-preview"
+          className="rounded-xl bg-[#0F1218] border border-[#242B39] overflow-hidden"
+        >
+          <div className="relative aspect-[16/9] bg-[#0B0E14] flex items-center justify-center overflow-hidden">
+            {activePreviewUrl ? (
+              <>
+                <img
+                  src={activePreviewUrl}
+                  alt={`${variant.name} 预览图 ${previewSlot + 1}`}
+                  onClick={() => setLightboxUrl(activePreviewUrl)}
+                  className="w-full h-full object-cover object-top cursor-zoom-in hover:scale-[1.02] transition-transform duration-200"
+                />
+                <button
+                  type="button"
+                  onClick={() => setLightboxUrl(activePreviewUrl)}
+                  title="放大查看预览图"
+                  aria-label="放大查看预览图"
+                  className="absolute top-2 right-2 p-1 rounded-md bg-[#0D1016]/80 hover:bg-[#1E2A40] border border-white/15 text-[#DCE5F5] cursor-pointer"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                </button>
+              </>
+            ) : (
+              <div className="flex flex-col items-center gap-1 text-[#687389] text-[11px]">
+                <ImageIcon className="w-5 h-5 opacity-70" />
+                <span>图 {previewSlot + 1} 尚未上传</span>
+              </div>
+            )}
+
+            {/* Slot Tabs */}
+            <div className="absolute bottom-2 left-2 flex items-center gap-1 bg-[#0D1016]/85 backdrop-blur-sm p-0.5 rounded-lg border border-white/10">
+              <button
+                type="button"
+                onClick={() => setPreviewSlot(0)}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-medium flex items-center gap-1 cursor-pointer transition ${
+                  previewSlot === 0
+                    ? 'bg-[#4F8CFF] text-white'
+                    : 'text-[#B4BECE] hover:text-white'
+                }`}
+              >
+                <span>图 1</span>
+                {slot0Url && <span className="w-1.5 h-1.5 rounded-full bg-emerald-300" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewSlot(1)}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-medium flex items-center gap-1 cursor-pointer transition ${
+                  previewSlot === 1
+                    ? 'bg-[#4F8CFF] text-white'
+                    : 'text-[#B4BECE] hover:text-white'
+                }`}
+              >
+                <span>图 2</span>
+                {slot1Url && <span className="w-1.5 h-1.5 rounded-full bg-emerald-300" />}
+              </button>
+            </div>
+          </div>
+
+          {onUploadThumbnail && (
+            <div className="px-2 py-1.5 border-t border-[#1E2430] bg-[#12161E] flex items-center justify-between gap-1.5">
+              <input
+                ref={fileInputSlot0Ref}
+                type="file"
+                accept="image/*"
+                aria-label="选择预览图 1 文件"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f && variant) {
+                    setPreviewSlot(0);
+                    void onUploadThumbnail(variant.id, f, 0);
+                  }
+                }}
+              />
+              <input
+                ref={fileInputSlot1Ref}
+                type="file"
+                accept="image/*"
+                aria-label="选择预览图 2 文件"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f && variant) {
+                    setPreviewSlot(1);
+                    void onUploadThumbnail(variant.id, f, 1);
+                  }
+                }}
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={uploadingThumbSlot !== null}
+                  onClick={() => fileInputSlot0Ref.current?.click()}
+                  className="h-6 px-2 rounded bg-[#1A2130] hover:bg-[#242F44] disabled:opacity-45 border border-[#2C364A] text-[10.5px] text-[#C8D4EA] flex items-center gap-1 cursor-pointer"
+                >
+                  {uploadingThumbSlot === 0 ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-[#5E9BFF]" />
+                  ) : (
+                    <Upload className="w-3 h-3 text-[#5E9BFF]" />
+                  )}
+                  <span>上传图 1</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={uploadingThumbSlot !== null}
+                  onClick={() => fileInputSlot1Ref.current?.click()}
+                  className="h-6 px-2 rounded bg-[#1A2130] hover:bg-[#242F44] disabled:opacity-45 border border-[#2C364A] text-[10.5px] text-[#C8D4EA] flex items-center gap-1 cursor-pointer"
+                >
+                  {uploadingThumbSlot === 1 ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-[#5E9BFF]" />
+                  ) : (
+                    <Upload className="w-3 h-3 text-emerald-400" />
+                  )}
+                  <span>上传图 2</span>
+                </button>
+              </div>
+              {slot1Url && onDeleteThumbnail && (
+                <button
+                  type="button"
+                  disabled={uploadingThumbSlot !== null}
+                  onClick={() => void onDeleteThumbnail(variant.id, 1)}
+                  title="移除图 2 封面"
+                  aria-label="清除图 2"
+                  className="h-6 px-1.5 rounded hover:bg-rose-500/15 text-[#7E899E] hover:text-rose-300 flex items-center gap-0.5 text-[10.5px] cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Fullscreen Lightbox for Preview Image */}
+        {lightboxUrl && (
+          <div
+            role="dialog"
+            aria-label="预览图大图查看"
+            onClick={() => setLightboxUrl(null)}
+            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-6"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative max-w-4xl max-h-[88vh] flex flex-col items-center gap-2"
+            >
+              <button
+                type="button"
+                onClick={() => setLightboxUrl(null)}
+                aria-label="关闭大图预览"
+                className="absolute -top-3 -right-3 w-8 h-8 rounded-full bg-[#181D27] hover:bg-[#262E3E] border border-white/15 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              <img
+                src={lightboxUrl}
+                alt={`${variant.name} 大图预览`}
+                className="max-w-full max-h-[82vh] rounded-xl border border-white/15 object-contain shadow-2xl"
+              />
+            </div>
+          </div>
+        )}
 
         {/* Custom Groups & Asset Type Row (#109) */}
         <div className="space-y-1.5">
@@ -870,28 +1071,90 @@ export function VersionInspector({
         </div>
 
         {nasConfigured && (
-          <button
-            type="button"
-            disabled={!selectedVersionRecord || pushingToNas}
-            onClick={() => selectedVersionRecord && onPushToNas(selectedVersionRecord)}
-            title={
-              selectedVersionRecord
-                ? `将版本 ${selectedVersionRecord.versionLabel} 增量去重推送至 NAS 远程历史仓库`
-                : '请先创建并选择一个版本快照'
-            }
-            className="w-full h-7.5 px-3 rounded-lg bg-[#152033] hover:bg-[#1D2D48] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2E4875] text-[11.5px] font-medium text-[#A9CAFF] flex items-center justify-center gap-1.5 transition cursor-pointer"
-          >
-            {pushingToNas ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5E9BFF]" />
-            ) : (
-              <CloudUpload className="w-3.5 h-3.5 text-[#5E9BFF]" />
-            )}
-            <span>
-              {pushingToNas
-                ? '正在去重推送至 NAS...'
-                : `推送 ${selectedVersionRecord?.versionLabel ?? ''} 到 NAS`}
-            </span>
-          </button>
+          nasPushProgress &&
+          (nasPushProgress.status === 'queued' || nasPushProgress.status === 'running') ? (
+            <div
+              data-testid="nas-push-progress"
+              className="rounded-lg bg-[#121A2A] border border-[#2E4875] p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1.5 font-semibold text-[#A9CAFF] truncate">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5E9BFF] shrink-0" />
+                  <span className="truncate">
+                    推送 {nasPushProgress.versionLabel} ·{' '}
+                    {nasPushProgress.stage === 'prepare'
+                      ? '校验缺块'
+                      : nasPushProgress.stage === 'uploading'
+                        ? '并发上传'
+                        : nasPushProgress.stage === 'finalizing'
+                          ? '远端提交'
+                          : nasPushProgress.stage || '同步中'}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="font-mono-num font-semibold text-[#DCE8FF]">
+                    {Math.round(nasPushProgress.progressPct)}%
+                  </span>
+                  {onCancelNasPush && nasPushProgress.jobId && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelNasPush(nasPushProgress.jobId)}
+                      className="px-1.5 py-0.5 rounded bg-rose-500/18 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-[10px] font-semibold cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="h-1.5 rounded-full bg-[#0C111B] overflow-hidden border border-[#223250]">
+                <div
+                  className="h-full bg-gradient-to-r from-[#4F8CFF] to-emerald-400 transition-all duration-200"
+                  style={{ width: `${Math.min(100, Math.max(2, nasPushProgress.progressPct))}%` }}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px] font-mono-num text-[#95A8CA]">
+                <span>
+                  {nasPushProgress.totalItems > 0
+                    ? `已传 ${nasPushProgress.uploadedItems}/${nasPushProgress.totalItems} 块`
+                    : nasPushProgress.message || '准备传输...'}
+                  {nasPushProgress.totalUploadBytes > 0 &&
+                    ` · ${formatBytes(nasPushProgress.uploadedBytes)} / ${formatBytes(nasPushProgress.totalUploadBytes)}`}
+                  {nasPushProgress.speedBytesPerSec > 0 &&
+                    ` · ${formatBytes(nasPushProgress.speedBytesPerSec)}/s`}
+                </span>
+                {nasPushProgress.skippedItems > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300">
+                    跳过 {nasPushProgress.skippedItems} 块
+                  </span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={!selectedVersionRecord || pushingToNas}
+              onClick={() => selectedVersionRecord && onPushToNas(selectedVersionRecord)}
+              title={
+                selectedVersionRecord
+                  ? `将版本 ${selectedVersionRecord.versionLabel} 增量去重推送至 NAS 远程历史仓库`
+                  : '请先创建并选择一个版本快照'
+              }
+              className="w-full h-7.5 px-3 rounded-lg bg-[#152033] hover:bg-[#1D2D48] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2E4875] text-[11.5px] font-medium text-[#A9CAFF] flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              {pushingToNas ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5E9BFF]" />
+              ) : (
+                <CloudUpload className="w-3.5 h-3.5 text-[#5E9BFF]" />
+              )}
+              <span>
+                {pushingToNas
+                  ? '正在启动 NAS 推送...'
+                  : `推送 ${selectedVersionRecord?.versionLabel ?? ''} 到 NAS`}
+              </span>
+            </button>
+          )
         )}
       </div>
     </aside>

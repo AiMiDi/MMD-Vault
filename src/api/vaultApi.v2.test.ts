@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildCommitFileDownloadUrl,
   buildDownloadContentUrl,
+  buildRawFileUrl,
   HeadMovedError,
   setStoredWebApiToken,
   V1_FALLBACK_CAPABILITIES,
@@ -222,5 +223,49 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(assigned.assetKind).toBe('精修素体');
     expect(fetchMock.mock.calls[1][0]).toBe('/api/v2/assets/asset-ac/categories');
     expect(fetchMock.mock.calls[1][1]?.method).toBe('PUT');
+  });
+
+  it('keeps /api/blobs/... URLs clean in buildRawFileUrl and handles async NAS push & thumbnail slot upload (#158/#160)', async () => {
+    expect(buildRawFileUrl('/api/blobs/deadbeef')).toBe('/api/blobs/deadbeef');
+    expect(buildRawFileUrl('F:\\blender\\cover.png')).toBe(
+      '/api/files/raw?path=F%3A%5Cblender%5Ccover.png',
+    );
+    setStoredWebApiToken('tok-1');
+    expect(buildRawFileUrl('/api/blobs/deadbeef')).toBe('/api/blobs/deadbeef?token=tok-1');
+
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ jobId: 'job-push-42' }, 202));
+    const started = await vaultApi.startPushVersionToNas('ver-1', 'http://192.168.1.10:17420');
+    expect(started.jobId).toBe('job-push-42');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/sync/push-async');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: 'job-push-42',
+        kind: 'nas_push',
+        status: 'running',
+        progress: 0.64,
+        stage: 'uploading',
+        message: '正在并发上传缺失块',
+        result: { uploadedItems: 16, totalItems: 25, skippedItems: 12 },
+      }),
+    );
+    const job = await vaultApi.getJob('job-push-42');
+    expect(job.progress).toBe(64);
+    expect(job.result?.uploadedItems).toBe(16);
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        variantId: 'var-1',
+        slot: 1,
+        thumbnailPath: '/data/vault/cache/thumbnails/var-1_2.png',
+        previewImages: ['/api/blobs/a', '/data/vault/cache/thumbnails/var-1_2.png'],
+        sizeBytes: 4,
+      }),
+    );
+    const blob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+    const uploaded = await vaultApi.uploadVariantThumbnail('var-1', blob, 1);
+    expect(uploaded.slot).toBe(1);
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/variants/var-1/thumbnail?slot=1');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('PUT');
   });
 });
