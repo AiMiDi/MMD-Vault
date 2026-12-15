@@ -2,15 +2,24 @@ import { useState } from 'react';
 import {
   ArrowUpDown,
   Box,
+  CheckCircle2,
+  CloudOff,
   FolderSearch,
   History,
   Image as ImageIcon,
   LayoutGrid,
+  ScanLine,
   Sparkles,
   Star,
 } from 'lucide-react';
 import { buildRawFileUrl } from '../api/vaultApi';
-import type { CardSizeKey, FileRole, SortKey, VariantSummary } from '../types/models';
+import type {
+  AssetAvailability,
+  CardSizeKey,
+  FileRole,
+  SortKey,
+  VariantSummary,
+} from '../types/models';
 import { FILE_ROLE_META, formatCompactCount, formatRelativeTime } from '../utils/format';
 
 interface ModelGridProps {
@@ -38,6 +47,40 @@ const GRID_CLASS_BY_SIZE: Record<CardSizeKey, string> = {
   medium: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3.5',
   large: 'grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4',
 };
+
+function AvailabilityBadge({ availability }: { availability: AssetAvailability }) {
+  if (availability === 'source_offline') {
+    return (
+      <span
+        title="源工作目录当前离线，但仓库已归档此资产的历史版本，仍可直接下载"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0D1016]/85 border border-sky-400/45 text-sky-300 text-[10px] font-medium"
+      >
+        <CloudOff className="w-2.5 h-2.5 shrink-0" />
+        <span>源文件离线（仍可下载）</span>
+      </span>
+    );
+  }
+  if (availability === 'archived') {
+    return (
+      <span
+        title="已归档至去重仓库，支持任意历史版本独立下载与开分支"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0D1016]/85 border border-emerald-400/40 text-emerald-300 text-[10px] font-medium"
+      >
+        <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+        <span>已存档</span>
+      </span>
+    );
+  }
+  return (
+    <span
+      title="已扫描建档，尚未创建去重版本快照"
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0D1016]/80 border border-slate-500/35 text-[#AEB8CA] text-[10px] font-medium"
+    >
+      <ScanLine className="w-2.5 h-2.5 shrink-0" />
+      <span>仅扫描</span>
+    </span>
+  );
+}
 
 function VariantThumbnail({ variant }: { variant: VariantSummary }) {
   const [imgError, setImgError] = useState(false);
@@ -304,9 +347,15 @@ export function ModelGrid({
                       </div>
                     )}
 
-                    {/* Bottom overlay gradient + relative time */}
-                    <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-[#101319]/90 to-transparent flex items-end justify-end px-2.5 pb-1.5">
-                      <span className="text-[10.5px] text-[#B7C0D1]/85">
+                    {/* Bottom overlay gradient + availability badge + relative time */}
+                    <div className="absolute inset-x-0 bottom-0 h-9 bg-gradient-to-t from-[#101319]/95 to-transparent flex items-end justify-between gap-1.5 px-2.5 pb-1.5">
+                      <AvailabilityBadge
+                        availability={
+                          variant.availability ??
+                          (variant.versionCount > 0 ? 'archived' : 'scanned_only')
+                        }
+                      />
+                      <span className="text-[10.5px] text-[#B7C0D1]/85 shrink-0">
                         {formatRelativeTime(variant.updatedAt)}
                       </span>
                     </div>

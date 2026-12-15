@@ -31,4 +31,25 @@ pub enum VaultError {
 
     #[error("Conflict: {0}")]
     Conflict(String),
+
+    #[error("HEAD_MOVED: expected head {expected_head_id:?}, actual head {actual_head_id:?}")]
+    HeadMoved {
+        expected_head_id: Option<String>,
+        actual_head_id: Option<String>,
+    },
+
+    #[error("PROTECTED_REF: {0}")]
+    ProtectedRef(String),
+
+    #[error("MERGE_CONFLICT: {count} unresolved conflict(s)")]
+    MergeConflict {
+        count: usize,
+        details: Vec<String>,
+    },
+
+    #[error("PATH_COLLISION: {}", collisions.join(", "))]
+    PathCollision { collisions: Vec<String> },
+
+    #[error("MISSING_DEPENDENCY: {}", missing.join(", "))]
+    MissingDependency { missing: Vec<String> },
 }

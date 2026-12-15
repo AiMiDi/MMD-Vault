@@ -1,16 +1,25 @@
 use crate::api_types::{
-    CompareVersionsRequest, CreateVersionHttpRequest, ExportReleaseHttpRequest,
+    CapabilitiesV2Response, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
+    CreateVersionHttpRequest, DeleteRefV2Response, DeleteVariantResponse, ExportReleaseHttpRequest,
     ExportReleaseResponse, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
-    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
+    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
     RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest, SyncPullRequest,
     SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest, SyncTestResponse,
-    TextureItemDto, VaultVerifyResponse,
+    TextureItemDto, UpdateVariantHttpRequest, VaultVerifyResponse,
 };
 use crate::service::{AppState, VariantDetailResponse, VersionCompareResponse};
 use crate::sync_client;
+use crate::v2_downloads::{
+    DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest, ExecuteDownloadResponse,
+    ExecuteRestoreV2Request, ExecuteRestoreV2Response, RestorePlanRequest, RestorePlanResponse,
+};
 use std::sync::Arc;
 use tauri::State;
-use vault_core::{AppSettings, LibraryTree, RestoreReport, Version};
+use vault_core::{
+    AppSettings, AssetGraphResponse, AssetRecord, CommitManifestResponse, CreateCommitV2Result,
+    LibraryTree, MergeCommitInput, MergeCommitResult, MergePreviewResponse, PruneEmptyReport,
+    RefRecord, RestoreReport, VariantSummary, Version,
+};
 
 async fn run_cmd<F, T>(f: F) -> Result<T, String>
 where
@@ -219,4 +228,176 @@ pub async fn pull_version_from_nas(
     sync_client::pull_version_from_nas(s, request)
         .await
         .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn update_variant(
+    state: State<'_, Arc<AppState>>,
+    variant_id: String,
+    request: UpdateVariantHttpRequest,
+) -> Result<VariantSummary, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.update_variant(&variant_id, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_variant(
+    state: State<'_, Arc<AppState>>,
+    variant_id: String,
+    force: Option<bool>,
+) -> Result<DeleteVariantResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_variant(&variant_id, force.unwrap_or(false))).await
+}
+
+#[tauri::command]
+pub async fn prune_empty_variants(
+    state: State<'_, Arc<AppState>>,
+) -> Result<PruneEmptyReport, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.prune_empty_variants()).await
+}
+
+#[tauri::command]
+pub async fn get_capabilities_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<CapabilitiesV2Response, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.capabilities_v2()).await
+}
+
+#[tauri::command]
+pub async fn list_assets_v2(state: State<'_, Arc<AppState>>) -> Result<Vec<AssetRecord>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_assets_v2()).await
+}
+
+#[tauri::command]
+pub async fn get_asset_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<AssetRecord, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_asset_v2(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn get_asset_graph(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<AssetGraphResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_asset_graph_v2(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn get_asset_graph_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<AssetGraphResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_asset_graph_v2(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn create_ref_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: CreateRefV2Request,
+) -> Result<RefRecord, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_ref_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_ref_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    kind: String,
+    name: String,
+) -> Result<DeleteRefV2Response, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_ref_v2(&asset_id, &kind, &name)).await
+}
+
+#[tauri::command]
+pub async fn create_commit_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: CreateCommitV2HttpRequest,
+) -> Result<CreateCommitV2Result, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_commit_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn preview_merge_v2(
+    state: State<'_, Arc<AppState>>,
+    request: MergePreviewV2Request,
+) -> Result<MergePreviewResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.preview_merge_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn commit_merge_v2(
+    state: State<'_, Arc<AppState>>,
+    request: MergeCommitInput,
+) -> Result<MergeCommitResult, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.commit_merge_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn get_commit_manifest_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+) -> Result<CommitManifestResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_commit_manifest_v2(&commit_id)).await
+}
+
+#[tauri::command]
+pub async fn create_download_plan_v2(
+    state: State<'_, Arc<AppState>>,
+    request: DownloadPlanRequest,
+) -> Result<DownloadPlanResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_download_plan_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn execute_download_v2(
+    state: State<'_, Arc<AppState>>,
+    plan_id: Option<String>,
+    request: Option<ExecuteDownloadRequest>,
+) -> Result<ExecuteDownloadResponse, String> {
+    let resolved_plan_id = plan_id
+        .or_else(|| request.map(|r| r.plan_id))
+        .ok_or_else(|| "planId is required".to_string())?;
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        s.execute_download_v2(ExecuteDownloadRequest {
+            plan_id: resolved_plan_id,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_restore_plan_v2(
+    state: State<'_, Arc<AppState>>,
+    request: RestorePlanRequest,
+) -> Result<RestorePlanResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_restore_plan_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn execute_restore_v2(
+    state: State<'_, Arc<AppState>>,
+    request: ExecuteRestoreV2Request,
+) -> Result<ExecuteRestoreV2Response, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.execute_restore_v2(request)).await
 }

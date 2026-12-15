@@ -41,9 +41,11 @@ data/
 models/
 deploy/out/
 
-# Local machine discovery & private import plans (contains user's local directory inventory)
+# Local machine discovery, baseline reports, dev plan & private import plans (contains local workspace paths)
 docs/workspace-discovery.md
 docs/version-import-plan.json
+docs/m0-baseline-report.md
+MODEL_VAULT_DEVELOPMENT_PLAN.md
 
 # Secrets & local environment overrides
 .env

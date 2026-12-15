@@ -1,8 +1,9 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, BlobRecord, Character, CharacterNode, CompressionKind, FileRole, FileRoleCounts,
-    LibraryTree, PmxQuickStats, Skin, SkinNode, SourceType, TestRun, Variant, VariantSummary,
-    VaultStats, Version, VersionFile,
+    AppSettings, AssetRecord, BlobRecord, CategoryRecord, Character, CharacterNode,
+    CompressionKind, FileLayoutRecord, FileRole, FileRoleCounts, LayoutKind, LibraryTree,
+    PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord, Skin, SkinNode, SourceType,
+    TestRun, UpdateVariantInput, Variant, VariantSummary, VaultStats, Version, VersionFile,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -165,8 +166,184 @@ impl VaultDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_test_runs_version_id ON test_runs(version_id);
+
+            -- M1 / M2 v2 schema extensions (100% additive & backward-compatible)
+            CREATE TABLE IF NOT EXISTS file_layouts (
+                file_hash TEXT PRIMARY KEY,
+                raw_size INTEGER NOT NULL,
+                layout_kind TEXT NOT NULL DEFAULT 'whole_blob',
+                legacy_blob_hash TEXT,
+                chunker_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS assets (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'model',
+                name TEXT NOT NULL,
+                legacy_variant_id TEXT UNIQUE REFERENCES variants(id) ON DELETE CASCADE,
+                origin TEXT NOT NULL DEFAULT 'workspace',
+                status TEXT NOT NULL DEFAULT 'active',
+                workspace_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_assets_legacy_variant ON assets(legacy_variant_id);
+
+            CREATE TABLE IF NOT EXISTS categories (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS asset_categories (
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+                PRIMARY KEY (asset_id, category_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS refs (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('branch', 'tag')),
+                name TEXT NOT NULL,
+                target_version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE RESTRICT,
+                generation INTEGER NOT NULL DEFAULT 1,
+                is_protected INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(asset_id, kind, name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_refs_asset ON refs(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_refs_target ON refs(target_version_id);
+
+            CREATE TABLE IF NOT EXISTS ref_log (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                old_target_version_id TEXT,
+                new_target_version_id TEXT,
+                generation INTEGER NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ref_log_asset ON ref_log(asset_id);
+
+            CREATE TABLE IF NOT EXISTS commit_parents (
+                version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                parent_version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (version_id, ordinal)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_commit_parents_parent ON commit_parents(parent_version_id);
+
+            CREATE TABLE IF NOT EXISTS commit_idempotency (
+                idempotency_key TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+            );
             ",
         )?;
+
+        self.run_v2_idempotent_backfills()?;
+        Ok(())
+    }
+
+    /// Idempotently backfills M1/M2 tables from any existing v1 rows on open without altering old IDs.
+    fn run_v2_idempotent_backfills(&self) -> VaultResult<()> {
+        // 1. Backfill file_layouts for all existing blobs
+        self.conn.execute(
+            "INSERT OR IGNORE INTO file_layouts (file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at)
+             SELECT blake3_hash, raw_size, 'whole_blob', blake3_hash, NULL, created_at FROM blobs",
+            [],
+        )?;
+
+        // 2. Backfill 1-to-1 assets for all existing variants (preserving stable ID == variant.id)
+        self.conn.execute(
+            "INSERT OR IGNORE INTO assets (id, kind, name, legacy_variant_id, origin, status, workspace_id, created_at, updated_at)
+             SELECT id, 'model', name, id, 'workspace', 'active', NULL, created_at, updated_at FROM variants",
+            [],
+        )?;
+
+        // 3. Backfill commit_parents (ordinal = 0) from existing versions.parent_version_id
+        self.conn.execute(
+            "INSERT OR IGNORE INTO commit_parents (version_id, parent_version_id, ordinal)
+             SELECT id, parent_version_id, 0 FROM versions WHERE parent_version_id IS NOT NULL",
+            [],
+        )?;
+
+        // 4. Backfill explicit branch refs for user branches (excluding system 'safety-backup' branch!)
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT v.variant_id, v.branch_name
+             FROM versions v
+             WHERE v.branch_name != 'safety-backup'",
+        )?;
+        let pairs: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        for (variant_id, branch_name) in pairs {
+            let asset_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM assets WHERE legacy_variant_id = ?1",
+                    params![variant_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(asset_id) = asset_id else { continue };
+
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM refs WHERE asset_id = ?1 AND kind = 'branch' AND name = ?2",
+                    params![asset_id, branch_name],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                continue;
+            }
+
+            // Pick latest commit on this branch (preferring tip with no child on same branch)
+            let target_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT v.id
+                     FROM versions v
+                     WHERE v.variant_id = ?1 AND v.branch_name = ?2
+                     ORDER BY
+                       CASE WHEN NOT EXISTS (
+                         SELECT 1 FROM versions c
+                         WHERE c.parent_version_id = v.id AND c.branch_name = v.branch_name
+                       ) THEN 0 ELSE 1 END ASC,
+                       v.created_at DESC, v.rowid DESC
+                     LIMIT 1",
+                    params![variant_id, branch_name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(tid) = target_id {
+                let now = Utc::now().to_rfc3339();
+                let ref_id = Uuid::new_v4().to_string();
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO refs (id, asset_id, kind, name, target_version_id, generation, is_protected, created_at, updated_at)
+                     VALUES (?1, ?2, 'branch', ?3, ?4, 1, 0, ?5, ?6)",
+                    params![ref_id, asset_id, branch_name, tid, now, now],
+                )?;
+            }
+        }
 
         Ok(())
     }
@@ -344,6 +521,11 @@ impl VaultDb {
                 ],
             )?;
 
+            self.conn.execute(
+                "UPDATE assets SET name = ?1, updated_at = ?2 WHERE legacy_variant_id = ?3",
+                params![name, now, v.id],
+            )?;
+
             v.skin_id = skin_id.to_string();
             v.name = name.to_string();
             v.work_dir = work_dir.to_string();
@@ -380,6 +562,12 @@ impl VaultDb {
                 now,
                 now
             ],
+        )?;
+
+        self.conn.execute(
+            "INSERT OR IGNORE INTO assets (id, kind, name, legacy_variant_id, origin, status, workspace_id, created_at, updated_at)
+             VALUES (?1, 'model', ?2, ?1, 'workspace', 'active', NULL, ?3, ?4)",
+            params![id, name, now, now],
         )?;
 
         Ok(Variant {
@@ -486,7 +674,172 @@ impl VaultDb {
                 "Variant not found: {variant_id}"
             )));
         }
+        // Seed character cover_path if currently empty
+        let _ = self.conn.execute(
+            "UPDATE characters
+             SET cover_path = ?1, updated_at = ?2
+             WHERE id = (
+                 SELECT s.character_id FROM variants v
+                 JOIN skins s ON s.id = v.skin_id
+                 WHERE v.id = ?3
+             ) AND (cover_path IS NULL OR cover_path = '')",
+            params![thumbnail_path, now, variant_id],
+        );
         Ok(())
+    }
+
+    pub fn update_variant_metadata(
+        &self,
+        variant_id: &str,
+        input: UpdateVariantInput,
+    ) -> VaultResult<VariantSummary> {
+        let (cur_char, cur_skin, cur_var) = self.get_character_and_skin_for_variant(variant_id)?;
+        let now = Utc::now().to_rfc3339();
+
+        let target_char_name = input
+            .character_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur_char.name)
+            .to_string();
+        let target_skin_name = input
+            .skin_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur_skin.name)
+            .to_string();
+        let target_var_name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur_var.name)
+            .to_string();
+        let target_work_dir = input
+            .work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur_var.work_dir)
+            .to_string();
+        let target_tags = input.tags.unwrap_or(cur_var.tags);
+        let tags_json = serde_json::to_string(&target_tags)?;
+
+        let target_char = if target_char_name != cur_char.name {
+            self.upsert_character(&target_char_name, None, None, cur_var.thumbnail_path.as_deref())?
+        } else {
+            cur_char
+        };
+
+        let target_skin = if target_skin_name != cur_skin.name || target_char.id != cur_skin.character_id {
+            self.upsert_skin(&target_char.id, &target_skin_name, None, None)?
+        } else {
+            cur_skin
+        };
+
+        // Check for unique (skin_id, name) collision with a different variant
+        let conflict: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM variants WHERE skin_id = ?1 AND name = ?2 AND id != ?3",
+                params![target_skin.id, target_var_name, variant_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(VaultError::Conflict(format!(
+                "Variant '{target_var_name}' already exists under skin '{target_skin_name}'"
+            )));
+        }
+
+        self.conn.execute(
+            "UPDATE variants
+             SET skin_id = ?1, name = ?2, work_dir = ?3, tags_json = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                target_skin.id,
+                target_var_name,
+                target_work_dir,
+                tags_json,
+                now,
+                variant_id
+            ],
+        )?;
+
+        self.conn.execute(
+            "UPDATE assets SET name = ?1, updated_at = ?2 WHERE legacy_variant_id = ?3",
+            params![target_var_name, now, variant_id],
+        )?;
+
+        self.get_variant_summary(variant_id)
+    }
+
+    pub fn delete_variant(&self, variant_id: &str, force: bool) -> VaultResult<()> {
+        let _ = self.get_variant(variant_id)?;
+        let ver_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM versions WHERE variant_id = ?1",
+            params![variant_id],
+            |row| row.get(0),
+        )?;
+        if ver_count > 0 && !force {
+            return Err(VaultError::Conflict(format!(
+                "Variant {variant_id} has {ver_count} version(s); pass force=true to delete"
+            )));
+        }
+        // Clear refs pointing to versions of this variant when force-deleting
+        if let Some(asset_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM assets WHERE legacy_variant_id = ?1",
+                params![variant_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            self.conn
+                .execute("DELETE FROM refs WHERE asset_id = ?1", params![asset_id])?;
+        }
+        self.conn.execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
+        let _ = self.recompute_blob_ref_counts()?;
+        Ok(())
+    }
+
+    pub fn prune_empty_variants(&self) -> VaultResult<PruneEmptyReport> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: VaultResult<PruneEmptyReport> = (|| {
+            let pruned_variants = self.conn.execute(
+                "DELETE FROM variants
+                 WHERE NOT EXISTS (SELECT 1 FROM versions v WHERE v.variant_id = variants.id)",
+                [],
+            )? as u64;
+            let pruned_skins = self.conn.execute(
+                "DELETE FROM skins
+                 WHERE NOT EXISTS (SELECT 1 FROM variants var WHERE var.skin_id = skins.id)",
+                [],
+            )? as u64;
+            let pruned_characters = self.conn.execute(
+                "DELETE FROM characters
+                 WHERE NOT EXISTS (SELECT 1 FROM skins sk WHERE sk.character_id = characters.id)",
+                [],
+            )? as u64;
+            Ok(PruneEmptyReport {
+                pruned_variants,
+                pruned_skins,
+                pruned_characters,
+            })
+        })();
+        match res {
+            Ok(report) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     pub fn list_variants(&self) -> VaultResult<Vec<Variant>> {
@@ -763,6 +1116,11 @@ impl VaultDb {
                     now
                 ],
             )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO file_layouts (file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at)
+                 VALUES (?1, ?2, 'whole_blob', ?1, NULL, ?3)",
+                params![blake3_hash, raw_size as i64, now],
+            )?;
         }
         Ok(existed)
     }
@@ -784,14 +1142,19 @@ impl VaultDb {
             )
             .optional()?;
 
+        let now = Utc::now().to_rfc3339();
         if existing.is_some() {
             self.conn.execute(
                 "UPDATE blobs SET ref_count = ref_count + 1 WHERE blake3_hash = ?1",
                 params![blake3_hash],
             )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO file_layouts (file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at)
+                 VALUES (?1, ?2, 'whole_blob', ?1, NULL, ?3)",
+                params![blake3_hash, raw_size as i64, now],
+            )?;
             Ok(false)
         } else {
-            let now = Utc::now().to_rfc3339();
             self.conn.execute(
                 "INSERT INTO blobs (blake3_hash, raw_size, stored_size, compression, ref_count, created_at)
                  VALUES (?1, ?2, ?3, ?4, 1, ?5)",
@@ -802,6 +1165,11 @@ impl VaultDb {
                     compression.as_str(),
                     now
                 ],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO file_layouts (file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at)
+                 VALUES (?1, ?2, 'whole_blob', ?1, NULL, ?3)",
+                params![blake3_hash, raw_size as i64, now],
             )?;
             Ok(true)
         }
@@ -968,6 +1336,32 @@ impl VaultDb {
 
     pub fn delete_version(&self, version_id: &str) -> VaultResult<()> {
         let v = self.get_version(version_id)?;
+        // Refuse deleting a version still referenced by a protected tag/branch
+        let protected_ref: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM refs WHERE target_version_id = ?1 AND is_protected != 0 LIMIT 1",
+                params![version_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(name) = protected_ref {
+            return Err(VaultError::ProtectedRef(format!(
+                "Version {version_id} is pinned by protected ref '{name}'"
+            )));
+        }
+        // Detach unprotected refs pointing to this version (or re-point to parent if available)
+        if let Some(ref parent_id) = v.parent_version_id {
+            self.conn.execute(
+                "UPDATE refs SET target_version_id = ?1 WHERE target_version_id = ?2 AND is_protected = 0",
+                params![parent_id, version_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM refs WHERE target_version_id = ?1 AND is_protected = 0",
+                params![version_id],
+            )?;
+        }
         // Clear active_version_id if pointing to this version
         self.conn.execute(
             "UPDATE variants SET active_version_id = NULL WHERE id = ?1 AND active_version_id = ?2",
@@ -977,6 +1371,461 @@ impl VaultDb {
             .execute("DELETE FROM versions WHERE id = ?1", params![version_id])?;
         let _ = self.recompute_blob_ref_counts()?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // M1 / M2 v2 Queries: File Layouts, Assets, Categories, Refs, Commit Parents
+    // -------------------------------------------------------------------------
+
+    pub fn get_file_layout(&self, file_hash: &str) -> VaultResult<Option<FileLayoutRecord>> {
+        self.conn
+            .query_row(
+                "SELECT file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at
+                 FROM file_layouts WHERE file_hash = ?1",
+                params![file_hash],
+                |row| {
+                    let raw_size: i64 = row.get(1)?;
+                    let kind_str: String = row.get(2)?;
+                    Ok(FileLayoutRecord {
+                        file_hash: row.get(0)?,
+                        raw_size: raw_size.max(0) as u64,
+                        layout_kind: LayoutKind::from_db_str(&kind_str),
+                        legacy_blob_hash: row.get(3)?,
+                        chunker_id: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Resolves an asset by either `assets.id` OR `assets.legacy_variant_id`.
+    pub fn resolve_asset_ids(&self, id_or_variant: &str) -> VaultResult<(String, Option<String>)> {
+        self.conn
+            .query_row(
+                "SELECT id, legacy_variant_id FROM assets WHERE id = ?1 OR legacy_variant_id = ?1 LIMIT 1",
+                params![id_or_variant],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Asset not found: {id_or_variant}")))
+    }
+
+    pub fn get_asset_record(&self, id_or_variant: &str) -> VaultResult<AssetRecord> {
+        let (asset_id, legacy_variant_id) = self.resolve_asset_ids(id_or_variant)?;
+        let (kind, name, origin, status, workspace_id, created_at, updated_at): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+        ) = self.conn.query_row(
+            "SELECT kind, name, origin, status, workspace_id, created_at, updated_at FROM assets WHERE id = ?1",
+            params![asset_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )?;
+
+        let (branch_count, tag_count): (i64, i64) = self.conn.query_row(
+            "SELECT
+               COALESCE(SUM(CASE WHEN kind = 'branch' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN kind = 'tag' THEN 1 ELSE 0 END), 0)
+             FROM refs WHERE asset_id = ?1",
+            params![asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let (character_name, skin_name, work_dir, thumbnail_path, tags, pmx_stats, version_count) =
+            if let Some(ref vid) = legacy_variant_id {
+                let summary = self.get_variant_summary(vid)?;
+                (
+                    Some(summary.character_name),
+                    Some(summary.skin_name),
+                    Some(summary.work_dir),
+                    summary.thumbnail_path,
+                    summary.tags,
+                    summary.pmx_stats,
+                    summary.version_count,
+                )
+            } else {
+                (None, None, None, None, Vec::new(), None, 0)
+            };
+
+        let availability = if version_count > 0 {
+            let wd_exists = work_dir
+                .as_deref()
+                .map(|p| Path::new(p).is_dir())
+                .unwrap_or(false);
+            if wd_exists {
+                "archived".to_string()
+            } else {
+                "source_offline".to_string()
+            }
+        } else {
+            "scanned_only".to_string()
+        };
+
+        Ok(AssetRecord {
+            id: asset_id,
+            kind,
+            name,
+            legacy_variant_id,
+            origin,
+            status,
+            workspace_id,
+            character_name,
+            skin_name,
+            work_dir,
+            thumbnail_path,
+            tags,
+            pmx_stats,
+            version_count,
+            branch_count: branch_count.max(0) as u64,
+            tag_count: tag_count.max(0) as u64,
+            availability,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn list_assets(&self) -> VaultResult<Vec<AssetRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM assets ORDER BY updated_at DESC, name ASC")?;
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.get_asset_record(&id)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_category(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+        sort_order: i64,
+    ) -> VaultResult<CategoryRecord> {
+        // Cycle guard when parent_id is given
+        if let Some(pid) = parent_id {
+            let exists: bool = self
+                .conn
+                .query_row("SELECT 1 FROM categories WHERE id = ?1", params![pid], |_| {
+                    Ok(true)
+                })
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(VaultError::NotFound(format!("Parent category not found: {pid}")));
+            }
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO categories (id, parent_id, name, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, parent_id, name, sort_order, now],
+        )?;
+        Ok(CategoryRecord {
+            id,
+            parent_id: parent_id.map(ToOwned::to_owned),
+            name: name.to_string(),
+            sort_order,
+            created_at: now,
+        })
+    }
+
+    pub fn move_category(&self, category_id: &str, new_parent_id: Option<&str>) -> VaultResult<()> {
+        if let Some(mut cur) = new_parent_id.map(ToOwned::to_owned) {
+            loop {
+                if cur == category_id {
+                    return Err(VaultError::InvalidArgument(
+                        "Category cycle detected".to_string(),
+                    ));
+                }
+                let next: Option<Option<String>> = self
+                    .conn
+                    .query_row(
+                        "SELECT parent_id FROM categories WHERE id = ?1",
+                        params![cur],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match next.flatten() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+        }
+        self.conn.execute(
+            "UPDATE categories SET parent_id = ?1 WHERE id = ?2",
+            params![new_parent_id, category_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn assign_asset_category(&self, asset_id: &str, category_id: &str) -> VaultResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO asset_categories (asset_id, category_id) VALUES (?1, ?2)",
+            params![asset_id, category_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_refs(&self, asset_id: &str) -> VaultResult<Vec<RefRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, asset_id, kind, name, target_version_id, generation, is_protected, created_at, updated_at
+             FROM refs WHERE asset_id = ?1
+             ORDER BY kind ASC, CASE WHEN name = 'main' THEN 0 ELSE 1 END ASC, name ASC",
+        )?;
+        let rows = stmt.query_map(params![asset_id], Self::map_ref)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn get_ref(&self, asset_id: &str, kind: RefKind, name: &str) -> VaultResult<Option<RefRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, asset_id, kind, name, target_version_id, generation, is_protected, created_at, updated_at
+                 FROM refs WHERE asset_id = ?1 AND kind = ?2 AND name = ?3",
+                params![asset_id, kind.as_str(), name],
+                Self::map_ref,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn insert_ref_record(
+        &self,
+        asset_id: &str,
+        kind: RefKind,
+        name: &str,
+        target_version_id: &str,
+        is_protected: bool,
+        reason: &str,
+    ) -> VaultResult<RefRecord> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO refs (id, asset_id, kind, name, target_version_id, generation, is_protected, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+            params![
+                id,
+                asset_id,
+                kind.as_str(),
+                name,
+                target_version_id,
+                if is_protected { 1 } else { 0 },
+                now,
+                now
+            ],
+        )?;
+        self.insert_ref_log(asset_id, kind, name, None, Some(target_version_id), 1, reason)?;
+        Ok(RefRecord {
+            id,
+            asset_id: asset_id.to_string(),
+            kind,
+            name: name.to_string(),
+            target_version_id: target_version_id.to_string(),
+            generation: 1,
+            is_protected,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn advance_branch_ref(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        new_target_version_id: &str,
+        reason: &str,
+    ) -> VaultResult<RefRecord> {
+        let now = Utc::now().to_rfc3339();
+        if let Some(mut existing) = self.get_ref(asset_id, RefKind::Branch, branch_name)? {
+            let new_gen = existing.generation + 1;
+            let old_target = existing.target_version_id.clone();
+            self.conn.execute(
+                "UPDATE refs SET target_version_id = ?1, generation = ?2, updated_at = ?3 WHERE id = ?4",
+                params![new_target_version_id, new_gen, now, existing.id],
+            )?;
+            self.insert_ref_log(
+                asset_id,
+                RefKind::Branch,
+                branch_name,
+                Some(&old_target),
+                Some(new_target_version_id),
+                new_gen,
+                reason,
+            )?;
+            existing.target_version_id = new_target_version_id.to_string();
+            existing.generation = new_gen;
+            existing.updated_at = now;
+            Ok(existing)
+        } else {
+            self.insert_ref_record(
+                asset_id,
+                RefKind::Branch,
+                branch_name,
+                new_target_version_id,
+                false,
+                reason,
+            )
+        }
+    }
+
+    pub fn delete_ref_record(&self, asset_id: &str, kind: RefKind, name: &str) -> VaultResult<()> {
+        let existing = self
+            .get_ref(asset_id, kind, name)?
+            .ok_or_else(|| VaultError::NotFound(format!("Ref {}/{name} not found", kind.as_str())))?;
+        if existing.is_protected {
+            return Err(VaultError::ProtectedRef(format!(
+                "Protected {} '{}' cannot be deleted",
+                kind.as_str(),
+                name
+            )));
+        }
+        self.conn
+            .execute("DELETE FROM refs WHERE id = ?1", params![existing.id])?;
+        self.insert_ref_log(
+            asset_id,
+            kind,
+            name,
+            Some(&existing.target_version_id),
+            None,
+            existing.generation + 1,
+            "delete_ref",
+        )?;
+        Ok(())
+    }
+
+    fn insert_ref_log(
+        &self,
+        asset_id: &str,
+        kind: RefKind,
+        name: &str,
+        old_target: Option<&str>,
+        new_target: Option<&str>,
+        generation: i64,
+        reason: &str,
+    ) -> VaultResult<()> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO ref_log (id, asset_id, kind, name, old_target_version_id, new_target_version_id, generation, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, asset_id, kind.as_str(), name, old_target, new_target, generation, reason, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ref_log(&self, asset_id: &str) -> VaultResult<Vec<RefLogRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, asset_id, kind, name, old_target_version_id, new_target_version_id, generation, reason, created_at
+             FROM ref_log WHERE asset_id = ?1 ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![asset_id], |row| {
+            let k: String = row.get(2)?;
+            Ok(RefLogRecord {
+                id: row.get(0)?,
+                asset_id: row.get(1)?,
+                kind: RefKind::from_db_str(&k).unwrap_or(RefKind::Branch),
+                name: row.get(3)?,
+                old_target_version_id: row.get(4)?,
+                new_target_version_id: row.get(5)?,
+                generation: row.get(6)?,
+                reason: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn insert_commit_parents(&self, version_id: &str, parent_ids: &[String]) -> VaultResult<()> {
+        for (idx, pid) in parent_ids.iter().enumerate() {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO commit_parents (version_id, parent_version_id, ordinal)
+                 VALUES (?1, ?2, ?3)",
+                params![version_id, pid, idx as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_commit_parents(&self, version_id: &str) -> VaultResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT parent_version_id FROM commit_parents WHERE version_id = ?1 ORDER BY ordinal ASC",
+        )?;
+        let mut parents: Vec<String> = stmt
+            .query_map(params![version_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        if parents.is_empty() {
+            if let Ok(v) = self.get_version(version_id) {
+                if let Some(p) = v.parent_version_id {
+                    parents.push(p);
+                }
+            }
+        }
+        Ok(parents)
+    }
+
+    pub fn get_idempotent_commit(
+        &self,
+        idempotency_key: &str,
+        asset_id: &str,
+    ) -> VaultResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT version_id FROM commit_idempotency WHERE idempotency_key = ?1 AND asset_id = ?2",
+                params![idempotency_key, asset_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn record_idempotent_commit(
+        &self,
+        idempotency_key: &str,
+        asset_id: &str,
+        version_id: &str,
+    ) -> VaultResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO commit_idempotency (idempotency_key, asset_id, version_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![idempotency_key, asset_id, version_id, now],
+        )?;
+        Ok(())
+    }
+
+    fn map_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<RefRecord> {
+        let k: String = row.get(2)?;
+        let prot: i64 = row.get(6)?;
+        Ok(RefRecord {
+            id: row.get(0)?,
+            asset_id: row.get(1)?,
+            kind: RefKind::from_db_str(&k).unwrap_or(RefKind::Branch),
+            name: row.get(3)?,
+            target_version_id: row.get(4)?,
+            generation: row.get(5)?,
+            is_protected: prot != 0,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+        })
     }
 
     // -------------------------------------------------------------------------

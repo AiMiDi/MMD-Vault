@@ -35,7 +35,7 @@ Example output:
   "ok": true,
   "workerVersion": "0.1.0",
   "pythonVersion": "3.13.2",
-  "pythonExecutable": "C:\\Users\\aimidi\\miniconda3\\python.exe",
+  "pythonExecutable": "python",
   "pillowAvailable": true,
   "pillowVersion": "12.1.0",
   "zstandardAvailable": true,
@@ -118,6 +118,13 @@ Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server bridging AI agents to th
 | `compare_model_versions` | `POST /api/versions/compare` | Structured PMX diff & BLAKE3 file diff |
 | `generate_preview_thumbnail` | `POST /api/thumbnails/generate` | Generate or refresh preview thumbnails |
 | `export_release_package` | `POST /api/versions/:id/export` | Export PMX + textures + README (folder or ZIP) |
+| `organize_variant` | `PATCH /api/variants/:id` | Rename, re-tag, or move a variant across characters/skins |
+| `update_variant_thumbnail` | `PUT /api/variants/:id/thumbnail` | Upload a local PNG/JPEG/WebP file as a variant's cover thumbnail |
+| `prune_empty_variants` | `POST /api/variants/prune-empty` | Remove 0-version variants and resulting empty skins/characters |
+| `get_asset_graph` | `GET /api/v2/assets/:id/graph` | Retrieve v2 refs (branches/tags) and multi-parent commit DAG |
+| `create_branch_or_tag` | `POST /api/v2/assets/:id/refs` | Create a 0-byte branch or tag pointer from any historical commit |
+| `plan_version_download` | `POST /api/v2/downloads/plan` | Preview frozen download files, sizes, missing deps, and path collisions |
+| `download_version_package` | `POST /api/v2/downloads` + `GET /api/v2/downloads/:id/content` | Stream immutable ZIP64/raw package to local `--out` and verify bytes & BLAKE3 |
 
 ### Example MCP Client Config (`mcp_config.json` / Claude / Antigravity)
 

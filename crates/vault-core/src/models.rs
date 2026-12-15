@@ -519,6 +519,8 @@ pub struct SyncReceiveVersionPayload {
     pub variant_work_dir: String,
     #[serde(default)]
     pub variant_tags: Vec<String>,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
     pub version_id: String,
     pub parent_version_id: Option<String>,
     #[serde(default = "default_main_branch")]
@@ -534,6 +536,311 @@ pub struct SyncReceiveVersionPayload {
     pub pmx_stats: Option<PmxQuickStats>,
     pub created_at: Option<String>,
     pub files: Vec<SyncVersionFilePayload>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateVariantInput {
+    pub name: Option<String>,
+    pub character_name: Option<String>,
+    pub skin_name: Option<String>,
+    pub work_dir: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneEmptyReport {
+    pub pruned_variants: u64,
+    pub pruned_skins: u64,
+    pub pruned_characters: u64,
+}
+
+// -----------------------------------------------------------------------------
+// M1 / M2 v2 Domain Models (Assets, Categories, Refs, DAG, Merge, File Layouts)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutKind {
+    WholeBlob,
+    Chunked,
+}
+
+impl LayoutKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LayoutKind::WholeBlob => "whole_blob",
+            LayoutKind::Chunked => "chunked",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "chunked" => LayoutKind::Chunked,
+            _ => LayoutKind::WholeBlob,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileLayoutRecord {
+    pub file_hash: String,
+    pub raw_size: u64,
+    pub layout_kind: LayoutKind,
+    pub legacy_blob_hash: Option<String>,
+    pub chunker_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRecord {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub legacy_variant_id: Option<String>,
+    pub origin: String,
+    pub status: String,
+    pub workspace_id: Option<String>,
+    pub character_name: Option<String>,
+    pub skin_name: Option<String>,
+    pub work_dir: Option<String>,
+    pub thumbnail_path: Option<String>,
+    pub tags: Vec<String>,
+    pub pmx_stats: Option<PmxQuickStats>,
+    pub version_count: u64,
+    pub branch_count: u64,
+    pub tag_count: u64,
+    pub availability: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryRecord {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub sort_order: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RefKind {
+    Branch,
+    Tag,
+}
+
+impl RefKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RefKind::Branch => "branch",
+            RefKind::Tag => "tag",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> VaultResultFallback<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "branch" => Ok(RefKind::Branch),
+            "tag" => Ok(RefKind::Tag),
+            other => Err(format!("Invalid ref kind '{other}'; expected 'branch' or 'tag'")),
+        }
+    }
+}
+
+pub type VaultResultFallback<T> = Result<T, String>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefRecord {
+    pub id: String,
+    pub asset_id: String,
+    pub kind: RefKind,
+    pub name: String,
+    pub target_version_id: String,
+    pub generation: i64,
+    pub is_protected: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefLogRecord {
+    pub id: String,
+    pub asset_id: String,
+    pub kind: RefKind,
+    pub name: String,
+    pub old_target_version_id: Option<String>,
+    pub new_target_version_id: Option<String>,
+    pub generation: i64,
+    pub reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitGraphNode {
+    pub id: String,
+    pub asset_id: String,
+    pub variant_id: String,
+    pub parents: Vec<String>,
+    pub branch_name: String,
+    pub version_label: String,
+    pub message: String,
+    pub is_release: bool,
+    pub source_type: SourceType,
+    pub source_ref: Option<String>,
+    pub thumbnail_path: Option<String>,
+    pub total_raw_size: u64,
+    pub total_stored_size: u64,
+    pub file_count: u64,
+    pub pmx_stats: Option<PmxQuickStats>,
+    pub branch_pins: Vec<String>,
+    pub tag_pins: Vec<String>,
+    pub availability: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetGraphResponse {
+    pub asset: AssetRecord,
+    pub refs: Vec<RefRecord>,
+    pub commits: Vec<CommitGraphNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCommitV2Input {
+    pub asset_id: String,
+    pub branch_name: String,
+    pub expected_head_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub version_label: Option<String>,
+    pub message: String,
+    pub is_release: bool,
+    pub source_type: SourceType,
+    pub source_ref: Option<String>,
+    pub thumbnail_path: Option<String>,
+    pub pmx_stats: Option<PmxQuickStats>,
+    pub files: Vec<SnapshotFileInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCommitV2Result {
+    pub commit: CommitGraphNode,
+    pub branch_ref: RefRecord,
+    pub idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeAutoFileItem {
+    pub rel_path: String,
+    pub role: FileRole,
+    pub action: String, // "added" | "modified" | "deleted" | "kept_ours"
+    pub source: String, // "ours" | "theirs"
+    pub blake3_hash: Option<String>,
+    pub raw_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeConflictItem {
+    pub rel_path: String,
+    pub role: FileRole,
+    pub kind: String, // "both_modified" | "modify_delete" | "delete_modify" | "both_added"
+    pub reason: String,
+    pub base_hash: Option<String>,
+    pub ours_hash: Option<String>,
+    pub theirs_hash: Option<String>,
+    pub ours_size: Option<u64>,
+    pub theirs_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreviewResponse {
+    pub asset_id: String,
+    pub base_commit_id: Option<String>,
+    pub source_ref_or_commit: String,
+    pub source_commit_id: String,
+    pub source_label: String,
+    pub target_branch: String,
+    pub target_commit_id: String,
+    pub target_head_id: String,
+    pub target_label: String,
+    pub can_auto_merge: bool,
+    pub auto_merged_files: Vec<MergeAutoFileItem>,
+    pub conflicts: Vec<MergeConflictItem>,
+    pub unchanged_count: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeCommitInput {
+    pub asset_id: String,
+    pub source_ref_or_commit: String,
+    pub target_branch: String,
+    pub expected_target_head_id: Option<String>,
+    #[serde(default)]
+    pub resolutions: HashMap<String, String>, // relPath -> "ours" | "theirs"
+    pub message: Option<String>,
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub is_release: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeCommitResult {
+    pub version_id: String,
+    pub version_label: String,
+    pub parents: Vec<String>,
+    pub target_branch: String,
+    pub conflict_count: u64,
+    pub commit: CommitGraphNode,
+    pub branch_ref: RefRecord,
+    pub base_commit_id: Option<String>,
+    pub merged_file_count: u64,
+    pub resolved_conflicts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestFileEntry {
+    pub file_id: String,
+    pub rel_path: String,
+    pub role: FileRole,
+    pub blake3_hash: String,
+    pub raw_size: u64,
+    pub is_primary: bool,
+    pub available_in_vault: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitManifestResponse {
+    pub schema_version: u32,
+    pub asset_id: String,
+    pub commit_id: String,
+    pub version_label: String,
+    pub branch_name: String,
+    pub message: String,
+    pub is_release: bool,
+    pub created_at: String,
+    pub manifest_hash: String,
+    pub total_raw_size: u64,
+    pub file_count: u64,
+    pub all_available_in_vault: bool,
+    pub files: Vec<ManifestFileEntry>,
 }
 
 fn default_main_branch() -> String {

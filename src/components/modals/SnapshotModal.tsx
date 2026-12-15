@@ -1,33 +1,72 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Camera, CloudUpload, GitBranch, Loader2, Star } from 'lucide-react';
+import {
+  AlertTriangle,
+  Camera,
+  CloudUpload,
+  GitBranch,
+  Loader2,
+  RefreshCw,
+  Star,
+} from 'lucide-react';
 import type {
   CreateVersionRequest,
   VariantDetailResponse,
   VariantSummary,
   VersionFile,
 } from '../../types/models';
-import { FILE_ROLE_META, formatBytes, suggestNextVersionLabel } from '../../utils/format';
+import { FILE_ROLE_META, formatBytes, shortHash, suggestNextVersionLabel } from '../../utils/format';
 import { ModalShell } from './ModalShell';
+
+export interface HeadConflictState {
+  expectedHeadId: string | null;
+  actualHeadId: string | null;
+  message: string;
+}
+
+export interface SnapshotSubmitOptions {
+  pushToNas: boolean;
+  expectedHeadId: string | null;
+  idempotencyKey: string;
+}
 
 interface SnapshotModalProps {
   open: boolean;
   onClose: () => void;
   variant: VariantSummary | null;
   detail: VariantDetailResponse | null;
+  branchHeads?: Record<string, string>;
+  defaultBranchName?: string;
+  headConflict?: HeadConflictState | null;
+  onRefreshHead?: () => Promise<void>;
+  onBranchFromBaseline?: (fromCommitId: string) => void;
+  onClearConflict?: () => void;
   submitting: boolean;
   nasConfigured: boolean;
   nasUrl?: string;
   defaultAutoPushToNas: boolean;
-  onSubmit: (req: CreateVersionRequest, pushToNas: boolean) => Promise<void>;
+  onSubmit: (req: CreateVersionRequest, opts: SnapshotSubmitOptions) => Promise<void>;
 }
 
 type ChangeState = 'added' | 'modified' | 'unchanged';
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `snap-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function SnapshotModal({
   open,
   onClose,
   variant,
   detail,
+  branchHeads = {},
+  defaultBranchName,
+  headConflict = null,
+  onRefreshHead,
+  onBranchFromBaseline,
+  onClearConflict,
   submitting,
   nasConfigured,
   nasUrl,
@@ -39,28 +78,33 @@ export function SnapshotModal({
   const [message, setMessage] = useState('');
   const [isRelease, setIsRelease] = useState(false);
   const [pushToNas, setPushToNas] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
+  const [refreshingHead, setRefreshingHead] = useState(false);
 
   const versions = detail?.versions ?? [];
 
   const existingBranches = useMemo(() => {
-    const set = new Set<string>(['main']);
+    const set = new Set<string>(['main', ...Object.keys(branchHeads)]);
     for (const v of versions) {
       if (v.branchName && v.branchName !== 'safety-backup') set.add(v.branchName);
     }
     return Array.from(set);
-  }, [versions]);
+  }, [versions, branchHeads]);
 
   useEffect(() => {
     if (!open) return;
-    const defaultBranch = versions[0]?.branchName && versions[0].branchName !== 'safety-backup'
-      ? versions[0].branchName
-      : 'main';
+    const defaultBranch =
+      defaultBranchName ||
+      (versions[0]?.branchName && versions[0].branchName !== 'safety-backup'
+        ? versions[0].branchName
+        : 'main');
     setBranchName(defaultBranch);
     setVersionLabel(suggestNextVersionLabel(versions, defaultBranch));
     setMessage('');
     setIsRelease(false);
     setPushToNas(nasConfigured && defaultAutoPushToNas);
-  }, [open, variant?.id, nasConfigured, defaultAutoPushToNas]);
+    setIdempotencyKey(makeIdempotencyKey());
+  }, [open, variant?.id, defaultBranchName, nasConfigured, defaultAutoPushToNas]);
 
   const filePreview = useMemo(() => {
     const working = detail?.workingFiles ?? [];
@@ -90,6 +134,25 @@ export function SnapshotModal({
   const handleBranchPick = (b: string) => {
     setBranchName(b);
     setVersionLabel(suggestNextVersionLabel(versions, b));
+    setIdempotencyKey(makeIdempotencyKey());
+    onClearConflict?.();
+  };
+
+  const currentBranchHeadId =
+    branchHeads[branchName.trim() || 'main'] ??
+    versions.find((v) => v.branchName === (branchName.trim() || 'main'))?.id ??
+    null;
+
+  const handleRefreshLatestHead = async () => {
+    if (!onRefreshHead) return;
+    setRefreshingHead(true);
+    try {
+      await onRefreshHead();
+      setIdempotencyKey(makeIdempotencyKey());
+      onClearConflict?.();
+    } finally {
+      setRefreshingHead(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -102,7 +165,11 @@ export function SnapshotModal({
         message: message.trim() || `快照 ${versionLabel.trim() || '新版本'}`,
         isRelease,
       },
-      nasConfigured && pushToNas,
+      {
+        pushToNas: nasConfigured && pushToNas,
+        expectedHeadId: currentBranchHeadId,
+        idempotencyKey: idempotencyKey || makeIdempotencyKey(),
+      },
     );
   };
 
@@ -145,6 +212,55 @@ export function SnapshotModal({
       }
     >
       <form id="snapshot-create-form" onSubmit={handleSubmit} className="space-y-4">
+        {/* HEAD_MOVED (409) Optimistic Concurrency Conflict Banner */}
+        {headConflict && (
+          <div
+            data-testid="head-moved-conflict-banner"
+            className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/45 space-y-2.5"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[12.5px] font-semibold text-amber-200">
+                  分支头已发生并发更新 (HEAD_MOVED · 409)
+                </div>
+                <p className="text-[11.5px] text-amber-100/85 leading-snug">
+                  {headConflict.message}
+                  {headConflict.expectedHeadId && headConflict.actualHeadId && (
+                    <span className="block font-mono-num text-[11px] text-amber-200/90 mt-1">
+                      预期头 {shortHash(headConflict.expectedHeadId, 8)} → 最新头{' '}
+                      {shortHash(headConflict.actualHeadId, 8)}
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pl-6">
+              {onRefreshHead && (
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshLatestHead()}
+                  disabled={refreshingHead}
+                  className="h-7.5 px-3 rounded-lg bg-[#24324C] hover:bg-[#2F4163] border border-[#4F8CFF]/50 text-[#B4D0FF] text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingHead ? 'animate-spin' : ''}`} />
+                  <span>刷新最新头</span>
+                </button>
+              )}
+              {onBranchFromBaseline && headConflict.expectedHeadId && (
+                <button
+                  type="button"
+                  onClick={() => onBranchFromBaseline(headConflict.expectedHeadId!)}
+                  className="h-7.5 px-3 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+                >
+                  <GitBranch className="w-3.5 h-3.5" />
+                  <span>从当前基线另开分支</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1.5">
             <label className="block text-[12px] font-medium text-[#C5CEDE]">版本号</label>

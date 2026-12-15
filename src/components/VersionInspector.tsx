@@ -1,38 +1,43 @@
 import { useMemo, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CloudOff,
   CloudUpload,
   Copy,
   Download,
   FolderOpen,
   GitBranch,
   GitCompareArrows,
+  GitMerge,
   History,
   Loader2,
   Plus,
   RotateCcw,
+  ScanLine,
   Star,
 } from 'lucide-react';
 import type {
+  AssetAvailability,
+  AssetGraphResponse,
   FileRole,
+  GraphCommitNode,
+  RefKind,
   VariantDetailResponse,
   VariantSummary,
   VersionFile,
   VersionRecord,
 } from '../types/models';
-import {
-  FILE_ROLE_META,
-  formatBytes,
-  formatExactTime,
-  formatRelativeTime,
-  shortHash,
-} from '../utils/format';
+import { FILE_ROLE_META, formatBytes, shortHash } from '../utils/format';
+import { BranchGraph } from './BranchGraph';
 
 interface VersionInspectorProps {
   variant: VariantSummary | null;
   detail: VariantDetailResponse | null;
+  graph: AssetGraphResponse | null;
+  v2Enabled: boolean;
   loading: boolean;
   selectedVersionId: string | null;
   onSelectVersion: (versionId: string) => void;
@@ -41,6 +46,10 @@ interface VersionInspectorProps {
   onClearCompareSelection: () => void;
   onOpenCompare: (fromId: string, toId: string) => void;
   onOpenRestore: (version: VersionRecord) => void;
+  onOpenCreateBranch: (commit: GraphCommitNode) => void;
+  onOpenDownload: (commit: GraphCommitNode) => void;
+  onOpenMerge: () => void;
+  onDeleteRef?: (kind: RefKind, name: string) => void;
   onToggleRelease: (version: VersionRecord) => void;
   onImportSavePoints: () => void;
   importingSavePoints: boolean;
@@ -54,9 +63,36 @@ interface VersionInspectorProps {
 
 const FILE_GROUP_ORDER: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd', 'thumbnail', 'other'];
 
+function InspectorAvailabilityBadge({ availability }: { availability: AssetAvailability }) {
+  if (availability === 'source_offline') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-500/15 border border-sky-400/40 text-sky-300 text-[10px] font-medium">
+        <CloudOff className="w-3 h-3" />
+        <span>源文件离线（仍可下载）</span>
+      </span>
+    );
+  }
+  if (availability === 'archived') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-400/35 text-emerald-300 text-[10px] font-medium">
+        <CheckCircle2 className="w-3 h-3" />
+        <span>已存档</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-500/15 border border-slate-500/30 text-[#9BA5B8] text-[10px] font-medium">
+      <ScanLine className="w-3 h-3" />
+      <span>仅扫描</span>
+    </span>
+  );
+}
+
 export function VersionInspector({
   variant,
   detail,
+  graph,
+  v2Enabled,
   loading,
   selectedVersionId,
   onSelectVersion,
@@ -65,6 +101,10 @@ export function VersionInspector({
   onClearCompareSelection,
   onOpenCompare,
   onOpenRestore,
+  onOpenCreateBranch,
+  onOpenDownload,
+  onOpenMerge,
+  onDeleteRef,
   onToggleRelease,
   onImportSavePoints,
   importingSavePoints,
@@ -88,31 +128,87 @@ export function VersionInspector({
 
   const versions = detail?.versions ?? [];
 
+  // Unified graph commits: prefer v2 DAG graph commits, fallback cleanly to v1 linear versions
+  const graphCommits: GraphCommitNode[] = useMemo(() => {
+    if (graph && graph.commits.length > 0) return graph.commits;
+    return versions.map((v) => ({
+      id: v.id,
+      variantId: v.variantId,
+      parents: v.parentVersionId ? [v.parentVersionId] : [],
+      branchName: v.branchName,
+      versionLabel: v.versionLabel,
+      message: v.message,
+      isRelease: v.isRelease,
+      sourceType: v.sourceType,
+      sourceRef: v.sourceRef,
+      thumbnailPath: v.thumbnailPath,
+      totalRawSize: v.totalRawSize,
+      totalStoredSize: v.totalStoredSize,
+      fileCount: v.fileCount,
+      pmxStats: v.pmxStats,
+      availability: variant?.availability ?? 'archived',
+      branches: v.id === detail?.variant.activeVersionId ? [v.branchName || 'main'] : [],
+      tags: [],
+      createdAt: v.createdAt,
+    }));
+  }, [graph, versions, variant?.availability, detail?.variant.activeVersionId]);
+
+  const refs = graph?.refs ?? [];
+  const branchRefs = useMemo(() => refs.filter((r) => r.kind === 'branch'), [refs]);
+
   const branches = useMemo(() => {
     const set = new Set<string>();
-    for (const v of versions) set.add(v.branchName || 'main');
+    for (const r of branchRefs) set.add(r.name);
+    for (const c of graphCommits) set.add(c.branchName || 'main');
     return Array.from(set);
-  }, [versions]);
+  }, [branchRefs, graphCommits]);
 
   const effectiveBranch =
     branchFilter !== 'ALL' && !branches.includes(branchFilter) ? 'ALL' : branchFilter;
 
-  const visibleVersions = useMemo(
+  const visibleCommits = useMemo(
     () =>
       effectiveBranch === 'ALL'
-        ? versions
-        : versions.filter((v) => v.branchName === effectiveBranch),
-    [versions, effectiveBranch],
+        ? graphCommits
+        : graphCommits.filter(
+            (c) =>
+              c.branchName === effectiveBranch ||
+              c.branches.includes(effectiveBranch),
+          ),
+    [graphCommits, effectiveBranch],
   );
 
-  const selectedVersion = useMemo(
+  const selectedCommit = useMemo(
     () =>
-      versions.find((v) => v.id === selectedVersionId) ??
-      versions.find((v) => v.id === detail?.variant.activeVersionId) ??
-      versions[0] ??
+      graphCommits.find((c) => c.id === selectedVersionId) ??
+      graphCommits.find((c) => c.id === detail?.variant.activeVersionId) ??
+      graphCommits[0] ??
       null,
-    [versions, selectedVersionId, detail?.variant.activeVersionId],
+    [graphCommits, selectedVersionId, detail?.variant.activeVersionId],
   );
+
+  const selectedVersionRecord: VersionRecord | null = useMemo(() => {
+    if (!selectedCommit) return null;
+    const fromV1 = versions.find((v) => v.id === selectedCommit.id);
+    if (fromV1) return fromV1;
+    return {
+      id: selectedCommit.id,
+      variantId: variant?.id ?? '',
+      parentVersionId: selectedCommit.parents[0] ?? null,
+      branchName: selectedCommit.branchName,
+      versionLabel: selectedCommit.versionLabel,
+      message: selectedCommit.message,
+      isRelease: selectedCommit.isRelease,
+      sourceType: selectedCommit.sourceType,
+      sourceRef: selectedCommit.sourceRef,
+      thumbnailPath: selectedCommit.thumbnailPath,
+      totalRawSize: selectedCommit.totalRawSize,
+      totalStoredSize: selectedCommit.totalStoredSize,
+      fileCount: selectedCommit.fileCount,
+      pmxStats: selectedCommit.pmxStats,
+      createdAt: selectedCommit.createdAt,
+    };
+  }, [selectedCommit, versions, variant?.id]);
 
   const displayFiles: VersionFile[] = useMemo(() => {
     if (!detail) return [];
@@ -148,15 +244,15 @@ export function VersionInspector({
       onOpenCompare(compareSelection[0], compareSelection[1]);
       return;
     }
-    if (versions.length < 2) return;
-    const currentIdx = selectedVersion
-      ? versions.findIndex((v) => v.id === selectedVersion.id)
+    if (graphCommits.length < 2) return;
+    const currentIdx = selectedCommit
+      ? graphCommits.findIndex((c) => c.id === selectedCommit.id)
       : 0;
-    const target = versions[currentIdx >= 0 ? currentIdx : 0];
+    const target = graphCommits[currentIdx >= 0 ? currentIdx : 0];
     const older =
-      versions.find((v) => v.id === target.parentVersionId) ??
-      versions[currentIdx + 1] ??
-      versions[0 === currentIdx ? 1 : 0];
+      graphCommits.find((c) => c.id === target.parents[0]) ??
+      graphCommits[currentIdx + 1] ??
+      graphCommits[currentIdx === 0 ? 1 : 0];
     if (target && older && target.id !== older.id) {
       onOpenCompare(older.id, target.id);
     }
@@ -168,22 +264,26 @@ export function VersionInspector({
 
   if (!variant) {
     return (
-      <aside className="w-[348px] shrink-0 bg-[#14171D] border-l border-[#242934] flex flex-col items-center justify-center p-6 text-center">
+      <aside className="w-[368px] shrink-0 bg-[#14171D] border-l border-[#242934] flex flex-col items-center justify-center p-6 text-center">
         <div className="w-12 h-12 rounded-2xl bg-[#1A1F29] border border-[#283040] flex items-center justify-center mb-3">
           <History className="w-6 h-6 text-[#647087]" />
         </div>
-        <div className="text-[13.5px] font-medium text-[#D2D9E6]">版本历史与详情面板</div>
+        <div className="text-[13.5px] font-medium text-[#D2D9E6]">分支图与版本详情面板</div>
         <p className="text-[12px] text-[#757F94] mt-1.5 leading-relaxed">
-          在中间模型网格点击任意变体，即可查看版本时间线、PMX 指标、关联文件及差异对比。
+          在中间模型网格点击任意资产，即可浏览分支图、从历史版本开分支、独立下载或对比 PMX 结构差异。
         </p>
       </aside>
     );
   }
 
   const savePointsAvailable = detail?.savePoints.length ?? variant.savePointsCount ?? 0;
+  const effectiveAvailability: AssetAvailability =
+    graph?.asset.availability ??
+    variant.availability ??
+    (graphCommits.length > 0 ? 'archived' : 'scanned_only');
 
   return (
-    <aside className="w-[348px] shrink-0 bg-[#14171D] border-l border-[#242934] flex flex-col overflow-hidden">
+    <aside className="w-[368px] shrink-0 bg-[#14171D] border-l border-[#242934] flex flex-col overflow-hidden">
       {/* Selected Variant Header */}
       <div className="p-3.5 border-b border-[#222733] space-y-2.5 bg-[#161A22]">
         <div className="flex items-start justify-between gap-2">
@@ -198,12 +298,15 @@ export function VersionInspector({
               {variant.name}
             </h2>
           </div>
-          {selectedVersion?.isRelease && (
-            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10.5px] font-semibold">
-              <Star className="w-3 h-3 fill-[#F5B942] text-[#F5B942]" />
-              正式版
-            </span>
-          )}
+          <div className="flex flex-col items-end gap-1 shrink-0">
+            <InspectorAvailabilityBadge availability={effectiveAvailability} />
+            {selectedCommit?.isRelease && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
+                <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+                正式版
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Work Directory Row */}
@@ -212,31 +315,35 @@ export function VersionInspector({
             className="flex-1 min-w-0 text-[11px] font-mono-num text-[#9BA5B8] truncate"
             title={variant.workDir}
           >
-            {variant.workDir || '未绑定工作目录'}
+            {variant.workDir || '纯归档资产（无本地目录）'}
           </span>
-          <button
-            type="button"
-            onClick={handleCopy}
-            title="复制工作目录路径"
-            className="p-1 rounded hover:bg-[#1E2431] text-[#8A94A6] hover:text-white transition cursor-pointer shrink-0"
-          >
-            {copiedPath ? (
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-            ) : (
-              <Copy className="w-3.5 h-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => onOpenFolder(variant.workDir)}
-            title="在资源管理器中打开目录"
-            className="p-1 rounded hover:bg-[#1E2431] text-[#8A94A6] hover:text-white transition cursor-pointer shrink-0"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-          </button>
+          {variant.workDir && (
+            <>
+              <button
+                type="button"
+                onClick={handleCopy}
+                title="复制工作目录路径"
+                className="p-1 rounded hover:bg-[#1E2431] text-[#8A94A6] hover:text-white transition cursor-pointer shrink-0"
+              >
+                {copiedPath ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenFolder(variant.workDir)}
+                title="在资源管理器中打开目录"
+                className="p-1 rounded hover:bg-[#1E2431] text-[#8A94A6] hover:text-white transition cursor-pointer shrink-0"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
         </div>
 
-        {/* Branch Selector & Multi-select Compare Toggle */}
+        {/* Branch Filter & Multi-select Compare Toggle */}
         <div className="flex items-center justify-between gap-2">
           <label className="flex items-center gap-1.5 bg-[#10131A] border border-[#262D3B] rounded-lg px-2 h-7 text-[11.5px] text-[#C8D1E2] flex-1 min-w-0">
             <GitBranch className="w-3.5 h-3.5 text-[#5E9BFF] shrink-0" />
@@ -246,7 +353,7 @@ export function VersionInspector({
               className="bg-transparent w-full focus:outline-none truncate cursor-pointer"
             >
               <option value="ALL" className="bg-[#161A22]">
-                全部分支 ({versions.length})
+                全部分支 ({graphCommits.length})
               </option>
               {branches.map((b) => (
                 <option key={b} value={b} className="bg-[#161A22]">
@@ -284,8 +391,8 @@ export function VersionInspector({
               {compareSelection.length === 0
                 ? '请勾选任意 2 个版本进行对比'
                 : compareSelection.length === 1
-                  ? `已选 1 个，再选 1 个版本即可对比`
-                  : `已选 2 个版本，点击开始对比`}
+                  ? '已选 1 个，再选 1 个版本即可对比'
+                  : '已选 2 个版本，点击开始对比'}
             </span>
             <div className="flex items-center gap-1 shrink-0">
               {compareSelection.length === 2 && (
@@ -311,35 +418,36 @@ export function VersionInspector({
         )}
       </div>
 
-      {/* Main Scrollable Timeline + Associated Files */}
+      {/* Main Scrollable Branch Graph + Associated Files */}
       <div className="flex-1 overflow-y-auto">
         {loading ? (
           <div className="py-12 flex flex-col items-center justify-center gap-2 text-[#808B9F]">
             <Loader2 className="w-5 h-5 animate-spin text-[#5E9BFF]" />
-            <span className="text-[12px]">正在加载版本历史与文件清单...</span>
+            <span className="text-[12px]">正在加载分支图与文件清单...</span>
           </div>
         ) : (
           <>
-            {/* Version Timeline Section */}
+            {/* Branch Graph Section */}
             <div className="p-3.5">
               <div className="flex items-center justify-between mb-2.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6E788C]">
-                  版本时间线 ({visibleVersions.length})
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6E788C] flex items-center gap-1.5">
+                  <span>{v2Enabled ? '分支图 (DAG)' : '版本时间线'}</span>
+                  <span className="font-mono-num">({visibleCommits.length})</span>
                 </span>
-                {selectedVersion && (
+                {selectedCommit && (
                   <span className="text-[11px] font-mono-num text-[#7E899E]">
-                    当前查看 {selectedVersion.versionLabel}
+                    已选 {selectedCommit.versionLabel}
                   </span>
                 )}
               </div>
 
-              {visibleVersions.length === 0 ? (
+              {visibleCommits.length === 0 ? (
                 <div className="rounded-xl bg-[#101319] border border-dashed border-[#2A3140] p-4 text-center space-y-2.5">
                   <div className="text-[12.5px] font-medium text-[#C8D0DF]">
-                    该变体尚无快照版本
+                    该资产尚无已归档版本
                   </div>
                   <p className="text-[11.5px] text-[#788296] leading-relaxed">
-                    立即创建首个去重快照，之后每次修改贴图或调校 PMX 物理都能一键回溯与对比。
+                    立即创建首个去重快照，即可启用分支图、从历史版本开分支及离线安全下载。
                   </p>
                   <button
                     type="button"
@@ -351,100 +459,19 @@ export function VersionInspector({
                   </button>
                 </div>
               ) : (
-                <div className="relative space-y-2">
-                  {/* Vertical connecting line */}
-                  <div className="absolute left-[11px] top-3 bottom-3 w-[1.5px] bg-[#252C3A]" />
-
-                  {visibleVersions.map((ver) => {
-                    const isSelected = selectedVersion?.id === ver.id;
-                    const isActive = detail?.variant.activeVersionId === ver.id;
-                    const isChecked = compareSelection.includes(ver.id);
-                    const isSavePoint = ver.sourceType === 'savepoints';
-
-                    const dotClass = ver.isRelease
-                      ? 'bg-[#F5B942] ring-[#F5B942]/30'
-                      : isSavePoint
-                        ? 'bg-teal-400 ring-teal-400/30'
-                        : isActive
-                          ? 'bg-[#4F8CFF] ring-[#4F8CFF]/35'
-                          : ver.branchName !== 'main'
-                            ? 'bg-purple-400 ring-purple-400/30'
-                            : 'bg-[#6F7B91] ring-[#6F7B91]/20';
-
-                    return (
-                      <div key={ver.id} className="relative pl-6">
-                        {/* Timeline node dot */}
-                        <span
-                          className={`absolute left-[6.5px] top-3.5 w-[10px] h-[10px] rounded-full ring-4 ${dotClass}`}
-                        />
-
-                        <div
-                          onClick={() => onSelectVersion(ver.id)}
-                          className={`rounded-xl p-2.5 border transition cursor-pointer ${
-                            isSelected
-                              ? 'bg-[#1D2535] border-[#4F8CFF]/60 shadow-[0_2px_12px_rgba(0,0,0,0.28)]'
-                              : 'bg-[#11141B] border-[#212734] hover:border-[#323B4E] hover:bg-[#171C25]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                              {(compareMode || isChecked) && (
-                                <input
-                                  type="checkbox"
-                                  checked={isChecked}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={() => onToggleCompareSelection(ver.id)}
-                                  className="w-3.5 h-3.5 accent-[#4F8CFF] rounded cursor-pointer"
-                                />
-                              )}
-                              <span className="font-mono-num text-[12.5px] font-semibold text-[#F1F4FA]">
-                                {ver.versionLabel}
-                              </span>
-                              {isActive && (
-                                <span className="px-1.5 py-0.2 rounded bg-[#4F8CFF]/20 text-[#8CB8FF] text-[10px] font-medium">
-                                  当前
-                                </span>
-                              )}
-                              {ver.isRelease && (
-                                <span className="px-1.5 py-0.2 rounded bg-[#F5B942]/18 border border-[#F5B942]/35 text-[#FFD57A] text-[10px] font-semibold">
-                                  正式版
-                                </span>
-                              )}
-                              {isSavePoint && (
-                                <span className="px-1.5 py-0.2 rounded bg-teal-500/18 border border-teal-400/35 text-teal-300 text-[10px] font-medium">
-                                  SavePoints
-                                </span>
-                              )}
-                              {ver.branchName && ver.branchName !== 'main' && (
-                                <span className="px-1.5 py-0.2 rounded bg-purple-500/15 text-purple-300 text-[10px] font-mono-num">
-                                  {ver.branchName}
-                                </span>
-                              )}
-                            </div>
-
-                            <span
-                              className="text-[10.5px] text-[#7D879B] shrink-0"
-                              title={formatExactTime(ver.createdAt)}
-                            >
-                              {formatRelativeTime(ver.createdAt)}
-                            </span>
-                          </div>
-
-                          <p className="text-[12px] text-[#C6CFEA] mt-1 leading-snug line-clamp-2">
-                            {ver.message || '（无版本备注）'}
-                          </p>
-
-                          <div className="mt-1.5 flex items-center justify-between text-[10.5px] font-mono-num text-[#778196]">
-                            <span>
-                              {ver.fileCount} 文件 · 实占 {formatBytes(ver.totalStoredSize)}
-                            </span>
-                            <span title="创建时间">{formatExactTime(ver.createdAt).slice(5)}</span>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <BranchGraph
+                  commits={visibleCommits}
+                  refs={refs}
+                  selectedCommitId={selectedCommit?.id ?? null}
+                  activeVersionId={detail?.variant.activeVersionId ?? null}
+                  compareMode={compareMode}
+                  compareSelection={compareSelection}
+                  v2Enabled={v2Enabled}
+                  onSelectCommit={onSelectVersion}
+                  onToggleCompareSelection={onToggleCompareSelection}
+                  onCreateBranchFromCommit={onOpenCreateBranch}
+                  onDeleteRef={onDeleteRef}
+                />
               )}
             </div>
 
@@ -455,7 +482,7 @@ export function VersionInspector({
                   关联文件清单 ({displayFiles.length})
                 </span>
                 <span className="text-[10.5px] text-[#727C90]">
-                  {detail && detail.currentFiles.length > 0 ? '快照文件' : '工作区文件'}
+                  {detail && detail.currentFiles.length > 0 ? '已归档文件' : '工作区文件'}
                 </span>
               </div>
 
@@ -538,86 +565,141 @@ export function VersionInspector({
         )}
       </div>
 
-      {/* Bottom Version Actions Grid */}
-      <div className="p-3 border-t border-[#222733] bg-[#11141A] grid grid-cols-2 gap-1.5">
-        <button
-          type="button"
-          disabled={versions.length < 2 && compareSelection.length < 2}
-          onClick={handleCompareButton}
-          title={
-            compareSelection.length === 2
-              ? '对比勾选的两个版本'
-              : versions.length >= 2
-                ? '对比当前选中版本与上一版本的 PMX 及文件差异'
-                : '至少需要 2 个版本才能进行差异对比'
-          }
-          className="h-8 px-2.5 rounded-lg bg-[#1A202C] hover:bg-[#232B3B] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3446] text-[12px] font-medium text-[#DCE3F0] flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
-          <GitCompareArrows className="w-3.5 h-3.5 text-[#5E9BFF]" />
-          <span>对比</span>
-        </button>
+      {/* Bottom 4-Action Separated Controls + Secondary Tools */}
+      <div className="p-3 border-t border-[#222733] bg-[#11141A] space-y-2">
+        {/* Clear 4 Core Actions */}
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={!v2Enabled || !selectedCommit}
+            onClick={() => selectedCommit && onOpenCreateBranch(selectedCommit)}
+            title={
+              !v2Enabled
+                ? '当前服务端版本不支持 /api/v2 分支指针，请升级后端'
+                : selectedCommit
+                  ? `从 ${selectedCommit.versionLabel} 创建分支或标签（0 字节新增，不改动工作目录）`
+                  : '请先选择一个版本'
+            }
+            className="h-8 px-2.5 rounded-lg bg-[#18253B] hover:bg-[#203352] disabled:opacity-35 disabled:cursor-not-allowed border border-[#345182] text-[11.5px] font-semibold text-[#A4C7FF] flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <GitBranch className="w-3.5 h-3.5 text-[#5E9BFF] shrink-0" />
+            <span className="truncate">从此版本开分支</span>
+          </button>
 
-        <button
-          type="button"
-          disabled={!selectedVersion}
-          onClick={() => selectedVersion && onOpenRestore(selectedVersion)}
-          title="将选中的版本安全恢复到工作目录（自动先创建备份快照）"
-          className="h-8 px-2.5 rounded-lg bg-[#1A202C] hover:bg-[#232B3B] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3446] text-[12px] font-medium text-[#DCE3F0] flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
-          <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
-          <span>恢复</span>
-        </button>
+          <button
+            type="button"
+            disabled={!v2Enabled || !selectedCommit}
+            onClick={() => selectedCommit && onOpenDownload(selectedCommit)}
+            title={
+              !v2Enabled
+                ? '当前服务端版本不支持 /api/v2 离线安全下载'
+                : selectedCommit
+                  ? `下载 ${selectedCommit.versionLabel} 的独立副本（单文件/依赖包/ZIP64，不改动工作区）`
+                  : '请先选择一个版本'
+            }
+            className="h-8 px-2.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/20 disabled:opacity-35 disabled:cursor-not-allowed border border-emerald-500/35 text-[11.5px] font-semibold text-emerald-200 flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="truncate">下载该版本</span>
+          </button>
 
-        <button
-          type="button"
-          disabled={!selectedVersion}
-          onClick={() => selectedVersion && onToggleRelease(selectedVersion)}
-          className={`h-8 px-2.5 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed border text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer ${
-            selectedVersion?.isRelease
-              ? 'bg-[#F5B942]/15 hover:bg-[#F5B942]/22 border-[#F5B942]/40 text-[#FFD57A]'
-              : 'bg-[#1A202C] hover:bg-[#232B3B] border-[#2B3446] text-[#DCE3F0]'
-          }`}
-        >
-          <Star
-            className={`w-3.5 h-3.5 ${
-              selectedVersion?.isRelease ? 'fill-[#F5B942] text-[#F5B942]' : 'text-[#F5B942]'
+          <button
+            type="button"
+            disabled={!v2Enabled || branchRefs.length < 2}
+            onClick={onOpenMerge}
+            title={
+              !v2Enabled
+                ? '当前服务端不支持 /api/v2 三方合并'
+                : branchRefs.length < 2
+                  ? '至少存在 2 个分支时可进行三方合并'
+                  : '预览并执行基于共同祖先的三方分支合并'
+            }
+            className="h-8 px-2.5 rounded-lg bg-[#1F1A2D] hover:bg-[#2A223D] disabled:opacity-35 disabled:cursor-not-allowed border border-purple-500/35 text-[11.5px] font-medium text-purple-200 flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <GitMerge className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+            <span>合并分支</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!selectedVersionRecord}
+            onClick={() => selectedVersionRecord && onOpenRestore(selectedVersionRecord)}
+            title="恢复到本地目录（默认新建空目录；原位覆盖强制先创建安全备份）"
+            className="h-8 px-2.5 rounded-lg bg-[#241E15] hover:bg-[#302719] disabled:opacity-35 disabled:cursor-not-allowed border border-amber-500/35 text-[11.5px] font-medium text-amber-200 flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>恢复到本地</span>
+          </button>
+        </div>
+
+        {/* Secondary Compact Row: Compare / Release / SavePoints / NAS Push */}
+        <div className="grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            disabled={graphCommits.length < 2 && compareSelection.length < 2}
+            onClick={handleCompareButton}
+            title="对比两个版本的 PMX 结构与文件差异"
+            className="h-7 px-2 rounded-lg bg-[#171C26] hover:bg-[#202735] disabled:opacity-35 disabled:cursor-not-allowed border border-[#272F40] text-[11px] text-[#CBD3E1] flex items-center justify-center gap-1 transition cursor-pointer"
+          >
+            <GitCompareArrows className="w-3 h-3 text-[#5E9BFF]" />
+            <span>对比</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!selectedVersionRecord}
+            onClick={() => selectedVersionRecord && onToggleRelease(selectedVersionRecord)}
+            className={`h-7 px-2 rounded-lg disabled:opacity-35 disabled:cursor-not-allowed border text-[11px] flex items-center justify-center gap-1 transition cursor-pointer ${
+              selectedVersionRecord?.isRelease
+                ? 'bg-[#F5B942]/15 hover:bg-[#F5B942]/22 border-[#F5B942]/40 text-[#FFD57A]'
+                : 'bg-[#171C26] hover:bg-[#202735] border-[#272F40] text-[#CBD3E1]'
             }`}
-          />
-          <span>{selectedVersion?.isRelease ? '取消正式版' : '设为正式版'}</span>
-        </button>
+          >
+            <Star
+              className={`w-3 h-3 ${
+                selectedVersionRecord?.isRelease
+                  ? 'fill-[#F5B942] text-[#F5B942]'
+                  : 'text-[#F5B942]'
+              }`}
+            />
+            <span className="truncate">
+              {selectedVersionRecord?.isRelease ? '取消正式' : '设正式版'}
+            </span>
+          </button>
 
-        <button
-          type="button"
-          disabled={importingSavePoints}
-          onClick={onImportSavePoints}
-          title={
-            savePointsAvailable > 0
-              ? `检测到 ${savePointsAvailable} 条 SavePoints 记录，点击导入到版本历史`
-              : '扫描并导入该变体目录下的 SavePoints 历史存档'
-          }
-          className="h-8 px-2.5 rounded-lg bg-[#1A202C] hover:bg-[#232B3B] disabled:opacity-45 border border-[#2B3446] text-[12px] font-medium text-[#DCE3F0] flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
-          {importingSavePoints ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
-          ) : (
-            <Download className="w-3.5 h-3.5 text-teal-400" />
-          )}
-          <span className="truncate">
-            导入 SavePoints{savePointsAvailable > 0 ? ` (${savePointsAvailable})` : ''}
-          </span>
-        </button>
+          <button
+            type="button"
+            disabled={importingSavePoints}
+            onClick={onImportSavePoints}
+            title={
+              savePointsAvailable > 0
+                ? `检测到 ${savePointsAvailable} 条 SavePoints 记录，点击导入`
+                : '扫描并导入 SavePoints 历史存档'
+            }
+            className="h-7 px-2 rounded-lg bg-[#171C26] hover:bg-[#202735] disabled:opacity-45 border border-[#272F40] text-[11px] text-[#CBD3E1] flex items-center justify-center gap-1 transition cursor-pointer"
+          >
+            {importingSavePoints ? (
+              <Loader2 className="w-3 h-3 animate-spin text-teal-400" />
+            ) : (
+              <Download className="w-3 h-3 text-teal-400" />
+            )}
+            <span className="truncate">
+              SavePoints{savePointsAvailable > 0 ? `(${savePointsAvailable})` : ''}
+            </span>
+          </button>
+        </div>
 
         {nasConfigured && (
           <button
             type="button"
-            disabled={!selectedVersion || pushingToNas}
-            onClick={() => selectedVersion && onPushToNas(selectedVersion)}
+            disabled={!selectedVersionRecord || pushingToNas}
+            onClick={() => selectedVersionRecord && onPushToNas(selectedVersionRecord)}
             title={
-              selectedVersion
-                ? `将版本 ${selectedVersion.versionLabel} 增量去重推送至 NAS 远程历史仓库`
+              selectedVersionRecord
+                ? `将版本 ${selectedVersionRecord.versionLabel} 增量去重推送至 NAS 远程历史仓库`
                 : '请先创建并选择一个版本快照'
             }
-            className="col-span-2 h-8 px-3 rounded-lg bg-[#18253B] hover:bg-[#203250] disabled:opacity-40 disabled:cursor-not-allowed border border-[#355080] text-[12px] font-medium text-[#A9CAFF] flex items-center justify-center gap-1.5 transition cursor-pointer"
+            className="w-full h-7.5 px-3 rounded-lg bg-[#152033] hover:bg-[#1D2D48] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2E4875] text-[11.5px] font-medium text-[#A9CAFF] flex items-center justify-center gap-1.5 transition cursor-pointer"
           >
             {pushingToNas ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5E9BFF]" />
@@ -627,7 +709,7 @@ export function VersionInspector({
             <span>
               {pushingToNas
                 ? '正在去重推送至 NAS...'
-                : `推送 ${selectedVersion?.versionLabel ?? ''} 到 NAS`}
+                : `推送 ${selectedVersionRecord?.versionLabel ?? ''} 到 NAS`}
             </span>
           </button>
         )}

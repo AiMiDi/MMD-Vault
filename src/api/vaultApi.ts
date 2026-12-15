@@ -1,5 +1,10 @@
 import {
+  buildDemoAssetGraph,
   buildDemoCompare,
+  buildDemoDownloadPlan,
+  buildDemoManifest,
+  buildDemoMergePreview,
+  buildDemoRestorePlan,
   buildDemoTextures,
   buildDemoVariantDetail,
   DEMO_LIBRARY,
@@ -7,23 +12,44 @@ import {
 } from '../data/demoData';
 import type {
   AppSettings,
+  AssetAvailability,
+  AssetGraphResponse,
+  AssetRecord,
+  AssetRef,
+  CapabilitiesV2,
   CharacterNode,
+  CommitManifestFile,
+  CommitManifestResponse,
+  CreateCommitV2Request,
+  CreateRefRequest,
   CreateVersionRequest,
+  DownloadPlanEntry,
+  DownloadPlanRequest,
+  DownloadPlanResponse,
+  ExecuteDownloadResponse,
+  ExecuteRestoreV2Request,
   ExportReleaseRequest,
   ExportReleaseResponse,
   ExternalApp,
   FileCounts,
   FileRole,
   GenerateThumbnailsResponse,
+  GraphCommitNode,
   HealthInfo,
   ImportSavePointsResponse,
   LibraryTreeResponse,
+  MergeCommitRequest,
+  MergeCommitResponse,
+  MergePreviewResponse,
   NasPullRequest,
   NasPullResponse,
   NasPushResponse,
   NasTestResponse,
   PmxDiffReport,
   PmxQuickStats,
+  RefKind,
+  RestorePlanRequest,
+  RestorePlanResponse,
   RestoreVersionRequest,
   RestoreVersionResponse,
   SavePointEntry,
@@ -53,6 +79,51 @@ export class ApiUnavailableError extends Error {
     this.name = 'ApiUnavailableError';
   }
 }
+
+export class ApiHttpError extends Error {
+  status: number;
+  errorCode?: string;
+  payload?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    status: number,
+    errorCode?: string,
+    payload?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.errorCode = errorCode;
+    this.payload = payload;
+  }
+}
+
+export class HeadMovedError extends ApiHttpError {
+  expectedHeadId: string | null;
+  actualHeadId: string | null;
+
+  constructor(
+    message: string,
+    expectedHeadId: string | null,
+    actualHeadId: string | null,
+    payload?: Record<string, unknown>,
+  ) {
+    super(message, 409, 'HEAD_MOVED', payload);
+    this.name = 'HeadMovedError';
+    this.expectedHeadId = expectedHeadId;
+    this.actualHeadId = actualHeadId;
+  }
+}
+
+export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
+  apiVersion: 1,
+  storageLayouts: ['whole_blob'],
+  supportsBranchGraph: false,
+  supportsMerge: false,
+  supportsRangeDownload: false,
+  supportsZip64: false,
+};
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
@@ -109,6 +180,28 @@ export function buildBlobUrl(hash: string | null | undefined): string | null {
   return `${base}/api/blobs/${encodeURIComponent(hash)}${tokenParam}`;
 }
 
+export function buildCommitFileDownloadUrl(commitId: string, fileId: string): string {
+  const base = getApiBaseUrl();
+  const token = getStoredWebApiToken();
+  const tokenParam = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${base}/api/v2/commits/${encodeURIComponent(commitId)}/files/${encodeURIComponent(fileId)}/content${tokenParam}`;
+}
+
+export function buildDownloadContentUrl(downloadIdOrUrl: string): string {
+  const base = getApiBaseUrl();
+  const token = getStoredWebApiToken();
+  const isFullOrApiPath =
+    /^(https?:|\/api\/)/i.test(downloadIdOrUrl);
+  const rawUrl = isFullOrApiPath
+    ? downloadIdOrUrl.startsWith('http')
+      ? downloadIdOrUrl
+      : `${base}${downloadIdOrUrl}`
+    : `${base}/api/v2/downloads/${encodeURIComponent(downloadIdOrUrl)}/content`;
+  if (!token) return rawUrl;
+  const sep = rawUrl.includes('?') ? '&' : '?';
+  return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+}
+
 async function callBackend<T>(
   tauriCmd: string,
   tauriArgs: Record<string, unknown> | undefined,
@@ -163,15 +256,35 @@ async function callBackend<T>(
       throw new ApiUnavailableError('无法连接到本地后端服务 (127.0.0.1:17420)');
     }
     let message = `请求失败 (HTTP ${response.status})`;
+    let errorCode: string | undefined;
+    let parsedObj: Record<string, unknown> | undefined;
     try {
-      const parsed = JSON.parse(rawText) as { error?: string; message?: string };
-      message = parsed.error || parsed.message || message;
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      parsedObj = parsed;
+      errorCode =
+        typeof parsed.errorCode === 'string'
+          ? parsed.errorCode
+          : typeof parsed.code === 'string'
+            ? parsed.code
+            : undefined;
+      message =
+        (typeof parsed.message === 'string' && parsed.message) ||
+        (typeof parsed.error === 'string' && parsed.error) ||
+        message;
     } catch {
       if (rawText.trim().length > 0 && rawText.length < 300) {
         message = rawText.trim();
       }
     }
-    throw new Error(message);
+    if (response.status === 409 && (errorCode === 'HEAD_MOVED' || parsedObj?.actualHeadId !== undefined)) {
+      throw new HeadMovedError(
+        message,
+        parsedObj?.expectedHeadId ? String(parsedObj.expectedHeadId) : null,
+        parsedObj?.actualHeadId ? String(parsedObj.actualHeadId) : null,
+        parsedObj,
+      );
+    }
+    throw new ApiHttpError(message, response.status, errorCode, parsedObj);
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -265,8 +378,22 @@ function normalizeVariant(
   const pmxStats = normalizePmxStats(raw.pmxStats ?? raw.pmxStatsJson);
   const fileCounts = normalizeFileCounts(raw.fileCounts);
   const savePointsCount = Number(raw.savePointsCount ?? raw.savepointsCount ?? 0);
+  const versionCount = Number(raw.versionCount ?? 0);
+  const rawAvail = raw.availability ? String(raw.availability).toLowerCase() : '';
+  const sourceExists =
+    typeof raw.sourceExists === 'boolean' ? raw.sourceExists : undefined;
+  const availability: AssetAvailability =
+    rawAvail === 'archived' || rawAvail === 'scanned_only' || rawAvail === 'source_offline'
+      ? (rawAvail as AssetAvailability)
+      : versionCount > 0
+        ? sourceExists === false
+          ? 'source_offline'
+          : 'archived'
+        : 'scanned_only';
+
   return {
     id: String(raw.id ?? ''),
+    assetId: raw.assetId ? String(raw.assetId) : undefined,
     skinId: String(raw.skinId ?? skinId),
     characterId: String(raw.characterId ?? characterId),
     characterName: String(raw.characterName ?? characterName),
@@ -276,7 +403,7 @@ function normalizeVariant(
     activeVersionId: raw.activeVersionId ? String(raw.activeVersionId) : null,
     currentVersionLabel: raw.currentVersionLabel ? String(raw.currentVersionLabel) : null,
     isRelease: Boolean(raw.isRelease ?? false),
-    versionCount: Number(raw.versionCount ?? 0),
+    versionCount,
     savePointsCount,
     hasSavePoints: Boolean(raw.hasSavePoints ?? savePointsCount > 0),
     thumbnailPath: raw.thumbnailPath ? String(raw.thumbnailPath) : null,
@@ -284,6 +411,8 @@ function normalizeVariant(
     pmxStats,
     fileCounts,
     latestMessage: raw.latestMessage ? String(raw.latestMessage) : null,
+    availability,
+    sourceExists,
     createdAt: String(raw.createdAt ?? new Date().toISOString()),
     updatedAt: String(raw.updatedAt ?? raw.createdAt ?? new Date().toISOString()),
   };
@@ -896,11 +1025,419 @@ export const vaultApi = {
     };
   },
 
+  // ===========================================================================
+  // M1 + M2: /api/v2 Stable Assets, Branch Graph, Refs, Merge, Downloads & Restore
+  // ===========================================================================
+
+  async getCapabilities(): Promise<CapabilitiesV2> {
+    try {
+      const data = await callBackend<Record<string, unknown>>(
+        'get_capabilities_v2',
+        undefined,
+        'GET',
+        '/api/v2/capabilities',
+      );
+      return {
+        apiVersion: Number(data.apiVersion ?? 2),
+        storageLayouts: Array.isArray(data.storageLayouts)
+          ? data.storageLayouts.map(String)
+          : ['whole_blob'],
+        supportsBranchGraph: data.supportsBranchGraph !== false,
+        supportsMerge: data.supportsMerge !== false,
+        supportsRangeDownload: data.supportsRangeDownload !== false,
+        supportsZip64: data.supportsZip64 !== false,
+        canLaunchDesktopApps:
+          typeof data.canLaunchDesktopApps === 'boolean'
+            ? data.canLaunchDesktopApps
+            : undefined,
+        mode: data.mode ? String(data.mode) : undefined,
+        platform: data.platform ? String(data.platform) : undefined,
+        arch: data.arch ? String(data.arch) : undefined,
+      };
+    } catch (err) {
+      if (
+        err instanceof ApiHttpError &&
+        (err.status === 404 || err.status === 405 || err.status === 501)
+      ) {
+        return { ...V1_FALLBACK_CAPABILITIES };
+      }
+      throw err;
+    }
+  },
+
+  async getAssetGraph(assetOrVariantId: string): Promise<AssetGraphResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_asset_graph',
+      { assetId: assetOrVariantId },
+      'GET',
+      `/api/v2/assets/${encodeURIComponent(assetOrVariantId)}/graph`,
+    );
+
+    const rawAsset = (data.asset ?? {}) as Record<string, unknown>;
+    const asset: AssetRecord = {
+      id: String(rawAsset.id ?? assetOrVariantId),
+      kind: String(rawAsset.kind ?? 'model'),
+      name: String(rawAsset.name ?? ''),
+      legacyVariantId: rawAsset.legacyVariantId ? String(rawAsset.legacyVariantId) : null,
+      origin: String(rawAsset.origin ?? 'workspace_scan'),
+      status: String(rawAsset.status ?? 'active'),
+      workspaceId: rawAsset.workspaceId ? String(rawAsset.workspaceId) : null,
+      workDir: rawAsset.workDir ? String(rawAsset.workDir) : null,
+      availability:
+        rawAsset.availability === 'archived' ||
+        rawAsset.availability === 'scanned_only' ||
+        rawAsset.availability === 'source_offline'
+          ? (rawAsset.availability as AssetAvailability)
+          : undefined,
+      createdAt: String(rawAsset.createdAt ?? new Date().toISOString()),
+      updatedAt: String(rawAsset.updatedAt ?? new Date().toISOString()),
+    };
+
+    const refs: AssetRef[] = Array.isArray(data.refs)
+      ? data.refs.map((r) => {
+          const ro = r as Record<string, unknown>;
+          const kind: RefKind = String(ro.kind ?? 'branch').toLowerCase() === 'tag' ? 'tag' : 'branch';
+          return {
+            id: ro.id ? String(ro.id) : undefined,
+            assetId: String(ro.assetId ?? asset.id),
+            kind,
+            name: String(ro.name ?? ''),
+            targetVersionId: String(ro.targetVersionId ?? ro.targetId ?? ''),
+            generation: Number(ro.generation ?? 1),
+            isProtected: Boolean(ro.isProtected ?? false),
+            createdAt: String(ro.createdAt ?? new Date().toISOString()),
+            updatedAt: String(ro.updatedAt ?? ro.createdAt ?? new Date().toISOString()),
+          };
+        })
+      : [];
+
+    const branchesByCommit = new Map<string, string[]>();
+    const tagsByCommit = new Map<string, string[]>();
+    for (const ref of refs) {
+      const target = ref.targetVersionId;
+      if (!target) continue;
+      if (ref.kind === 'branch') {
+        branchesByCommit.set(target, [...(branchesByCommit.get(target) ?? []), ref.name]);
+      } else {
+        tagsByCommit.set(target, [...(tagsByCommit.get(target) ?? []), ref.name]);
+      }
+    }
+
+    const commits: GraphCommitNode[] = Array.isArray(data.commits)
+      ? data.commits.map((c) => {
+          const co = c as Record<string, unknown>;
+          const id = String(co.id ?? '');
+          const parents = Array.isArray(co.parents)
+            ? co.parents.map(String).filter(Boolean)
+            : co.parentVersionId
+              ? [String(co.parentVersionId)]
+              : [];
+          const sourceRaw = String(co.sourceType ?? 'snapshot').toLowerCase();
+          const sourceType =
+            sourceRaw === 'savepoints' || sourceRaw === 'import' ? sourceRaw : 'snapshot';
+          const availRaw = String(co.availability ?? 'archived').toLowerCase();
+          const availability: AssetAvailability =
+            availRaw === 'scanned_only' || availRaw === 'source_offline'
+              ? (availRaw as AssetAvailability)
+              : 'archived';
+          const explicitBranches = Array.isArray(co.branches)
+            ? co.branches.map(String)
+            : Array.isArray(co.branchPins)
+              ? co.branchPins.map(String)
+              : [];
+          const explicitTags = Array.isArray(co.tags)
+            ? co.tags.map(String)
+            : Array.isArray(co.tagPins)
+              ? co.tagPins.map(String)
+              : [];
+          return {
+            id,
+            variantId: co.variantId ? String(co.variantId) : undefined,
+            assetId: co.assetId ? String(co.assetId) : asset.id,
+            parents,
+            branchName: String(co.branchName ?? 'main'),
+            versionLabel: String(co.versionLabel ?? 'v1.0'),
+            message: String(co.message ?? ''),
+            isRelease: Boolean(co.isRelease ?? false),
+            sourceType,
+            sourceRef: co.sourceRef ? String(co.sourceRef) : null,
+            thumbnailPath: co.thumbnailPath ? String(co.thumbnailPath) : null,
+            totalRawSize: Number(co.totalRawSize ?? 0),
+            totalStoredSize: Number(co.totalStoredSize ?? 0),
+            fileCount: Number(co.fileCount ?? 0),
+            pmxStats: normalizePmxStats(co.pmxStats ?? co.pmxStatsJson),
+            availability,
+            branches: Array.from(new Set([...(branchesByCommit.get(id) ?? []), ...explicitBranches])),
+            tags: Array.from(new Set([...(tagsByCommit.get(id) ?? []), ...explicitTags])),
+            createdAt: String(co.createdAt ?? new Date().toISOString()),
+          };
+        })
+      : [];
+
+    return { asset, refs, commits };
+  },
+
+  async createRef(assetOrVariantId: string, req: CreateRefRequest): Promise<AssetRef> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_ref_v2',
+      { assetId: assetOrVariantId, request: req },
+      'POST',
+      `/api/v2/assets/${encodeURIComponent(assetOrVariantId)}/refs`,
+      req,
+    );
+    const ro = (data.ref as Record<string, unknown>) ?? data;
+    return {
+      id: ro.id ? String(ro.id) : undefined,
+      assetId: String(ro.assetId ?? assetOrVariantId),
+      kind: String(ro.kind ?? req.kind).toLowerCase() === 'tag' ? 'tag' : 'branch',
+      name: String(ro.name ?? req.name),
+      targetVersionId: String(ro.targetVersionId ?? ro.targetId ?? req.fromCommitId),
+      generation: Number(ro.generation ?? 1),
+      isProtected: Boolean(ro.isProtected ?? req.isProtected ?? false),
+      createdAt: String(ro.createdAt ?? new Date().toISOString()),
+      updatedAt: String(ro.updatedAt ?? new Date().toISOString()),
+    };
+  },
+
+  async deleteRef(
+    assetOrVariantId: string,
+    kind: RefKind,
+    name: string,
+  ): Promise<{ deleted: boolean }> {
+    const data = await callBackend<Record<string, unknown> | undefined>(
+      'delete_ref_v2',
+      { assetId: assetOrVariantId, kind, name },
+      'DELETE',
+      `/api/v2/assets/${encodeURIComponent(assetOrVariantId)}/refs/${encodeURIComponent(kind)}/${encodeURIComponent(name)}`,
+    );
+    return { deleted: data?.deleted !== false };
+  },
+
+  async createCommitV2(
+    assetOrVariantId: string,
+    req: CreateCommitV2Request,
+  ): Promise<VersionRecord> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_commit_v2',
+      { assetId: assetOrVariantId, request: req },
+      'POST',
+      `/api/v2/assets/${encodeURIComponent(assetOrVariantId)}/commits`,
+      req,
+    );
+    return normalizeVersion(
+      (data.commit as Record<string, unknown>) ??
+        (data.version as Record<string, unknown>) ??
+        data,
+    );
+  },
+
+  async previewMerge(
+    assetId: string,
+    sourceRefOrCommit: string,
+    targetBranch: string,
+  ): Promise<MergePreviewResponse> {
+    const body = { assetId, sourceRefOrCommit, targetBranch };
+    const data = await callBackend<Record<string, unknown>>(
+      'preview_merge_v2',
+      { request: body },
+      'POST',
+      '/api/v2/merges/preview',
+      body,
+    );
+    return {
+      assetId: String(data.assetId ?? assetId),
+      baseCommitId: data.baseCommitId ? String(data.baseCommitId) : null,
+      sourceCommitId: String(data.sourceCommitId ?? sourceRefOrCommit),
+      sourceLabel: data.sourceLabel ? String(data.sourceLabel) : undefined,
+      targetBranch: String(data.targetBranch ?? targetBranch),
+      targetHeadId: String(data.targetHeadId ?? ''),
+      targetLabel: data.targetLabel ? String(data.targetLabel) : undefined,
+      canAutoMerge: Boolean(data.canAutoMerge ?? (Array.isArray(data.conflicts) && data.conflicts.length === 0)),
+      autoMergedFiles: Array.isArray(data.autoMergedFiles)
+        ? (data.autoMergedFiles as MergePreviewResponse['autoMergedFiles'])
+        : [],
+      conflicts: Array.isArray(data.conflicts)
+        ? (data.conflicts as MergePreviewResponse['conflicts'])
+        : [],
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+    };
+  },
+
+  async commitMerge(req: MergeCommitRequest): Promise<MergeCommitResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'commit_merge_v2',
+      { request: req },
+      'POST',
+      '/api/v2/merges/commit',
+      req,
+    );
+    return {
+      versionId: String(data.versionId ?? data.commitId ?? ''),
+      versionLabel: String(data.versionLabel ?? 'merge'),
+      parents: Array.isArray(data.parents) ? data.parents.map(String) : [],
+      targetBranch: String(data.targetBranch ?? req.targetBranch),
+      conflictCount: Number(data.conflictCount ?? 0),
+    };
+  },
+
+  async getCommitManifest(commitId: string): Promise<CommitManifestResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_commit_manifest_v2',
+      { commitId },
+      'GET',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/manifest`,
+    );
+    const rawFiles = Array.isArray(data.files) ? data.files : [];
+    const files: CommitManifestFile[] = rawFiles.map((f, idx) => {
+      const fo = f as Record<string, unknown>;
+      const roleRaw = String(fo.role ?? 'other').toLowerCase() as FileRole;
+      const validRoles: FileRole[] = [
+        'blend',
+        'pmx',
+        'texture',
+        'md',
+        'vmd',
+        'thumbnail',
+        'other',
+      ];
+      return {
+        fileId: String(fo.fileId ?? fo.id ?? `f-${idx}`),
+        relPath: String(fo.relPath ?? ''),
+        role: validRoles.includes(roleRaw) ? roleRaw : 'other',
+        blake3Hash: String(fo.blake3Hash ?? ''),
+        rawSize: Number(fo.rawSize ?? 0),
+        isPrimary: Boolean(fo.isPrimary ?? false),
+        availableInVault: fo.availableInVault !== false,
+      };
+    });
+    return {
+      schemaVersion: Number(data.schemaVersion ?? 1),
+      commitId: String(data.commitId ?? commitId),
+      assetId: data.assetId ? String(data.assetId) : undefined,
+      files,
+    };
+  },
+
+  async createDownloadPlan(req: DownloadPlanRequest): Promise<DownloadPlanResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_download_plan_v2',
+      { request: req },
+      'POST',
+      '/api/v2/downloads/plan',
+      req,
+    );
+    const entries: DownloadPlanEntry[] = Array.isArray(data.entries)
+      ? data.entries.map((e) => {
+          const eo = e as Record<string, unknown>;
+          return {
+            relPath: String(eo.relPath ?? ''),
+            archivePath: String(eo.archivePath ?? eo.relPath ?? ''),
+            role: (String(eo.role ?? 'other').toLowerCase() as FileRole) || 'other',
+            rawSize: Number(eo.rawSize ?? 0),
+            blake3Hash: eo.blake3Hash ? String(eo.blake3Hash) : null,
+            fileId: eo.fileId ? String(eo.fileId) : null,
+            commitId: eo.commitId ? String(eo.commitId) : null,
+          };
+        })
+      : [];
+    return {
+      planId: String(data.planId ?? ''),
+      expiresAt: String(data.expiresAt ?? ''),
+      scope: (data.scope as DownloadPlanResponse['scope']) ?? req.scope,
+      format: data.format === 'raw' ? 'raw' : 'zip',
+      totalFiles: Number(data.totalFiles ?? entries.length),
+      totalBytes: Number(
+        data.totalBytes ?? entries.reduce((sum, e) => sum + e.rawSize, 0),
+      ),
+      missingDependencies: Array.isArray(data.missingDependencies)
+        ? data.missingDependencies.map(String)
+        : [],
+      collisions: Array.isArray(data.collisions) ? data.collisions.map(String) : [],
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      entries,
+    };
+  },
+
+  async executeDownload(planId: string): Promise<ExecuteDownloadResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'execute_download_v2',
+      { planId },
+      'POST',
+      '/api/v2/downloads',
+      { planId },
+    );
+    const downloadId = String(data.downloadId ?? '');
+    const rawUrl = data.downloadUrl
+      ? String(data.downloadUrl)
+      : `/api/v2/downloads/${encodeURIComponent(downloadId)}/content`;
+    return {
+      downloadId,
+      status: String(data.status ?? 'ready'),
+      fileName: String(data.fileName ?? 'download.zip'),
+      totalBytes: Number(data.totalBytes ?? 0),
+      blake3Hash: data.blake3Hash ? String(data.blake3Hash) : null,
+      downloadUrl: buildDownloadContentUrl(rawUrl),
+    };
+  },
+
+  async createRestorePlan(req: RestorePlanRequest): Promise<RestorePlanResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_restore_plan_v2',
+      { request: req },
+      'POST',
+      '/api/v2/restores/plan',
+      req,
+    );
+    return {
+      planId: String(data.planId ?? ''),
+      commitId: String(data.commitId ?? req.commitId),
+      versionLabel: data.versionLabel ? String(data.versionLabel) : undefined,
+      targetDir: String(data.targetDir ?? req.targetDir ?? ''),
+      isNewDir: Boolean(data.isNewDir ?? !req.inPlace),
+      isInPlace: Boolean(data.isInPlace ?? req.inPlace),
+      requiresSafetyBackup: Boolean(data.requiresSafetyBackup ?? req.inPlace),
+      filesToWrite: Number(data.filesToWrite ?? 0),
+      filesToOverwrite: Number(data.filesToOverwrite ?? 0),
+      untrackedPreserved: Number(data.untrackedPreserved ?? 0),
+      totalBytes: Number(data.totalBytes ?? 0),
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      entries: Array.isArray(data.entries)
+        ? (data.entries as RestorePlanResponse['entries'])
+        : [],
+    };
+  },
+
+  async executeRestoreV2(req: ExecuteRestoreV2Request): Promise<RestoreVersionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'execute_restore_v2',
+      { request: req },
+      'POST',
+      '/api/v2/restores',
+      req,
+    );
+    return {
+      restoredFiles: Number(data.restoredFiles ?? 0),
+      targetDir: String(data.targetDir ?? req.targetDir ?? ''),
+      safetyBackupVersionId: data.safetyBackupVersionId
+        ? String(data.safetyBackupVersionId)
+        : null,
+      safetyBackupLabel: data.safetyBackupLabel ? String(data.safetyBackupLabel) : null,
+    };
+  },
+
   // Offline demo helpers (ONLY invoked when backend is unreachable)
   demo: {
     library: () => structuredClone(DEMO_LIBRARY),
     settings: () => structuredClone(DEMO_SETTINGS),
     variantDetail: (id: string) => buildDemoVariantDetail(id),
+    assetGraph: (id: string) => buildDemoAssetGraph(id),
+    manifest: (variantId: string, commitId: string) => buildDemoManifest(variantId, commitId),
+    downloadPlan: (variantId: string, req: DownloadPlanRequest) =>
+      buildDemoDownloadPlan(variantId, req),
+    mergePreview: (assetId: string, source: string, target: string) =>
+      buildDemoMergePreview(assetId, source, target),
+    restorePlan: (workDir: string, req: RestorePlanRequest, label?: string) =>
+      buildDemoRestorePlan(workDir, req, label),
     compare: (a: VersionRecord, b: VersionRecord) => buildDemoCompare(a, b),
     textures: () => buildDemoTextures(),
   },

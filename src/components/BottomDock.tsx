@@ -1,7 +1,9 @@
 import {
   Box,
   Copy,
+  Download,
   FolderOpen,
+  GitBranch,
   Image as ImageIcon,
   PackageCheck,
   Scissors,
@@ -15,10 +17,13 @@ interface BottomDockProps {
   selectedVersion: VersionRecord | null;
   files: VersionFile[];
   canLaunchDesktop: boolean;
+  v2Enabled: boolean;
   onLaunchApp: (app: ExternalApp, targetPath: string) => void;
   onCopyPath: (path: string) => void;
   onOpenTextures: () => void;
   onOpenExport: () => void;
+  onOpenDownload?: () => void;
+  onOpenCreateBranch?: () => void;
 }
 
 export function BottomDock({
@@ -26,10 +31,13 @@ export function BottomDock({
   selectedVersion,
   files,
   canLaunchDesktop,
+  v2Enabled,
   onLaunchApp,
   onCopyPath,
   onOpenTextures,
   onOpenExport,
+  onOpenDownload,
+  onOpenCreateBranch,
 }: BottomDockProps) {
   const blendFile = files.find((f) => f.role === 'blend');
   const pmxFile = files.find((f) => f.role === 'pmx');
@@ -50,6 +58,36 @@ export function BottomDock({
   const nasHint = '当前为 NAS 网页模式，请在本地电脑客户端启动本地 3D 软件';
 
   const actions = [
+    ...(v2Enabled && onOpenCreateBranch
+      ? [
+          {
+            key: 'branch',
+            label: '开分支',
+            icon: GitBranch,
+            accent: 'text-[#5E9BFF]',
+            enabled: hasVariant && Boolean(selectedVersion),
+            tooltip: selectedVersion
+              ? `从 ${selectedVersion.versionLabel} 创建轻量分支（0 字节新增）`
+              : '请先选择已归档版本',
+            onClick: onOpenCreateBranch,
+          },
+        ]
+      : []),
+    ...(v2Enabled && onOpenDownload
+      ? [
+          {
+            key: 'download',
+            label: '下载版本',
+            icon: Download,
+            accent: 'text-emerald-400',
+            enabled: hasVariant && Boolean(selectedVersion),
+            tooltip: selectedVersion
+              ? `离线安全下载 ${selectedVersion.versionLabel}（单文件 / 依赖包 / ZIP64）`
+              : '请先选择已归档版本',
+            onClick: onOpenDownload,
+          },
+        ]
+      : []),
     {
       key: 'blender',
       label: '打开 Blender',

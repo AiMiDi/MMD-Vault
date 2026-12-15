@@ -271,6 +271,7 @@ pub async fn push_version_to_nas(
         variant_name: bundle.variant.name,
         variant_work_dir: bundle.variant.work_dir,
         variant_tags: bundle.variant.tags,
+        thumbnail_path: bundle.version.thumbnail_path.or(bundle.variant.thumbnail_path),
         version_id: bundle.version.id.clone(),
         parent_version_id: bundle.version.parent_version_id,
         branch_name: bundle.version.branch_name,
@@ -430,6 +431,7 @@ pub async fn pull_version_from_nas(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(bundle.variant.work_dir),
         variant_tags: bundle.variant.tags,
+        thumbnail_path: bundle.version.thumbnail_path.or(bundle.variant.thumbnail_path),
         version_id: bundle.version.id.clone(),
         parent_version_id: bundle.version.parent_version_id,
         branch_name: bundle.version.branch_name,

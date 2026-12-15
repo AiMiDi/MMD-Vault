@@ -6,6 +6,7 @@ pub mod python_bridge;
 pub mod security;
 pub mod service;
 pub mod sync_client;
+pub mod v2_downloads;
 
 #[cfg(feature = "desktop")]
 pub mod tauri_commands;
@@ -97,6 +98,24 @@ pub fn run_tauri_desktop(
             tauri_commands::test_nas_connection,
             tauri_commands::push_version_to_nas,
             tauri_commands::pull_version_from_nas,
+            tauri_commands::update_variant,
+            tauri_commands::delete_variant,
+            tauri_commands::prune_empty_variants,
+            tauri_commands::get_capabilities_v2,
+            tauri_commands::list_assets_v2,
+            tauri_commands::get_asset_v2,
+            tauri_commands::get_asset_graph,
+            tauri_commands::get_asset_graph_v2,
+            tauri_commands::create_ref_v2,
+            tauri_commands::delete_ref_v2,
+            tauri_commands::create_commit_v2,
+            tauri_commands::preview_merge_v2,
+            tauri_commands::commit_merge_v2,
+            tauri_commands::get_commit_manifest_v2,
+            tauri_commands::create_download_plan_v2,
+            tauri_commands::execute_download_v2,
+            tauri_commands::create_restore_plan_v2,
+            tauri_commands::execute_restore_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -693,5 +712,468 @@ mod tests {
         assert_eq!(pull_v1["restoredFiles"], 2);
 
         nas_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn variant_organize_thumbnail_upload_delete_conflict_and_prune_empty() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+        let var1_dir = workspace.join("纳西莫夫睡衣_PMX");
+        let var2_dir = workspace.join("纳西莫夫赛车服_PMX");
+        fs::create_dir_all(&var1_dir).unwrap();
+        fs::create_dir_all(&var2_dir).unwrap();
+        fs::write(
+            var1_dir.join("Nakhimov.pmx"),
+            build_synthetic_pmx("TEX/a.png", 1.0, false),
+        )
+        .unwrap();
+        fs::write(
+            var2_dir.join("Racing.pmx"),
+            build_synthetic_pmx("TEX/b.png", 1.0, false),
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(state, None);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, lib) = json_request(&app, "GET", "/api/library", None).await;
+        let skins = lib["characters"][0]["skins"].as_array().unwrap();
+        let v1_id = skins[0]["variants"][0]["id"].as_str().unwrap().to_string();
+        let v2_id = skins[1]["variants"][0]["id"].as_str().unwrap().to_string();
+
+        // Snapshot v1 so it has 1 version while v2 remains empty (0 versions)
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/variants/{v1_id}/versions"),
+            Some(json!({ "message": "init" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // 1. PATCH /api/variants/:id -> move & rename variant
+        let (st, updated) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/variants/{v1_id}"),
+            Some(json!({
+                "name": "纳西莫夫睡衣精修",
+                "characterName": "纳西莫夫",
+                "skinName": "睡衣合集",
+                "tags": ["正式版", "物理优化"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "patch failed: {updated}");
+        assert_eq!(updated["name"], "纳西莫夫睡衣精修");
+        assert_eq!(updated["skinName"], "睡衣合集");
+
+        // 2. PUT /api/variants/:id/thumbnail -> upload raw PNG bytes
+        let png = minimal_png_bytes(512, 512);
+        let thumb_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/variants/{v1_id}/thumbnail"))
+                    .header("content-type", "image/png")
+                    .body(Body::from(png.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(thumb_resp.status(), StatusCode::OK);
+        let thumb_bytes = thumb_resp.into_body().collect().await.unwrap().to_bytes();
+        let thumb_json: Value = serde_json::from_slice(&thumb_bytes).unwrap();
+        assert_eq!(thumb_json["variantId"], v1_id);
+        assert_eq!(thumb_json["sizeBytes"], png.len() as u64);
+        assert!(Path::new(thumb_json["thumbnailPath"].as_str().unwrap()).is_file());
+
+        // 3. DELETE /api/variants/:id without force -> 409 Conflict for v1 (has 1 version)
+        let (st, _) = json_request(&app, "DELETE", &format!("/api/variants/{v1_id}"), None).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // 4. POST /api/variants/prune-empty -> deletes empty v2 and now-empty skins, keeps v1!
+        let (st, pruned) = json_request(&app, "POST", "/api/variants/prune-empty", None).await;
+        assert_eq!(st, StatusCode::OK, "prune failed: {pruned}");
+        assert_eq!(pruned["prunedVariants"], 1);
+        assert!(pruned["prunedSkins"].as_u64().unwrap() >= 1);
+
+        // 5. DELETE /api/variants/:id?force=true -> succeeds even with versions
+        let (st, del_ok) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/variants/{v1_id}?force=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "force delete failed: {del_ok}");
+        assert_eq!(del_ok["deleted"], true);
+        let _ = v2_id;
+    }
+
+    #[tokio::test]
+    async fn m1_m2_v2_branch_head_moved_merge_offline_range_zip64_and_safe_restore() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+        let model_dir = workspace.join("纳西莫夫睡衣_PMX");
+        let tex_dir = model_dir.join("TEX");
+        fs::create_dir_all(&tex_dir).unwrap();
+
+        let pmx_a = build_synthetic_pmx("TEX/body.png", 1.0, false);
+        let tex_a = minimal_png_bytes(512, 512);
+        fs::write(model_dir.join("模型_长上衣.pmx"), &pmx_a).unwrap();
+        fs::write(tex_dir.join("body.png"), &tex_a).unwrap();
+        fs::write(model_dir.join("说明.txt"), b"v1_note").unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(state, None);
+
+        // 1. Capabilities probe
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(caps["apiVersion"], 2);
+        assert_eq!(caps["supportsBranchGraph"], true);
+        assert_eq!(caps["supportsZip64"], true);
+        assert_eq!(caps["supportsRangeDownload"], true);
+
+        // 2. Scan & resolve asset via /api/v2/assets
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let asset_id = assets[0]["id"].as_str().unwrap().to_string();
+
+        // 3. Commit A on main
+        let (st, ca) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": "",
+                "idempotencyKey": "idem-a",
+                "versionLabel": "v2.0",
+                "message": "A 初版",
+                "isRelease": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "commit A failed: {ca}");
+        let commit_a = ca["commit"]["id"].as_str().unwrap().to_string();
+
+        // 4. Commit B on main (update 说明.txt)
+        fs::write(model_dir.join("说明.txt"), b"v2_main_note").unwrap();
+        let (st, cb) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": commit_a,
+                "versionLabel": "v2.1",
+                "message": "B 主线更新说明"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "commit B failed: {cb}");
+        let commit_b = cb["commit"]["id"].as_str().unwrap().to_string();
+
+        // 5. Stale expectedHeadId (= A) MUST return HTTP 409 with errorCode == "HEAD_MOVED"
+        let (st, conflict) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "expectedHeadId": commit_a,
+                "message": "stale write"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "expected 409: {conflict}");
+        assert_eq!(conflict["errorCode"], "HEAD_MOVED");
+        assert_eq!(conflict["expectedHeadId"], commit_a);
+        assert_eq!(conflict["actualHeadId"], commit_b);
+
+        // 6. Create branch `实验/发片优化` from historical commit A (0 extra bytes!)
+        let (st, exp_ref) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/refs"),
+            Some(json!({
+                "kind": "branch",
+                "name": "实验/发片优化",
+                "fromCommitId": commit_a
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create branch failed: {exp_ref}");
+        assert_eq!(exp_ref["targetVersionId"], commit_a);
+
+        // Commit D on `实验/发片优化` (modifies PMX only, keeps 说明.txt == v1_note)
+        let pmx_d = build_synthetic_pmx("TEX/body.png", 3.2, true);
+        fs::write(model_dir.join("模型_长上衣.pmx"), &pmx_d).unwrap();
+        fs::write(model_dir.join("说明.txt"), b"v1_note").unwrap();
+        let (st, cd) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "实验/发片优化",
+                "expectedHeadId": commit_a,
+                "versionLabel": "v2.0-exp1",
+                "message": "D 实验发片"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "commit D failed: {cd}");
+        let commit_d = cd["commit"]["id"].as_str().unwrap().to_string();
+        assert_eq!(cd["commit"]["parents"][0], commit_a);
+
+        // 7. 3-Way Merge preview + 2-parent merge commit into main
+        let (st, mp) = json_request(
+            &app,
+            "POST",
+            "/api/v2/merges/preview",
+            Some(json!({
+                "assetId": asset_id,
+                "sourceRefOrCommit": "实验/发片优化",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merge preview failed: {mp}");
+        assert_eq!(mp["canAutoMerge"], true);
+        assert_eq!(mp["baseCommitId"], commit_a);
+        assert_eq!(mp["targetHeadId"], commit_b);
+        assert!(mp["sourceLabel"].is_string());
+        assert!(mp["targetLabel"].is_string());
+
+        let (st, mc) = json_request(
+            &app,
+            "POST",
+            "/api/v2/merges/commit",
+            Some(json!({
+                "assetId": asset_id,
+                "sourceRefOrCommit": "实验/发片优化",
+                "targetBranch": "main",
+                "expectedTargetHeadId": commit_b
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "merge commit failed: {mc}");
+        assert_eq!(mc["commit"]["parents"].as_array().unwrap().len(), 2);
+        assert_eq!(mc["parents"].as_array().unwrap().len(), 2);
+        assert_eq!(mc["versionId"], mc["commit"]["id"]);
+        assert_eq!(mc["targetBranch"], "main");
+
+        // Delete experimental branch containing `/` using JS encodeURIComponent style (`%2F`) -> succeeds, commits preserved!
+        let (st, del_ref) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v2/assets/{asset_id}/refs/branch/%E5%AE%9E%E9%AA%8C%2F%E5%8F%91%E7%89%87%E4%BC%98%E5%8C%96"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "delete ref failed: {del_ref}");
+
+        // 8. DELETE THE ENTIRE SOURCE WORKSPACE DIR OFFLINE!
+        fs::remove_dir_all(&workspace).unwrap();
+
+        // 9. Offline commit manifest + HTTP Range 206 single-file download of Commit A!
+        let (st, manifest_a) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{commit_a}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(manifest_a["allAvailableInVault"], true);
+        let pmx_file_id = manifest_a["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relPath"] == "模型_长上衣.pmx")
+            .unwrap()["fileId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let range_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v2/commits/{commit_a}/files/{pmx_file_id}/content"))
+                    .header("range", "bytes=0-15")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(range_resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("filename*=UTF-8''"));
+        let partial_bytes = range_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&partial_bytes[..], &pmx_a[0..16]);
+
+        // 10. Download Plan (ZIP64 full_project) + Execute + HTTP Range 206 + verify ZIP contents offline!
+        let (st, plan) = json_request(
+            &app,
+            "POST",
+            "/api/v2/downloads/plan",
+            Some(json!({
+                "items": [{ "assetId": asset_id, "commitId": commit_d }],
+                "scope": "full_project",
+                "format": "zip",
+                "includeManifest": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "download plan failed: {plan}");
+        assert_eq!(plan["canExecute"], true);
+        assert_eq!(plan["totalFiles"], 3);
+        assert!(plan["entries"][0]["relPath"].is_string());
+        let plan_id = plan["planId"].as_str().unwrap().to_string();
+
+        let (st, dl) = json_request(
+            &app,
+            "POST",
+            "/api/v2/downloads",
+            Some(json!({ "planId": plan_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "execute download failed: {dl}");
+        let dl_url = dl["downloadUrl"].as_str().unwrap().to_string();
+
+        // Range 206 check on ZIP64 download
+        let zip_range = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&dl_url)
+                    .header("range", "bytes=0-3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zip_range.status(), StatusCode::PARTIAL_CONTENT);
+        let magic = zip_range.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&magic[..], b"PK\x03\x04");
+
+        // Full ZIP download & verify Chinese filename + PMX bytes + manifest.json
+        let zip_full = app
+            .clone()
+            .oneshot(Request::builder().uri(&dl_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(zip_full.status(), StatusCode::OK);
+        let zip_bytes = zip_full.into_body().collect().await.unwrap().to_bytes();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        assert!(archive.by_name("manifest.json").is_ok());
+        {
+            let mut zf = archive.by_name("模型_长上衣.pmx").unwrap();
+            let mut extracted = Vec::new();
+            std::io::Read::read_to_end(&mut zf, &mut extracted).unwrap();
+            assert_eq!(extracted, pmx_d);
+        }
+
+        // 11. Safe Restore Plan + Execute into new empty directory (offline!) & in-place safety backup check!
+        let restore_new = tmp.path().join("restored_empty");
+        let (st, rplan) = json_request(
+            &app,
+            "POST",
+            "/api/v2/restores/plan",
+            Some(json!({
+                "assetId": asset_id,
+                "commitId": commit_a,
+                "targetDir": restore_new.to_string_lossy(),
+                "mode": "new_dir",
+                "createSafetyBackup": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "restore plan failed: {rplan}");
+        assert_eq!(rplan["canExecute"], true);
+        assert_eq!(rplan["isNewDir"], true);
+        assert_eq!(rplan["isInPlace"], false);
+        assert_eq!(rplan["filesToWrite"], 3);
+        assert_eq!(rplan["untrackedPreserved"], 0);
+        assert_eq!(rplan["entries"].as_array().unwrap().len(), 3);
+
+        let (st, rexec) = json_request(
+            &app,
+            "POST",
+            "/api/v2/restores",
+            Some(json!({ "planId": rplan["planId"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "restore exec failed: {rexec}");
+        assert_eq!(rexec["verifiedBlake3"], true);
+        assert_eq!(fs::read(restore_new.join("模型_长上衣.pmx")).unwrap(), pmx_a);
+
+        // Also test frontend boolean `inPlace: true` restore plan!
+        let (st, rplan_inplace) = json_request(
+            &app,
+            "POST",
+            "/api/v2/restores/plan",
+            Some(json!({
+                "assetId": asset_id,
+                "commitId": commit_d,
+                "targetDir": restore_new.to_string_lossy(),
+                "inPlace": true,
+                "createSafetyBackup": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "inPlace restore plan failed: {rplan_inplace}");
+        assert_eq!(rplan_inplace["isInPlace"], true);
+        assert_eq!(rplan_inplace["requiresSafetyBackup"], true);
+        assert_eq!(rplan_inplace["filesToOverwrite"], 1);
+
+        // In-place restore without safety backup into non-empty dir MUST be rejected!
+        let (st, bad_inplace) = json_request(
+            &app,
+            "POST",
+            "/api/v2/restores",
+            Some(json!({
+                "assetId": asset_id,
+                "commitId": commit_d,
+                "targetDir": restore_new.to_string_lossy(),
+                "mode": "in_place",
+                "createSafetyBackup": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_inplace}");
+
+        // In-place restore WITH safety backup succeeds and creates safety-backup snapshot!
+        let (st, ok_inplace) = json_request(
+            &app,
+            "POST",
+            "/api/v2/restores",
+            Some(json!({
+                "assetId": asset_id,
+                "commitId": commit_d,
+                "targetDir": restore_new.to_string_lossy(),
+                "mode": "in_place",
+                "createSafetyBackup": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "in_place restore failed: {ok_inplace}");
+        assert!(ok_inplace["safetyBackupVersionId"].is_string());
+        assert_eq!(fs::read(restore_new.join("模型_长上衣.pmx")).unwrap(), pmx_d);
     }
 }

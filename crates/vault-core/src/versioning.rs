@@ -189,15 +189,31 @@ pub fn create_version(
         None => suggest_next_label(db, &variant.id, &branch_name)?,
     };
 
-    // Determine parent version if omitted: latest on same branch, else variant's active version.
+    // Determine parent version if omitted: prefer explicit branch ref in `refs`, else latest on same branch, else active version.
     let parent_version_id = match input.parent_version_id {
         Some(pid) => Some(pid),
         None => {
-            let branch_versions = db.list_versions_on_branch(&variant.id, &branch_name)?;
-            if let Some(latest) = branch_versions.first() {
-                Some(latest.id.clone())
+            let explicit_ref_head = if branch_name != SAFETY_BACKUP_BRANCH {
+                db.resolve_asset_ids(&variant.id)
+                    .ok()
+                    .and_then(|(aid, _)| {
+                        db.get_ref(&aid, crate::models::RefKind::Branch, &branch_name)
+                            .ok()
+                            .flatten()
+                    })
+                    .map(|r| r.target_version_id)
             } else {
-                variant.active_version_id.clone()
+                None
+            };
+            if explicit_ref_head.is_some() {
+                explicit_ref_head
+            } else {
+                let branch_versions = db.list_versions_on_branch(&variant.id, &branch_name)?;
+                if let Some(latest) = branch_versions.first() {
+                    Some(latest.id.clone())
+                } else {
+                    variant.active_version_id.clone()
+                }
             }
         }
     };
@@ -293,6 +309,9 @@ pub fn create_version(
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let db_res: VaultResult<Vec<VersionFile>> = (|| {
         db.insert_version(&version)?;
+        if let Some(ref pid) = version.parent_version_id {
+            db.insert_commit_parents(&version.id, std::slice::from_ref(pid))?;
+        }
         let mut files_out = Vec::with_capacity(prepared_files.len());
         for (vf, stored) in prepared_files {
             db.record_blob_ref(
@@ -303,6 +322,11 @@ pub fn create_version(
             )?;
             db.insert_version_file(&vf)?;
             files_out.push(vf);
+        }
+        if version.branch_name != SAFETY_BACKUP_BRANCH {
+            if let Ok((asset_id, _)) = db.resolve_asset_ids(&variant.id) {
+                let _ = db.advance_branch_ref(&asset_id, &version.branch_name, &version.id, "v1_snapshot");
+            }
         }
         if update_variant_active {
             db.update_variant_active_version(

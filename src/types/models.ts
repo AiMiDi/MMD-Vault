@@ -42,8 +42,11 @@ export interface VaultStats {
   dedupRatio: number;
 }
 
+export type AssetAvailability = 'archived' | 'scanned_only' | 'source_offline';
+
 export interface VariantSummary {
   id: string;
+  assetId?: string;
   skinId: string;
   characterId: string;
   characterName: string;
@@ -61,6 +64,8 @@ export interface VariantSummary {
   pmxStats: PmxQuickStats | null;
   fileCounts: FileCounts;
   latestMessage: string | null;
+  availability?: AssetAvailability;
+  sourceExists?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -279,6 +284,255 @@ export interface HealthInfo {
   mode?: string;
   canLaunchDesktop: boolean;
   authRequired?: boolean;
+}
+
+// =============================================================================
+// M1 + M2: /api/v2 Stable Assets, Explicit Refs, Multi-Parent DAG & Downloads
+// =============================================================================
+
+export interface CapabilitiesV2 {
+  apiVersion: number;
+  storageLayouts: string[];
+  supportsBranchGraph: boolean;
+  supportsMerge: boolean;
+  supportsRangeDownload: boolean;
+  supportsZip64: boolean;
+  canLaunchDesktopApps?: boolean;
+  mode?: string;
+  platform?: string;
+  arch?: string;
+}
+
+export interface AssetRecord {
+  id: string;
+  kind: string;
+  name: string;
+  legacyVariantId: string | null;
+  origin: string;
+  status: string;
+  workspaceId: string | null;
+  workDir?: string | null;
+  availability?: AssetAvailability;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RefKind = 'branch' | 'tag';
+
+export interface AssetRef {
+  id?: string;
+  assetId: string;
+  kind: RefKind;
+  name: string;
+  targetVersionId: string;
+  generation: number;
+  isProtected: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GraphCommitNode {
+  id: string;
+  variantId?: string;
+  assetId?: string;
+  parents: string[];
+  branchName: string;
+  versionLabel: string;
+  message: string;
+  isRelease: boolean;
+  sourceType: VersionSourceType;
+  sourceRef: string | null;
+  thumbnailPath: string | null;
+  totalRawSize: number;
+  totalStoredSize: number;
+  fileCount: number;
+  pmxStats: PmxQuickStats | null;
+  availability: AssetAvailability;
+  branches: string[];
+  tags: string[];
+  createdAt: string;
+}
+
+export interface AssetGraphResponse {
+  asset: AssetRecord;
+  refs: AssetRef[];
+  commits: GraphCommitNode[];
+}
+
+export interface CreateRefRequest {
+  kind: RefKind;
+  name: string;
+  fromCommitId: string;
+  isProtected?: boolean;
+}
+
+export interface CreateCommitV2Request {
+  branchName: string;
+  expectedHeadId?: string | null;
+  idempotencyKey?: string;
+  message: string;
+  versionLabel?: string;
+  isRelease?: boolean;
+  includePaths?: string[];
+  sourceDir?: string;
+}
+
+export type MergeResolutionChoice = 'ours' | 'theirs';
+
+export interface MergeAutoFile {
+  relPath: string;
+  role: FileRole;
+  source: MergeResolutionChoice;
+  blake3Hash?: string | null;
+}
+
+export interface MergeConflictItem {
+  relPath: string;
+  role: FileRole;
+  baseHash?: string | null;
+  oursHash?: string | null;
+  theirsHash?: string | null;
+  reason?: string;
+}
+
+export interface MergePreviewResponse {
+  assetId: string;
+  baseCommitId: string | null;
+  sourceCommitId: string;
+  sourceLabel?: string;
+  targetBranch: string;
+  targetHeadId: string;
+  targetLabel?: string;
+  canAutoMerge: boolean;
+  autoMergedFiles: MergeAutoFile[];
+  conflicts: MergeConflictItem[];
+  warnings: string[];
+}
+
+export interface MergeCommitRequest {
+  assetId: string;
+  sourceRefOrCommit: string;
+  targetBranch: string;
+  expectedTargetHeadId?: string | null;
+  resolutions?: Record<string, MergeResolutionChoice>;
+  message?: string;
+}
+
+export interface MergeCommitResponse {
+  versionId: string;
+  versionLabel: string;
+  parents: string[];
+  targetBranch: string;
+  conflictCount: number;
+}
+
+export interface CommitManifestFile {
+  fileId: string;
+  relPath: string;
+  role: FileRole;
+  blake3Hash: string;
+  rawSize: number;
+  isPrimary: boolean;
+  availableInVault: boolean;
+}
+
+export interface CommitManifestResponse {
+  schemaVersion: number;
+  commitId: string;
+  assetId?: string;
+  files: CommitManifestFile[];
+}
+
+export type DownloadScope =
+  | 'single'
+  | 'with_dependencies'
+  | 'full_project'
+  | 'compare_ab'
+  | 'release_package';
+
+export interface DownloadPlanItemInput {
+  assetId: string;
+  commitId: string;
+  fileIds?: string[];
+}
+
+export interface DownloadPlanRequest {
+  items: DownloadPlanItemInput[];
+  scope: DownloadScope;
+  compareWithCommitId?: string;
+  format: 'raw' | 'zip';
+  includeManifest?: boolean;
+}
+
+export interface DownloadPlanEntry {
+  relPath: string;
+  archivePath: string;
+  role: FileRole;
+  rawSize: number;
+  blake3Hash?: string | null;
+  fileId?: string | null;
+  commitId?: string | null;
+}
+
+export interface DownloadPlanResponse {
+  planId: string;
+  expiresAt: string;
+  scope: DownloadScope;
+  format: 'raw' | 'zip';
+  totalFiles: number;
+  totalBytes: number;
+  missingDependencies: string[];
+  collisions: string[];
+  warnings: string[];
+  entries: DownloadPlanEntry[];
+}
+
+export interface ExecuteDownloadResponse {
+  downloadId: string;
+  status: string;
+  fileName: string;
+  totalBytes: number;
+  blake3Hash?: string | null;
+  downloadUrl: string;
+}
+
+export interface RestorePlanRequest {
+  assetId?: string;
+  commitId: string;
+  targetDir?: string | null;
+  inPlace?: boolean;
+  createSafetyBackup?: boolean;
+}
+
+export interface RestorePlanEntry {
+  relPath: string;
+  action: 'create' | 'overwrite' | 'unchanged';
+  rawSize: number;
+}
+
+export interface RestorePlanResponse {
+  planId: string;
+  commitId: string;
+  versionLabel?: string;
+  targetDir: string;
+  isNewDir: boolean;
+  isInPlace: boolean;
+  requiresSafetyBackup: boolean;
+  filesToWrite: number;
+  filesToOverwrite: number;
+  untrackedPreserved: number;
+  totalBytes: number;
+  warnings: string[];
+  entries: RestorePlanEntry[];
+}
+
+export interface ExecuteRestoreV2Request {
+  planId?: string;
+  commitId: string;
+  targetDir?: string | null;
+  mode?: 'new_dir' | 'in_place';
+  inPlace?: boolean;
+  createSafetyBackup: boolean;
 }
 
 export interface ScanSummary {

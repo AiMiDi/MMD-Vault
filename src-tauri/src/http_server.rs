@@ -1,17 +1,23 @@
 use crate::api_types::{
-    BlobCheckRequest, CompareVersionsRequest, CreateVersionHttpRequest, ExportReleaseHttpRequest,
-    GenerateThumbnailsRequest, LaunchExternalRequest, RestoreVersionHttpRequest,
-    ScanWorkspaceRequest, SetReleaseHttpRequest, SyncPullRequest, SyncPushRequest,
-    SyncTestRequest,
+    BlobCheckRequest, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
+    CreateVersionHttpRequest, ExportReleaseHttpRequest, GenerateThumbnailsRequest,
+    LaunchExternalRequest, MergePreviewV2Request, RestoreVersionHttpRequest, ScanWorkspaceRequest,
+    SetReleaseHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
+    UpdateVariantHttpRequest,
 };
+use crate::image_meta::content_type_for_path;
 use crate::service::{ApiError, AppState};
 use crate::sync_client;
+use crate::v2_downloads::{
+    build_content_disposition, parse_http_byte_range, read_file_slice, DownloadPlanRequest,
+    ExecuteDownloadRequest, ExecuteRestoreV2Request, ParsedRange, RestorePlanRequest,
+};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -19,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use vault_core::{AppSettings, SyncReceiveVersionPayload};
+use vault_core::{AppSettings, MergeCommitInput, SyncReceiveVersionPayload};
 
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 pub const DEFAULT_API_PORT: u16 = 17420;
@@ -27,6 +33,12 @@ pub const DEFAULT_API_PORT: u16 = 17420;
 #[derive(Debug, Deserialize)]
 struct RawFileQuery {
     path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteVariantQuery {
+    #[serde(default)]
+    force: bool,
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, ApiError>
@@ -71,8 +83,11 @@ async fn api_token_auth_middleware(
         return next.run(req).await;
     };
 
-    // Always allow CORS preflight and unauthenticated healthchecks (Docker HEALTHCHECK)
-    if req.method() == Method::OPTIONS || req.uri().path() == "/api/health" {
+    // Always allow CORS preflight, Docker HEALTHCHECK, and capability probe
+    if req.method() == Method::OPTIONS
+        || req.uri().path() == "/api/health"
+        || req.uri().path() == "/api/v2/capabilities"
+    {
         return next.run(req).await;
     }
 
@@ -119,13 +134,23 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
     // Blob upload route allows arbitrarily large .blend / .pmx / 4K texture payloads
     let blob_routes = Router::new()
         .route("/api/blobs/:hash", get(handle_blob_raw).put(handle_put_blob))
+        .route(
+            "/api/variants/:id/thumbnail",
+            put(handle_upload_variant_thumbnail),
+        )
         .layer(DefaultBodyLimit::disable());
 
     let api = Router::new()
         .route("/api/health", get(handle_health))
         .route("/api/library", get(handle_get_library))
         .route("/api/scan", post(handle_scan_workspace))
-        .route("/api/variants/:id", get(handle_get_variant_detail))
+        .route("/api/variants/prune-empty", post(handle_prune_empty_variants))
+        .route(
+            "/api/variants/:id",
+            get(handle_get_variant_detail)
+                .patch(handle_update_variant)
+                .delete(handle_delete_variant),
+        )
         .route("/api/variants/:id/versions", post(handle_create_version))
         .route(
             "/api/variants/:id/import-savepoints",
@@ -148,6 +173,32 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/sync/test", post(handle_sync_test))
         .route("/api/sync/push", post(handle_sync_push))
         .route("/api/sync/pull", post(handle_sync_pull))
+        // M1 / M2 v2 Endpoints (Assets, Explicit Refs, Multi-Parent DAG, Merge, Offline Downloads, Safe Restore)
+        .route("/api/v2/capabilities", get(handle_v2_capabilities))
+        .route("/api/v2/assets", get(handle_v2_list_assets))
+        .route("/api/v2/assets/:id", get(handle_v2_get_asset))
+        .route("/api/v2/assets/:id/graph", get(handle_v2_asset_graph))
+        .route("/api/v2/assets/:id/refs", post(handle_v2_create_ref))
+        .route(
+            "/api/v2/assets/:id/refs/:kind/*name",
+            delete(handle_v2_delete_ref),
+        )
+        .route("/api/v2/assets/:id/commits", post(handle_v2_create_commit))
+        .route("/api/v2/merges/preview", post(handle_v2_merge_preview))
+        .route("/api/v2/merges/commit", post(handle_v2_merge_commit))
+        .route("/api/v2/commits/:id/manifest", get(handle_v2_commit_manifest))
+        .route(
+            "/api/v2/commits/:id/files/:file_id/content",
+            get(handle_v2_commit_file_content),
+        )
+        .route("/api/v2/downloads/plan", post(handle_v2_download_plan))
+        .route("/api/v2/downloads", post(handle_v2_execute_download))
+        .route(
+            "/api/v2/downloads/:id/content",
+            get(handle_v2_download_content),
+        )
+        .route("/api/v2/restores/plan", post(handle_v2_restore_plan))
+        .route("/api/v2/restores", post(handle_v2_execute_restore))
         .merge(blob_routes)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -410,5 +461,370 @@ async fn handle_sync_pull(
     Json(req): Json<SyncPullRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = sync_client::pull_version_from_nas(state, req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_update_variant(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateVariantHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.update_variant(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_upload_variant_thumbnail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let res = run_blocking(move || {
+        state.upload_variant_thumbnail(&id, &body, content_type.as_deref())
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_delete_variant(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DeleteVariantQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.delete_variant(&id, query.force)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_prune_empty_variants(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.prune_empty_variants()).await?;
+    Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// M1 / M2 /api/v2 Handlers
+// -----------------------------------------------------------------------------
+
+async fn handle_v2_capabilities(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.capabilities_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_list_assets(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_assets_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_get_asset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_asset_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_asset_graph(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_asset_graph_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_create_ref(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateRefV2Request>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_ref_v2(&id, req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_delete_ref(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, kind, name)): AxumPath<(String, String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_name = name.trim_start_matches('/').to_string();
+    let res = run_blocking(move || state.delete_ref_v2(&id, &kind, &clean_name)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_create_commit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateCommitV2HttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_commit_v2(&id, req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_merge_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MergePreviewV2Request>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.preview_merge_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_merge_commit(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MergeCommitInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.commit_merge_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_commit_manifest(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_commit_manifest_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_commit_file_content(
+    State(state): State<Arc<AppState>>,
+    AxumPath((commit_id, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let (vf, handle) =
+        run_blocking(move || state.open_commit_file_v2(&commit_id, &file_id)).await?;
+    let total_len = handle.raw_size;
+    let file_name = std::path::Path::new(&vf.rel_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file.bin".to_string());
+    let mime = content_type_for_path(&file_name);
+    let etag = format!("\"{}\"", vf.blake3_hash);
+    let disposition = build_content_disposition(&file_name);
+
+    let parsed = parse_http_byte_range(range_hdr.as_deref(), total_len);
+    match parsed {
+        ParsedRange::Unsatisfiable => Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{total_len}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("bytes */0")),
+            )],
+        )
+            .into_response()),
+        ParsedRange::Partial {
+            start,
+            end_inclusive,
+        } => {
+            let slice = run_blocking(move || {
+                handle.read_range(start, end_inclusive).map_err(ApiError::from)
+            })
+            .await?;
+            let content_range = format!("bytes {start}-{end_inclusive}/{total_len}");
+            Ok((
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                    (
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&content_range)
+                            .unwrap_or_else(|_| HeaderValue::from_static("bytes 0-0/0")),
+                    ),
+                    (
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&slice.len().to_string())
+                            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                    ),
+                    (
+                        header::ETAG,
+                        HeaderValue::from_str(&etag)
+                            .unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_str(&disposition)
+                            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    ),
+                ],
+                slice,
+            )
+                .into_response())
+        }
+        ParsedRange::Full => {
+            let bytes = run_blocking(move || handle.read_all().map_err(ApiError::from)).await?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                    (
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&bytes.len().to_string())
+                            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                    ),
+                    (
+                        header::ETAG,
+                        HeaderValue::from_str(&etag)
+                            .unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_str(&disposition)
+                            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn handle_v2_download_plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DownloadPlanRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_download_plan_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_execute_download(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExecuteDownloadRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.execute_download_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_download_content(
+    State(state): State<Arc<AppState>>,
+    AxumPath(download_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let art = run_blocking(move || state.get_download_artifact_v2(&download_id)).await?;
+    let total_len = art.total_bytes;
+    let etag = format!("\"{}\"", art.blake3_hash);
+    let disposition = build_content_disposition(&art.file_name);
+
+    let parsed = parse_http_byte_range(range_hdr.as_deref(), total_len);
+    match parsed {
+        ParsedRange::Unsatisfiable => Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{total_len}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("bytes */0")),
+            )],
+        )
+            .into_response()),
+        ParsedRange::Partial {
+            start,
+            end_inclusive,
+        } => {
+            let p = art.file_path.clone();
+            let slice = run_blocking(move || read_file_slice(&p, start, end_inclusive)).await?;
+            let content_range = format!("bytes {start}-{end_inclusive}/{total_len}");
+            Ok((
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(art.content_type)),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                    (
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&content_range)
+                            .unwrap_or_else(|_| HeaderValue::from_static("bytes 0-0/0")),
+                    ),
+                    (
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&slice.len().to_string())
+                            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                    ),
+                    (
+                        header::ETAG,
+                        HeaderValue::from_str(&etag)
+                            .unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_str(&disposition)
+                            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                    ),
+                ],
+                slice,
+            )
+                .into_response())
+        }
+        ParsedRange::Full => {
+            let p = art.file_path.clone();
+            let bytes = run_blocking(move || {
+                std::fs::read(&p).map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .await?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(art.content_type)),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                    (
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&bytes.len().to_string())
+                            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                    ),
+                    (
+                        header::ETAG,
+                        HeaderValue::from_str(&etag)
+                            .unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_str(&disposition)
+                            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn handle_v2_restore_plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RestorePlanRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_restore_plan_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_execute_restore(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExecuteRestoreV2Request>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.execute_restore_v2(req)).await?;
     Ok(Json(res))
 }

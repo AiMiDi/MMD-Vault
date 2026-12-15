@@ -1,15 +1,23 @@
 use crate::api_types::{
-    BlobCheckRequest, BlobCheckResponse, CompareVersionsRequest, CreateVersionHttpRequest,
-    ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto,
-    FileEntryDto, GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
-    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse, PutBlobResponse,
-    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest, TextureItemDto,
+    BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, CompareVersionsRequest,
+    CreateCommitV2HttpRequest, CreateRefV2Request, CreateVersionHttpRequest, DeleteRefV2Response,
+    DeleteVariantResponse, ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto,
+    FileDiffSummaryDto, FileEntryDto, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
+    HealthResponse, ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
+    MergePreviewV2Request, PutBlobResponse, RestoreVersionHttpRequest, ScanSummaryResponse,
+    ScanWorkspaceRequest, TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse,
     VaultVerifyResponse, VersionBundleResponse,
 };
 use crate::defaults::{discover_default_settings, resolve_api_token};
 use crate::image_meta::{content_type_for_path, probe_image_bytes, probe_image_file, sniff_content_type};
 use crate::python_bridge::run_python_thumbnail;
 use crate::security::validate_allowed_file_path;
+use crate::v2_downloads::{
+    build_download_plan, build_restore_plan, execute_download_plan, execute_safe_restore,
+    DownloadAndRestoreRegistry, DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest,
+    ExecuteDownloadResponse, ExecuteRestoreV2Request, ExecuteRestoreV2Response,
+    ReadyDownloadArtifact, RestorePlanRequest, RestorePlanResponse,
+};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -29,10 +37,13 @@ use std::sync::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use vault_core::{
-    normalize_rel_path, AppSettings, CreateVersionInput, FileRole, FileRoleCounts, LibraryTree,
-    PmxQuickStats, RestoreOptions, RestoreReport, SnapshotFileInput, SourceType,
-    SyncReceiveVersionPayload, SyncReceiveVersionResult, VariantSummary, VaultEngine, VaultError,
-    Version, VersionFile,
+    normalize_rel_path, AppSettings, ArchivedFileHandle, AssetGraphResponse, AssetRecord,
+    CommitManifestResponse, CreateCommitV2Input, CreateCommitV2Result, CreateVersionInput,
+    FileRole, FileRoleCounts, LibraryTree, MergeCommitInput, MergeCommitResult,
+    MergePreviewResponse, PmxQuickStats, PruneEmptyReport, RefKind, RefRecord, RestoreOptions,
+    RestoreReport, SnapshotFileInput, SourceType, SyncReceiveVersionPayload,
+    SyncReceiveVersionResult, UpdateVariantInput, VariantSummary, VaultEngine, VaultError, Version,
+    VersionFile,
 };
 use walkdir::WalkDir;
 
@@ -60,6 +71,8 @@ pub struct VersionCompareResponse {
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    pub error_code: Option<&'static str>,
+    pub extra: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ApiError {
@@ -67,6 +80,8 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: msg.into(),
+            error_code: None,
+            extra: None,
         }
     }
 
@@ -74,6 +89,8 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: msg.into(),
+            error_code: Some("UNAUTHORIZED"),
+            extra: None,
         }
     }
 
@@ -81,6 +98,8 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: msg.into(),
+            error_code: Some("NOT_FOUND"),
+            extra: None,
         }
     }
 
@@ -88,6 +107,42 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: msg.into(),
+            error_code: Some("FORBIDDEN"),
+            extra: None,
+        }
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+            error_code: Some("CONFLICT"),
+            extra: None,
+        }
+    }
+
+    pub fn path_collision(collisions: Vec<String>) -> Self {
+        let mut extra = serde_json::Map::new();
+        extra.insert("collisions".to_string(), serde_json::json!(collisions));
+        Self {
+            status: StatusCode::CONFLICT,
+            message: format!("PATH_COLLISION: {}", collisions.join(", ")),
+            error_code: Some("PATH_COLLISION"),
+            extra: Some(extra),
+        }
+    }
+
+    pub fn missing_dependency(missing: Vec<String>) -> Self {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "missingDependencies".to_string(),
+            serde_json::json!(missing),
+        );
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: format!("MISSING_DEPENDENCY: {}", missing.join(", ")),
+            error_code: Some("MISSING_DEPENDENCY"),
+            extra: Some(extra),
         }
     }
 
@@ -95,6 +150,8 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: msg.into(),
+            error_code: Some("INTERNAL_ERROR"),
+            extra: None,
         }
     }
 }
@@ -107,6 +164,47 @@ impl From<VaultError> for ApiError {
             VaultError::IntegrityMismatch { hash, actual } => {
                 Self::bad_request(format!("BLAKE3 mismatch: expected {hash}, got {actual}"))
             }
+            VaultError::Conflict(m) => Self::conflict(m),
+            VaultError::HeadMoved {
+                expected_head_id,
+                actual_head_id,
+            } => {
+                let mut extra = serde_json::Map::new();
+                extra.insert(
+                    "expectedHeadId".to_string(),
+                    serde_json::json!(expected_head_id),
+                );
+                extra.insert(
+                    "actualHeadId".to_string(),
+                    serde_json::json!(actual_head_id),
+                );
+                Self {
+                    status: StatusCode::CONFLICT,
+                    message: format!(
+                        "分支头已更新 (expected={expected_head_id:?}, actual={actual_head_id:?})，请刷新最新头或从当前基线另开分支"
+                    ),
+                    error_code: Some("HEAD_MOVED"),
+                    extra: Some(extra),
+                }
+            }
+            VaultError::ProtectedRef(m) => Self {
+                status: StatusCode::CONFLICT,
+                message: m,
+                error_code: Some("PROTECTED_REF"),
+                extra: None,
+            },
+            VaultError::MergeConflict { count, details } => {
+                let mut extra = serde_json::Map::new();
+                extra.insert("conflicts".to_string(), serde_json::json!(details));
+                Self {
+                    status: StatusCode::CONFLICT,
+                    message: format!("存在 {count} 处未解决的合并冲突，请先逐项选择来源"),
+                    error_code: Some("MERGE_CONFLICT"),
+                    extra: Some(extra),
+                }
+            }
+            VaultError::PathCollision { collisions } => Self::path_collision(collisions),
+            VaultError::MissingDependency { missing } => Self::missing_dependency(missing),
             VaultError::PathViolation(m) => Self::forbidden(m),
             other => Self::internal(other.to_string()),
         }
@@ -130,11 +228,19 @@ impl From<scanner_pmx::ScannerPmxError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = serde_json::json!({
-            "error": self.message,
-            "status": self.status.as_u16(),
-        });
-        (self.status, Json(body)).into_response()
+        let mut obj = serde_json::Map::new();
+        obj.insert("error".to_string(), serde_json::json!(self.message));
+        obj.insert("message".to_string(), serde_json::json!(self.message));
+        obj.insert("status".to_string(), serde_json::json!(self.status.as_u16()));
+        if let Some(code) = self.error_code {
+            obj.insert("errorCode".to_string(), serde_json::json!(code));
+        }
+        if let Some(extra) = self.extra {
+            for (k, v) in extra {
+                obj.insert(k, v);
+            }
+        }
+        (self.status, Json(serde_json::Value::Object(obj))).into_response()
     }
 }
 
@@ -150,6 +256,7 @@ pub struct AppState {
     defaults: AppSettings,
     api_token: Option<String>,
     runtime_mode: String,
+    v2_registry: DownloadAndRestoreRegistry,
 }
 
 impl AppState {
@@ -200,6 +307,7 @@ impl AppState {
             defaults,
             api_token: clean_token,
             runtime_mode: runtime_mode.to_string(),
+            v2_registry: DownloadAndRestoreRegistry::default(),
         })
     }
 
@@ -985,6 +1093,373 @@ impl AppState {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // Variant Organization & Thumbnail Upload
+    // -------------------------------------------------------------------------
+
+    pub fn update_variant(
+        &self,
+        variant_id: &str,
+        req: UpdateVariantHttpRequest,
+    ) -> Result<VariantSummary, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.db().update_variant_metadata(
+            variant_id,
+            UpdateVariantInput {
+                name: req.name,
+                character_name: req.character_name,
+                skin_name: req.skin_name,
+                work_dir: req.work_dir,
+                tags: req.tags,
+            },
+        )?)
+    }
+
+    pub fn upload_variant_thumbnail(
+        &self,
+        variant_id: &str,
+        bytes: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<UploadThumbnailResponse, ApiError> {
+        if bytes.is_empty() {
+            return Err(ApiError::bad_request("Thumbnail image payload cannot be empty"));
+        }
+        let ext = detect_thumbnail_extension(bytes, content_type).ok_or_else(|| {
+            ApiError::bad_request(
+                "Unsupported thumbnail format; expected PNG, JPEG, or WebP image bytes",
+            )
+        })?;
+
+        let engine = self.lock_engine()?;
+        let _ = engine.db().get_variant(variant_id)?;
+        let thumbs_dir = engine.cas().thumbnails_dir();
+        fs::create_dir_all(&thumbs_dir).map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let safe_stem: String = variant_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        if safe_stem.is_empty() {
+            return Err(ApiError::bad_request("Invalid variant ID"));
+        }
+
+        // Clean up any older thumbnail with a different image extension for this variant
+        for old_ext in ["png", "jpg", "webp"] {
+            if old_ext != ext {
+                let old_path = thumbs_dir.join(format!("{safe_stem}.{old_ext}"));
+                let _ = fs::remove_file(old_path);
+            }
+        }
+
+        let target_path = thumbs_dir.join(format!("{safe_stem}.{ext}"));
+        let tmp_path = thumbs_dir.join(format!(".tmp-{safe_stem}-{}.{ext}", uuid::Uuid::new_v4()));
+        fs::write(&tmp_path, bytes).map_err(|e| ApiError::internal(e.to_string()))?;
+        if target_path.exists() {
+            let _ = fs::remove_file(&target_path);
+        }
+        fs::rename(&tmp_path, &target_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ApiError::internal(e.to_string())
+        })?;
+
+        let path_str = target_path.to_string_lossy().to_string();
+        engine.db().update_variant_thumbnail(variant_id, &path_str)?;
+
+        Ok(UploadThumbnailResponse {
+            variant_id: variant_id.to_string(),
+            thumbnail_path: path_str,
+            size_bytes: bytes.len() as u64,
+        })
+    }
+
+    pub fn delete_variant(
+        &self,
+        variant_id: &str,
+        force: bool,
+    ) -> Result<DeleteVariantResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        engine.db().delete_variant(variant_id, force)?;
+        Ok(DeleteVariantResponse {
+            deleted: true,
+            variant_id: variant_id.to_string(),
+        })
+    }
+
+    pub fn prune_empty_variants(&self) -> Result<PruneEmptyReport, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.db().prune_empty_variants()?)
+    }
+
+    // -------------------------------------------------------------------------
+    // M1 / M2 /api/v2 Operations (Assets, Refs, DAG, Merge, Downloads, Restores)
+    // -------------------------------------------------------------------------
+
+    pub fn capabilities_v2(&self) -> Result<CapabilitiesV2Response, ApiError> {
+        Ok(CapabilitiesV2Response {
+            api_version: 2,
+            storage_layouts: vec!["whole_blob".to_string()],
+            supports_branch_graph: true,
+            supports_merge: true,
+            supports_range_download: true,
+            supports_zip64: true,
+            can_launch_desktop_apps: cfg!(windows),
+            mode: self.runtime_mode.clone(),
+            platform: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+        })
+    }
+
+    pub fn list_assets_v2(&self) -> Result<Vec<AssetRecord>, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.list_assets()?)
+    }
+
+    pub fn get_asset_v2(&self, id_or_variant: &str) -> Result<AssetRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.get_asset(id_or_variant)?)
+    }
+
+    pub fn get_asset_graph_v2(&self, id_or_variant: &str) -> Result<AssetGraphResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.get_asset_graph(id_or_variant)?)
+    }
+
+    pub fn create_ref_v2(
+        &self,
+        id_or_variant: &str,
+        req: CreateRefV2Request,
+    ) -> Result<RefRecord, ApiError> {
+        let kind = RefKind::from_db_str(&req.kind).map_err(ApiError::bad_request)?;
+        let engine = self.lock_engine()?;
+        Ok(engine.create_ref(
+            id_or_variant,
+            kind,
+            &req.name,
+            &req.from_commit_id,
+            req.is_protected,
+        )?)
+    }
+
+    pub fn delete_ref_v2(
+        &self,
+        id_or_variant: &str,
+        kind_str: &str,
+        name: &str,
+    ) -> Result<DeleteRefV2Response, ApiError> {
+        let kind = RefKind::from_db_str(kind_str).map_err(ApiError::bad_request)?;
+        let engine = self.lock_engine()?;
+        let (asset_id, _) = engine.db().resolve_asset_ids(id_or_variant)?;
+        engine.delete_ref(&asset_id, kind, name)?;
+        Ok(DeleteRefV2Response {
+            deleted: true,
+            asset_id,
+            kind: kind.as_str().to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    pub fn create_commit_v2(
+        &self,
+        id_or_variant: &str,
+        req: CreateCommitV2HttpRequest,
+    ) -> Result<CreateCommitV2Result, ApiError> {
+        let (asset_id, work_dir, child_variant_dirs) = {
+            let engine = self.lock_engine()?;
+            let db = engine.db();
+            let (aid, opt_vid) = db.resolve_asset_ids(id_or_variant)?;
+            let vid = opt_vid.ok_or_else(|| {
+                ApiError::bad_request(format!("Asset {aid} has no associated variant"))
+            })?;
+            let variant = db.get_variant(&vid)?;
+            let child_dirs = if req.source_dir.is_some() {
+                HashSet::new()
+            } else {
+                collect_other_variant_dir_keys(db, &vid)?
+            };
+            let dir = req
+                .source_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(variant.work_dir));
+            (aid, dir, child_dirs)
+        };
+
+        if !work_dir.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "Commit source directory does not exist: {}",
+                work_dir.display()
+            )));
+        }
+
+        let mut files = collect_variant_snapshot_files(&work_dir, &child_variant_dirs)?;
+        if let Some(ref inc) = req.include_paths {
+            if !inc.is_empty() {
+                let inc_set: HashSet<String> = inc
+                    .iter()
+                    .filter_map(|p| normalize_rel_path(p).ok())
+                    .map(|p| p.to_ascii_lowercase())
+                    .collect();
+                files.retain(|f| inc_set.contains(&f.rel_path.to_ascii_lowercase()));
+            }
+        }
+        if files.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "No trackable files found in {}",
+                work_dir.display()
+            )));
+        }
+
+        let pmx_stats = select_primary_pmx_from_inputs(&files)
+            .and_then(|p| parse_pmx_summary_file(Path::new(&p.abs_source_path)).ok())
+            .map(|summary| map_pmx_stats(&summary.stats));
+
+        let engine = self.lock_engine()?;
+        Ok(engine.create_commit_v2(CreateCommitV2Input {
+            asset_id,
+            branch_name: req.branch_name,
+            expected_head_id: req.expected_head_id,
+            idempotency_key: req.idempotency_key,
+            version_label: req.version_label,
+            message: req.message,
+            is_release: req.is_release,
+            source_type: SourceType::Snapshot,
+            source_ref: None,
+            thumbnail_path: None,
+            pmx_stats,
+            files,
+        })?)
+    }
+
+    pub fn preview_merge_v2(
+        &self,
+        req: MergePreviewV2Request,
+    ) -> Result<MergePreviewResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.preview_merge(
+            &req.asset_id,
+            &req.source_ref_or_commit,
+            &req.target_branch,
+        )?)
+    }
+
+    pub fn commit_merge_v2(&self, req: MergeCommitInput) -> Result<MergeCommitResult, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.commit_merge(req)?)
+    }
+
+    pub fn get_commit_manifest_v2(
+        &self,
+        commit_id: &str,
+    ) -> Result<CommitManifestResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.get_commit_manifest(commit_id)?)
+    }
+
+    /// Resolves a commit file strictly from CAS via unified `archive_reader` (100% offline-safe).
+    pub fn open_commit_file_v2(
+        &self,
+        commit_id: &str,
+        file_id: &str,
+    ) -> Result<(VersionFile, ArchivedFileHandle), ApiError> {
+        let engine = self.lock_engine()?;
+        let _ = engine.db().get_version(commit_id)?;
+        let files = engine.db().list_version_files(commit_id)?;
+        let vf = files
+            .into_iter()
+            .find(|f| f.id == file_id)
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "File {file_id} does not belong to commit {commit_id}"
+                ))
+            })?;
+        let handle = engine.open_archived_file(&vf.blake3_hash)?;
+        Ok((vf, handle))
+    }
+
+    pub fn create_download_plan_v2(
+        &self,
+        req: DownloadPlanRequest,
+    ) -> Result<DownloadPlanResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let frozen = build_download_plan(&engine, req)?;
+        let resp = frozen.response.clone();
+        self.v2_registry.store_download_plan(frozen);
+        Ok(resp)
+    }
+
+    pub fn execute_download_v2(
+        &self,
+        req: ExecuteDownloadRequest,
+    ) -> Result<ExecuteDownloadResponse, ApiError> {
+        let frozen = self.v2_registry.get_download_plan(&req.plan_id)?;
+        let engine = self.lock_engine()?;
+        let artifact = execute_download_plan(&engine, &frozen)?;
+        let resp = ExecuteDownloadResponse {
+            download_id: artifact.download_id.clone(),
+            plan_id: frozen.response.plan_id.clone(),
+            status: "ready".to_string(),
+            file_name: artifact.file_name.clone(),
+            format: frozen.response.format.clone(),
+            total_files: frozen.response.total_files,
+            total_bytes: artifact.total_bytes,
+            blake3_hash: artifact.blake3_hash.clone(),
+            download_url: format!("/api/v2/downloads/{}/content", artifact.download_id),
+            expires_at: artifact.expires_at_dt.to_rfc3339(),
+        };
+        self.v2_registry.store_artifact(artifact);
+        Ok(resp)
+    }
+
+    pub fn get_download_artifact_v2(
+        &self,
+        download_id: &str,
+    ) -> Result<ReadyDownloadArtifact, ApiError> {
+        self.v2_registry.get_artifact(download_id)
+    }
+
+    pub fn create_restore_plan_v2(
+        &self,
+        req: RestorePlanRequest,
+    ) -> Result<RestorePlanResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let frozen = build_restore_plan(&engine, req)?;
+        let resp = frozen.response.clone();
+        self.v2_registry.store_restore_plan(frozen);
+        Ok(resp)
+    }
+
+    pub fn execute_restore_v2(
+        &self,
+        req: ExecuteRestoreV2Request,
+    ) -> Result<ExecuteRestoreV2Response, ApiError> {
+        let engine = self.lock_engine()?;
+        let mut plan_resp = if let Some(ref pid) = req.plan_id {
+            self.v2_registry.get_restore_plan(pid)?.response
+        } else {
+            let commit_id = req.commit_id.ok_or_else(|| {
+                ApiError::bad_request("Either planId or commitId must be provided")
+            })?;
+            build_restore_plan(
+                &engine,
+                RestorePlanRequest {
+                    asset_id: req.asset_id,
+                    commit_id,
+                    target_dir: req.target_dir,
+                    mode: req.mode,
+                    in_place: req.in_place,
+                    create_safety_backup: req.create_safety_backup.unwrap_or(true),
+                },
+            )?
+            .response
+        };
+        if let Some(backup_flag) = req.create_safety_backup {
+            plan_resp.create_safety_backup = backup_flag;
+        }
+        execute_safe_restore(&engine, &plan_resp, req.backup_message)
+    }
+
     fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {
         self.engine
             .lock()
@@ -996,6 +1471,31 @@ impl AppState {
             .lock()
             .map_err(|_| ApiError::internal("Settings mutex poisoned"))
     }
+}
+
+fn detect_thumbnail_extension(bytes: &[u8], content_type: Option<&str>) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("image/png") {
+            return Some("png");
+        }
+        if lower.contains("image/jpeg") || lower.contains("image/jpg") {
+            return Some("jpg");
+        }
+        if lower.contains("image/webp") {
+            return Some("webp");
+        }
+    }
+    None
 }
 
 fn non_empty_path(s: &str) -> Option<PathBuf> {

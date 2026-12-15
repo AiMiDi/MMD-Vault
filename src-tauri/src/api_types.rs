@@ -306,3 +306,98 @@ pub struct SyncPullResponse {
     pub target_dir: Option<String>,
     pub safety_backup_version_id: Option<String>,
 }
+
+// -----------------------------------------------------------------------------
+// Variant Organization & Thumbnail Upload DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateVariantHttpRequest {
+    pub name: Option<String>,
+    pub character_name: Option<String>,
+    pub skin_name: Option<String>,
+    pub work_dir: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadThumbnailResponse {
+    pub variant_id: String,
+    pub thumbnail_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteVariantResponse {
+    pub deleted: bool,
+    pub variant_id: String,
+}
+
+// -----------------------------------------------------------------------------
+// M1 / M2 /api/v2 HTTP & IPC DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesV2Response {
+    pub api_version: u32,
+    pub storage_layouts: Vec<String>,
+    pub supports_branch_graph: bool,
+    pub supports_merge: bool,
+    pub supports_range_download: bool,
+    pub supports_zip64: bool,
+    pub can_launch_desktop_apps: bool,
+    pub mode: String,
+    pub platform: String,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRefV2Request {
+    pub kind: String, // "branch" | "tag"
+    pub name: String,
+    pub from_commit_id: String,
+    #[serde(default)]
+    pub is_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRefV2Response {
+    pub deleted: bool,
+    pub asset_id: String,
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCommitV2HttpRequest {
+    #[serde(default = "default_main_branch_req")]
+    pub branch_name: String,
+    pub expected_head_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub is_release: bool,
+    pub include_paths: Option<Vec<String>>,
+    pub source_dir: Option<String>,
+}
+
+fn default_main_branch_req() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreviewV2Request {
+    pub asset_id: String,
+    pub source_ref_or_commit: String,
+    pub target_branch: String,
+}

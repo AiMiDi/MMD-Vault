@@ -95,6 +95,11 @@ impl CasStore {
         Ok(None)
     }
 
+    /// Computes hex-encoded BLAKE3 digest of an in-memory byte slice.
+    pub fn hash_bytes(data: &[u8]) -> String {
+        blake3::hash(data).to_hex().to_string()
+    }
+
     /// Streaming BLAKE3 hash of a file on disk without loading it into RAM.
     pub fn hash_file(path: &Path) -> VaultResult<(String, u64)> {
         let file = File::open(path)?;

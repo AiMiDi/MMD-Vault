@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw, WifiOff } from 'lucide-react';
-import { ApiUnavailableError, vaultApi } from './api/vaultApi';
+import {
+  ApiUnavailableError,
+  HeadMovedError,
+  V1_FALLBACK_CAPABILITIES,
+  vaultApi,
+} from './api/vaultApi';
 import { BottomDock } from './components/BottomDock';
 import { ModelGrid } from './components/ModelGrid';
 import { Sidebar, type NavSelection } from './components/Sidebar';
@@ -8,23 +13,38 @@ import { ToastHost, type ToastMessage } from './components/ToastHost';
 import { TopHeader } from './components/TopHeader';
 import { VersionInspector } from './components/VersionInspector';
 import { CompareModal } from './components/modals/CompareModal';
+import { CreateBranchModal } from './components/modals/CreateBranchModal';
+import { DownloadModal } from './components/modals/DownloadModal';
 import { ExportModal } from './components/modals/ExportModal';
-import { RestoreModal } from './components/modals/RestoreModal';
+import { MergeModal } from './components/modals/MergeModal';
+import { RestoreModal, type RestoreSubmitPayload } from './components/modals/RestoreModal';
 import { SettingsModal } from './components/modals/SettingsModal';
-import { SnapshotModal } from './components/modals/SnapshotModal';
+import {
+  SnapshotModal,
+  type HeadConflictState,
+  type SnapshotSubmitOptions,
+} from './components/modals/SnapshotModal';
 import { TextureBrowserModal } from './components/modals/TextureBrowserModal';
 import { formatBytes } from './utils/format';
 import type {
   AppSettings,
+  AssetGraphResponse,
+  CapabilitiesV2,
   CardSizeKey,
+  CommitManifestFile,
+  CreateRefRequest,
   CreateVersionRequest,
+  DownloadPlanRequest,
   ExportReleaseRequest,
   ExportReleaseResponse,
   ExternalApp,
+  GraphCommitNode,
   LibraryTreeResponse,
+  MergeCommitRequest,
   NasTestResponse,
   QuickFilterKey,
-  RestoreVersionRequest,
+  RefKind,
+  RestorePlanRequest,
   SortKey,
   TextureItem,
   VariantDetailResponse,
@@ -55,6 +75,7 @@ export function App() {
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [canLaunchDesktop, setCanLaunchDesktop] = useState(true);
+  const [capabilities, setCapabilities] = useState<CapabilitiesV2>(V1_FALLBACK_CAPABILITIES);
 
   // Navigation, search, filter, sort
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
@@ -63,9 +84,10 @@ export function App() {
   const [sortKey, setSortKey] = useState<SortKey>('updatedAt');
   const [cardSize, setCardSize] = useState<CardSizeKey>('medium');
 
-  // Selected variant & detail
+  // Selected variant, detail & v2 DAG graph
   const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
   const [variantDetail, setVariantDetail] = useState<VariantDetailResponse | null>(null);
+  const [assetGraph, setAssetGraph] = useState<AssetGraphResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [compareSelection, setCompareSelection] = useState<string[]>([]);
@@ -79,6 +101,16 @@ export function App() {
   // Modal states
   const [snapshotOpen, setSnapshotOpen] = useState(false);
   const [snapshotSubmitting, setSnapshotSubmitting] = useState(false);
+  const [headConflict, setHeadConflict] = useState<HeadConflictState | null>(null);
+
+  const [branchModalCommit, setBranchModalCommit] = useState<GraphCommitNode | null>(null);
+  const [branchSubmitting, setBranchSubmitting] = useState(false);
+
+  const [downloadModalCommit, setDownloadModalCommit] = useState<GraphCommitNode | null>(null);
+  const [manifestFiles, setManifestFiles] = useState<CommitManifestFile[]>([]);
+  const [manifestLoading, setManifestLoading] = useState(false);
+
+  const [mergeOpen, setMergeOpen] = useState(false);
 
   const [compareOpen, setCompareOpen] = useState(false);
   const [comparePair, setComparePair] = useState<{ fromId: string; toId: string }>({
@@ -160,22 +192,74 @@ export function App() {
       : variantDetail.workingFiles;
   }, [variantDetail]);
 
+  const v2Enabled =
+    offlineDemo || (capabilities.apiVersion >= 2 && capabilities.supportsBranchGraph);
+
+  const selectedCommit: GraphCommitNode | null = useMemo(() => {
+    const commits = assetGraph?.commits ?? [];
+    if (commits.length > 0) {
+      return (
+        commits.find((c) => c.id === selectedVersionId) ??
+        commits.find((c) => c.id === variantDetail?.variant.activeVersionId) ??
+        commits[0]
+      );
+    }
+    if (!selectedVersion) return null;
+    return {
+      id: selectedVersion.id,
+      variantId: selectedVersion.variantId,
+      parents: selectedVersion.parentVersionId ? [selectedVersion.parentVersionId] : [],
+      branchName: selectedVersion.branchName,
+      versionLabel: selectedVersion.versionLabel,
+      message: selectedVersion.message,
+      isRelease: selectedVersion.isRelease,
+      sourceType: selectedVersion.sourceType,
+      sourceRef: selectedVersion.sourceRef,
+      thumbnailPath: selectedVersion.thumbnailPath,
+      totalRawSize: selectedVersion.totalRawSize,
+      totalStoredSize: selectedVersion.totalStoredSize,
+      fileCount: selectedVersion.fileCount,
+      pmxStats: selectedVersion.pmxStats,
+      availability: selectedVariant?.availability ?? 'archived',
+      branches: [],
+      tags: [],
+      createdAt: selectedVersion.createdAt,
+    };
+  }, [assetGraph, selectedVersionId, variantDetail, selectedVersion, selectedVariant]);
+
+  const branchHeads = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const ref of assetGraph?.refs ?? []) {
+      if (ref.kind === 'branch' && ref.targetVersionId) {
+        map[ref.name] = ref.targetVersionId;
+      }
+    }
+    return map;
+  }, [assetGraph]);
+
+  const activeAssetId =
+    assetGraph?.asset.id ?? selectedVariant?.assetId ?? selectedVariant?.id ?? '';
+
   const nasConfigured = Boolean(settings.remoteVaultUrl?.trim());
 
   // Initial & manual reload
   const loadLibraryAndSettings = useCallback(
     async (silent = false) => {
       try {
-        const [lib, cfg, health] = await Promise.all([
+        const [lib, cfg, health, caps] = await Promise.all([
           vaultApi.getLibrary(),
           vaultApi.getSettings().catch(() => vaultApi.demo.settings()),
           vaultApi.getHealth().catch(() => null),
+          vaultApi.getCapabilities().catch(() => ({ ...V1_FALLBACK_CAPABILITIES })),
         ]);
         setOfflineDemo(false);
         setLibrary(lib);
         setSettings(cfg);
+        setCapabilities(caps);
         if (health) {
           setCanLaunchDesktop(health.canLaunchDesktop);
+        } else if (typeof caps.canLaunchDesktopApps === 'boolean') {
+          setCanLaunchDesktop(caps.canLaunchDesktopApps);
         } else {
           setCanLaunchDesktop(!cfg.vaultRoot.startsWith('/'));
         }
@@ -199,6 +283,14 @@ export function App() {
       } catch (err) {
         if (err instanceof ApiUnavailableError) {
           setOfflineDemo(true);
+          setCapabilities({
+            apiVersion: 2,
+            storageLayouts: ['whole_blob'],
+            supportsBranchGraph: true,
+            supportsMerge: true,
+            supportsRangeDownload: true,
+            supportsZip64: true,
+          });
           const demoLib = vaultApi.demo.library();
           setLibrary(demoLib);
           setSettings(vaultApi.demo.settings());
@@ -221,29 +313,47 @@ export function App() {
     void loadLibraryAndSettings(true);
   }, [loadLibraryAndSettings]);
 
-  // Fetch variant detail whenever selectedVariantId changes
+  // Fetch variant detail + v2 DAG graph whenever selectedVariantId changes
   const loadVariantDetail = useCallback(
     async (variant: VariantSummary | null) => {
       if (!variant) {
         setVariantDetail(null);
+        setAssetGraph(null);
         setSelectedVersionId(null);
         return;
       }
 
       if (offlineDemo) {
         const demo = vaultApi.demo.variantDetail(variant.id);
+        const demoGraph = vaultApi.demo.assetGraph(variant.id);
         setVariantDetail(demo);
+        setAssetGraph(demoGraph);
         setSelectedVersionId(demo?.variant.activeVersionId ?? demo?.versions[0]?.id ?? null);
         return;
       }
 
       setDetailLoading(true);
       try {
-        const detail = await vaultApi.getVariantDetail(variant.id, variant);
+        const [detail, graph] = await Promise.all([
+          vaultApi.getVariantDetail(variant.id, variant),
+          capabilities.apiVersion >= 2 && capabilities.supportsBranchGraph
+            ? vaultApi.getAssetGraph(variant.assetId ?? variant.id).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         setVariantDetail(detail);
+        setAssetGraph(graph);
         setSelectedVersionId((prev) => {
-          if (prev && detail.versions.some((v) => v.id === prev)) return prev;
-          return detail.variant.activeVersionId ?? detail.versions[0]?.id ?? null;
+          const allIds = new Set([
+            ...detail.versions.map((v) => v.id),
+            ...(graph?.commits.map((c) => c.id) ?? []),
+          ]);
+          if (prev && allIds.has(prev)) return prev;
+          return (
+            detail.variant.activeVersionId ??
+            graph?.commits[0]?.id ??
+            detail.versions[0]?.id ??
+            null
+          );
         });
       } catch (err) {
         pushToast(
@@ -255,13 +365,13 @@ export function App() {
         setDetailLoading(false);
       }
     },
-    [offlineDemo, pushToast],
+    [offlineDemo, capabilities.apiVersion, capabilities.supportsBranchGraph, pushToast],
   );
 
   useEffect(() => {
     setCompareSelection([]);
     void loadVariantDetail(selectedVariant);
-  }, [selectedVariant?.id, offlineDemo]);
+  }, [selectedVariant?.id, offlineDemo, capabilities.apiVersion]);
 
   // Filtered & sorted variants for Center Grid
   const { visibleVariants, breadcrumb } = useMemo(() => {
@@ -456,15 +566,19 @@ export function App() {
     }
   };
 
-  const handleCreateSnapshot = async (req: CreateVersionRequest, pushToNas: boolean) => {
+  const handleCreateSnapshot = async (
+    req: CreateVersionRequest,
+    opts: SnapshotSubmitOptions,
+  ) => {
     if (!selectedVariant) return;
     setSnapshotSubmitting(true);
+    setHeadConflict(null);
     try {
       if (offlineDemo) {
         const newVer: VersionRecord = {
           id: `demo-ver-${Date.now()}`,
           variantId: selectedVariant.id,
-          parentVersionId: variantDetail?.versions[0]?.id ?? null,
+          parentVersionId: opts.expectedHeadId ?? variantDetail?.versions[0]?.id ?? null,
           branchName: req.branchName,
           versionLabel: req.versionLabel || 'v1.5',
           message: req.message,
@@ -493,18 +607,79 @@ export function App() {
               }
             : prev,
         );
+        setAssetGraph((prev) => {
+          if (!prev) return prev;
+          const node: GraphCommitNode = {
+            id: newVer.id,
+            variantId: newVer.variantId,
+            assetId: prev.asset.id,
+            parents: newVer.parentVersionId ? [newVer.parentVersionId] : [],
+            branchName: newVer.branchName,
+            versionLabel: newVer.versionLabel,
+            message: newVer.message,
+            isRelease: newVer.isRelease,
+            sourceType: 'snapshot',
+            sourceRef: null,
+            thumbnailPath: null,
+            totalRawSize: newVer.totalRawSize,
+            totalStoredSize: newVer.totalStoredSize,
+            fileCount: newVer.fileCount,
+            pmxStats: newVer.pmxStats,
+            availability: 'archived',
+            branches: [newVer.branchName],
+            tags: [],
+            createdAt: newVer.createdAt,
+          };
+          const updatedRefs = prev.refs.some(
+            (r) => r.kind === 'branch' && r.name === newVer.branchName,
+          )
+            ? prev.refs.map((r) =>
+                r.kind === 'branch' && r.name === newVer.branchName
+                  ? { ...r, targetVersionId: newVer.id, generation: r.generation + 1 }
+                  : r,
+              )
+            : [
+                ...prev.refs,
+                {
+                  assetId: prev.asset.id,
+                  kind: 'branch' as const,
+                  name: newVer.branchName,
+                  targetVersionId: newVer.id,
+                  generation: 1,
+                  isProtected: false,
+                  createdAt: newVer.createdAt,
+                  updatedAt: newVer.createdAt,
+                },
+              ];
+          return {
+            ...prev,
+            refs: updatedRefs,
+            commits: [node, ...prev.commits],
+          };
+        });
         setSelectedVersionId(newVer.id);
         setSnapshotOpen(false);
         pushToast(
           'success',
           `离线演示：已创建快照 ${newVer.versionLabel}`,
-          pushToNas ? '已模拟同步至 NAS 远程历史仓库' : undefined,
+          opts.pushToNas ? '已模拟同步至 NAS 远程历史仓库' : undefined,
         );
         return;
       }
 
-      const created = await vaultApi.createVersion(selectedVariant.id, req);
+      const created = v2Enabled
+        ? await vaultApi.createCommitV2(activeAssetId || selectedVariant.id, {
+            branchName: req.branchName,
+            expectedHeadId: opts.expectedHeadId,
+            idempotencyKey: opts.idempotencyKey,
+            message: req.message,
+            versionLabel: req.versionLabel,
+            isRelease: req.isRelease,
+          })
+        : await vaultApi.createVersion(selectedVariant.id, req);
+
       setSnapshotOpen(false);
+      setHeadConflict(null);
       await loadLibraryAndSettings(true);
       await loadVariantDetail(selectedVariant);
       setSelectedVersionId(created.id);
@@ -513,19 +688,227 @@ export function App() {
         `快照 ${created.versionLabel} 创建成功`,
         `${created.fileCount} 个文件已通过 BLAKE3 去重归档`,
       );
-      if (pushToNas && settings.remoteVaultUrl?.trim()) {
+      if (opts.pushToNas && settings.remoteVaultUrl?.trim()) {
         await handlePushVersionToNas(created);
       }
     } catch (err) {
-      pushToast(
-        'error',
-        '创建版本快照失败',
-        err instanceof Error ? err.message : String(err),
-      );
+      if (err instanceof HeadMovedError) {
+        setHeadConflict({
+          expectedHeadId: err.expectedHeadId,
+          actualHeadId: err.actualHeadId,
+          message: err.message,
+        });
+        pushToast('error', '目标分支已有新提交 (HEAD_MOVED)', '请刷新最新头或从当前基线另开分支');
+      } else {
+        pushToast(
+          'error',
+          '创建版本快照失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
     } finally {
       setSnapshotSubmitting(false);
     }
   };
+
+  const handleCreateRefSubmit = async (req: CreateRefRequest) => {
+    if (!selectedVariant) return;
+    setBranchSubmitting(true);
+    try {
+      if (offlineDemo) {
+        setAssetGraph((prev) => {
+          if (!prev) return prev;
+          const nowIso = new Date().toISOString();
+          return {
+            ...prev,
+            refs: [
+              ...prev.refs,
+              {
+                id: `demo-ref-${Date.now()}`,
+                assetId: prev.asset.id,
+                kind: req.kind,
+                name: req.name,
+                targetVersionId: req.fromCommitId,
+                generation: 1,
+                isProtected: Boolean(req.isProtected),
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+            ],
+            commits: prev.commits.map((c) =>
+              c.id === req.fromCommitId
+                ? {
+                    ...c,
+                    branches:
+                      req.kind === 'branch' ? Array.from(new Set([...c.branches, req.name])) : c.branches,
+                    tags: req.kind === 'tag' ? Array.from(new Set([...c.tags, req.name])) : c.tags,
+                  }
+                : c,
+            ),
+          };
+        });
+        setBranchModalCommit(null);
+        pushToast(
+          'success',
+          req.kind === 'branch' ? `已创建分支 ${req.name}` : `已创建标签 ${req.name}`,
+          '0 字节新增 · 主线与工作目录保持原状',
+        );
+        return;
+      }
+
+      await vaultApi.createRef(activeAssetId || selectedVariant.id, req);
+      setBranchModalCommit(null);
+      await loadVariantDetail(selectedVariant);
+      pushToast(
+        'success',
+        req.kind === 'branch' ? `已创建分支 ${req.name}` : `已创建固定标签 ${req.name}`,
+        '仅插入引用指针（0 字节新增），主线与本地工作目录未改动',
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        req.kind === 'branch' ? '创建分支失败' : '创建标签失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setBranchSubmitting(false);
+    }
+  };
+
+  const handleDeleteRef = async (kind: RefKind, name: string) => {
+    if (!selectedVariant) return;
+    try {
+      if (offlineDemo) {
+        setAssetGraph((prev) =>
+          prev
+            ? {
+                ...prev,
+                refs: prev.refs.filter((r) => !(r.kind === kind && r.name === name)),
+                commits: prev.commits.map((c) => ({
+                  ...c,
+                  branches: kind === 'branch' ? c.branches.filter((b) => b !== name) : c.branches,
+                  tags: kind === 'tag' ? c.tags.filter((t) => t !== name) : c.tags,
+                })),
+              }
+            : prev,
+        );
+        pushToast('info', `已移除${kind === 'branch' ? '分支' : '标签'}指针 ${name}`, '提交历史与受保护标签已保留');
+        return;
+      }
+      await vaultApi.deleteRef(activeAssetId || selectedVariant.id, kind, name);
+      await loadVariantDetail(selectedVariant);
+      pushToast('info', `已删除${kind === 'branch' ? '分支' : '标签'}指针 ${name}`, '历史提交与固定标签仍完整保留');
+    } catch (err) {
+      pushToast(
+        'error',
+        '删除引用指针失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const handleOpenDownloadModal = async (commit: GraphCommitNode) => {
+    setDownloadModalCommit(commit);
+    if (!selectedVariant) return;
+    if (offlineDemo) {
+      setManifestFiles(vaultApi.demo.manifest(selectedVariant.id, commit.id).files);
+      return;
+    }
+    setManifestLoading(true);
+    try {
+      const m = await vaultApi.getCommitManifest(commit.id);
+      setManifestFiles(m.files);
+    } catch (err) {
+      setManifestFiles([]);
+      pushToast(
+        'error',
+        '加载版本文件清单失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setManifestLoading(false);
+    }
+  };
+
+  const handleRequestDownloadPlan = useCallback(
+    async (req: DownloadPlanRequest) => {
+      if (offlineDemo && selectedVariant) {
+        return vaultApi.demo.downloadPlan(selectedVariant.id, req);
+      }
+      return vaultApi.createDownloadPlan(req);
+    },
+    [offlineDemo, selectedVariant],
+  );
+
+  const handleExecuteDownload = useCallback(
+    async (planId: string) => {
+      if (offlineDemo) {
+        return {
+          downloadId: planId,
+          status: 'ready',
+          fileName: `${selectedVariant?.name ?? 'model'}_${downloadModalCommit?.versionLabel ?? 'v1'}.zip`,
+          totalBytes: 24_800_000,
+          blake3Hash: '3f118b0c72a45d9e',
+          downloadUrl: '#demo-download',
+        };
+      }
+      const res = await vaultApi.executeDownload(planId);
+      pushToast('success', '历史版本包已准备就绪', res.fileName);
+      return res;
+    },
+    [offlineDemo, selectedVariant?.name, downloadModalCommit?.versionLabel, pushToast],
+  );
+
+  const handlePreviewMerge = useCallback(
+    async (assetId: string, sourceRefOrCommit: string, targetBranch: string) => {
+      if (offlineDemo) {
+        return vaultApi.demo.mergePreview(assetId, sourceRefOrCommit, targetBranch);
+      }
+      return vaultApi.previewMerge(assetId, sourceRefOrCommit, targetBranch);
+    },
+    [offlineDemo],
+  );
+
+  const handleCommitMerge = async (req: MergeCommitRequest) => {
+    if (!selectedVariant) return;
+    try {
+      if (offlineDemo) {
+        setMergeOpen(false);
+        pushToast('success', `离线演示：已合并 ${req.sourceRefOrCommit} 至 ${req.targetBranch}`);
+        return;
+      }
+      const res = await vaultApi.commitMerge(req);
+      setMergeOpen(false);
+      await loadLibraryAndSettings(true);
+      await loadVariantDetail(selectedVariant);
+      setSelectedVersionId(res.versionId);
+      pushToast(
+        'success',
+        `已创建双父合并提交 ${res.versionLabel}`,
+        `目标分支 ${res.targetBranch}，父节点 ${res.parents.length} 个`,
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '合并分支失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const handleRequestRestorePlan = useCallback(
+    async (req: RestorePlanRequest) => {
+      if (offlineDemo && selectedVariant) {
+        return vaultApi.demo.restorePlan(
+          selectedVariant.workDir,
+          req,
+          restoreTarget?.versionLabel,
+        );
+      }
+      return vaultApi.createRestorePlan(req);
+    },
+    [offlineDemo, selectedVariant, restoreTarget?.versionLabel],
+  );
 
   const runCompare = useCallback(
     async (fromId: string, toId: string) => {
@@ -567,7 +950,7 @@ export function App() {
     void runCompare(fromId, toId);
   };
 
-  const handleRestoreSubmit = async (req: RestoreVersionRequest) => {
+  const handleRestoreSubmit = async (req: RestoreSubmitPayload) => {
     if (!restoreTarget) return;
     setRestoreSubmitting(true);
     try {
@@ -576,12 +959,25 @@ export function App() {
         pushToast(
           'success',
           `离线演示：已模拟恢复 ${restoreTarget.versionLabel}`,
-          req.createSafetyBackup ? '已模拟生成 safety-backup 安全备份' : undefined,
+          req.targetDir
+            ? `已还原到独立目录 ${req.targetDir}`
+            : req.createSafetyBackup
+              ? '已模拟生成 safety-backup 安全备份'
+              : undefined,
         );
         return;
       }
 
-      const res = await vaultApi.restoreVersion(restoreTarget.id, req);
+      const res = v2Enabled
+        ? await vaultApi.executeRestoreV2({
+            planId: req.planId,
+            commitId: restoreTarget.id,
+            targetDir: req.targetDir,
+            inPlace: req.inPlace,
+            mode: req.mode,
+            createSafetyBackup: req.createSafetyBackup,
+          })
+        : await vaultApi.restoreVersion(restoreTarget.id, req);
       setRestoreTarget(null);
       await loadLibraryAndSettings(true);
       if (selectedVariant) await loadVariantDetail(selectedVariant);
@@ -927,21 +1323,30 @@ export function App() {
         <VersionInspector
           variant={selectedVariant}
           detail={variantDetail}
+          graph={assetGraph}
+          v2Enabled={v2Enabled}
           loading={detailLoading}
-          selectedVersionId={selectedVersion?.id ?? null}
+          selectedVersionId={selectedCommit?.id ?? selectedVersion?.id ?? null}
           onSelectVersion={setSelectedVersionId}
           compareSelection={compareSelection}
           onToggleCompareSelection={toggleCompareSelection}
           onClearCompareSelection={() => setCompareSelection([])}
           onOpenCompare={handleOpenCompare}
           onOpenRestore={(ver) => setRestoreTarget(ver)}
+          onOpenCreateBranch={(commit) => setBranchModalCommit(commit)}
+          onOpenDownload={(commit) => void handleOpenDownloadModal(commit)}
+          onOpenMerge={() => setMergeOpen(true)}
+          onDeleteRef={(kind, name) => void handleDeleteRef(kind, name)}
           onToggleRelease={handleToggleRelease}
           onImportSavePoints={handleImportSavePoints}
           importingSavePoints={importingSavePoints}
           nasConfigured={nasConfigured}
           pushingToNas={pushingToNas}
           onPushToNas={(ver) => void handlePushVersionToNas(ver)}
-          onOpenSnapshot={() => setSnapshotOpen(true)}
+          onOpenSnapshot={() => {
+            setHeadConflict(null);
+            setSnapshotOpen(true);
+          }}
           onOpenFolder={(p) => handleLaunchApp('explorer', p)}
           onCopyPath={handleCopyPath}
         />
@@ -953,6 +1358,7 @@ export function App() {
         selectedVersion={selectedVersion}
         files={activeFiles}
         canLaunchDesktop={canLaunchDesktop}
+        v2Enabled={v2Enabled}
         onLaunchApp={handleLaunchApp}
         onCopyPath={handleCopyPath}
         onOpenTextures={handleOpenTextures}
@@ -960,19 +1366,76 @@ export function App() {
           setExportResult(null);
           setExportOpen(true);
         }}
+        onOpenDownload={() => selectedCommit && void handleOpenDownloadModal(selectedCommit)}
+        onOpenCreateBranch={() => selectedCommit && setBranchModalCommit(selectedCommit)}
       />
 
       {/* 6. Rich Modals */}
       <SnapshotModal
         open={snapshotOpen}
-        onClose={() => setSnapshotOpen(false)}
+        onClose={() => {
+          setSnapshotOpen(false);
+          setHeadConflict(null);
+        }}
         variant={selectedVariant}
         detail={variantDetail}
+        branchHeads={branchHeads}
+        defaultBranchName={selectedCommit?.branchName}
+        headConflict={headConflict}
+        onRefreshHead={async () => {
+          if (selectedVariant) await loadVariantDetail(selectedVariant);
+        }}
+        onBranchFromBaseline={(fromCommitId) => {
+          setSnapshotOpen(false);
+          setHeadConflict(null);
+          const target =
+            assetGraph?.commits.find((c) => c.id === fromCommitId) ?? selectedCommit;
+          if (target) setBranchModalCommit(target);
+        }}
+        onClearConflict={() => setHeadConflict(null)}
         submitting={snapshotSubmitting}
         nasConfigured={nasConfigured}
         nasUrl={settings.remoteVaultUrl}
         defaultAutoPushToNas={Boolean(settings.autoPushToNas)}
         onSubmit={handleCreateSnapshot}
+      />
+
+      <CreateBranchModal
+        open={Boolean(branchModalCommit)}
+        onClose={() => setBranchModalCommit(null)}
+        assetName={selectedVariant?.name ?? ''}
+        baseCommit={branchModalCommit}
+        existingNames={(assetGraph?.refs ?? []).map((r) => r.name)}
+        submitting={branchSubmitting}
+        onSubmit={handleCreateRefSubmit}
+      />
+
+      <DownloadModal
+        open={Boolean(downloadModalCommit)}
+        onClose={() => setDownloadModalCommit(null)}
+        assetId={activeAssetId}
+        assetName={selectedVariant?.name ?? ''}
+        commit={downloadModalCommit}
+        allCommits={assetGraph?.commits ?? []}
+        manifestFiles={manifestFiles}
+        manifestLoading={manifestLoading}
+        onRequestPlan={handleRequestDownloadPlan}
+        onExecuteDownload={handleExecuteDownload}
+      />
+
+      <MergeModal
+        open={mergeOpen}
+        onClose={() => setMergeOpen(false)}
+        assetId={activeAssetId}
+        assetName={selectedVariant?.name ?? ''}
+        branchRefs={(assetGraph?.refs ?? []).filter((r) => r.kind === 'branch')}
+        defaultSourceBranch={
+          selectedCommit?.branchName && selectedCommit.branchName !== 'main'
+            ? selectedCommit.branchName
+            : undefined
+        }
+        onPreviewMerge={handlePreviewMerge}
+        onCommitMerge={handleCommitMerge}
       />
 
       <CompareModal
@@ -992,9 +1455,12 @@ export function App() {
         open={Boolean(restoreTarget)}
         onClose={() => setRestoreTarget(null)}
         variant={selectedVariant}
+        assetId={activeAssetId}
         version={restoreTarget}
         defaultAutoBackup={settings.autoSafetyBackup}
+        v2Enabled={v2Enabled}
         submitting={restoreSubmitting}
+        onRequestPlan={handleRequestRestorePlan}
         onSubmit={handleRestoreSubmit}
       />
 

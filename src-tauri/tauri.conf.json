@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ModelManager",
+  "productName": "MMD Vault Manager",
   "version": "0.1.0",
   "identifier": "com.blender.model-manager",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "模型管理器 — 3D 角色资产与版本仓库",
+        "title": "MMD Vault Manager — 3D 角色资产与版本仓库",
         "width": 1440,
         "height": 900,
         "minWidth": 1080,

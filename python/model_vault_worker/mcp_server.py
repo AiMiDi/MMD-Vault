@@ -10,15 +10,18 @@ LSP-style `Content-Length` framed stdio automatically.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
+from .blake3_verify import blake3_hex_file
 
 DEFAULT_API_URL = "http://127.0.0.1:17420"
 SERVER_NAME = "model-vault-mcp"
@@ -35,10 +38,17 @@ JSONRPC_INTERNAL_ERROR = -32603
 class ApiError(RuntimeError):
     """Raised when the local Model Manager HTTP API returns an error or is unreachable."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None, body: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        body: Any = None,
+        error_code: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.body = body
+        self.error_code = error_code
 
 
 class ModelVaultApiClient:
@@ -63,11 +73,12 @@ class ModelVaultApiClient:
             except ValueError:
                 self.timeout = 300.0
 
-    def request_json(
+    def request_raw(
         self,
         method: str,
         path: str,
-        payload: Optional[Dict[str, Any]] = None,
+        data: Optional[bytes] = None,
+        content_type: Optional[str] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
         headers = {
@@ -77,10 +88,8 @@ class ModelVaultApiClient:
         if self.api_token:
             headers["X-Vault-Token"] = self.api_token
             headers["Authorization"] = f"Bearer {self.api_token}"
-        data: Optional[bytes] = None
-        if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
+        if content_type:
+            headers["Content-Type"] = content_type
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
@@ -100,21 +109,181 @@ class ModelVaultApiClient:
                 parsed_body = json.loads(err_body_raw)
             except Exception:
                 pass
-            detail = (
-                parsed_body.get("error") or parsed_body.get("message")
-                if isinstance(parsed_body, dict)
-                else err_body_raw
-            )
+            error_code = None
+            if isinstance(parsed_body, dict):
+                error_code = parsed_body.get("errorCode") or parsed_body.get("code")
+                detail = parsed_body.get("error") or parsed_body.get("message") or exc.reason
+            else:
+                detail = err_body_raw or exc.reason
+            if error_code:
+                msg = (
+                    f"HTTP {exc.code} [{error_code}] calling {method.upper()} {path}: {detail}\n"
+                    f"{json.dumps(parsed_body, ensure_ascii=False)}"
+                )
+            else:
+                msg = f"HTTP {exc.code} calling {method.upper()} {path}: {detail}"
             raise ApiError(
-                f"HTTP {exc.code} calling {method.upper()} {path}: {detail or exc.reason}",
+                msg,
                 status_code=exc.code,
                 body=parsed_body,
+                error_code=str(error_code) if error_code else None,
             ) from exc
         except urllib.error.URLError as exc:
             raise ApiError(
                 f"Cannot reach Model Manager API at {self.base_url} ({exc.reason}). "
                 "Ensure the Model Manager desktop app or vault-server is running."
             ) from exc
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        data: Optional[bytes] = None
+        content_type: Optional[str] = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        return self.request_raw(method, path, data=data, content_type=content_type)
+
+    def download_to_file(
+        self,
+        path_or_url: str,
+        output_path: str | os.PathLike[str],
+        expected_bytes: Optional[int] = None,
+        expected_blake3: Optional[str] = None,
+        default_filename: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Stream a binary download to `output_path` atomically and verify byte length & BLAKE3 hash."""
+        url = (
+            path_or_url
+            if path_or_url.startswith(("http://", "https://"))
+            else f"{self.base_url}{path_or_url}"
+        )
+        headers = {
+            "Accept": "*/*",
+            "User-Agent": f"{SERVER_NAME}/{__version__}",
+        }
+        if self.api_token:
+            headers["X-Vault-Token"] = self.api_token
+            headers["Authorization"] = f"Bearer {self.api_token}"
+
+        raw_out = str(output_path)
+        out_path = Path(raw_out)
+        if out_path.is_dir() or raw_out.endswith(("/", "\\")):
+            fname = os.path.basename(default_filename or "download.zip") or "download.zip"
+            out_path = out_path / fname
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_name(f".{out_path.name}.mvpart.{os.getpid()}")
+
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        sha256 = hashlib.sha256()
+        bytes_written = 0
+        resp_etag: Optional[str] = None
+        resp_content_len: Optional[int] = None
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw_etag = resp.headers.get("ETag")
+                if raw_etag:
+                    resp_etag = raw_etag.strip().strip('"').removeprefix("W/").strip('"')
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    resp_content_len = int(cl)
+
+                with open(tmp_path, "wb") as dst:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        sha256.update(chunk)
+                        bytes_written += len(chunk)
+
+            if resp_content_len is not None and bytes_written != resp_content_len:
+                raise ApiError(
+                    f"Download truncated for {path_or_url}: received {bytes_written} bytes, "
+                    f"expected Content-Length {resp_content_len}",
+                    error_code="CORRUPT_DOWNLOAD",
+                )
+            if expected_bytes is not None and bytes_written != int(expected_bytes):
+                raise ApiError(
+                    f"Download byte length mismatch for {path_or_url}: received {bytes_written} bytes, "
+                    f"expected {expected_bytes}",
+                    error_code="CORRUPT_DOWNLOAD",
+                )
+
+            computed_b3, hash_method = blake3_hex_file(tmp_path)
+            target_b3 = (expected_blake3 or "").strip().lower() or None
+            hash_verified = False
+
+            if target_b3:
+                if computed_b3 is not None:
+                    if computed_b3.lower() != target_b3:
+                        raise ApiError(
+                            f"Download BLAKE3 hash mismatch for {path_or_url}: "
+                            f"expected {target_b3}, got {computed_b3}",
+                            error_code="CORRUPT_DOWNLOAD",
+                        )
+                    hash_verified = True
+                elif resp_etag and resp_etag.lower() == target_b3:
+                    hash_method = "etag_and_length"
+                    hash_verified = True
+
+            os.replace(tmp_path, out_path)
+            return {
+                "outputPath": str(out_path.resolve()),
+                "bytesWritten": bytes_written,
+                "expectedBytes": expected_bytes if expected_bytes is not None else resp_content_len,
+                "blake3Hash": target_b3 or computed_b3,
+                "computedBlake3": computed_b3,
+                "sha256": sha256.hexdigest(),
+                "etag": resp_etag,
+                "hashVerified": hash_verified,
+                "hashMethod": hash_method,
+            }
+        except urllib.error.HTTPError as exc:
+            err_body_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            parsed_body: Any = err_body_raw
+            try:
+                parsed_body = json.loads(err_body_raw)
+            except Exception:
+                pass
+            error_code = (
+                parsed_body.get("errorCode") or parsed_body.get("code")
+                if isinstance(parsed_body, dict)
+                else None
+            )
+            detail = (
+                parsed_body.get("error") or parsed_body.get("message")
+                if isinstance(parsed_body, dict)
+                else err_body_raw
+            )
+            if error_code:
+                msg = (
+                    f"HTTP {exc.code} [{error_code}] downloading {path_or_url}: {detail or exc.reason}\n"
+                    f"{json.dumps(parsed_body, ensure_ascii=False)}"
+                )
+            else:
+                msg = f"HTTP {exc.code} downloading {path_or_url}: {detail or exc.reason}"
+            raise ApiError(
+                msg,
+                status_code=exc.code,
+                body=parsed_body,
+                error_code=str(error_code) if error_code else None,
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise ApiError(
+                f"Cannot reach Model Manager API at {self.base_url} ({exc.reason}). "
+                "Ensure the Model Manager desktop app or vault-server is running."
+            ) from exc
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
@@ -205,6 +374,19 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Mark this snapshot as a formal release version.",
                     "default": False,
+                },
+                "expectedHeadId": {
+                    "type": "string",
+                    "description": (
+                        "Optional optimistic-concurrency head commit ID; when provided, routes to "
+                        "POST /api/v2/assets/:id/commits and returns HEAD_MOVED (409) if stale."
+                    ),
+                },
+                "idempotencyKey": {
+                    "type": "string",
+                    "description": (
+                        "Optional idempotency key for safe retries via POST /api/v2/assets/:id/commits."
+                    ),
                 },
             },
             "required": ["variantId"],
@@ -300,7 +482,288 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "organize_variant",
+        "description": (
+            "Rename, re-tag, or move a model variant to another character or skin "
+            "(upserts target character/skin if needed) (PATCH /api/variants/:id)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "variantId": {
+                    "type": "string",
+                    "description": "Target variant ID.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional new display name for the variant.",
+                },
+                "characterName": {
+                    "type": "string",
+                    "description": "Optional target character name (e.g. '安克雷奇').",
+                },
+                "skinName": {
+                    "type": "string",
+                    "description": "Optional target skin name (e.g. '睡衣').",
+                },
+                "workDir": {
+                    "type": "string",
+                    "description": "Optional updated working directory path.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement tag list (e.g. ['睡衣', 'PMX', 'Blender']).",
+                },
+            },
+            "required": ["variantId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_variant_thumbnail",
+        "description": (
+            "Upload a local PNG/JPEG/WebP image file as the cover thumbnail for a variant "
+            "(reads local file read-only and uploads raw bytes to PUT /api/variants/:id/thumbnail)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "variantId": {
+                    "type": "string",
+                    "description": "Target variant ID.",
+                },
+                "imagePath": {
+                    "type": "string",
+                    "description": "Absolute local path to a PNG, JPEG, or WebP cover image.",
+                },
+            },
+            "required": ["variantId", "imagePath"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "prune_empty_variants",
+        "description": (
+            "Delete all variants that have 0 version snapshots and clean up any resulting "
+            "empty skins or characters (POST /api/variants/prune-empty)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_asset_graph",
+        "description": (
+            "Retrieve the v2 branch/tag refs and full commit DAG (with multi-parent links, "
+            "file counts, sizes, and offline availability) for an asset or legacy variant ID "
+            "(GET /api/v2/assets/:id/graph)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Stable asset ID or legacy variant ID.",
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_branch_or_tag",
+        "description": (
+            "Create a lightweight branch or tag pointer from any historical commit "
+            "(0 bytes new model payload; does not mutate working files or move main) "
+            "(POST /api/v2/assets/:id/refs)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Stable asset ID or legacy variant ID.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["branch", "tag"],
+                    "description": "Reference kind: 'branch' or 'tag' (default: 'branch').",
+                    "default": "branch",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Branch or tag name (e.g. '实验/发片优化' or 'release-v2.0').",
+                },
+                "fromCommitId": {
+                    "type": "string",
+                    "description": "Historical commit/version ID to point to.",
+                },
+                "isProtected": {
+                    "type": "boolean",
+                    "description": "Protect this ref against accidental deletion (useful for formal tags).",
+                    "default": False,
+                },
+            },
+            "required": ["assetId", "name", "fromCommitId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "plan_version_download",
+        "description": (
+            "Create a frozen v2 download plan previewing files, total byte size, missing "
+            "dependencies, and path collisions for one or more locked commits without mutating "
+            "any branch head (POST /api/v2/downloads/plan)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "Explicit list of { assetId, commitId, fileIds? } entries.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "assetId": {"type": "string"},
+                            "commitId": {"type": "string"},
+                            "fileIds": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["assetId", "commitId"],
+                    },
+                },
+                "assetId": {
+                    "type": "string",
+                    "description": "Shorthand single-item asset ID (used when 'items' is omitted).",
+                },
+                "commitId": {
+                    "type": "string",
+                    "description": "Shorthand single-item commit/version ID (used when 'items' is omitted).",
+                },
+                "fileIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional specific fileIds for single-file download shorthand.",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": [
+                        "single",
+                        "with_dependencies",
+                        "full_project",
+                        "compare_ab",
+                        "release_package",
+                    ],
+                    "description": "Download bundle scope (default: 'full_project').",
+                    "default": "full_project",
+                },
+                "compareWithCommitId": {
+                    "type": "string",
+                    "description": "Second commit ID when scope is 'compare_ab'.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["zip", "raw"],
+                    "description": "Archive format: 'zip' (ZIP64) or 'raw' (single file) (default: 'zip').",
+                    "default": "zip",
+                },
+                "includeManifest": {
+                    "type": "boolean",
+                    "description": "Include deterministic manifest.json inside ZIP64 archive (default: true).",
+                    "default": True,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "download_version_package",
+        "description": (
+            "Execute a frozen v2 download plan (POST /api/v2/downloads) and stream the immutable "
+            "archive/file (GET /api/v2/downloads/:id/content) directly to an explicit local outputPath, "
+            "verifying downloaded byte length and BLAKE3 hash."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "outputPath": {
+                    "type": "string",
+                    "description": "Explicit local destination file path (or existing directory) to write.",
+                },
+                "planId": {
+                    "type": "string",
+                    "description": "Frozen planId returned by plan_version_download.",
+                },
+                "assetId": {
+                    "type": "string",
+                    "description": "Optional shorthand assetId if planId is omitted (auto-plans first).",
+                },
+                "commitId": {
+                    "type": "string",
+                    "description": "Optional shorthand commitId if planId is omitted (auto-plans first).",
+                },
+                "fileIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional fileIds when auto-planning.",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": [
+                        "single",
+                        "with_dependencies",
+                        "full_project",
+                        "compare_ab",
+                        "release_package",
+                    ],
+                    "default": "full_project",
+                },
+                "compareWithCommitId": {
+                    "type": "string",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["zip", "raw"],
+                    "default": "zip",
+                },
+                "includeManifest": {
+                    "type": "boolean",
+                    "default": True,
+                },
+                "allowIncomplete": {
+                    "type": "boolean",
+                    "description": "Proceed even if auto-plan reports missingDependencies (default: false).",
+                    "default": False,
+                },
+            },
+            "required": ["outputPath"],
+            "additionalProperties": False,
+        },
+    },
 ]
+
+
+def _detect_image_content_type(image_path: str, raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    ext = os.path.splitext(image_path)[1].lower()
+    if ext == ".png":
+        return "image/png"
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if ext == ".webp":
+        return "image/webp"
+    raise ValueError(f"Unsupported thumbnail format (expected PNG, JPEG, or WebP): {image_path}")
 
 
 def _filter_library_result(
@@ -395,6 +858,12 @@ class ModelVaultMcpServer:
             }
             if args.get("versionLabel"):
                 body["versionLabel"] = str(args["versionLabel"])
+            if args.get("expectedHeadId") is not None or args.get("idempotencyKey") is not None:
+                if args.get("expectedHeadId") is not None:
+                    body["expectedHeadId"] = str(args["expectedHeadId"])
+                if args.get("idempotencyKey") is not None:
+                    body["idempotencyKey"] = str(args["idempotencyKey"])
+                return self.api.request_json("POST", f"/api/v2/assets/{encoded_id}/commits", payload=body)
             return self.api.request_json("POST", f"/api/variants/{encoded_id}/versions", payload=body)
 
         if name == "compare_model_versions":
@@ -431,7 +900,163 @@ class ModelVaultMcpServer:
                 body["outputDir"] = str(args["outputDir"])
             return self.api.request_json("POST", f"/api/versions/{encoded_id}/export", payload=body)
 
+        if name == "organize_variant":
+            variant_id = args.get("variantId")
+            if variant_id is None or str(variant_id).strip() == "":
+                raise ValueError("Missing required argument: variantId")
+            encoded_id = urllib.parse.quote(str(variant_id), safe="")
+            body = {}
+            for field in ("name", "characterName", "skinName", "workDir"):
+                if args.get(field) is not None:
+                    body[field] = str(args[field])
+            if args.get("tags") is not None:
+                if not isinstance(args["tags"], list):
+                    raise ValueError("'tags' must be a list of strings")
+                body["tags"] = [str(t) for t in args["tags"]]
+            if not body:
+                raise ValueError("Provide at least one field to update (name, characterName, skinName, workDir, tags)")
+            return self.api.request_json("PATCH", f"/api/variants/{encoded_id}", payload=body)
+
+        if name == "update_variant_thumbnail":
+            variant_id = args.get("variantId")
+            image_path = args.get("imagePath")
+            if variant_id is None or str(variant_id).strip() == "":
+                raise ValueError("Missing required argument: variantId")
+            if not image_path or not str(image_path).strip():
+                raise ValueError("Missing required argument: imagePath")
+            img_p = os.fspath(str(image_path))
+            if not os.path.isfile(img_p):
+                raise ValueError(f"Image file not found: {img_p}")
+            with open(img_p, "rb") as f:
+                raw_bytes = f.read()
+            if not raw_bytes:
+                raise ValueError(f"Image file is empty: {img_p}")
+            content_type = _detect_image_content_type(img_p, raw_bytes)
+            encoded_id = urllib.parse.quote(str(variant_id), safe="")
+            return self.api.request_raw(
+                "PUT",
+                f"/api/variants/{encoded_id}/thumbnail",
+                data=raw_bytes,
+                content_type=content_type,
+            )
+
+        if name == "prune_empty_variants":
+            return self.api.request_json("POST", "/api/variants/prune-empty", payload={})
+
+        if name == "get_asset_graph":
+            asset_id = args.get("assetId")
+            if asset_id is None or str(asset_id).strip() == "":
+                raise ValueError("Missing required argument: assetId")
+            encoded_id = urllib.parse.quote(str(asset_id), safe="")
+            return self.api.request_json("GET", f"/api/v2/assets/{encoded_id}/graph")
+
+        if name == "create_branch_or_tag":
+            asset_id = args.get("assetId")
+            ref_name = args.get("name")
+            from_commit = args.get("fromCommitId")
+            if asset_id is None or str(asset_id).strip() == "":
+                raise ValueError("Missing required argument: assetId")
+            if not ref_name or not str(ref_name).strip():
+                raise ValueError("Missing required argument: name")
+            if not from_commit or not str(from_commit).strip():
+                raise ValueError("Missing required argument: fromCommitId")
+            kind = str(args.get("kind", "branch")).strip().lower()
+            if kind not in ("branch", "tag"):
+                raise ValueError("Argument 'kind' must be 'branch' or 'tag'")
+            encoded_id = urllib.parse.quote(str(asset_id), safe="")
+            body = {
+                "kind": kind,
+                "name": str(ref_name),
+                "fromCommitId": str(from_commit),
+                "isProtected": bool(args.get("isProtected", False)),
+            }
+            return self.api.request_json("POST", f"/api/v2/assets/{encoded_id}/refs", payload=body)
+
+        if name == "plan_version_download":
+            body = self._build_download_plan_payload(args)
+            return self.api.request_json("POST", "/api/v2/downloads/plan", payload=body)
+
+        if name == "download_version_package":
+            output_path = args.get("outputPath")
+            if not output_path or not str(output_path).strip():
+                raise ValueError("Missing required argument: outputPath")
+            plan_id = args.get("planId")
+            plan_res: Optional[Dict[str, Any]] = None
+            if not plan_id:
+                plan_payload = self._build_download_plan_payload(args)
+                plan_res = self.api.request_json("POST", "/api/v2/downloads/plan", payload=plan_payload)
+                collisions = plan_res.get("collisions") or []
+                if collisions:
+                    raise ApiError(
+                        f"HTTP 409 [PATH_COLLISION] download plan has {len(collisions)} path collisions\n"
+                        f"{json.dumps(plan_res, ensure_ascii=False)}",
+                        status_code=409,
+                        body=plan_res,
+                        error_code="PATH_COLLISION",
+                    )
+                missing_deps = plan_res.get("missingDependencies") or []
+                if missing_deps and not bool(args.get("allowIncomplete", False)):
+                    raise ApiError(
+                        f"HTTP 422 [MISSING_DEPENDENCY] download plan has {len(missing_deps)} missing dependencies "
+                        f"(pass allowIncomplete=true to download source anyway)\n"
+                        f"{json.dumps(plan_res, ensure_ascii=False)}",
+                        status_code=422,
+                        body=plan_res,
+                        error_code="MISSING_DEPENDENCY",
+                    )
+                plan_id = plan_res.get("planId")
+                if not plan_id:
+                    raise ApiError("Download plan response did not include 'planId'", body=plan_res)
+
+            dl_meta = self.api.request_json("POST", "/api/v2/downloads", payload={"planId": str(plan_id)})
+            download_id = dl_meta.get("downloadId")
+            if not download_id:
+                raise ApiError("Download execution response did not include 'downloadId'", body=dl_meta)
+            encoded_dl = urllib.parse.quote(str(download_id), safe="")
+            content_url = dl_meta.get("downloadUrl") or f"/api/v2/downloads/{encoded_dl}/content"
+
+            file_res = self.api.download_to_file(
+                content_url,
+                output_path=str(output_path),
+                expected_bytes=dl_meta.get("totalBytes"),
+                expected_blake3=dl_meta.get("blake3Hash"),
+                default_filename=dl_meta.get("fileName"),
+            )
+            return {
+                "ok": True,
+                "planId": str(plan_id),
+                "downloadId": str(download_id),
+                "status": dl_meta.get("status", "ready"),
+                "fileName": dl_meta.get("fileName"),
+                **file_res,
+            }
+
         raise KeyError(f"Unknown tool: {name}")
+
+    @staticmethod
+    def _build_download_plan_payload(args: Dict[str, Any]) -> Dict[str, Any]:
+        items = args.get("items")
+        if items is None:
+            asset_id = args.get("assetId")
+            commit_id = args.get("commitId")
+            if not asset_id or not commit_id:
+                raise ValueError("Provide either 'items' or both 'assetId' and 'commitId'")
+            item: Dict[str, Any] = {"assetId": str(asset_id), "commitId": str(commit_id)}
+            if args.get("fileIds"):
+                item["fileIds"] = [str(f) for f in args["fileIds"]]
+            items = [item]
+        elif not isinstance(items, list) or not items:
+            raise ValueError("'items' must be a non-empty array")
+
+        body: Dict[str, Any] = {
+            "items": items,
+            "scope": str(args.get("scope", "full_project")),
+            "format": str(args.get("format", "zip")),
+            "includeManifest": bool(args.get("includeManifest", True)),
+        }
+        if args.get("compareWithCommitId"):
+            body["compareWithCommitId"] = str(args["compareWithCommitId"])
+        return body
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Process a single JSON-RPC 2.0 request or notification dict."""

@@ -16,7 +16,7 @@ name = "model_manager_lib"
 path = "src/lib.rs"
 
 [[bin]]
-name = "model-manager"
+name = "mmd-vault-manager"
 path = "src/main.rs"
 required-features = ["desktop"]
 
@@ -41,6 +41,7 @@ chrono.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
 tempfile.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

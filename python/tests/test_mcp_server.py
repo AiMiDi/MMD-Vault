@@ -14,12 +14,15 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
+from model_vault_worker.blake3_verify import blake3_hex_bytes
 from model_vault_worker.mcp_server import (
     ModelVaultApiClient,
     ModelVaultMcpServer,
 )
 
 PYTHON_ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_ZIP_PAYLOAD = b"PK\x03\x04" + b"model-vault-v2-sample-zip-payload-" * 80
+SAMPLE_ZIP_BLAKE3 = blake3_hex_bytes(SAMPLE_ZIP_PAYLOAD)
 
 
 class _MockApiState:
@@ -39,7 +42,13 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
         def _handle(self, method: str) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             raw_body = self.rfile.read(length) if length > 0 else b""
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if raw_body and "json" in ctype:
+                body: Any = json.loads(raw_body.decode("utf-8"))
+            elif raw_body:
+                body = raw_body
+            else:
+                body = None
             state.requests.append((method, self.path, body))
             state.headers.append({k.lower(): v for k, v in self.headers.items()})
 
@@ -144,6 +153,217 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
+            if method == "PATCH" and self.path == "/api/variants/var-1":
+                self._send_json(
+                    200,
+                    {
+                        "id": "var-1",
+                        "characterName": body.get("characterName", "安克雷奇"),
+                        "skinName": body.get("skinName", "睡衣"),
+                        "name": body.get("name", "偏肩长上衣"),
+                        "tags": body.get("tags", []),
+                    },
+                )
+                return
+
+            if method == "PUT" and self.path == "/api/variants/var-1/thumbnail":
+                self._send_json(
+                    200,
+                    {
+                        "variantId": "var-1",
+                        "thumbnailPath": "/data/vault/cache/thumbnails/var-1.png",
+                        "sizeBytes": len(raw_body),
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/variants/prune-empty":
+                self._send_json(
+                    200,
+                    {
+                        "prunedVariants": 55,
+                        "prunedSkins": 7,
+                        "prunedCharacters": 1,
+                    },
+                )
+                return
+
+            # --- v2 M1+M2 endpoints ---
+            if method == "GET" and self.path == "/api/v2/assets/asset-1/graph":
+                self._send_json(
+                    200,
+                    {
+                        "asset": {"id": "asset-1", "name": "偏肩长上衣", "legacyVariantId": "var-1"},
+                        "refs": [
+                            {"kind": "branch", "name": "main", "targetVersionId": "c-2", "isProtected": False},
+                            {"kind": "branch", "name": "实验/发片优化", "targetVersionId": "c-3", "isProtected": False},
+                            {"kind": "tag", "name": "release-v2.0", "targetVersionId": "c-1", "isProtected": True},
+                        ],
+                        "commits": [
+                            {
+                                "id": "c-1",
+                                "versionLabel": "v2.0",
+                                "parents": [],
+                                "branchPins": [],
+                                "tagPins": ["release-v2.0"],
+                                "fileCount": 12,
+                                "totalRawSize": 50_000_000,
+                                "totalStoredSize": 22_000_000,
+                                "isRelease": True,
+                                "availability": "archived",
+                            },
+                            {
+                                "id": "c-2",
+                                "versionLabel": "v2.1",
+                                "parents": ["c-1"],
+                                "branchPins": ["main"],
+                                "tagPins": [],
+                                "fileCount": 12,
+                                "totalRawSize": 50_100_000,
+                                "totalStoredSize": 4_000_000,
+                                "isRelease": False,
+                                "availability": "archived",
+                            },
+                            {
+                                "id": "c-3",
+                                "versionLabel": "v2.1-exp",
+                                "parents": ["c-1"],
+                                "branchPins": ["实验/发片优化"],
+                                "tagPins": [],
+                                "fileCount": 12,
+                                "totalRawSize": 50_200_000,
+                                "totalStoredSize": 3_500_000,
+                                "isRelease": False,
+                                "availability": "archived",
+                            },
+                        ],
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/assets/asset-1/refs":
+                self._send_json(
+                    200,
+                    {
+                        "assetId": "asset-1",
+                        "kind": body.get("kind", "branch"),
+                        "name": body["name"],
+                        "targetVersionId": body["fromCommitId"],
+                        "isProtected": bool(body.get("isProtected", False)),
+                        "generation": 1,
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/assets/asset-1/commits":
+                if body.get("expectedHeadId") == "c-stale":
+                    self._send_json(
+                        409,
+                        {
+                            "errorCode": "HEAD_MOVED",
+                            "message": "Branch 'main' head moved from c-stale to c-2",
+                            "expectedHeadId": "c-stale",
+                            "actualHeadId": "c-2",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "id": "c-4",
+                        "versionLabel": body.get("versionLabel", "v2.2"),
+                        "branchName": body.get("branchName", "main"),
+                        "message": body.get("message", ""),
+                        "isRelease": bool(body.get("isRelease", False)),
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/downloads/plan":
+                first_commit = (body.get("items") or [{}])[0].get("commitId")
+                if first_commit == "c-missing-dep-422":
+                    self._send_json(
+                        422,
+                        {
+                            "errorCode": "MISSING_DEPENDENCY",
+                            "message": "Required texture tex/hair_albedo.png is missing from archive",
+                            "missingDependencies": ["tex/hair_albedo.png"],
+                        },
+                    )
+                    return
+                if first_commit == "c-missing-dep-plan":
+                    self._send_json(
+                        200,
+                        {
+                            "planId": "plan-incomplete",
+                            "expiresAt": "2026-12-16T03:00:00Z",
+                            "totalFiles": 2,
+                            "totalBytes": len(SAMPLE_ZIP_PAYLOAD),
+                            "missingDependencies": ["tex/missing_cloth.png"],
+                            "collisions": [],
+                            "warnings": ["1 missing texture"],
+                            "entries": [],
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "planId": "plan-corrupt" if first_commit == "c-corrupt" else "plan-1",
+                        "expiresAt": "2026-12-16T03:00:00Z",
+                        "totalFiles": 12,
+                        "totalBytes": len(SAMPLE_ZIP_PAYLOAD),
+                        "missingDependencies": [],
+                        "collisions": [],
+                        "warnings": [],
+                        "entries": [
+                            {"relPath": "PMX/AC_Sleep_v1.pmx", "rawSize": 1024},
+                            {"relPath": "manifest.json", "rawSize": 256},
+                        ],
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/downloads":
+                pid = body.get("planId")
+                if pid == "plan-corrupt":
+                    self._send_json(
+                        200,
+                        {
+                            "downloadId": "dl-corrupt",
+                            "status": "ready",
+                            "fileName": "corrupt.zip",
+                            "totalBytes": len(SAMPLE_ZIP_PAYLOAD),
+                            "blake3Hash": "0" * 64,
+                            "downloadUrl": "/api/v2/downloads/dl-corrupt/content",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "downloadId": "dl-1",
+                        "status": "ready",
+                        "fileName": "偏肩长上衣_v2.0.zip",
+                        "totalBytes": len(SAMPLE_ZIP_PAYLOAD),
+                        "blake3Hash": SAMPLE_ZIP_BLAKE3,
+                        "downloadUrl": "/api/v2/downloads/dl-1/content",
+                    },
+                )
+                return
+
+            if method == "GET" and self.path in (
+                "/api/v2/downloads/dl-1/content",
+                "/api/v2/downloads/dl-corrupt/content",
+            ):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(SAMPLE_ZIP_PAYLOAD)))
+                self.send_header("ETag", f'"{SAMPLE_ZIP_BLAKE3}"')
+                self.end_headers()
+                self.wfile.write(SAMPLE_ZIP_PAYLOAD)
+                return
+
             self._send_json(404, {"error": f"Unknown route {method} {self.path}"})
 
         def _send_json(self, status: int, obj: Any) -> None:
@@ -159,6 +379,12 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
 
         def do_POST(self) -> None:  # noqa: N802
             self._handle("POST")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._handle("PATCH")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._handle("PUT")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
@@ -212,6 +438,13 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "compare_model_versions",
         "generate_preview_thumbnail",
         "export_release_package",
+        "organize_variant",
+        "update_variant_thumbnail",
+        "prune_empty_variants",
+        "get_asset_graph",
+        "create_branch_or_tag",
+        "plan_version_download",
+        "download_version_package",
     }
 
 
@@ -351,7 +584,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 7
+    assert len(json.loads(lines[1])["result"]["tools"]) == 14
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -446,3 +679,251 @@ def test_mcp_subprocess_stdio_roundtrip(mock_api):
     assert r2["result"]["isError"] is False
     lib = json.loads(r2["result"]["content"][0]["text"])
     assert len(lib["characters"]) == 2
+
+
+def test_mcp_organize_thumbnail_and_prune_tools(mock_api, tmp_path: Path):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_tool(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is False
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 8. organize_variant (PATCH /api/variants/:id)
+    org = call_tool(
+        101,
+        "organize_variant",
+        {
+            "variantId": "var-1",
+            "name": "偏肩长上衣",
+            "characterName": "安克雷奇",
+            "skinName": "睡衣",
+            "tags": ["睡衣", "PMX", "Blender"],
+        },
+    )
+    assert org["name"] == "偏肩长上衣"
+    assert org["tags"] == ["睡衣", "PMX", "Blender"]
+    assert ("PATCH", "/api/variants/var-1") in [(m, p) for m, p, _ in state.requests]
+
+    # 9. update_variant_thumbnail (PUT /api/variants/:id/thumbnail)
+    png_file = tmp_path / "cover.png"
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    png_file.write_bytes(png_bytes)
+
+    thumb_res = call_tool(
+        102,
+        "update_variant_thumbnail",
+        {"variantId": "var-1", "imagePath": str(png_file)},
+    )
+    assert thumb_res["variantId"] == "var-1"
+    assert thumb_res["sizeBytes"] == len(png_bytes)
+    assert state.requests[-1][0] == "PUT"
+    assert state.requests[-1][1] == "/api/variants/var-1/thumbnail"
+    assert state.requests[-1][2] == png_bytes
+    assert state.headers[-1].get("content-type") == "image/png"
+
+    # 10. prune_empty_variants (POST /api/variants/prune-empty)
+    pruned = call_tool(103, "prune_empty_variants", {})
+    assert pruned["prunedVariants"] == 55
+    assert ("POST", "/api/variants/prune-empty") in [(m, p) for m, p, _ in state.requests]
+
+
+def test_mcp_v2_graph_refs_downloads_and_error_propagation(mock_api, tmp_path: Path):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp["result"]
+
+    # 11. get_asset_graph
+    g_res = call_raw(201, "get_asset_graph", {"assetId": "asset-1"})
+    assert g_res["isError"] is False
+    graph = json.loads(g_res["content"][0]["text"])
+    assert len(graph["refs"]) == 3
+    assert len(graph["commits"]) == 3
+
+    # 12. create_branch_or_tag (branch + protected tag)
+    br_res = call_raw(
+        202,
+        "create_branch_or_tag",
+        {
+            "assetId": "asset-1",
+            "kind": "branch",
+            "name": "实验/腰部联动",
+            "fromCommitId": "c-1",
+        },
+    )
+    assert br_res["isError"] is False
+    br = json.loads(br_res["content"][0]["text"])
+    assert br["kind"] == "branch"
+    assert br["targetVersionId"] == "c-1"
+
+    tag_res = call_raw(
+        203,
+        "create_branch_or_tag",
+        {
+            "assetId": "asset-1",
+            "kind": "tag",
+            "name": "release-v2.0",
+            "fromCommitId": "c-1",
+            "isProtected": True,
+        },
+    )
+    assert tag_res["isError"] is False
+    tg = json.loads(tag_res["content"][0]["text"])
+    assert tg["kind"] == "tag"
+    assert tg["isProtected"] is True
+
+    # 13. plan_version_download
+    plan_res = call_raw(
+        204,
+        "plan_version_download",
+        {
+            "assetId": "asset-1",
+            "commitId": "c-1",
+            "scope": "full_project",
+            "format": "zip",
+            "includeManifest": True,
+        },
+    )
+    assert plan_res["isError"] is False
+    plan = json.loads(plan_res["content"][0]["text"])
+    assert plan["planId"] == "plan-1"
+    assert plan["totalFiles"] == 12
+    assert plan["missingDependencies"] == []
+
+    # 14. download_version_package -> streams to explicit outputPath & verifies BLAKE3 + byte length
+    out_zip = tmp_path / "out" / "偏肩长上衣_v2.0.zip"
+    dl_res = call_raw(
+        205,
+        "download_version_package",
+        {"planId": "plan-1", "outputPath": str(out_zip)},
+    )
+    assert dl_res["isError"] is False
+    dl = json.loads(dl_res["content"][0]["text"])
+    assert dl["ok"] is True
+    assert dl["bytesWritten"] == len(SAMPLE_ZIP_PAYLOAD)
+    assert dl["blake3Hash"] == SAMPLE_ZIP_BLAKE3
+    assert dl["hashVerified"] is True
+    assert out_zip.is_file()
+    assert out_zip.read_bytes() == SAMPLE_ZIP_PAYLOAD
+
+    # Corrupt BLAKE3 rejection must NOT write a corrupt file
+    bad_zip = tmp_path / "out" / "corrupt.zip"
+    bad_res = call_raw(
+        206,
+        "download_version_package",
+        {"planId": "plan-corrupt", "outputPath": str(bad_zip)},
+    )
+    assert bad_res["isError"] is True
+    assert "BLAKE3 hash mismatch" in bad_res["content"][0]["text"]
+    assert not bad_zip.exists()
+
+    # HEAD_MOVED (409) structured error propagation on v2 commit
+    head_err = call_raw(
+        207,
+        "create_version_snapshot",
+        {
+            "variantId": "asset-1",
+            "branchName": "main",
+            "message": "stale head commit",
+            "expectedHeadId": "c-stale",
+            "idempotencyKey": "idem-001",
+        },
+    )
+    assert head_err["isError"] is True
+    head_txt = head_err["content"][0]["text"]
+    assert "409" in head_txt
+    assert "HEAD_MOVED" in head_txt
+    assert "c-stale" in head_txt
+    assert "c-2" in head_txt
+
+    # MISSING_DEPENDENCY (422) server error propagation on plan_version_download
+    miss_422 = call_raw(
+        208,
+        "plan_version_download",
+        {"assetId": "asset-1", "commitId": "c-missing-dep-422"},
+    )
+    assert miss_422["isError"] is True
+    miss_txt = miss_422["content"][0]["text"]
+    assert "422" in miss_txt
+    assert "MISSING_DEPENDENCY" in miss_txt
+    assert "tex/hair_albedo.png" in miss_txt
+
+    # MISSING_DEPENDENCY auto-plan guard in download_version_package
+    miss_auto = call_raw(
+        209,
+        "download_version_package",
+        {
+            "assetId": "asset-1",
+            "commitId": "c-missing-dep-plan",
+            "outputPath": str(tmp_path / "blocked.zip"),
+        },
+    )
+    assert miss_auto["isError"] is True
+    assert "MISSING_DEPENDENCY" in miss_auto["content"][0]["text"]
+    assert not (tmp_path / "blocked.zip").exists()
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("GET", "/api/v2/assets/asset-1/graph") in seen
+    assert ("POST", "/api/v2/assets/asset-1/refs") in seen
+    assert ("POST", "/api/v2/assets/asset-1/commits") in seen
+    assert ("POST", "/api/v2/downloads/plan") in seen
+    assert ("POST", "/api/v2/downloads") in seen
+    assert ("GET", "/api/v2/downloads/dl-1/content") in seen
+
+
+def test_mvault_cli_v2_subcommands_against_mock_api(mock_api, tmp_path: Path):
+    url, _state = mock_api
+    mv_script = Path(r"f:\blender\.agents\skills\model-vault\scripts\mvault.py")
+    if not mv_script.is_file():
+        pytest.skip("Workspace skill mvault.py not present")
+
+    def run_mv(*mv_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(mv_script), "--url", url, *mv_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=True,
+        )
+
+    p_graph = run_mv("graph", "asset-1")
+    assert "偏肩长上衣" in p_graph.stdout
+    assert "实验/发片优化" in p_graph.stdout
+
+    p_br = run_mv("branch", "asset-1", "实验/新分支", "--from", "c-1")
+    assert "分支创建成功" in p_br.stdout
+
+    p_tg = run_mv("tag", "asset-1", "release-v2.0", "--from", "c-1", "--protected")
+    assert "标签创建成功" in p_tg.stdout
+
+    p_plan = run_mv("download-plan", "asset-1", "c-1", "--json")
+    assert json.loads(p_plan.stdout)["planId"] == "plan-1"
+
+    cli_zip = tmp_path / "cli_dl.zip"
+    p_dl = run_mv("download", "--plan", "plan-1", "--out", str(cli_zip), "--json")
+    dl_obj = json.loads(p_dl.stdout)
+    assert dl_obj["ok"] is True
+    assert dl_obj["bytesWritten"] == len(SAMPLE_ZIP_PAYLOAD)
+    assert dl_obj["hashVerified"] is True
+    assert cli_zip.read_bytes() == SAMPLE_ZIP_PAYLOAD

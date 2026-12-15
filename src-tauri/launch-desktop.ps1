@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Launches the standalone Windows Desktop Client (model-manager.exe) with embedded Web UI
+    Launches the standalone Windows Desktop Client (mmd-vault-manager.exe) with embedded Web UI
     and native one-click Blender / PMXEditor / Marvelous Designer / Explorer integration.
 .EXAMPLE
     .\launch-desktop.ps1
@@ -22,17 +22,17 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
-$ExePath = Join-Path $ProjectRoot "target\release\model-manager.exe"
+$ExePath = Join-Path $ProjectRoot "target\release\mmd-vault-manager.exe"
 
 if ($Rebuild -or -not (Test-Path $ExePath)) {
-    Write-Host "[ModelManager] Building standalone Release desktop binary (embedded dist)..." -ForegroundColor Cyan
+    Write-Host "[MMD Vault Manager] Building standalone Release desktop binary (embedded dist)..." -ForegroundColor Cyan
     Push-Location $ProjectRoot
     try {
         if (-not (Test-Path (Join-Path $ProjectRoot "dist\index.html")) -or $Rebuild) {
             npm run build
             if ($LASTEXITCODE -ne 0) { throw "Frontend npm run build failed." }
         }
-        cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin model-manager
+        cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin mmd-vault-manager
         if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed." }
     }
     finally {
@@ -57,7 +57,7 @@ $ArgList = @(
     "--vault-root", $VaultRoot
 )
 
-Write-Host "[ModelManager] Starting desktop client..." -ForegroundColor Green
+Write-Host "[MMD Vault Manager] Starting desktop client..." -ForegroundColor Green
 Write-Host "  Executable : $ExePath"
 Write-Host "  Workspace  : $WorkspaceRoot (read-only scan)"
 Write-Host "  Vault Root : $VaultRoot"

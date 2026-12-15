@@ -1,11 +1,14 @@
+pub mod archive_reader;
 pub mod cas;
 pub mod db;
 pub mod error;
 pub mod models;
+pub mod v2_engine;
 pub mod versioning;
 
 use std::path::{Path, PathBuf};
 
+pub use archive_reader::{is_archived_file_available, open_archived_file, ArchivedFileHandle};
 pub use cas::{CasStore, StoredBlobInfo};
 pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
@@ -110,8 +113,72 @@ impl VaultEngine {
     }
 
     pub fn read_blob(&self, hash: &str) -> VaultResult<Vec<u8>> {
-        let comp = self.db.get_blob(hash)?.map(|b| b.compression);
-        self.cas.read_blob_bytes(hash, comp)
+        let handle = open_archived_file(&self.db, &self.cas, hash)?;
+        handle.read_all()
+    }
+
+    pub fn open_archived_file(&self, file_hash: &str) -> VaultResult<ArchivedFileHandle> {
+        open_archived_file(&self.db, &self.cas, file_hash)
+    }
+
+    pub fn list_assets(&self) -> VaultResult<Vec<AssetRecord>> {
+        self.db.list_assets()
+    }
+
+    pub fn get_asset(&self, id_or_variant: &str) -> VaultResult<AssetRecord> {
+        self.db.get_asset_record(id_or_variant)
+    }
+
+    pub fn get_asset_graph(&self, id_or_variant: &str) -> VaultResult<AssetGraphResponse> {
+        v2_engine::get_asset_graph(&self.db, &self.cas, id_or_variant)
+    }
+
+    pub fn create_ref(
+        &self,
+        id_or_variant: &str,
+        kind: RefKind,
+        name: &str,
+        from_commit_id: &str,
+        is_protected: bool,
+    ) -> VaultResult<RefRecord> {
+        v2_engine::create_ref(
+            &self.db,
+            id_or_variant,
+            kind,
+            name,
+            from_commit_id,
+            is_protected,
+        )
+    }
+
+    pub fn delete_ref(
+        &self,
+        id_or_variant: &str,
+        kind: RefKind,
+        name: &str,
+    ) -> VaultResult<()> {
+        v2_engine::delete_ref(&self.db, id_or_variant, kind, name)
+    }
+
+    pub fn create_commit_v2(&self, input: CreateCommitV2Input) -> VaultResult<CreateCommitV2Result> {
+        v2_engine::create_commit_v2(&self.db, &self.cas, input)
+    }
+
+    pub fn preview_merge(
+        &self,
+        asset_id: &str,
+        source_ref_or_commit: &str,
+        target_branch: &str,
+    ) -> VaultResult<MergePreviewResponse> {
+        v2_engine::preview_merge(&self.db, asset_id, source_ref_or_commit, target_branch)
+    }
+
+    pub fn commit_merge(&self, input: MergeCommitInput) -> VaultResult<MergeCommitResult> {
+        v2_engine::commit_merge(&self.db, &self.cas, input)
+    }
+
+    pub fn get_commit_manifest(&self, commit_id: &str) -> VaultResult<CommitManifestResponse> {
+        v2_engine::get_commit_manifest(&self.db, &self.cas, commit_id)
     }
 
     /// Checks which BLAKE3 hashes already exist on disk in this vault's CAS.
@@ -226,6 +293,12 @@ impl VaultEngine {
             payload.variant_work_dir.clone()
         };
 
+        let clean_thumb = payload
+            .thumbnail_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let ch = self.db.upsert_character(
             &payload.character_name,
             None,
@@ -234,7 +307,7 @@ impl VaultEngine {
             } else {
                 Some(&payload.character_notes)
             },
-            None,
+            clean_thumb,
         )?;
         let sk = self.db.upsert_skin(
             &ch.id,
@@ -250,7 +323,7 @@ impl VaultEngine {
             &sk.id,
             &payload.variant_name,
             &work_dir,
-            None,
+            clean_thumb,
             if payload.variant_tags.is_empty() {
                 None
             } else {
@@ -334,16 +407,30 @@ impl VaultEngine {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let tx_res: VaultResult<()> = (|| {
             self.db.insert_version(&version)?;
+            if let Some(ref pid) = version.parent_version_id {
+                self.db
+                    .insert_commit_parents(&version.id, std::slice::from_ref(pid))?;
+            }
             for (vf, comp, blob_stored_size) in vf_records {
                 self.db
                     .record_blob_ref(&vf.blake3_hash, vf.raw_size, blob_stored_size, comp)?;
                 self.db.insert_version_file(&vf)?;
             }
+            if version.branch_name != SAFETY_BACKUP_BRANCH {
+                if let Ok((asset_id, _)) = self.db.resolve_asset_ids(&var.id) {
+                    let _ = self.db.advance_branch_ref(
+                        &asset_id,
+                        &version.branch_name,
+                        &version.id,
+                        "sync_receive",
+                    );
+                }
+            }
             self.db.update_variant_active_version(
                 &var.id,
                 Some(&version.id),
                 payload.pmx_stats.as_ref(),
-                None,
+                clean_thumb,
             )?;
             Ok(())
         })();
@@ -715,5 +802,223 @@ mod tests {
         assert!(normalize_rel_path("tex/../../evil.pmx").is_err());
         assert!(normalize_rel_path("/etc/passwd").is_err());
         assert_eq!(normalize_rel_path(r"tex\sub\body.png").unwrap(), "tex/sub/body.png");
+    }
+
+    #[test]
+    fn m1_explicit_refs_zero_byte_branch_head_moved_409_and_two_parent_merge() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+
+        let p_pmx = write_test_file(&work_dir, "model.pmx", b"PMX_A_BASE");
+        let p_tex = write_test_file(&work_dir, "tex/body.png", b"\x89PNG\r\n\x1a\nBODY_A");
+        let p_note = write_test_file(&work_dir, "readme.txt", b"NOTE_A");
+
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("安克雷奇", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "睡衣", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "偏肩长上衣", &work_dir.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let make_files = || {
+            vec![
+                SnapshotFileInput {
+                    rel_path: "model.pmx".into(),
+                    abs_source_path: p_pmx.to_string_lossy().into(),
+                    role: FileRole::Pmx,
+                },
+                SnapshotFileInput {
+                    rel_path: "tex/body.png".into(),
+                    abs_source_path: p_tex.to_string_lossy().into(),
+                    role: FileRole::Texture,
+                },
+                SnapshotFileInput {
+                    rel_path: "readme.txt".into(),
+                    abs_source_path: p_note.to_string_lossy().into(),
+                    role: FileRole::Other,
+                },
+            ]
+        };
+
+        // Commit A on main (empty expectedHeadId = "")
+        let res_a = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "main".into(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: Some("commit-a-key".into()),
+                version_label: Some("v2.0".into()),
+                message: "A 初版".into(),
+                is_release: true,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: make_files(),
+            })
+            .unwrap();
+        assert!(!res_a.idempotent_replay);
+        let commit_a = res_a.commit.id.clone();
+
+        // Duplicate idempotencyKey returns identical commit without creating a new one!
+        let replay = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "main".into(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: Some("commit-a-key".into()),
+                version_label: Some("v2.0".into()),
+                message: "A 初版".into(),
+                is_release: true,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: make_files(),
+            })
+            .unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.commit.id, commit_a);
+
+        // Commit B on main (modify readme.txt)
+        fs::write(&p_note, b"NOTE_B_MAIN").unwrap();
+        let res_b = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "main".into(),
+                expected_head_id: Some(commit_a.clone()),
+                idempotency_key: None,
+                version_label: Some("v2.1".into()),
+                message: "B 主线更新说明".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: make_files(),
+            })
+            .unwrap();
+        let commit_b = res_b.commit.id.clone();
+        assert_eq!(res_b.commit.parents, vec![commit_a.clone()]);
+
+        // Stale expectedHeadId (= A, while main is at B) MUST fail with HeadMoved!
+        let stale_err = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "main".into(),
+                expected_head_id: Some(commit_a.clone()),
+                idempotency_key: None,
+                version_label: None,
+                message: "stale".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: make_files(),
+            })
+            .unwrap_err();
+        match stale_err {
+            VaultError::HeadMoved {
+                expected_head_id,
+                actual_head_id,
+            } => {
+                assert_eq!(expected_head_id.as_deref(), Some(commit_a.as_str()));
+                assert_eq!(actual_head_id.as_deref(), Some(commit_b.as_str()));
+            }
+            other => panic!("Expected HeadMoved, got {other:?}"),
+        }
+
+        // Create branch `实验/发片优化` + protected tag `release-2.0` from historical commit A -> 0 bytes added!
+        let stats_before = engine.get_vault_stats().unwrap();
+        let exp_ref = engine
+            .create_ref(&var.id, RefKind::Branch, "实验/发片优化", &commit_a, false)
+            .unwrap();
+        assert_eq!(exp_ref.target_version_id, commit_a);
+        let tag_ref = engine
+            .create_ref(&var.id, RefKind::Tag, "release-2.0", &commit_a, true)
+            .unwrap();
+        assert!(tag_ref.is_protected);
+        let stats_after = engine.get_vault_stats().unwrap();
+        assert_eq!(stats_before.total_stored_bytes, stats_after.total_stored_bytes);
+        assert_eq!(stats_before.total_blobs, stats_after.total_blobs);
+
+        // Commit D on `实验/发片优化` (modifies model.pmx only; readme stays NOTE_A) -> parent MUST be A (not B)!
+        fs::write(&p_pmx, b"PMX_D_EXP_HAIR").unwrap();
+        fs::write(&p_note, b"NOTE_A").unwrap();
+        let res_d = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "实验/发片优化".into(),
+                expected_head_id: Some(commit_a.clone()),
+                idempotency_key: None,
+                version_label: Some("v2.0-exp1".into()),
+                message: "D 实验发片".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: make_files(),
+            })
+            .unwrap();
+        let commit_d = res_d.commit.id.clone();
+        assert_eq!(res_d.commit.parents, vec![commit_a.clone()]);
+
+        // Verify main STILL points to B!
+        let graph = engine.get_asset_graph(&var.id).unwrap();
+        let main_ref = graph
+            .refs
+            .iter()
+            .find(|r| r.kind == RefKind::Branch && r.name == "main")
+            .unwrap();
+        assert_eq!(main_ref.target_version_id, commit_b);
+
+        // 3-Way Merge preview (`实验/发片优化` -> `main`): LCA is A, B changed readme.txt, D changed model.pmx -> clean auto-merge!
+        let preview = engine.preview_merge(&var.id, "实验/发片优化", "main").unwrap();
+        assert_eq!(preview.base_commit_id.as_deref(), Some(commit_a.as_str()));
+        assert!(preview.can_auto_merge);
+        assert!(preview.conflicts.is_empty());
+
+        let merged = engine
+            .commit_merge(MergeCommitInput {
+                asset_id: var.id.clone(),
+                source_ref_or_commit: "实验/发片优化".into(),
+                target_branch: "main".into(),
+                expected_target_head_id: Some(commit_b.clone()),
+                resolutions: Default::default(),
+                message: Some("合并实验发片到主线".into()),
+                version_label: Some("v2.2".into()),
+                is_release: true,
+            })
+            .unwrap();
+        assert_eq!(merged.commit.parents, vec![commit_b.clone(), commit_d.clone()]);
+        assert_eq!(merged.merged_file_count, 3);
+
+        // Deleting experimental branch removes ONLY the pointer; commit D and protected tag remain intact!
+        engine
+            .delete_ref(&var.id, RefKind::Branch, "实验/发片优化")
+            .unwrap();
+        assert!(engine.db().get_version(&commit_d).is_ok());
+        // Deleting protected tag MUST fail!
+        assert!(matches!(
+            engine.delete_ref(&var.id, RefKind::Tag, "release-2.0"),
+            Err(VaultError::ProtectedRef(_))
+        ));
+
+        // Unified archived file reader supports offline byte-range reads even after deleting work_dir!
+        fs::remove_dir_all(&work_dir).unwrap();
+        let manifest_d = engine.get_commit_manifest(&commit_d).unwrap();
+        assert!(manifest_d.all_available_in_vault);
+        let pmx_entry = manifest_d
+            .files
+            .iter()
+            .find(|f| f.rel_path == "model.pmx")
+            .unwrap();
+        let handle = engine.open_archived_file(&pmx_entry.blake3_hash).unwrap();
+        assert_eq!(handle.read_all().unwrap(), b"PMX_D_EXP_HAIR");
+        assert_eq!(handle.read_range(4, 8).unwrap(), b"D_EXP");
     }
 }
