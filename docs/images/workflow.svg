@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 260" width="1080" height="260" role="img" aria-labelledby="title desc">
+  <title id="title">从工程目录到网页预览</title>
+  <desc id="desc">把快照存到本机或 NAS。旧版可以单独下载，模型和动作也可以传到浏览器预览。</desc>
+  <rect width="1080" height="260" rx="18" fill="#11151d"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3">
+    <!-- Project folder with a texture sheet -->
+    <g transform="translate(139 98)">
+      <path d="M-66 42V-32Q-66-40-58-40H-28L-16-28H48Q56-28 56-20V42Z" fill="#2f528e" stroke="#7eacfb"/>
+      <g transform="rotate(-10)">
+        <rect x="-42" y="-50" width="82" height="68" rx="5" fill="#233957" stroke="#c2d8fc"/>
+        <path d="M-34-5L-11-27 0-16 11-26 32-7" stroke="#95bfff"/>
+        <circle cx="22" cy="-36" r="5" fill="#ffcc7b"/>
+      </g>
+      <path d="M-56 50Q-64 50-64 42L-54-4Q-53-11-46-11H62Q69-11 67-4L56 43Q55 50 47 50Z" fill="#3568ba" stroke="#9bc3ff"/>
+      <path d="M-41 8H-15M-44 19H-29" stroke="#dceafe"/>
+    </g>
+    <!-- The vault mark and version history -->
+    <g transform="translate(540 98)">
+      <rect x="-54" y="-52" width="108" height="104" rx="15" fill="#1c2b43" stroke="#8eb7fa"/>
+      <path d="M-53 21H53" stroke="#476488"/>
+      <path d="M0-40L24-27V-1L0 12-24-1V-27ZM-24-27L0-14 24-27M0-14V12" stroke="#78acff" stroke-width="4"/>
+      <circle cy="-14" r="6" fill="#ffc25c"/>
+      <path d="M-30 36H30" stroke="#6e98d0"/>
+      <g fill="#1c2b43" stroke="#accbfc">
+        <circle cx="-30" cy="36" r="4"/><circle cy="36" r="4"/>
+      </g>
+      <circle cx="30" cy="36" r="5" fill="#78e0c0"/>
+    </g>
+    <!-- Client preview -->
+    <g transform="translate(941 98)">
+      <path d="M-14 32L-18 51H18L14 32" fill="#334762" stroke="#9cbff3"/>
+      <rect x="-72" y="-51" width="144" height="86" rx="8" fill="#1c2d47" stroke="#a6c8fa"/>
+      <path d="M-34 51H34" stroke="#a6c8fa"/>
+      <path d="M-60 22H60M-60 10H60M-21 2L-51 26M21 2L51 26M0 8V26" stroke="#3b5677" stroke-width="2"/>
+      <g stroke="#ffcb7d" stroke-width="6">
+        <path d="M6-21L-3-2 15 5 20 20M-3-2L-16 12-32 6M-17-12L-8-22 6-21 17-11 28-21"/>
+        <circle cx="11" cy="-34" r="7" fill="#ffcb7d" stroke="none"/>
+      </g>
+    </g>
+    <!-- File transfers -->
+    <path d="M238 76H444M434 67L445 76 434 85M634 98H836M826 89L837 98 826 107" stroke="#85b6ff"/>
+    <path d="M444 120H238M248 111L237 120 248 129" stroke="#70d5b9"/>
+  </g>
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" text-anchor="middle">
+    <g fill="#abcaff" font-size="21" font-weight="500">
+      <text x="341" y="57">保存快照</text>
+      <text x="341" y="154" fill="#8ae1c8">下载旧版副本</text>
+      <text x="735" y="78">按需读取文件</text>
+    </g>
+    <g fill="#edf3ff" font-size="25" font-weight="600">
+      <text x="139" y="198">工程目录</text>
+      <text x="540" y="198">版本库</text>
+      <text x="941" y="198">浏览器</text>
+    </g>
+    <g fill="#acbbd2" font-size="20">
+      <text x="139" y="231">.blend、PMX 和贴图</text>
+      <text x="540" y="231">本机或 NAS</text>
+      <text x="941" y="231">动作预览和物理演算</text>
+    </g>
+  </g>
+</svg>

@@ -1,10 +1,8 @@
-# ARM64 NAS Docker 部署与本地编辑联动指南
+# 在 ARM64 NAS 上运行 MMD-Vault
 
-本指南说明如何在 **ARM64（`linux/arm64`）NAS**（同时兼容 `linux/amd64`）上以 **纯 Docker 容器** 运行 **3D 角色模型版本管理器（`mmd-vault`）**，并推荐搭配 **「本地 `F:\blender` 高速编辑 + ARM64 NAS 历史仓库」** 工作流。
+NAS 上已经装好 Docker 和 Compose 的话，可以直接看[部署与更新](#2-用-compose-部署和更新)。不能直接拉取镜像时，可以在电脑上构建，再按第 4 节离线导入。项目发布的镜像适用于 `linux/arm64`。
 
-> **镜像特性**：多阶段构建 + Cargo 依赖预编译缓存层，零 GTK / WebKit2GTK / OpenSSL / Blender 桌面依赖；支持 **GitHub Actions 云端原生 ARM64 零编译自动发版**（最省事，极空间 10 秒 pull 更新），也支持国内网络直接在 4 GB 内存 ARM64 NAS 本地编译；容器内集成 Rust 无头后端 `vault-server`、React Web UI、BLAKE3 + Zstd 去重内容寻址存储（CAS）、网页客户端预览，以及可供 AI Agent 调用的 REST/MCP 接口。
-
-### 网页预览在哪里运行
+## 网页预览在哪里运行
 
 - **模型**　点开卡片的「3D 预览」，浏览器按版本清单取回 PMX 和用到的贴图。Web Worker 解析几何与材质、对比顶点及权重，WebGL 2 负责绘制。单个 PMX 上限 256 MiB，比较两个版本会分别下载文件。Blend 工程请在本机桌面端打开。
 - **动作**　在「动作音频」中选包，浏览器只读取当前片段。时间轴使用 VMD 的 30 帧制，播放时每半帧采样一次，右下角显示实际绘制帧率。木偶近似预览主骨骼和足部 IK，VPD 显示静态姿势。单个动作文件上限 64 MiB。
@@ -18,79 +16,44 @@ NAS 仍负责查询索引、权限校验、读取和解压文件。新服务的 
 
 ---
 
-## 1. 推荐架构：本地 `F:\blender` 编辑 + ARM64 NAS 历史仓库
+## 1. 工程和版本库放在哪里
 
-直接在 SMB 网络盘上用 Blender / PmxEditor 打开数百 MB 的工程或频繁读写缓存容易卡顿，而把海量历史版本全堆在 PC 系统盘又会快速占满空间。推荐采用如下分离架构：
+![从工作目录保存快照到版本库，另存历史副本或在浏览器预览](images/workflow.svg)
 
-```text
-┌─────────────────────────────────────────────┐       局域网 HTTP (BLAKE3 增量去重)        ┌──────────────────────────────────────────────┐
-│  Windows PC（高速本地编辑端）                 │ ──────────────────────────────────────▶ │  ARM64 NAS（纯 Docker 历史仓库，7×24 在线）    │
-│  • F:\blender 本地 SSD 流畅编辑 .blend/.pmx  │                                         │  • 容器：model-vault-nas (:17420)             │
-│  • Blender / PmxEditor / Marvelous Designer │ ◀────────────────────────────────────── │  • Web UI：http://<NAS-IP>:17420             │
-│  • 桌面端创建快照后自动去重推送至 NAS         │       按需拉取历史版本并安全回滚           │  • /data/vault：SQLite WAL + BLAKE3/Zstd CAS │
-└─────────────────────────────────────────────┘                                         │  • /data/models（可选只读）：NAS 原文件扫描   │
-                                                                                        └──────────────────────┬───────────────────────┘
-                                                                                                               │ HTTP + 可选 Token
-                                                                                        ┌──────────────────────▼───────────────────────┐
-                                                                                        │  任意设备浏览器 / AI MCP 客户端                │
-                                                                                        │  • 手机/平板/PC 浏览版本时间线与 PMX 差异      │
-                                                                                        │  • Antigravity / Claude 通过 MCP 查询与管理   │
-                                                                                        └──────────────────────────────────────────────┘
+- **在电脑上改模型**　Blender 工程和贴图留在本地，桌面端把版本推送到 NAS。`/data/models` 可以留空。第 5 节介绍如何连接桌面端。
+- **工程已放在 NAS**　把模型目录只读挂载到 `/data/models`，通过网页扫描。容器无法启动电脑上的 Blender 和 PmxEditor，网页可以复制路径。
+
+两种方式都需要把 `/data/vault` 挂载到持久化目录。这里保存索引和版本数据，备份时要一起复制。
+
+## 2. 用 Compose 部署和更新
+
+把 [docker-compose.ghcr.yml](../docker-compose.ghcr.yml) 放到 NAS 的项目目录。示例文件中的 `your-github-owner` 是占位符。可以在极空间的项目设置中将 `image:` 改为 `ghcr.io/aimidi/mmd-vault:latest`，也可以在同一目录的 `.env` 里加入下面这行。
+
+```dotenv
+MODEL_VAULT_IMAGE=ghcr.io/aimidi/mmd-vault:latest
 ```
 
-### 两种部署用法
+- **首次部署**　默认把 `./data/vault` 挂到 `/data/vault`，把 `./data/models` 只读挂到 `/data/models`。按需改成 NAS 上的实际目录。默认没有访问令牌，可在 `.env` 设置 `MODEL_VAULT_API_TOKEN`，客户端配置见第 8.2 节。
+- **更新已有项目**　沿用原项目目录、端口和挂载路径。尤其要检查 `/data/vault` 的宿主机路径，改到空目录会显示一个空库。更新前先备份。
 
-| 用法 | 适用场景 | 是否需要挂载 `/data/models` |
-| --- | --- | --- |
-| **首选：本地编辑 + NAS 历史仓库** | 平时在 Windows PC `F:\blender` 改模型，把所有历史快照增量去重推送到 NAS 永久归档；随时用浏览器打开 `http://<NAS-IP>:17420` 查阅版本、对比 PMX 骨骼/刚体变化、下载历史贴图和导出发布包。 | 可选（保留空目录或注释掉即可） |
-| **纯 NAS 网页管理模式** | 模型文件本身就存放在 NAS 共享目录中，希望容器只读扫描 NAS 目录并生成去重版本。封面可在桌面端制作后上传。 | 需要，以 `:ro` 只读方式挂载 NAS 模型目录到 `/data/models` |
+在项目目录执行以下命令。先拉取镜像，成功后再让 Compose 更新容器。
 
-> **纯 NAS 网页模式说明**：在 Linux Docker 环境下打开 `http://<NAS-IP>:17420` 时，底部工具栏会自动识别为 **`NAS 网页模式`**——无法在容器里启动桌面版 Blender/PmxEditor/MD 的按钮会自动置灰并给出提示，「打开目录」按钮会优雅切换为「复制路径」，避免出现无意义的报错。
-
----
-
-## 2. GitHub Actions 自动构建 + 极空间 10 秒零编译更新（最省事推荐）
-
-如果不想在 4 GB 内存的 ARM64 NAS（如极空间 Z2Pro RK3568）上耗时编译 Rust，强烈推荐使用本项目自带的 GitHub Actions 流水线 `.github/workflows/docker-arm64.yml`：
-
-- **云端原生 ARM64 免费构建**：直接运行在 GitHub 原生 ARM64 Runner（`ubuntu-24.04-arm`，4 vCPU / 16 GB 内存，无 QEMU 模拟开销），结合 `Dockerfile` 内置的 **Cargo 依赖预编译缓存层** + `type=gha` 构建缓存，首次构建完成后，后续改代码重新出包仅需约 1 分钟！
-- **自动发布到 GHCR**：每次 `git push origin main` 或打版本标签 `v*`（也可在 Actions 页面手动点击 `Run workflow`），自动推送 `linux/arm64` 镜像到：
-  - `ghcr.io/<你的全小写GitHub用户名>/mmd-vault:latest`（同时附带 `:sha-<短哈希>` 与版本标签）
-- **可选同步推送阿里云个人版 ACR**：在 GitHub 仓库 `Settings → Secrets and variables → Actions` 中配置以下 4 个 Secret 后，流水线会自动同时推送一份到阿里云 ACR（未配置时自动跳过，不影响 GHCR）：
-  - `ACR_REGISTRY`（例如 `registry.cn-hangzhou.aliyuncs.com`）
-  - `ACR_USERNAME`
-  - `ACR_PASSWORD`
-  - `ACR_IMAGE`（例如 `你的命名空间/mmd-vault`）
-
-### 2.1 国内 ARM64 NAS 零编译拉取镜像地址（公开仓库免登录）
-
-将 GitHub 仓库设为 **Public** 并在 GitHub Packages 中确认 `mmd-vault` 镜像包可见性为 **Public** 后，极空间 Z2Pro 等国内 NAS 可直接通过国内镜像站高速拉取（把 `<owner>` 替换为你的全小写 GitHub 用户名）：
-
-| 拉取方式 | 镜像地址 | 说明 |
-| --- | --- | --- |
-| **国内镜像（南京大学，实测可用）** | `ghcr.nju.edu.cn/<owner>/mmd-vault:latest` | 国内直连快，公开镜像免登录 |
-| **国内镜像（DaoCloud，实测可用）** | `ghcr.m.daocloud.io/<owner>/mmd-vault:latest` | 备选国内高速源，公开镜像免登录 |
-| **GitHub 官方源** | `ghcr.io/<owner>/mmd-vault:latest` | 海外或具备代理环境直连 |
-| **阿里云 ACR（可选）** | `registry.cn-hangzhou.aliyuncs.com/<ns>/mmd-vault:latest` | 国内稳定直连，亦支持私有镜像 |
-
-### 2.2 极空间 Z2Pro 10 秒零编译启动与更新
-
-NAS 上只需放一份 `docker-compose.ghcr.yml`（**无需上传任何源码**），将里面的镜像地址改成你的地址即可：
-
-```bash
-# 方式 1：命令行（通过环境变量指定镜像）
-export MODEL_VAULT_IMAGE=ghcr.nju.edu.cn/<owner>/mmd-vault:latest
-docker compose -f docker-compose.ghcr.yml pull
+```sh
+docker compose -f docker-compose.ghcr.yml pull &&
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 
-或者直接把 `docker-compose.ghcr.yml` 的 `image:` 行改成固定地址，以后每次 GitHub Actions 构建完成，在极空间 SSH / Portainer / Compose 界面只需点击一次「拉取最新镜像并重建」或执行：
+浏览器打开 `http://<NAS-IP>:17420`。也可以访问 `/api/health` 检查服务状态。
 
-```bash
-docker compose -f docker-compose.ghcr.yml pull && docker compose -f docker-compose.ghcr.yml up -d
-```
+### 拉取卡在 Pulling
 
-> 持久化目录 `/data/vault` 挂载在宿主机上，更新镜像 **100% 保留所有历史版本、BLAKE3 对象块与设置**，全程约 10 秒完成。
+先在 NAS 上单独执行 `docker pull ghcr.io/aimidi/mmd-vault:latest`，查看完整错误。切换镜像源前检查项目的 `image:` 和 `MODEL_VAULT_IMAGE`，确认实际拉取的地址。
+
+如果 NAS 连不上 GHCR，可使用自己信任的代理，例如 `ghcr.1ms.run/aimidi/mmd-vault:latest`。代理可能限流或缓存旧版本。需要固定版本时，使用发布记录里的 `sha-<短提交号>` 标签。
+
+### 自己发布镜像
+
+[构建工作流](../.github/workflows/docker-arm64.yml) 在推送 `main`、发布 `v*` 标签或手动触发时构建 ARM64 镜像。默认分支构建更新 `latest`。使用自己的仓库时，镜像路径为 `ghcr.io/<小写用户名>/mmd-vault`。如需同步到阿里云 ACR，在 GitHub Actions 中设置 `ACR_REGISTRY`、`ACR_USERNAME`、`ACR_PASSWORD` 和 `ACR_IMAGE` 四个 Secret。
 
 ---
 
@@ -294,7 +257,7 @@ cd F:\blender\model-manager
 | `MODEL_VAULT_PYTHON_PATH` | `/usr/bin/python3` | Python 解释器路径。NAS 模式禁用批量缩略图生成。 |
 | `MODEL_VAULT_PYTHON_DIR` | `/app/python` | `model_vault_worker` 模块根目录 |
 | `MODEL_VAULT_SQLITE_JOURNAL` | `WAL` | SQLite 日志模式：`WAL`（NAS 本地磁盘挂载推荐，高性能）或 `DELETE`（仅跨 SMB/NFS 网络盘直接挂载 SQLite 时使用） |
-| `MODEL_VAULT_API_TOKEN` | *(空)* | 可选接口访问令牌；非空时除 `/api/health` 外的所有 `/api/*` 请求均需鉴权 |
+| `MODEL_VAULT_API_TOKEN` | *(空)* | 可选接口访问令牌；设置后，除健康检查、能力查询和预检请求外，访问 API 需要令牌 |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `RUST_LOG` | `info` | 后端日志级别（`error` / `warn` / `info` / `debug`） |
 
@@ -311,12 +274,12 @@ cd F:\blender\model-manager
 ### 8.2 若启用了 `MODEL_VAULT_API_TOKEN`，如何在浏览器中访问 Web UI？
 - PC 桌面端同步：在「设置 → NAS 远程历史仓库 → 访问令牌」填入即可；
 - MCP 客户端：在 `env.MODEL_VAULT_API_TOKEN` 中配置即可；
-- 纯浏览器访问开启了令牌的 NAS 页面：前端自动读取 `localStorage.getItem('model_vault_api_token')` 并附带 `X-Vault-Token` 与 `?token=`，在浏览器控制台执行一次 `localStorage.setItem('model_vault_api_token', '你的令牌')` 后刷新即可；家庭局域网内建议留空最省事。
+- 纯浏览器访问开启了令牌的 NAS 页面：前端自动读取 `localStorage.getItem('model_vault_api_token')` 并附带 `X-Vault-Token` 与 `?token=`，在浏览器控制台执行一次 `localStorage.setItem('model_vault_api_token', '你的令牌')` 后刷新即可。
 
 ### 8.3 常见问题排查
 
-1. **拉取 `ghcr.nju.edu.cn/<owner>/mmd-vault:latest` 提示 `denied` / `unauthorized`**
-   - 首次推送到 GHCR 时，GitHub Packages 偶发默认将新包设为 Private；前往 GitHub 个人主页 → **Packages → `mmd-vault` → Package settings → Change visibility → Public**，设置为公开后即可免登录通过 `ghcr.nju.edu.cn` / `ghcr.m.daocloud.io` 极速拉取。
+1. **拉取镜像时提示 `denied` 或 `unauthorized`**
+   - 先核对仓库名和标签。代理拒绝访问时，换用第 2 节的官方地址验证。私有镜像需要使用有读取权限的账号登录对应的镜像仓库。
 2. **本地构建出现 `registry-1.docker.io:443: i/o timeout` 或单个加速源超时**
    - 推荐直接改用第 2 节的 GitHub Actions 零编译镜像；若坚持本地构建，切换备选源重试：
      ```bash
