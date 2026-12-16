@@ -373,8 +373,11 @@ pub struct CapabilitiesV2Response {
     pub supports_parts_index: bool,
     pub supports_media_studio: bool,
     pub supports_3d_preview: bool,
+    #[serde(default)]
+    pub client_preview_only: bool,
     pub supports_outfit_assembly: bool,
     pub supports_blend_assembly: bool,
+    pub supports_references: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,

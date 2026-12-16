@@ -632,6 +632,16 @@ pub struct AssetRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReferenceMetaRecord {
+    pub asset_id: String,
+    pub ref_type: String,
+    pub character_name: String,
+    pub notes: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CategoryRecord {
     pub id: String,
     pub parent_id: Option<String>,

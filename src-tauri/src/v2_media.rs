@@ -349,6 +349,7 @@ fn collect_media_candidates_from_files(
 pub fn get_media_tracks_v2(
     engine: &VaultEngine,
     asset_or_commit_id: &str,
+    analyze_media: bool,
 ) -> Result<MediaTracksResponse, ApiError> {
     let (asset_id, asset_name, commit_id, version_label) =
         resolve_asset_and_commit(engine, asset_or_commit_id)?;
@@ -359,7 +360,7 @@ pub fn get_media_tracks_v2(
     let mut audio_infos: Vec<AudioInfoResponse> = Vec::new();
     let mut seen_audio = HashSet::new();
     for f in &files {
-        if is_wav_rel_path(&f.rel_path) && seen_audio.insert(f.id.clone()) {
+        if analyze_media && is_wav_rel_path(&f.rel_path) && seen_audio.insert(f.id.clone()) {
             if let Ok(info) = analyze_wav_version_file(engine, &commit_id, f) {
                 audio_infos.push(info);
             }
@@ -391,7 +392,7 @@ pub fn get_media_tracks_v2(
                         if let Some(ef) = ext_files.iter().find(|x| x.id == *fid) {
                             rel_path = Some(ef.rel_path.clone());
                             blake3_hash = Some(ef.blake3_hash.clone());
-                            if is_wav_rel_path(&ef.rel_path) && seen_audio.insert(ef.id.clone()) {
+                            if analyze_media && is_wav_rel_path(&ef.rel_path) && seen_audio.insert(ef.id.clone()) {
                                 if let Ok(info) = analyze_wav_version_file(engine, target_cid, ef) {
                                     audio_infos.push(info);
                                 }
@@ -428,10 +429,14 @@ pub fn get_media_tracks_v2(
         // Synthesize initial read-only track list from commit's VMD/VPD/WAV files
         for f in &files {
             if is_motion_rel_path(&f.rel_path) || f.role == FileRole::Vmd {
-                let parsed = engine.read_blob(&f.blake3_hash).ok().and_then(|b| {
-                    let ext = Path::new(&f.rel_path).extension().and_then(|e| e.to_str());
-                    parse_motion_bytes(&b, ext).ok()
-                });
+                let parsed = if analyze_media {
+                    engine.read_blob(&f.blake3_hash).ok().and_then(|b| {
+                        let ext = Path::new(&f.rel_path).extension().and_then(|e| e.to_str());
+                        parse_motion_bytes(&b, ext).ok()
+                    })
+                } else {
+                    None
+                };
                 let (track_kind, frame_max, kf_count, is_cam, is_pose) = match parsed {
                     Some(p) => {
                         let kind = if p.is_camera_only {
@@ -449,7 +454,7 @@ pub fn get_media_tracks_v2(
                             Some(p.is_pose),
                         )
                     }
-                    None => ("motion".to_string(), None, None, Some(false), Some(false)),
+                    None => ("motion".to_string(), None, None, None, Some(f.rel_path.to_lowercase().ends_with(".vpd"))),
                 };
                 tracks.push(MediaTrackItemDto {
                     id: format!("auto-{}", f.id),
@@ -512,14 +517,18 @@ pub fn get_media_tracks_v2(
         }
     }
 
-    let pairings = preview_audio_pairings_v2(
-        engine,
-        PreviewAudioPairingsRequest {
-            commit_id: commit_id.clone(),
-            extra_audio_commit_ids: Vec::new(),
-        },
-    )
-    .unwrap_or_default();
+    let pairings = if analyze_media {
+        preview_audio_pairings_v2(
+            engine,
+            PreviewAudioPairingsRequest {
+                commit_id: commit_id.clone(),
+                extra_audio_commit_ids: Vec::new(),
+            },
+        )
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     Ok(MediaTracksResponse {
         asset_id,

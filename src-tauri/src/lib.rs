@@ -13,6 +13,7 @@ pub mod v2_m4l;
 pub mod v2_media;
 pub mod v2_parts;
 pub mod v2_preview3d;
+pub mod v2_references;
 pub mod v2_streaming;
 pub mod v2_workspace_service;
 
@@ -163,6 +164,11 @@ pub fn run_tauri_desktop(
             tauri_commands::delete_category_v2,
             tauri_commands::set_asset_categories_v2,
             tauri_commands::batch_assign_category_v2,
+            tauri_commands::list_references_v2,
+            tauri_commands::create_reference_v2,
+            tauri_commands::upload_reference_image_v2,
+            tauri_commands::update_reference_v2,
+            tauri_commands::delete_reference_image_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -301,6 +307,25 @@ mod tests {
         png.extend_from_slice(&[8, 6, 0, 0, 0]);
         png.extend_from_slice(&0u32.to_be_bytes());
         png
+    }
+
+    #[tokio::test]
+    async fn headless_rejects_preview_work_before_file_access() {
+        for mode in ["docker", "server", "nas"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("vault");
+            let ws = tmp.path().join("models");
+            fs::create_dir_all(&ws).unwrap();
+            let state = AppState::initialize_with_options(Some(&root), Some(&ws), None, mode).unwrap();
+            let app = http_server::build_router(Arc::new(state), None);
+            let (_, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+            assert_eq!(caps["clientPreviewOnly"], true);
+            let (s, _) = json_request(&app, "GET", "/api/v2/commits/missing/preview-3d?compareCommitId=b", None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+            let (s, _) = json_request(&app, "POST", "/api/thumbnails/generate", Some(json!({"force":true}))).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+            assert!(!root.join("cache/previews").exists());
+        }
     }
 
     async fn json_request(
@@ -3379,5 +3404,250 @@ mod tests {
         assert_eq!(nas_tree.characters[0].skins[0].variants[0].version_count, 2);
 
         nas_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reference_library_crud_dedup_filtering_history_and_source_dir_import() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let local_refs = tmp.path().join("local_turnaround");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&local_refs).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // 1. Capabilities advertises supportsReferences = true
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(caps["supportsReferences"], true);
+
+        // Create a custom category for reference sheets
+        let (st, cat) = json_request(
+            &app,
+            "POST",
+            "/api/v2/categories",
+            Some(json!({ "name": "原画三视图", "kind": "reference", "color": "#f472b6" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let cat_id = cat["id"].as_str().unwrap().to_string();
+
+        // 2. Create empty shell reference set (browser/MCP workflow)
+        let (st, created) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "安克雷奇 睡衣三视图",
+                "characterName": "安克雷奇",
+                "refType": "turnaround",
+                "tags": ["三视图", "睡衣"],
+                "notes": "主设正面与侧面比例参考",
+                "categoryIds": [cat_id]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create ref failed: {created}");
+        let ref_id = created["assetId"].as_str().unwrap().to_string();
+        assert_eq!(created["refType"], "turnaround");
+        assert_eq!(created["characterName"], "安克雷奇");
+        assert_eq!(created["imageCount"], 0);
+        assert_eq!(created["categoryIds"], json!([cat_id]));
+
+        // Must NOT create fake characters in /api/library, while /api/v2/assets exposes kind='reference' & real characterName!
+        let (st, lib) = json_request(&app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(lib["characters"].as_array().unwrap().len(), 0);
+
+        let (st, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ref_asset = assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == ref_id)
+            .expect("reference asset missing from /api/v2/assets");
+        assert_eq!(ref_asset["kind"], "reference");
+        assert_eq!(ref_asset["characterName"], "安克雷奇");
+
+        // 3. Upload 2 distinct PNG sheets -> previewImages.len() == 2 + probed dimensions!
+        let img1 = minimal_png_bytes(1024, 1536);
+        let img2 = minimal_png_bytes(2048, 1536);
+        let img3 = minimal_png_bytes(1200, 1200);
+
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v2/references/{ref_id}/images?fileName=front.png"))
+                    .header("Content-Type", "image/png")
+                    .body(Body::from(img1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::CREATED);
+        let r1_json: Value =
+            serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(r1_json["imageCount"], 1);
+        assert_eq!(r1_json["previewImages"].as_array().unwrap().len(), 1);
+        assert_eq!(r1_json["images"][0]["width"], 1024);
+        assert_eq!(r1_json["images"][0]["height"], 1536);
+        assert_eq!(r1_json["images"][0]["format"], "PNG");
+        let img1_url = r1_json["images"][0]["url"].as_str().unwrap().to_string();
+        assert!(img1_url.starts_with("/api/blobs/"));
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v2/references/{ref_id}/images?fileName=side_back.png"))
+                    .header("Content-Type", "image/png")
+                    .body(Body::from(img2.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CREATED);
+        let r2_json: Value =
+            serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(r2_json["imageCount"], 2);
+        assert_eq!(r2_json["versionCount"], 2);
+        assert_eq!(r2_json["previewImages"].as_array().unwrap().len(), 2);
+
+        // 4. Duplicate image upload (same bytes as img1) -> deduplicated without inflating imageCount/versionCount!
+        let r_dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v2/references/{ref_id}/images?fileName=front_copy.png"))
+                    .header("Content-Type", "image/png")
+                    .body(Body::from(img1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dup.status(), StatusCode::CREATED);
+        let r_dup_json: Value =
+            serde_json::from_slice(&r_dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(r_dup_json["imageCount"], 2);
+        assert_eq!(r_dup_json["versionCount"], 2);
+
+        // 5. Same filename (`front.png`) with DIFFERENT bytes -> disambiguated to `front_2.png`!
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v2/references/{ref_id}/images?fileName=front.png"))
+                    .header("Content-Type", "image/png")
+                    .body(Body::from(img3))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::CREATED);
+        let r3_json: Value =
+            serde_json::from_slice(&r3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(r3_json["imageCount"], 3);
+        let file_to_delete = r3_json["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["fileName"] == "front_2.png")
+            .expect("Expected filename collision disambiguation to front_2.png")["fileId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 6. Create second reference set from local `sourceDir` (lock-free CAS staging)
+        fs::write(local_refs.join("outfit_a.png"), minimal_png_bytes(800, 600)).unwrap();
+        fs::write(local_refs.join("outfit_b.bmp"), minimal_bmp_bytes()).unwrap();
+        let (st, dir_ref) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "纳西莫夫 服装细节",
+                "characterName": "纳西莫夫",
+                "refType": "outfit",
+                "tags": ["礼服"],
+                "sourceDir": local_refs.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "sourceDir ref failed: {dir_ref}");
+        assert_eq!(dir_ref["imageCount"], 2);
+        assert_eq!(dir_ref["previewImages"].as_array().unwrap().len(), 2);
+
+        // 7. Filter GET /api/v2/references by character, refType, q, tag, categoryId
+        let (st, list_all) = json_request(&app, "GET", "/api/v2/references", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_all["total"], 2);
+        assert!(list_all["characters"].as_array().unwrap().len() >= 2);
+        assert!(list_all["refTypes"].as_array().unwrap().len() == 2);
+
+        let (st, list_filtered) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/references?refType=turnaround&categoryId={cat_id}&q=front"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_filtered["total"], 1);
+        assert_eq!(list_filtered["references"][0]["assetId"], ref_id);
+
+        // 8. PATCH /api/v2/references/:id updates metadata cleanly
+        let (st, patched) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/references/{ref_id}"),
+            Some(json!({
+                "title": "安克雷奇 睡衣精修三视图",
+                "refType": "hair",
+                "tags": ["三视图", "精修"],
+                "notes": "已补充后发细节"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "patch ref failed: {patched}");
+        assert_eq!(patched["title"], "安克雷奇 睡衣精修三视图");
+        assert_eq!(patched["refType"], "hair");
+        assert_eq!(patched["notes"], "已补充后发细节");
+        assert_eq!(patched["tags"], json!(["三视图", "精修"]));
+
+        // 9. DELETE /api/v2/references/:id/images/:fileId records a new commit preserving history!
+        let (st, after_del) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v2/references/{ref_id}/images/{file_to_delete}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "delete ref image failed: {after_del}");
+        assert_eq!(after_del["imageCount"], 2);
+        assert_eq!(after_del["versionCount"], 4);
+        assert_eq!(after_del["previewImages"].as_array().unwrap().len(), 2);
+
+        // 10. Serve blob URL directly -> 200 OK image/png
+        let blob_resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&img1_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(blob_resp.status(), StatusCode::OK);
+        assert_eq!(
+            blob_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            "image/png"
+        );
     }
 }

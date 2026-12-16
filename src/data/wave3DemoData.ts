@@ -7,6 +7,7 @@ import type {
   Preview3dMeshPayload,
   Preview3dResponse,
   Preview3dSubmesh,
+  ReferenceListResponse,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
 } from '../types/models';
@@ -637,5 +638,169 @@ export function buildDemoCategories(): CategoriesListResponse {
       'var-nakh-race': 'model',
       'var-nakh-pajama': 'model',
     },
+  };
+}
+
+function makeDemoSheetSvg(title: string, subtitle: string, accent: string, viewLabel: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#141923"/>
+        <stop offset="100%" stop-color="#0D1118"/>
+      </linearGradient>
+    </defs>
+    <rect width="960" height="720" fill="url(#bg)"/>
+    <g stroke="#243044" stroke-width="1" opacity="0.65">
+      <line x1="0" y1="120" x2="960" y2="120"/>
+      <line x1="0" y1="240" x2="960" y2="240"/>
+      <line x1="0" y1="360" x2="960" y2="360"/>
+      <line x1="0" y1="480" x2="960" y2="480"/>
+      <line x1="0" y1="600" x2="960" y2="600"/>
+      <line x1="480" y1="70" x2="480" y2="650" stroke="${accent}" stroke-dasharray="6 6" opacity="0.55"/>
+    </g>
+    <circle cx="480" cy="210" r="46" fill="none" stroke="${accent}" stroke-width="3"/>
+    <path d="M430 278 C430 258 530 258 530 278 L546 438 L414 438 Z" fill="${accent}" fill-opacity="0.16" stroke="${accent}" stroke-width="2.5"/>
+    <path d="M442 438 L434 612 M518 438 L526 612 M430 292 L374 426 M530 292 L586 426" stroke="${accent}" stroke-width="3" stroke-linecap="round"/>
+    <rect x="32" y="28" width="160" height="32" rx="8" fill="${accent}" fill-opacity="0.18" stroke="${accent}" stroke-opacity="0.5"/>
+    <text x="112" y="49" fill="#E8F0FF" font-family="sans-serif" font-size="14" font-weight="600" text-anchor="middle">${viewLabel}</text>
+    <text x="480" y="666" fill="#EDF2FA" font-family="sans-serif" font-size="22" font-weight="700" text-anchor="middle">${title}</text>
+    <text x="480" y="694" fill="#8C99B2" font-family="sans-serif" font-size="14" text-anchor="middle">${subtitle}</text>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+export function buildDemoReferences(): ReferenceListResponse {
+  const now = new Date().toISOString();
+  const anchFront = makeDemoSheetSvg('安克雷奇 · 睡衣三视图', 'FRONT VIEW · 比例校准基准', '#38bdf8', '正面 FRONT');
+  const anchSide = makeDemoSheetSvg('安克雷奇 · 睡衣三视图', 'SIDE VIEW · 褶皱与发束轮廓', '#60a5fa', '侧面 SIDE');
+  const anchBack = makeDemoSheetSvg('安克雷奇 · 睡衣三视图', 'BACK VIEW · 蝴蝶结与后发分层', '#818cf8', '背面 BACK');
+  const nakhOutfit = makeDemoSheetSvg('纳西莫夫 · 赛车服材质设定', '漆皮高光与拉链金属件参考', '#f59e0b', '服装细节');
+  const moonHair = makeDemoSheetSvg('安克雷奇 · 舟畔共明月发型', '双辫分层走向与发饰结构', '#f472b6', '发型参考');
+
+  return {
+    references: [
+      {
+        assetId: 'ref-anch-turnaround',
+        variantId: null,
+        title: '安克雷奇 · 睡衣三视图正侧背',
+        characterName: '安克雷奇',
+        refType: 'turnaround',
+        tags: ['三视图', '睡衣', '比例基准'],
+        notes: '建模与物理下摆长度对齐基准图；头身比 1:6.5，注意肩部自然垂落。',
+        categoryIds: ['cat-azur', 'cat-wip'],
+        activeVersionId: 'ver-ref-anch-1',
+        activeVersionLabel: 'v1.0',
+        versionCount: 1,
+        imageCount: 3,
+        totalBytes: 4_820_000,
+        coverUrl: anchFront,
+        previewImages: [anchFront, anchSide],
+        images: [
+          {
+            fileId: 'rf-anch-1',
+            relPath: 'anchorage_pajama_front.png',
+            fileName: 'anchorage_pajama_front.png',
+            blake3Hash: '11aa22bb33cc44dd',
+            rawSize: 1_650_000,
+            width: 2048,
+            height: 2048,
+            format: 'png',
+            url: anchFront,
+          },
+          {
+            fileId: 'rf-anch-2',
+            relPath: 'anchorage_pajama_side.png',
+            fileName: 'anchorage_pajama_side.png',
+            blake3Hash: '22bb33cc44dd55ee',
+            rawSize: 1_580_000,
+            width: 2048,
+            height: 2048,
+            format: 'png',
+            url: anchSide,
+          },
+          {
+            fileId: 'rf-anch-3',
+            relPath: 'anchorage_pajama_back.png',
+            fileName: 'anchorage_pajama_back.png',
+            blake3Hash: '33cc44dd55ee66ff',
+            rawSize: 1_590_000,
+            width: 2048,
+            height: 2048,
+            format: 'png',
+            url: anchBack,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        assetId: 'ref-nakh-outfit',
+        variantId: null,
+        title: '纳西莫夫 · 赛车服漆皮材质设定',
+        characterName: '纳西莫夫',
+        refType: 'outfit',
+        tags: ['赛车服', '漆皮', '金属配饰'],
+        notes: '重点参考领口拉链、袖口贴布与腿环比例。',
+        categoryIds: ['cat-azur', 'cat-release'],
+        activeVersionId: 'ver-ref-nakh-1',
+        activeVersionLabel: 'v1.0',
+        versionCount: 1,
+        imageCount: 1,
+        totalBytes: 2_140_000,
+        coverUrl: nakhOutfit,
+        previewImages: [nakhOutfit],
+        images: [
+          {
+            fileId: 'rf-nakh-1',
+            relPath: 'nakhimov_race_detail.png',
+            fileName: 'nakhimov_race_detail.png',
+            blake3Hash: '44dd55ee66ff77aa',
+            rawSize: 2_140_000,
+            width: 2560,
+            height: 1600,
+            format: 'png',
+            url: nakhOutfit,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        assetId: 'ref-anch-hair',
+        variantId: null,
+        title: '舟畔共明月 · 双辫发束拆分参考',
+        characterName: '安克雷奇',
+        refType: 'hair',
+        tags: ['发型', '双辫', '物理分束'],
+        notes: '前发 5 束 + 侧发 2 束 + 后发蓬松分层，避免大动作下发片撕裂。',
+        categoryIds: ['cat-wip'],
+        activeVersionId: 'ver-ref-hair-1',
+        activeVersionLabel: 'v1.0',
+        versionCount: 1,
+        imageCount: 1,
+        totalBytes: 1_890_000,
+        coverUrl: moonHair,
+        previewImages: [moonHair],
+        images: [
+          {
+            fileId: 'rf-hair-1',
+            relPath: 'moon_hair_breakdown.png',
+            fileName: 'moon_hair_breakdown.png',
+            blake3Hash: '55ee66ff77aa88bb',
+            rawSize: 1_890_000,
+            width: 1920,
+            height: 1440,
+            format: 'png',
+            url: moonHair,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    total: 3,
+    characters: ['安克雷奇', '纳西莫夫'],
+    refTypes: ['turnaround', 'outfit', 'hair'],
+    allTags: ['三视图', '睡衣', '比例基准', '赛车服', '漆皮', '金属配饰', '发型', '双辫', '物理分束'],
   };
 }

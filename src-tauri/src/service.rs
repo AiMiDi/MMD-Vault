@@ -43,6 +43,13 @@ use crate::v2_parts::{
     ExtractPartResponse, IndexPartsRequest, IndexPartsResponse, SearchPartsQuery,
 };
 use crate::v2_preview3d::{get_commit_preview_3d_v2, Preview3dQuery, Preview3dResponse};
+use crate::v2_references::{
+    commit_delete_reference_image, commit_new_reference_set, commit_uploaded_reference_image,
+    detect_reference_image_ext, filter_and_build_reference_list, hydrate_reference_dto,
+    sanitize_upload_image_name, snapshot_all_references, snapshot_single_reference,
+    stage_reference_source_images, CreateReferenceRequest, ListReferencesQuery,
+    ReferenceListResponse, ReferenceSetDto, UpdateReferenceRequest,
+};
 use crate::v2_workspace_service::{
     build_workspace_summary_dto, check_sync_finalize_idempotent, collect_sync_prepare_db_snapshot,
     ensure_workspace_writable, execute_sync_prepare_disk_checks, handle_sync_finalize_preverified,
@@ -1137,6 +1144,7 @@ impl AppState {
         &self,
         req: GenerateThumbnailsRequest,
     ) -> Result<GenerateThumbnailsResponse, ApiError> {
+        self.require_preview_client()?;
         let settings = self.lock_settings()?.clone();
         let (targets, thumbs_dir) = {
             let engine = self.lock_engine()?;
@@ -1636,8 +1644,10 @@ impl AppState {
             supports_parts_index: true,
             supports_media_studio: true,
             supports_3d_preview: true,
+            client_preview_only: self.runtime_mode != "desktop",
             supports_outfit_assembly: true,
             supports_blend_assembly: has_blender,
+            supports_references: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -2862,7 +2872,7 @@ impl AppState {
         asset_or_commit_id: &str,
     ) -> Result<MediaTracksResponse, ApiError> {
         let engine = self.lock_engine()?;
-        get_media_tracks_v2(&engine, asset_or_commit_id)
+        get_media_tracks_v2(&engine, asset_or_commit_id, self.runtime_mode == "desktop")
     }
 
     pub fn preview_audio_pairings_v2(
@@ -2900,9 +2910,20 @@ impl AppState {
         commit_id: &str,
         query: Preview3dQuery,
     ) -> Result<Preview3dResponse, ApiError> {
+        self.require_preview_client()?;
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
         get_commit_preview_3d_v2(&engine, &settings, commit_id, query)
+    }
+
+    // Enforce before resolving a commit, reading the cache, or starting Blender.
+    fn require_preview_client(&self) -> Result<(), ApiError> {
+        if self.runtime_mode != "desktop" {
+            return Err(ApiError::forbidden(
+                "仅允许在客户端计算预览。请更新网页，使用版本清单与原始文件在本机预览。",
+            ));
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -3145,6 +3166,134 @@ impl AppState {
             &input.mode,
         )?;
         Ok(vault_core::BatchAssignCategoryResponse { updated_count })
+    }
+
+    // -------------------------------------------------------------------------
+    // Reference Image / Concept & 3-View Library (#202)
+    // -------------------------------------------------------------------------
+
+    pub fn list_references_v2(
+        &self,
+        query: ListReferencesQuery,
+    ) -> Result<ReferenceListResponse, ApiError> {
+        // Phase 1: Pure SQLite snapshot + CAS handles under brief lock (0 image header reads!)
+        let (raw_sets, known_chars) = {
+            let engine = self.lock_engine()?;
+            snapshot_all_references(&engine)?
+        };
+        // Phase 2: Lock-free 64 KiB header dimension probing & filtering
+        Ok(filter_and_build_reference_list(raw_sets, known_chars, &query))
+    }
+
+    pub fn create_reference_v2(
+        &self,
+        req: CreateReferenceRequest,
+    ) -> Result<ReferenceSetDto, ApiError> {
+        if req.title.trim().is_empty() {
+            return Err(ApiError::bad_request("Reference title cannot be empty"));
+        }
+        // Phase 1: Stage any local sourceDir / sourceFiles images into CAS 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let staged = stage_reference_source_images(
+            &cas,
+            req.source_dir.as_deref(),
+            &req.source_files,
+        )?;
+
+        // Phase 2: Commit asset, reference_meta, categories & initial version under brief lock
+        let raw = {
+            let engine = self.lock_engine()?;
+            commit_new_reference_set(&engine, &req, staged)?
+        };
+        // Phase 3: Hydrate image dims lock-free
+        Ok(hydrate_reference_dto(raw))
+    }
+
+    pub fn upload_reference_image_v2(
+        &self,
+        asset_id: &str,
+        bytes: &[u8],
+        file_name: Option<&str>,
+        content_type: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<ReferenceSetDto, ApiError> {
+        if bytes.is_empty() {
+            return Err(ApiError::bad_request("Reference image payload cannot be empty"));
+        }
+        let ext = detect_reference_image_ext(bytes, content_type, file_name).ok_or_else(|| {
+            ApiError::bad_request(
+                "Unsupported reference image format; expected PNG, JPEG, WebP, or BMP bytes",
+            )
+        })?;
+
+        // Phase 1: BLAKE3 hash + atomic CAS write 100% LOCK-FREE!
+        let cas = self.cas_snapshot()?;
+        let pre_hash = CasStore::hash_bytes(bytes);
+        let clean_name = sanitize_upload_image_name(file_name, ext, &pre_hash[..8]);
+        let stored = cas.put_bytes(bytes, Some(&clean_name))?;
+
+        // Phase 2: Brief SQLite lock to commit reference snapshot & update dual cover slots
+        let raw = {
+            let engine = self.lock_engine()?;
+            commit_uploaded_reference_image(
+                &engine,
+                asset_id,
+                &stored,
+                &clean_name,
+                message,
+            )?
+        };
+        Ok(hydrate_reference_dto(raw))
+    }
+
+    pub fn update_reference_v2(
+        &self,
+        asset_id: &str,
+        req: UpdateReferenceRequest,
+    ) -> Result<ReferenceSetDto, ApiError> {
+        let raw = {
+            let engine = self.lock_engine()?;
+            let existing = engine.db().get_asset_record(asset_id)?;
+            if existing.kind != "reference" {
+                return Err(ApiError::bad_request(format!(
+                    "Asset {} is kind '{}', expected 'reference'",
+                    existing.id, existing.kind
+                )));
+            }
+            let clean_tags: Option<Vec<String>> = req.tags.map(|list| {
+                list.into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            engine.db().update_reference_asset(
+                &existing.id,
+                req.title.as_deref(),
+                req.character_name.as_deref(),
+                req.ref_type.as_deref(),
+                clean_tags.as_deref(),
+                req.notes.as_deref(),
+            )?;
+            if let Some(ref cats) = req.category_ids {
+                engine
+                    .db()
+                    .set_asset_categories(&existing.id, cats, Some("reference"))?;
+            }
+            snapshot_single_reference(&engine, &existing.id)?
+        };
+        Ok(hydrate_reference_dto(raw))
+    }
+
+    pub fn delete_reference_image_v2(
+        &self,
+        asset_id: &str,
+        file_id: &str,
+    ) -> Result<ReferenceSetDto, ApiError> {
+        let raw = {
+            let engine = self.lock_engine()?;
+            commit_delete_reference_image(&engine, asset_id, file_id)?
+        };
+        Ok(hydrate_reference_dto(raw))
     }
 
     fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {

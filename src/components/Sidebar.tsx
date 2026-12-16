@@ -49,6 +49,7 @@ interface SidebarProps {
   categories?: CategoryRecord[];
   assetCategories?: Record<string, string[]>;
   assetKinds?: Record<string, string>;
+  extraKindCounts?: Record<string, number>;
   onCreateCategory?: (req: CreateCategoryRequest) => Promise<void>;
   onUpdateCategory?: (categoryId: string, req: UpdateCategoryRequest) => Promise<void>;
   onDeleteCategory?: (categoryId: string) => Promise<void>;
@@ -67,6 +68,7 @@ export function Sidebar({
   categories = [],
   assetCategories = {},
   assetKinds = {},
+  extraKindCounts = {},
   onCreateCategory,
   onUpdateCategory,
   onDeleteCategory,
@@ -106,6 +108,11 @@ export function Sidebar({
       const k = assetKinds[v.assetId ?? v.id] ?? assetKinds[v.id] ?? v.assetKind ?? 'model';
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }
+    for (const [k, extra] of Object.entries(extraKindCounts)) {
+      if (extra > 0) {
+        counts.set(k, Math.max(counts.get(k) ?? 0, extra));
+      }
+    }
     const keys = new Set<string>(PRESET_ASSET_KINDS.map((p) => p.key));
     for (const k of counts.keys()) keys.add(k);
     return Array.from(keys).map((key) => ({
@@ -113,7 +120,7 @@ export function Sidebar({
       label: assetKindLabel(key),
       count: counts.get(key) ?? 0,
     }));
-  }, [globalCharacters, assetKinds]);
+  }, [globalCharacters, assetKinds, extraKindCounts]);
 
   // Compute live asset count per category uniquely per variant (fallback to server assetCount)
   const categoryLiveCounts = useMemo(() => {

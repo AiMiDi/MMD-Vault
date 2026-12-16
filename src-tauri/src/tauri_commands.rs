@@ -33,6 +33,10 @@ use crate::v2_parts::{
     SearchPartsQuery,
 };
 use crate::v2_preview3d::{Preview3dQuery, Preview3dResponse};
+use crate::v2_references::{
+    CreateReferenceRequest, ListReferencesQuery, ReferenceListResponse, ReferenceSetDto,
+    UpdateReferenceRequest,
+};
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
     ApplyShelfHttpRequest, ApplyShelfHttpResponse, BindOrFetchWorkspaceHttpRequest,
@@ -942,4 +946,64 @@ pub async fn batch_assign_category_v2(
 ) -> Result<vault_core::BatchAssignCategoryResponse, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.batch_assign_category_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn list_references_v2(
+    state: State<'_, Arc<AppState>>,
+    query: Option<ListReferencesQuery>,
+) -> Result<ReferenceListResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_references_v2(query.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn create_reference_v2(
+    state: State<'_, Arc<AppState>>,
+    request: CreateReferenceRequest,
+) -> Result<ReferenceSetDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_reference_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn upload_reference_image_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    bytes: Vec<u8>,
+    file_name: Option<String>,
+    content_type: Option<String>,
+    message: Option<String>,
+) -> Result<ReferenceSetDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        s.upload_reference_image_v2(
+            &asset_id,
+            &bytes,
+            file_name.as_deref(),
+            content_type.as_deref(),
+            message.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_reference_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: UpdateReferenceRequest,
+) -> Result<ReferenceSetDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.update_reference_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_reference_image_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    file_id: String,
+) -> Result<ReferenceSetDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_reference_image_v2(&asset_id, &file_id)).await
 }

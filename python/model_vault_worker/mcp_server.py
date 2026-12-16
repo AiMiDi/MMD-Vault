@@ -10,7 +10,9 @@ LSP-style `Content-Length` framed stdio automatically.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import io
 import json
 import os
 import sys
@@ -19,6 +21,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from PIL import Image as _PilImage, ImageOps as _PilImageOps, PngImagePlugin as _PilPng  # type: ignore
+
+    _HAS_PILLOW = True
+except ImportError:
+    _PilImage = None  # type: ignore
+    _PilImageOps = None  # type: ignore
+    _PilPng = None  # type: ignore
+    _HAS_PILLOW = False
 
 from . import __version__
 from .blake3_verify import blake3_hex_file
@@ -49,6 +61,14 @@ class ApiError(RuntimeError):
         self.status_code = status_code
         self.body = body
         self.error_code = error_code
+
+
+class _McpRawToolResult:
+    """Marker wrapper for MCP tools returning pre-built multimodal content blocks directly."""
+
+    def __init__(self, content: List[Dict[str, Any]], is_error: bool = False) -> None:
+        self.content = content
+        self.is_error = is_error
 
 
 class ModelVaultApiClient:
@@ -146,6 +166,63 @@ class ModelVaultApiClient:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"
         return self.request_raw(method, path, data=data, content_type=content_type)
+
+    def request_bytes(self, method: str, path_or_url: str) -> Tuple[bytes, str]:
+        """Fetch raw binary bytes + Content-Type from the Model Manager API."""
+        url = (
+            path_or_url
+            if path_or_url.startswith(("http://", "https://"))
+            else f"{self.base_url}{path_or_url}"
+        )
+        headers = {
+            "Accept": "*/*",
+            "User-Agent": f"{SERVER_NAME}/{__version__}",
+        }
+        if self.api_token:
+            headers["X-Vault-Token"] = self.api_token
+            headers["Authorization"] = f"Bearer {self.api_token}"
+
+        req = urllib.request.Request(url, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read()
+                ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+                return raw, ctype
+        except urllib.error.HTTPError as exc:
+            err_body_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            parsed_body: Any = err_body_raw
+            try:
+                parsed_body = json.loads(err_body_raw)
+            except Exception:
+                pass
+            error_code = (
+                parsed_body.get("errorCode") or parsed_body.get("code")
+                if isinstance(parsed_body, dict)
+                else None
+            )
+            detail = (
+                parsed_body.get("error") or parsed_body.get("message")
+                if isinstance(parsed_body, dict)
+                else err_body_raw
+            )
+            if error_code:
+                msg = (
+                    f"HTTP {exc.code} [{error_code}] calling {method.upper()} {path_or_url}: {detail or exc.reason}\n"
+                    f"{json.dumps(parsed_body, ensure_ascii=False)}"
+                )
+            else:
+                msg = f"HTTP {exc.code} calling {method.upper()} {path_or_url}: {detail or exc.reason}"
+            raise ApiError(
+                msg,
+                status_code=exc.code,
+                body=parsed_body,
+                error_code=str(error_code) if error_code else None,
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise ApiError(
+                f"Cannot reach Model Manager API at {self.base_url} ({exc.reason}). "
+                "Ensure the Model Manager desktop app or vault-server is running."
+            ) from exc
 
     def download_to_file(
         self,
@@ -1180,7 +1257,7 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "assetKind": {
                     "type": "string",
-                    "description": "Optional custom asset kind/type (e.g. 'model', 'part', 'motion', 'audio', 'scene', 'outfit', or user custom type).",
+                    "description": "Optional custom asset kind/type (e.g. 'model', 'part', 'motion', 'audio', 'scene', 'outfit', 'reference', or user custom type).",
                 },
                 "createCategory": {
                     "type": "object",
@@ -1200,16 +1277,346 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_references",
+        "description": (
+            "Search and filter the dedicated Reference Image / Concept & 3-View Library "
+            "(character turnaround sheets, concept art, outfit/hair/face/prop references) "
+            "(GET /api/v2/references)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "q": {
+                    "type": "string",
+                    "description": "Optional keyword matching title, characterName, notes, tag, or image filename.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Alias for `q`.",
+                },
+                "character": {
+                    "type": "string",
+                    "description": "Optional character name filter (e.g. '安克雷奇').",
+                },
+                "refType": {
+                    "type": "string",
+                    "enum": ["turnaround", "concept", "outfit", "hair", "face", "prop", "other"],
+                    "description": "Optional reference sheet category filter.",
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "Optional tag filter.",
+                },
+                "categoryId": {
+                    "type": "string",
+                    "description": "Optional custom group/category ID filter.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_reference_set",
+        "description": (
+            "Create a new Reference Image / Concept & 3-View set (POST /api/v2/references) "
+            "and optionally archive local PNG/JPEG/WebP/BMP images read-only over HTTP "
+            "(POST /api/v2/references/:id/images) directly into the vault without requiring SMB."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Reference set title (e.g. '安克雷奇 · 睡衣三视图').",
+                },
+                "characterName": {
+                    "type": "string",
+                    "description": "Optional associated character name.",
+                },
+                "refType": {
+                    "type": "string",
+                    "enum": ["turnaround", "concept", "outfit", "hair", "face", "prop", "other"],
+                    "description": "Reference category (default: 'concept').",
+                    "default": "concept",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of tags (e.g. ['三视图', '睡衣', '官方设定']).",
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "Optional sculptor/artist notes.",
+                },
+                "categoryIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional custom library category IDs to bind.",
+                },
+                "imagePaths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional local PC image file paths (PNG/JPEG/WebP/BMP) read-only uploaded "
+                        "over HTTP via POST /api/v2/references/:id/images after set creation."
+                    ),
+                },
+                "sourceDir": {
+                    "type": "string",
+                    "description": "Optional server-accessible folder path containing reference images.",
+                },
+                "sourceFiles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional server-accessible image file paths.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional initial version commit message.",
+                },
+            },
+            "required": ["title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upload_reference_image",
+        "description": (
+            "Read a local PNG/JPEG/WebP/BMP image file read-only and upload it into an existing "
+            "Reference Image set (POST /api/v2/references/:id/images) with auto Content-Type "
+            "and fileName, deduplicating identical BLAKE3 hashes in CAS."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+                "imagePath": {
+                    "type": "string",
+                    "description": "Absolute local path to a PNG, JPEG, WebP, or BMP image.",
+                },
+                "fileName": {
+                    "type": "string",
+                    "description": "Optional stored filename override (defaults to basename of imagePath).",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional commit message for this image addition.",
+                },
+            },
+            "required": ["assetId", "imagePath"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_reference_meta",
+        "description": (
+            "Update metadata for a Reference Image set (title, characterName, refType, tags, "
+            "notes, and/or categoryIds) without touching image blobs (PATCH /api/v2/references/:id)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional updated title.",
+                },
+                "characterName": {
+                    "type": "string",
+                    "description": "Optional updated character name.",
+                },
+                "refType": {
+                    "type": "string",
+                    "enum": ["turnaround", "concept", "outfit", "hair", "face", "prop", "other"],
+                    "description": "Optional updated reference type.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement list of tags.",
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "Optional updated notes.",
+                },
+                "categoryIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement list of custom category IDs.",
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_reference_image",
+        "description": (
+            "Fetch a single image from a Reference Image set on demand and return it as a "
+            "standard MCP multimodal image content block (`type: 'image'`, deterministic "
+            "EXIF-stripped encoding for KV/prompt cache stability) plus compact metadata. "
+            "Use after lightweight `list_references` so listings never bloat context with base64."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId returned by list_references.",
+                },
+                "fileId": {
+                    "type": "string",
+                    "description": "Optional specific image fileId within the reference set.",
+                },
+                "fileName": {
+                    "type": "string",
+                    "description": "Optional image fileName (or relPath) match when fileId is omitted.",
+                },
+                "imageIndex": {
+                    "type": "integer",
+                    "description": "0-based fallback index when fileId and fileName are omitted (default: 0).",
+                    "default": 0,
+                    "minimum": 0,
+                },
+                "maxWidth": {
+                    "type": "integer",
+                    "description": "Maximum longest-edge pixels (clamped 128..4096, default: 1024; never upscales).",
+                    "default": 1024,
+                    "minimum": 128,
+                    "maximum": 4096,
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["jpeg", "png"],
+                    "description": "Output encoding format (default: 'jpeg'; composites RGBA onto white #ffffff for lineart visibility).",
+                    "default": "jpeg",
+                },
+                "quality": {
+                    "type": "integer",
+                    "description": "JPEG quality (clamped 50..95, default: 85; ignored for PNG).",
+                    "default": 85,
+                    "minimum": 50,
+                    "maximum": 95,
+                },
+                "original": {
+                    "type": "boolean",
+                    "description": "Return raw original bytes unmodified when PNG/JPEG/WebP and <= 8 MiB (default: false).",
+                    "default": False,
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
-def _detect_image_content_type(image_path: str, raw_bytes: bytes) -> str:
+VALID_REFERENCE_TYPES = ("turnaround", "concept", "outfit", "hair", "face", "prop", "other")
+MAX_ORIGINAL_MCP_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def _encode_reference_image_deterministic(
+    raw_bytes: bytes,
+    file_name: str,
+    http_content_type: str,
+    *,
+    max_width: int = 1024,
+    out_format: str = "jpeg",
+    quality: int = 85,
+    original: bool = False,
+) -> Tuple[bytes, str, Optional[int], Optional[int], Optional[int], Optional[int], bool]:
+    """Deterministically transcode/downscale a reference image with EXIF stripped for KV-cache stability.
+
+    Returns (out_bytes, out_mime, orig_w, orig_h, out_w, out_h, returned_original).
+    """
+    max_w = max(128, min(4096, int(max_width)))
+    qual = max(50, min(95, int(quality)))
+    fmt = str(out_format or "jpeg").strip().lower()
+    if fmt not in ("jpeg", "png"):
+        raise ValueError("Argument 'format' must be 'jpeg' or 'png'")
+
+    detected_mime: Optional[str] = None
+    try:
+        detected_mime = _detect_image_content_type(file_name, raw_bytes, allow_bmp=True)
+    except ValueError:
+        if http_content_type in ("image/png", "image/jpeg", "image/webp", "image/bmp"):
+            detected_mime = http_content_type
+
+    if (
+        original
+        and detected_mime in ("image/png", "image/jpeg", "image/webp")
+        and len(raw_bytes) <= MAX_ORIGINAL_MCP_IMAGE_BYTES
+    ):
+        orig_w = orig_h = None
+        if _HAS_PILLOW and _PilImage is not None:
+            try:
+                with _PilImage.open(io.BytesIO(raw_bytes)) as probe:
+                    orig_w, orig_h = probe.size
+            except Exception:
+                pass
+        return raw_bytes, detected_mime, orig_w, orig_h, orig_w, orig_h, True
+
+    if not _HAS_PILLOW or _PilImage is None or _PilImageOps is None:
+        if detected_mime in ("image/png", "image/jpeg", "image/webp") and len(raw_bytes) <= MAX_ORIGINAL_MCP_IMAGE_BYTES:
+            return raw_bytes, detected_mime, None, None, None, None, True
+        raise ApiError(
+            "Pillow is required to downscale or transcode this reference image",
+            error_code="PILLOW_UNAVAILABLE",
+        )
+
+    with _PilImage.open(io.BytesIO(raw_bytes)) as src:
+        im = _PilImageOps.exif_transpose(src)
+        orig_w, orig_h = im.size
+        if max(orig_w, orig_h) > max_w:
+            resample = getattr(_PilImage, "Resampling", _PilImage).LANCZOS
+            im.thumbnail((max_w, max_w), resample=resample)
+        out_w, out_h = im.size
+
+        buf = io.BytesIO()
+        if fmt == "jpeg":
+            has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+            if has_alpha:
+                rgba = im.convert("RGBA")
+                bg = _PilImage.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                rgb = bg
+            else:
+                rgb = im.convert("RGB")
+            rgb.save(
+                buf,
+                format="JPEG",
+                quality=qual,
+                optimize=True,
+                progressive=False,
+                subsampling=2,
+            )
+            return buf.getvalue(), "image/jpeg", orig_w, orig_h, out_w, out_h, False
+
+        # Deterministic PNG: strip all text/EXIF/timestamp chunks via clean pixel buffer + empty PngInfo
+        clean_mode = "RGBA" if (im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)) else "RGB"
+        converted = im.convert(clean_mode)
+        clean_im = _PilImage.frombytes(clean_mode, converted.size, converted.tobytes())
+        pnginfo = _PilPng.PngInfo() if _PilPng is not None else None
+        clean_im.save(buf, format="PNG", optimize=True, compress_level=6, pnginfo=pnginfo)
+        return buf.getvalue(), "image/png", orig_w, orig_h, out_w, out_h, False
+
+
+def _detect_image_content_type(image_path: str, raw_bytes: bytes, *, allow_bmp: bool = False) -> str:
     if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if raw_bytes.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
         return "image/webp"
+    if allow_bmp and raw_bytes.startswith(b"BM"):
+        return "image/bmp"
     ext = os.path.splitext(image_path)[1].lower()
     if ext == ".png":
         return "image/png"
@@ -1217,7 +1624,22 @@ def _detect_image_content_type(image_path: str, raw_bytes: bytes) -> str:
         return "image/jpeg"
     if ext == ".webp":
         return "image/webp"
-    raise ValueError(f"Unsupported thumbnail format (expected PNG, JPEG, or WebP): {image_path}")
+    if allow_bmp and ext == ".bmp":
+        return "image/bmp"
+    expected = "PNG, JPEG, WebP, or BMP" if allow_bmp else "PNG, JPEG, or WebP"
+    raise ValueError(f"Unsupported image format (expected {expected}): {image_path}")
+
+
+def _read_local_image_for_upload(image_path: str, *, allow_bmp: bool = False) -> Tuple[bytes, str, str]:
+    img_p = os.fspath(str(image_path))
+    if not os.path.isfile(img_p):
+        raise ValueError(f"Image file not found: {img_p}")
+    with open(img_p, "rb") as f:
+        raw_bytes = f.read()
+    if not raw_bytes:
+        raise ValueError(f"Image file is empty: {img_p}")
+    content_type = _detect_image_content_type(img_p, raw_bytes, allow_bmp=allow_bmp)
+    return raw_bytes, content_type, os.path.basename(img_p)
 
 
 def _filter_library_result(
@@ -1721,6 +2143,279 @@ class ModelVaultMcpServer:
                 return {"createdCategory": created_category, "assignment": assign_res}
             return assign_res
 
+        if name == "list_references":
+            params: Dict[str, str] = {}
+            q_val = args.get("q") if args.get("q") is not None else args.get("query")
+            if q_val is not None and str(q_val).strip():
+                params["q"] = str(q_val).strip()
+            for field in ("character", "refType", "tag", "categoryId"):
+                val = args.get(field)
+                if val is not None and str(val).strip():
+                    params[field] = str(val).strip()
+            if "refType" in params and params["refType"] not in VALID_REFERENCE_TYPES:
+                raise ValueError(
+                    f"Invalid refType '{params['refType']}' (expected one of {', '.join(VALID_REFERENCE_TYPES)})"
+                )
+            qs = urllib.parse.urlencode(params)
+            path = f"/api/v2/references?{qs}" if qs else "/api/v2/references"
+            return self.api.request_json("GET", path)
+
+        if name == "create_reference_set":
+            title = args.get("title")
+            if title is None or str(title).strip() == "":
+                raise ValueError("Missing required argument: title")
+
+            image_paths_raw = args.get("imagePaths")
+            staged_uploads: List[Tuple[bytes, str, str]] = []
+            if image_paths_raw is not None:
+                if not isinstance(image_paths_raw, list):
+                    raise ValueError("'imagePaths' must be a list of file paths")
+                for raw_path in image_paths_raw:
+                    if not raw_path or not str(raw_path).strip():
+                        raise ValueError("Entries in 'imagePaths' must be non-empty paths")
+                    staged_uploads.append(_read_local_image_for_upload(str(raw_path), allow_bmp=True))
+
+            body: Dict[str, Any] = {"title": str(title).strip()}
+            if args.get("characterName") is not None:
+                body["characterName"] = str(args["characterName"]).strip()
+            if args.get("refType") is not None and str(args["refType"]).strip():
+                rt = str(args["refType"]).strip().lower()
+                if rt not in VALID_REFERENCE_TYPES:
+                    raise ValueError(
+                        f"Invalid refType '{rt}' (expected one of {', '.join(VALID_REFERENCE_TYPES)})"
+                    )
+                body["refType"] = rt
+            if args.get("tags") is not None:
+                if not isinstance(args["tags"], list):
+                    raise ValueError("'tags' must be a list of strings")
+                body["tags"] = [str(t).strip() for t in args["tags"] if str(t).strip()]
+            if args.get("notes") is not None:
+                body["notes"] = str(args["notes"])
+            if args.get("categoryIds") is not None:
+                if not isinstance(args["categoryIds"], list):
+                    raise ValueError("'categoryIds' must be a list of strings")
+                body["categoryIds"] = [str(c).strip() for c in args["categoryIds"] if str(c).strip()]
+            if args.get("sourceDir") is not None and str(args["sourceDir"]).strip():
+                body["sourceDir"] = str(args["sourceDir"]).strip()
+            if args.get("sourceFiles") is not None:
+                if not isinstance(args["sourceFiles"], list):
+                    raise ValueError("'sourceFiles' must be a list of strings")
+                body["sourceFiles"] = [str(p).strip() for p in args["sourceFiles"] if str(p).strip()]
+            if args.get("message") is not None and str(args["message"]).strip():
+                body["message"] = str(args["message"]).strip()
+
+            created = self.api.request_json("POST", "/api/v2/references", payload=body)
+            if not staged_uploads:
+                return created
+
+            asset_id = created.get("assetId") or created.get("id") if isinstance(created, dict) else None
+            if not asset_id:
+                raise ApiError("Reference creation response did not include 'assetId'", body=created)
+            encoded_aid = urllib.parse.quote(str(asset_id), safe="")
+            latest = created
+            upload_msg = str(args["message"]).strip() if args.get("message") else None
+            for raw_bytes, content_type, file_name in staged_uploads:
+                q_params: Dict[str, str] = {"fileName": file_name}
+                if upload_msg:
+                    q_params["message"] = upload_msg
+                qs = urllib.parse.urlencode(q_params)
+                latest = self.api.request_raw(
+                    "POST",
+                    f"/api/v2/references/{encoded_aid}/images?{qs}",
+                    data=raw_bytes,
+                    content_type=content_type,
+                )
+            return latest
+
+        if name == "upload_reference_image":
+            asset_id = args.get("assetId")
+            image_path = args.get("imagePath")
+            if asset_id is None or str(asset_id).strip() == "":
+                raise ValueError("Missing required argument: assetId")
+            if image_path is None or str(image_path).strip() == "":
+                raise ValueError("Missing required argument: imagePath")
+            raw_bytes, content_type, default_name = _read_local_image_for_upload(
+                str(image_path), allow_bmp=True
+            )
+            file_name = (
+                str(args["fileName"]).strip()
+                if args.get("fileName") is not None and str(args["fileName"]).strip()
+                else default_name
+            )
+            q_params = {"fileName": file_name}
+            if args.get("message") is not None and str(args["message"]).strip():
+                q_params["message"] = str(args["message"]).strip()
+            encoded_aid = urllib.parse.quote(str(asset_id).strip(), safe="")
+            qs = urllib.parse.urlencode(q_params)
+            return self.api.request_raw(
+                "POST",
+                f"/api/v2/references/{encoded_aid}/images?{qs}",
+                data=raw_bytes,
+                content_type=content_type,
+            )
+
+        if name == "update_reference_meta":
+            asset_id = args.get("assetId")
+            if asset_id is None or str(asset_id).strip() == "":
+                raise ValueError("Missing required argument: assetId")
+            body = {}
+            if args.get("title") is not None:
+                t = str(args["title"]).strip()
+                if not t:
+                    raise ValueError("'title' cannot be empty")
+                body["title"] = t
+            if args.get("characterName") is not None:
+                body["characterName"] = str(args["characterName"]).strip()
+            if args.get("refType") is not None:
+                rt = str(args["refType"]).strip().lower()
+                if rt not in VALID_REFERENCE_TYPES:
+                    raise ValueError(
+                        f"Invalid refType '{rt}' (expected one of {', '.join(VALID_REFERENCE_TYPES)})"
+                    )
+                body["refType"] = rt
+            if args.get("tags") is not None:
+                if not isinstance(args["tags"], list):
+                    raise ValueError("'tags' must be a list of strings")
+                body["tags"] = [str(t).strip() for t in args["tags"] if str(t).strip()]
+            if args.get("notes") is not None:
+                body["notes"] = str(args["notes"])
+            if args.get("categoryIds") is not None:
+                if not isinstance(args["categoryIds"], list):
+                    raise ValueError("'categoryIds' must be a list of strings")
+                body["categoryIds"] = [str(c).strip() for c in args["categoryIds"] if str(c).strip()]
+            if not body:
+                raise ValueError(
+                    "Provide at least one field to update (title, characterName, refType, tags, notes, categoryIds)"
+                )
+            encoded_aid = urllib.parse.quote(str(asset_id).strip(), safe="")
+            return self.api.request_json("PATCH", f"/api/v2/references/{encoded_aid}", payload=body)
+
+        if name == "get_reference_image":
+            asset_id = args.get("assetId")
+            if asset_id is None or str(asset_id).strip() == "":
+                raise ValueError("Missing required argument: assetId")
+            aid_str = str(asset_id).strip()
+
+            out_fmt = str(args.get("format", "jpeg")).strip().lower()
+            if out_fmt not in ("jpeg", "png"):
+                raise ValueError("Argument 'format' must be 'jpeg' or 'png'")
+            try:
+                max_width = max(128, min(4096, int(args.get("maxWidth", 1024))))
+                quality = max(50, min(95, int(args.get("quality", 85))))
+                image_index = int(args.get("imageIndex", 0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid numeric parameter: {exc}") from exc
+            if image_index < 0:
+                raise ValueError("Argument 'imageIndex' must be >= 0")
+            want_original = bool(args.get("original", False))
+
+            ref_listing = self.api.request_json("GET", "/api/v2/references")
+            refs = ref_listing.get("references") or [] if isinstance(ref_listing, dict) else []
+            target_ref = next(
+                (
+                    r
+                    for r in refs
+                    if isinstance(r, dict)
+                    and (str(r.get("assetId", "")) == aid_str or str(r.get("variantId", "")) == aid_str)
+                ),
+                None,
+            )
+            if target_ref is None:
+                raise ApiError(
+                    f"Reference set not found: {aid_str}",
+                    status_code=404,
+                    error_code="NOT_FOUND",
+                )
+
+            images = target_ref.get("images") or []
+            if not images:
+                raise ApiError(
+                    f"Reference set '{aid_str}' does not contain any images",
+                    status_code=404,
+                    error_code="NO_IMAGES",
+                )
+
+            file_id = str(args["fileId"]).strip() if args.get("fileId") is not None and str(args["fileId"]).strip() else None
+            file_name = str(args["fileName"]).strip() if args.get("fileName") is not None and str(args["fileName"]).strip() else None
+
+            selected_idx = -1
+            if file_id is not None:
+                for idx, im in enumerate(images):
+                    if str(im.get("fileId", "")) == file_id:
+                        selected_idx = idx
+                        break
+                if selected_idx < 0:
+                    raise ValueError(f"Image fileId '{file_id}' not found in reference set '{aid_str}'")
+            elif file_name is not None:
+                for idx, im in enumerate(images):
+                    if str(im.get("fileName", "")) == file_name or str(im.get("relPath", "")) == file_name:
+                        selected_idx = idx
+                        break
+                if selected_idx < 0:
+                    fn_lower = file_name.lower()
+                    for idx, im in enumerate(images):
+                        if str(im.get("fileName", "")).lower() == fn_lower or str(im.get("relPath", "")).lower() == fn_lower:
+                            selected_idx = idx
+                            break
+                if selected_idx < 0:
+                    raise ValueError(f"Image fileName '{file_name}' not found in reference set '{aid_str}'")
+            else:
+                if image_index >= len(images):
+                    raise ValueError(
+                        f"imageIndex {image_index} out of range (reference set '{aid_str}' has {len(images)} image(s))"
+                    )
+                selected_idx = image_index
+
+            target_img = images[selected_idx]
+            img_url = target_img.get("url")
+            if not img_url and target_img.get("blake3Hash"):
+                img_url = f"/api/blobs/{urllib.parse.quote(str(target_img['blake3Hash']), safe='')}"
+            if not img_url:
+                raise ApiError("Selected reference image has neither 'url' nor 'blake3Hash'", body=target_img)
+
+            raw_bytes, http_ctype = self.api.request_bytes("GET", str(img_url))
+            if not raw_bytes:
+                raise ApiError(f"Downloaded empty image payload from {img_url}", error_code="EMPTY_IMAGE")
+
+            out_bytes, out_mime, orig_w, orig_h, out_w, out_h, returned_orig = _encode_reference_image_deterministic(
+                raw_bytes,
+                str(target_img.get("fileName") or target_img.get("relPath") or "reference.png"),
+                http_ctype,
+                max_width=max_width,
+                out_format=out_fmt,
+                quality=quality,
+                original=want_original,
+            )
+            b64_data = base64.b64encode(out_bytes).decode("ascii")
+            meta = {
+                "assetId": target_ref.get("assetId", aid_str),
+                "title": target_ref.get("title"),
+                "characterName": target_ref.get("characterName"),
+                "refType": target_ref.get("refType"),
+                "fileId": target_img.get("fileId"),
+                "fileName": target_img.get("fileName"),
+                "blake3Hash": target_img.get("blake3Hash"),
+                "imageIndex": selected_idx,
+                "imageCount": len(images),
+                "originalWidth": orig_w if orig_w is not None else target_img.get("width"),
+                "originalHeight": orig_h if orig_h is not None else target_img.get("height"),
+                "width": out_w if out_w is not None else target_img.get("width"),
+                "height": out_h if out_h is not None else target_img.get("height"),
+                "mimeType": out_mime,
+                "encodedBytes": len(out_bytes),
+                "originalBytes": len(raw_bytes),
+                "originalReturned": returned_orig,
+                "maxWidth": max_width,
+                "quality": quality if (out_mime == "image/jpeg" and not returned_orig) else None,
+            }
+            return _McpRawToolResult(
+                content=[
+                    {"type": "image", "data": b64_data, "mimeType": out_mime},
+                    {"type": "text", "text": json.dumps(meta, ensure_ascii=False, indent=2)},
+                ],
+                is_error=False,
+            )
+
         raise KeyError(f"Unknown tool: {name}")
 
     @staticmethod
@@ -1870,6 +2565,14 @@ class ModelVaultMcpServer:
 
             try:
                 tool_result = self._call_tool(tool_name, arguments)
+                if isinstance(tool_result, _McpRawToolResult):
+                    return self._result_response(
+                        req_id,
+                        {
+                            "content": tool_result.content,
+                            "isError": tool_result.is_error,
+                        },
+                    )
                 return self._result_response(
                     req_id,
                     {

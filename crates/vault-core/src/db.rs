@@ -6,7 +6,7 @@ use crate::models::{
     FileChunkRef, FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord,
     LibraryTree, MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord,
     PartWardrobeItem, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
-    ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun, UpdateCategoryInput,
+    ReferenceMetaRecord, ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun, UpdateCategoryInput,
     UpdatePartBindingInput, UpdateVariantInput, Variant, VariantSummary, VaultStats, Version,
     VersionFile, WorkingCopyRecord, WorkspaceFileRecord, WorkspaceRecord,
 };
@@ -493,6 +493,17 @@ impl VaultDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
+
+            CREATE TABLE IF NOT EXISTS reference_meta (
+                asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                ref_type TEXT NOT NULL DEFAULT 'concept',
+                character_name TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_reference_meta_type ON reference_meta(ref_type);
+            CREATE INDEX IF NOT EXISTS idx_reference_meta_char ON reference_meta(character_name);
             ",
         )?;
 
@@ -1801,7 +1812,7 @@ impl VaultDb {
         )?;
 
         let (
-            character_name,
+            mut character_name,
             skin_name,
             work_dir,
             thumbnail_path,
@@ -1826,6 +1837,19 @@ impl VaultDb {
         } else {
             (None, None, None, None, None, Vec::new(), Vec::new(), None, 0)
         };
+
+        if kind == "reference" {
+            if let Ok(Some(rmeta)) = self.get_reference_meta(&asset_id) {
+                let c = rmeta.character_name.trim();
+                character_name = if c.is_empty() {
+                    None
+                } else {
+                    Some(c.to_string())
+                };
+            } else if character_name.as_deref() == Some("_参考图库") {
+                character_name = None;
+            }
+        }
 
         let availability = if version_count > 0 {
             let wd_exists = work_dir
@@ -3656,6 +3680,7 @@ impl VaultDb {
             "motion" | "audio" => "_动作与音频",
             "outfit" => "_换装搭配",
             "scene" => "_演出工程",
+            "reference" => "_参考图库",
             _ => "_独立资产",
         };
         let bucket_skin = match kind {
@@ -3664,6 +3689,7 @@ impl VaultDb {
             "audio" => "音频",
             "outfit" => "搭配组合",
             "scene" => "舞台演出",
+            "reference" => "参考图集",
             _ => "默认",
         };
         let ch = self.upsert_character(bucket_char, Some(900), Some("系统独立资产容器"), None)?;
@@ -3686,6 +3712,251 @@ impl VaultDb {
             params![var.id, kind, name, origin, now],
         )?;
         Ok((var.id.clone(), var.id))
+    }
+
+    /// Normalizes a reference image set type into one of the canonical values.
+    pub fn normalize_ref_type(raw: Option<&str>) -> String {
+        match raw
+            .map(str::trim)
+            .unwrap_or("concept")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "turnaround" | "3view" | "三视图" => "turnaround".to_string(),
+            "concept" | "设定" | "角色设定" => "concept".to_string(),
+            "outfit" | "clothing" | "服装" | "服装细节" => "outfit".to_string(),
+            "hair" | "发型" | "发型参考" => "hair".to_string(),
+            "face" | "expression" | "五官" | "五官表情" => "face".to_string(),
+            "prop" | "accessory" | "道具" | "道具配饰" => "prop".to_string(),
+            "other" | "其他" => "other".to_string(),
+            _ => "concept".to_string(),
+        }
+    }
+
+    /// Creates a fresh standalone `kind = "reference"` asset backed by `_参考图库/参考图集`
+    /// (guaranteeing unique `variants.(skin_id, name)` even when two reference sets share a title)
+    /// and writes its `reference_meta` row. Returns `(asset_id, variant_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_reference_asset(
+        &self,
+        title: &str,
+        work_dir: &str,
+        origin: &str,
+        tags: &[String],
+        ref_type: Option<&str>,
+        character_name: &str,
+        notes: &str,
+    ) -> VaultResult<(String, String)> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "Reference title cannot be empty".to_string(),
+            ));
+        }
+
+        let ch = self.upsert_character("_参考图库", Some(900), Some("系统独立资产容器"), None)?;
+        let sk = self.upsert_skin(&ch.id, "参考图集", Some("reference"), Some(0))?;
+
+        let id = Uuid::new_v4().to_string();
+        let short = &id[..8];
+        let name_taken: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM variants WHERE skin_id = ?1 AND name = ?2",
+                params![sk.id, clean_title],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let variant_name = if name_taken {
+            format!("{clean_title} ({short})")
+        } else {
+            clean_title.to_string()
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let tags_json = serde_json::to_string(tags)?;
+        let counts_json = serde_json::to_string(&FileRoleCounts::default())?;
+
+        self.conn.execute(
+            "INSERT INTO variants (
+                id, skin_id, name, work_dir, active_version_id, thumbnail_path,
+                tags_json, pmx_stats_json, file_counts_json, savepoints_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, NULL, ?6, 0, ?7, ?7)",
+            params![id, sk.id, variant_name, work_dir, tags_json, counts_json, now],
+        )?;
+        self.conn.execute(
+            "INSERT INTO assets (id, kind, name, legacy_variant_id, origin, status, workspace_id, created_at, updated_at)
+             VALUES (?1, 'reference', ?2, ?1, ?3, 'active', NULL, ?4, ?4)",
+            params![id, clean_title, origin, now],
+        )?;
+
+        let clean_type = Self::normalize_ref_type(ref_type);
+        self.upsert_reference_meta(&id, &clean_type, character_name.trim(), notes.trim())?;
+        Ok((id.clone(), id))
+    }
+
+    pub fn upsert_reference_meta(
+        &self,
+        asset_id: &str,
+        ref_type: &str,
+        character_name: &str,
+        notes: &str,
+    ) -> VaultResult<ReferenceMetaRecord> {
+        let now = Utc::now().to_rfc3339();
+        let clean_type = Self::normalize_ref_type(Some(ref_type));
+        let clean_char = character_name.trim().to_string();
+        let clean_notes = notes.trim().to_string();
+        self.conn.execute(
+            "INSERT INTO reference_meta (asset_id, ref_type, character_name, notes, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(asset_id) DO UPDATE SET
+               ref_type = excluded.ref_type,
+               character_name = excluded.character_name,
+               notes = excluded.notes,
+               updated_at = excluded.updated_at",
+            params![asset_id, clean_type, clean_char, clean_notes, now],
+        )?;
+        Ok(ReferenceMetaRecord {
+            asset_id: asset_id.to_string(),
+            ref_type: clean_type,
+            character_name: clean_char,
+            notes: clean_notes,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_reference_meta(&self, asset_id: &str) -> VaultResult<Option<ReferenceMetaRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT asset_id, ref_type, character_name, notes, updated_at
+                 FROM reference_meta WHERE asset_id = ?1",
+                params![asset_id],
+                |r| {
+                    Ok(ReferenceMetaRecord {
+                        asset_id: r.get(0)?,
+                        ref_type: r.get(1)?,
+                        character_name: r.get(2)?,
+                        notes: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_all_reference_meta(&self) -> VaultResult<HashMap<String, ReferenceMetaRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT asset_id, ref_type, character_name, notes, updated_at FROM reference_meta",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ReferenceMetaRecord {
+                asset_id: r.get(0)?,
+                ref_type: r.get(1)?,
+                character_name: r.get(2)?,
+                notes: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        let mut map = HashMap::new();
+        for rec in rows {
+            let rec = rec?;
+            map.insert(rec.asset_id.clone(), rec);
+        }
+        Ok(map)
+    }
+
+    /// Updates `assets.kind` for an existing asset (e.g. during sync finalize).
+    pub fn set_asset_kind(&self, asset_id: &str, kind: &str) -> VaultResult<()> {
+        let clean = kind.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE assets SET kind = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean, now, asset_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates title, tags, and `reference_meta` fields for an existing `kind = 'reference'` asset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_reference_asset(
+        &self,
+        asset_id_or_variant: &str,
+        title: Option<&str>,
+        character_name: Option<&str>,
+        ref_type: Option<&str>,
+        tags: Option<&[String]>,
+        notes: Option<&str>,
+    ) -> VaultResult<(String, String)> {
+        let (asset_id, opt_vid) = self.resolve_asset_ids(asset_id_or_variant)?;
+        let variant_id = opt_vid.ok_or_else(|| {
+            VaultError::InvalidArgument(format!(
+                "Reference asset {asset_id} has no backing variant"
+            ))
+        })?;
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(new_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE assets SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_title, now, asset_id],
+            )?;
+            // Best-effort sync variant display name if no UNIQUE(skin_id, name) collision
+            let _ = self.conn.execute(
+                "UPDATE variants SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_title, now, variant_id],
+            );
+        }
+
+        if let Some(new_tags) = tags {
+            let tags_json = serde_json::to_string(new_tags)?;
+            self.conn.execute(
+                "UPDATE variants SET tags_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![tags_json, now, variant_id],
+            )?;
+            self.conn.execute(
+                "UPDATE assets SET updated_at = ?1 WHERE id = ?2",
+                params![now, asset_id],
+            )?;
+        }
+
+        let existing_meta = self.get_reference_meta(&asset_id)?;
+        let final_type = ref_type
+            .map(|s| Self::normalize_ref_type(Some(s)))
+            .or_else(|| existing_meta.as_ref().map(|m| m.ref_type.clone()))
+            .unwrap_or_else(|| "concept".to_string());
+        let final_char = character_name
+            .map(|s| s.trim().to_string())
+            .or_else(|| existing_meta.as_ref().map(|m| m.character_name.clone()))
+            .unwrap_or_default();
+        let final_notes = notes
+            .map(|s| s.trim().to_string())
+            .or_else(|| existing_meta.as_ref().map(|m| m.notes.clone()))
+            .unwrap_or_default();
+
+        self.upsert_reference_meta(&asset_id, &final_type, &final_char, &final_notes)?;
+        self.conn.execute(
+            "UPDATE assets SET updated_at = ?1 WHERE id = ?2",
+            params![now, asset_id],
+        )?;
+        Ok((asset_id, variant_id))
+    }
+
+    pub fn list_character_names(&self) -> VaultResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM characters WHERE name NOT LIKE '\\_%' ESCAPE '\\' ORDER BY sort_order ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Upserts a `part_occurrences` row and ensures a `part_bindings` row exists WITHOUT overwriting

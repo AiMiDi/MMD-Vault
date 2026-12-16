@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import pytest
+from PIL import Image, PngImagePlugin
 
 from model_vault_worker.blake3_verify import blake3_hex_bytes
 from model_vault_worker.mcp_server import (
@@ -25,11 +28,67 @@ SAMPLE_ZIP_PAYLOAD = b"PK\x03\x04" + b"model-vault-v2-sample-zip-payload-" * 80
 SAMPLE_ZIP_BLAKE3 = blake3_hex_bytes(SAMPLE_ZIP_PAYLOAD)
 
 
+def _make_sample_rgba_turnaround_png(width: int = 1600, height: int = 900) -> bytes:
+    """Create a real RGBA PNG with transparent margin, dark black ink center square, and tEXt metadata."""
+    im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    # Paint an opaque black ink rectangle in the center (representing lineart)
+    for x in range(width // 2 - 40, width // 2 + 40):
+        for y in range(height // 2 - 40, height // 2 + 40):
+            im.putpixel((x, y), (10, 10, 10, 255))
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Comment", "secret-exif-comment-to-strip")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", pnginfo=info)
+    return buf.getvalue()
+
+
+SAMPLE_REF_PNG_BYTES = _make_sample_rgba_turnaround_png(1600, 900)
+SAMPLE_REF_PNG_HASH = blake3_hex_bytes(SAMPLE_REF_PNG_BYTES)
+
+
 class _MockApiState:
     def __init__(self) -> None:
         self.requests: List[Tuple[str, str, Any]] = []
         self.headers: List[Dict[str, str]] = []
         self.fail_next_status: int = 0
+        self.blobs: Dict[str, Tuple[bytes, str]] = {
+            SAMPLE_REF_PNG_HASH: (SAMPLE_REF_PNG_BYTES, "image/png"),
+        }
+        self.references: Dict[str, Dict[str, Any]] = {
+            "ref-1": {
+                "assetId": "ref-1",
+                "variantId": "var-ref-1",
+                "title": "安克雷奇 · 睡衣三视图",
+                "characterName": "安克雷奇",
+                "refType": "turnaround",
+                "tags": ["三视图", "睡衣"],
+                "notes": "官方正侧背设定",
+                "categoryIds": ["cat-1"],
+                "activeVersionId": "ref-ver-1",
+                "activeVersionLabel": "v1.0",
+                "versionCount": 1,
+                "imageCount": 1,
+                "totalBytes": len(SAMPLE_REF_PNG_BYTES),
+                "coverUrl": f"/api/blobs/{SAMPLE_REF_PNG_HASH}",
+                "previewImages": [f"/api/blobs/{SAMPLE_REF_PNG_HASH}"],
+                "images": [
+                    {
+                        "fileId": "rf-1",
+                        "relPath": "front.png",
+                        "fileName": "front.png",
+                        "blake3Hash": SAMPLE_REF_PNG_HASH,
+                        "rawSize": len(SAMPLE_REF_PNG_BYTES),
+                        "width": 1600,
+                        "height": 900,
+                        "format": "PNG",
+                        "url": f"/api/blobs/{SAMPLE_REF_PNG_HASH}",
+                    }
+                ],
+                "createdAt": "2026-12-16T06:00:00Z",
+                "updatedAt": "2026-12-16T06:00:00Z",
+            }
+        }
+        self.ref_seq: int = 1
 
 
 def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
@@ -716,6 +775,149 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
+            # --- Reference Image / Concept & 3-View Library endpoints (#202) ---
+            parsed_url = urllib.parse.urlsplit(self.path)
+            route_path = parsed_url.path
+            query_map = urllib.parse.parse_qs(parsed_url.query)
+
+            if method == "GET" and route_path == "/api/v2/references":
+                q_kw = (query_map.get("q", [""])[0] or "").strip().lower()
+                ch_f = (query_map.get("character", [""])[0] or "").strip().lower()
+                rt_f = (query_map.get("refType", [""])[0] or "").strip().lower()
+                tag_f = (query_map.get("tag", [""])[0] or "").strip().lower()
+                cat_f = (query_map.get("categoryId", [""])[0] or "").strip()
+
+                matched = []
+                for ref in state.references.values():
+                    if ch_f and ch_f not in str(ref.get("characterName", "")).lower():
+                        continue
+                    if rt_f and str(ref.get("refType", "")).lower() != rt_f:
+                        continue
+                    if tag_f and not any(tag_f == str(t).lower() for t in ref.get("tags", [])):
+                        continue
+                    if cat_f and cat_f not in (ref.get("categoryIds") or []):
+                        continue
+                    if q_kw:
+                        hay = " ".join(
+                            [
+                                str(ref.get("title", "")),
+                                str(ref.get("characterName", "")),
+                                str(ref.get("notes", "")),
+                                " ".join(ref.get("tags") or []),
+                            ]
+                        ).lower()
+                        if q_kw not in hay:
+                            continue
+                    matched.append(ref)
+
+                all_chars = sorted({r["characterName"] for r in state.references.values() if r.get("characterName")})
+                all_types = sorted({r["refType"] for r in state.references.values() if r.get("refType")})
+                all_tags = sorted({t for r in state.references.values() for t in (r.get("tags") or [])})
+                self._send_json(
+                    200,
+                    {
+                        "references": matched,
+                        "total": len(matched),
+                        "characters": all_chars,
+                        "refTypes": all_types,
+                        "allTags": all_tags,
+                    },
+                )
+                return
+
+            if method == "POST" and route_path == "/api/v2/references":
+                state.ref_seq += 1
+                aid = f"ref-{state.ref_seq}"
+                new_ref = {
+                    "assetId": aid,
+                    "variantId": f"var-{aid}",
+                    "title": body["title"],
+                    "characterName": body.get("characterName", ""),
+                    "refType": body.get("refType", "concept"),
+                    "tags": list(body.get("tags") or []),
+                    "notes": body.get("notes", ""),
+                    "categoryIds": list(body.get("categoryIds") or []),
+                    "activeVersionId": None,
+                    "activeVersionLabel": None,
+                    "versionCount": 0,
+                    "imageCount": 0,
+                    "totalBytes": 0,
+                    "coverUrl": None,
+                    "previewImages": [],
+                    "images": [],
+                    "createdAt": "2026-12-16T06:30:00Z",
+                    "updatedAt": "2026-12-16T06:30:00Z",
+                }
+                state.references[aid] = new_ref
+                self._send_json(201, new_ref)
+                return
+
+            if method == "GET" and route_path.startswith("/api/blobs/"):
+                digest = urllib.parse.unquote(route_path[len("/api/blobs/") :])
+                blob = state.blobs.get(digest)
+                if not blob:
+                    self._send_json(404, {"error": f"Blob {digest} not found"})
+                    return
+                payload_bytes, mime = blob
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+                return
+
+            if method == "POST" and route_path.startswith("/api/v2/references/") and route_path.endswith("/images"):
+                aid = urllib.parse.unquote(route_path[len("/api/v2/references/") : -len("/images")])
+                ref = state.references.get(aid)
+                if not ref:
+                    self._send_json(404, {"error": f"Reference {aid} not found"})
+                    return
+                fname = (query_map.get("fileName", ["image.png"])[0] or "image.png").strip()
+                digest = blake3_hex_bytes(raw_body)
+                state.blobs[digest] = (raw_body, ctype or "application/octet-stream")
+                if not any(im["blake3Hash"] == digest for im in ref["images"]):
+                    fmt = ctype.split("/", 1)[-1].upper() if "/" in ctype else "PNG"
+                    img_url = f"/api/blobs/{digest}"
+                    ref["images"].append(
+                        {
+                            "fileId": f"rf-{len(ref['images']) + 1}",
+                            "relPath": fname,
+                            "fileName": fname,
+                            "blake3Hash": digest,
+                            "rawSize": len(raw_body),
+                            "width": 512,
+                            "height": 512,
+                            "format": fmt,
+                            "url": img_url,
+                        }
+                    )
+                ref["imageCount"] = len(ref["images"])
+                ref["totalBytes"] = sum(im["rawSize"] for im in ref["images"])
+                ref["versionCount"] = int(ref.get("versionCount") or 0) + 1
+                ref["activeVersionId"] = f"{aid}-v{ref['versionCount']}"
+                ref["activeVersionLabel"] = f"v1.{ref['versionCount'] - 1}"
+                ref["previewImages"] = [im["url"] for im in ref["images"][:2]]
+                ref["coverUrl"] = ref["previewImages"][0] if ref["previewImages"] else None
+                self._send_json(201, ref)
+                return
+
+            if method == "PATCH" and route_path.startswith("/api/v2/references/"):
+                aid = urllib.parse.unquote(route_path[len("/api/v2/references/") :])
+                ref = state.references.get(aid)
+                if not ref:
+                    self._send_json(404, {"error": f"Reference {aid} not found"})
+                    return
+                for field in ("title", "characterName", "refType", "notes"):
+                    if field in body:
+                        ref[field] = body[field]
+                if "tags" in body:
+                    ref["tags"] = list(body["tags"])
+                if "categoryIds" in body:
+                    ref["categoryIds"] = list(body["categoryIds"])
+                ref["updatedAt"] = "2026-12-16T06:45:00Z"
+                self._send_json(200, ref)
+                return
+
             self._send_json(404, {"error": f"Unknown route {method} {self.path}"})
 
         def _send_json(self, status: int, obj: Any) -> None:
@@ -809,7 +1011,13 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "build_outfit_assembly",
         "list_categories",
         "assign_asset_categories",
+        "list_references",
+        "create_reference_set",
+        "upload_reference_image",
+        "update_reference_meta",
+        "get_reference_image",
     }
+    assert len(tools) == 31
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -948,7 +1156,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 26
+    assert len(json.loads(lines[1])["result"]["tools"]) == 31
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -1617,3 +1825,339 @@ def test_mcp_wave3_parts_media_assembly_and_custom_categories_tools(mock_api):
     assert ("GET", "/api/v2/categories") in seen
     assert ("POST", "/api/v2/categories") in seen
     assert ("PUT", "/api/v2/assets/asset-1/categories") in seen
+
+
+def test_mcp_reference_library_tools(mock_api, tmp_path: Path):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    def call_tool(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = call_raw(req_id, name, args)
+        assert "result" in resp, resp
+        assert resp["result"]["isError"] is False, resp["result"]["content"][0]["text"]
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 27. list_references (unfiltered + multi-param query)
+    all_refs = call_tool(501, "list_references", {})
+    assert all_refs["total"] == 1
+    assert all_refs["references"][0]["assetId"] == "ref-1"
+
+    filtered = call_tool(
+        502,
+        "list_references",
+        {
+            "q": "睡衣",
+            "character": "安克雷奇",
+            "refType": "turnaround",
+            "tag": "三视图",
+            "categoryId": "cat-1",
+        },
+    )
+    assert filtered["total"] == 1
+    ref_get_paths = [p for m, p, _ in state.requests if m == "GET" and p.startswith("/api/v2/references?")]
+    assert ref_get_paths
+    assert "refType=turnaround" in ref_get_paths[-1]
+    assert "categoryId=cat-1" in ref_get_paths[-1]
+
+    # 28. create_reference_set with local imagePaths (PNG + JPEG read-only HTTP upload, no SMB)
+    front_png = tmp_path / "nakhimov_front.png"
+    side_jpg = tmp_path / "nakhimov_side.jpg"
+    back_bmp = tmp_path / "nakhimov_back.bmp"
+    front_bytes = b"\x89PNG\r\n\x1a\n" + b"front-sheet-data"
+    side_bytes = b"\xff\xd8\xff\xe0" + b"side-sheet-data"
+    back_bytes = b"BM" + b"\x00" * 24 + b"back-sheet-data"
+    front_png.write_bytes(front_bytes)
+    side_jpg.write_bytes(side_bytes)
+    back_bmp.write_bytes(back_bytes)
+
+    # Guard: missing local image fails BEFORE creating an orphan remote set
+    bad_create = call_raw(
+        503,
+        "create_reference_set",
+        {"title": "不应创建空壳", "imagePaths": [str(tmp_path / "missing.png")]},
+    )
+    assert bad_create["error"]["code"] == -32602
+    assert not any(m == "POST" and p == "/api/v2/references" for m, p, _ in state.requests)
+
+    created = call_tool(
+        504,
+        "create_reference_set",
+        {
+            "title": "纳西莫夫 · 赛车服三视图",
+            "characterName": "纳西莫夫",
+            "refType": "turnaround",
+            "tags": ["三视图", "赛车服"],
+            "notes": "头身比与头饰参考",
+            "categoryIds": ["cat-1"],
+            "imagePaths": [str(front_png), str(side_jpg)],
+            "message": "初始导入三视图",
+        },
+    )
+    assert created["assetId"] == "ref-2"
+    assert created["imageCount"] == 2
+    assert len(created["previewImages"]) == 2
+    assert [im["fileName"] for im in created["images"]] == ["nakhimov_front.png", "nakhimov_side.jpg"]
+
+    # Confirm exact raw-bytes MIME headers sent for PNG and JPEG
+    img_uploads = [
+        (p, b, hdr)
+        for (m, p, b), hdr in zip(state.requests, state.headers)
+        if m == "POST" and p.startswith("/api/v2/references/ref-2/images")
+    ]
+    assert len(img_uploads) == 2
+    assert img_uploads[0][1] == front_bytes and img_uploads[0][2].get("content-type") == "image/png"
+    assert img_uploads[1][1] == side_bytes and img_uploads[1][2].get("content-type") == "image/jpeg"
+
+    # 29. upload_reference_image (BMP + custom fileName + message)
+    uploaded = call_tool(
+        505,
+        "upload_reference_image",
+        {
+            "assetId": "ref-2",
+            "imagePath": str(back_bmp),
+            "fileName": "rear_detail.bmp",
+            "message": "补传背面参考图",
+        },
+    )
+    assert uploaded["imageCount"] == 3
+    assert uploaded["images"][-1]["fileName"] == "rear_detail.bmp"
+    assert state.headers[-1].get("content-type") == "image/bmp"
+    assert "fileName=rear_detail.bmp" in state.requests[-1][1]
+
+    # 30. update_reference_meta (PATCH /api/v2/references/:id)
+    updated = call_tool(
+        506,
+        "update_reference_meta",
+        {
+            "assetId": "ref-2",
+            "title": "纳西莫夫 · 赛车服完整三视图",
+            "characterName": "纳西莫夫",
+            "refType": "outfit",
+            "tags": ["三视图", "赛车服", "已核对"],
+            "notes": "含正侧背全部细节",
+            "categoryIds": ["cat-1", "cat-2"],
+        },
+    )
+    assert updated["title"] == "纳西莫夫 · 赛车服完整三视图"
+    assert updated["refType"] == "outfit"
+    assert updated["tags"] == ["三视图", "赛车服", "已核对"]
+    assert updated["categoryIds"] == ["cat-1", "cat-2"]
+    assert ("PATCH", "/api/v2/references/ref-2") in [(m, p) for m, p, _ in state.requests]
+
+    # Invalid update (no fields) -> JSON-RPC -32602
+    bad_upd = call_raw(507, "update_reference_meta", {"assetId": "ref-2"})
+    assert bad_upd["error"]["code"] == -32602
+
+
+def test_mcp_get_reference_image_multimodal_deterministic_and_original(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url, api_token="ref-token-123"))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    # (e) list_references stays lightweight metadata-only with zero base64 or image blocks
+    list_resp = call_raw(600, "list_references", {"character": "安克雷奇"})
+    assert list_resp["result"]["isError"] is False
+    assert len(list_resp["result"]["content"]) == 1
+    assert list_resp["result"]["content"][0]["type"] == "text"
+    list_text = list_resp["result"]["content"][0]["text"]
+    assert "data:image" not in list_text
+    assert "iVBORw0KGgo" not in list_text
+
+    # (a) & (c) get_reference_image returns native MCP multimodal image block + downscales 1600x900 RGBA PNG onto white JPEG
+    img_resp1 = call_raw(
+        601,
+        "get_reference_image",
+        {"assetId": "ref-1", "fileId": "rf-1", "maxWidth": 512, "format": "jpeg", "quality": 85},
+    )
+    assert img_resp1["result"]["isError"] is False
+    blocks1 = img_resp1["result"]["content"]
+    assert len(blocks1) == 2
+    assert blocks1[0]["type"] == "image"
+    assert blocks1[0]["mimeType"] == "image/jpeg"
+    b64_1 = blocks1[0]["data"]
+    assert isinstance(b64_1, str) and len(b64_1) > 100
+    assert blocks1[1]["type"] == "text"
+    # Ensure base64 is NOT duplicated inside the text metadata block
+    assert b64_1[:40] not in blocks1[1]["text"]
+    meta1 = json.loads(blocks1[1]["text"])
+    assert meta1["assetId"] == "ref-1"
+    assert meta1["fileId"] == "rf-1"
+    assert meta1["originalWidth"] == 1600 and meta1["originalHeight"] == 900
+    assert meta1["width"] == 512 and meta1["height"] == 288
+    assert meta1["mimeType"] == "image/jpeg"
+    assert meta1["originalReturned"] is False
+
+    # Verify decoded JPEG dimensions and white background flattening + dark center ink preserved
+    decoded1 = base64.b64decode(b64_1)
+    assert decoded1.startswith(b"\xff\xd8\xff")
+    with Image.open(io.BytesIO(decoded1)) as im_out:
+        assert im_out.size == (512, 288)
+        assert im_out.mode == "RGB"
+        # Transparent corner (0,0) must composite cleanly onto pure white (#ffffff)
+        r_bg, g_bg, b_bg = im_out.getpixel((0, 0))
+        assert r_bg >= 250 and g_bg >= 250 and b_bg >= 250
+        # Center black ink lineart must remain dark
+        r_ink, g_ink, b_ink = im_out.getpixel((256, 144))
+        assert r_ink <= 30 and g_ink <= 30 and b_ink <= 30
+        # Verify EXIF stripped
+        assert len(im_out.getexif()) == 0
+
+    # Verify API token forwarded on blob fetch
+    assert state.headers[-1].get("x-vault-token") == "ref-token-123"
+
+    # (b) Two repeated calls produce byte-identical base64 (KV/prompt cache stability)
+    img_resp2 = call_raw(
+        602,
+        "get_reference_image",
+        {"assetId": "ref-1", "fileName": "front.png", "maxWidth": 512, "format": "jpeg", "quality": 85},
+    )
+    assert img_resp2["result"]["content"][0]["data"] == b64_1
+
+    # Also test deterministic PNG output with metadata stripped
+    png_resp1 = call_raw(
+        603,
+        "get_reference_image",
+        {"assetId": "ref-1", "imageIndex": 0, "maxWidth": 400, "format": "png"},
+    )
+    png_resp2 = call_raw(
+        604,
+        "get_reference_image",
+        {"assetId": "ref-1", "imageIndex": 0, "maxWidth": 400, "format": "png"},
+    )
+    assert png_resp1["result"]["content"][0]["mimeType"] == "image/png"
+    assert png_resp1["result"]["content"][0]["data"] == png_resp2["result"]["content"][0]["data"]
+    decoded_png = base64.b64decode(png_resp1["result"]["content"][0]["data"])
+    assert b"secret-exif-comment-to-strip" not in decoded_png
+
+    # (d) original=True returns exact original bytes unmodified
+    orig_resp = call_raw(
+        605,
+        "get_reference_image",
+        {"assetId": "ref-1", "original": True},
+    )
+    assert orig_resp["result"]["isError"] is False
+    orig_blocks = orig_resp["result"]["content"]
+    assert orig_blocks[0]["type"] == "image"
+    assert orig_blocks[0]["mimeType"] == "image/png"
+    assert base64.b64decode(orig_blocks[0]["data"]) == SAMPLE_REF_PNG_BYTES
+    orig_meta = json.loads(orig_blocks[1]["text"])
+    assert orig_meta["originalReturned"] is True
+    assert orig_meta["width"] == 1600 and orig_meta["height"] == 900
+
+
+def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: Path):
+    url, _state = mock_api
+    mv_script = Path(r"f:\blender\.agents\skills\model-vault\scripts\mvault.py")
+    if not mv_script.is_file():
+        pytest.skip("Workspace skill mvault.py not present")
+
+    def run_mv(*mv_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(mv_script), "--url", url, *mv_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=True,
+        )
+
+    img1 = tmp_path / "sheet_front.png"
+    img2 = tmp_path / "sheet_side.webp"
+    img3 = tmp_path / "sheet_hair.jpg"
+    img1.write_bytes(b"\x89PNG\r\n\x1a\n" + b"cli-front")
+    img2.write_bytes(b"RIFF\x10\x00\x00\x00WEBP" + b"cli-side")
+    img3.write_bytes(b"\xff\xd8\xff\xe0" + b"cli-hair")
+
+    p_list = run_mv("refs", "--character", "安克雷奇", "--type", "turnaround")
+    assert "安克雷奇 · 睡衣三视图" in p_list.stdout
+
+    p_create = run_mv(
+        "ref-create",
+        "--title",
+        "安克雷奇 · 发型细节",
+        "--character",
+        "安克雷奇",
+        "--type",
+        "hair",
+        "--tags",
+        "双马尾,发片",
+        "--notes",
+        "前刘海分组参考",
+        "--images",
+        str(img1),
+        str(img2),
+        "--json",
+    )
+    created = json.loads(p_create.stdout)
+    assert created["assetId"] == "ref-2"
+    assert created["refType"] == "hair"
+    assert created["imageCount"] == 2
+
+    p_up = run_mv("ref-upload", "ref-2", "--file", str(img3), "--json")
+    uploaded = json.loads(p_up.stdout)
+    assert uploaded["imageCount"] == 3
+    assert uploaded["images"][-1]["fileName"] == "sheet_hair.jpg"
+
+    p_upd = run_mv(
+        "ref-update",
+        "ref-2",
+        "--title",
+        "安克雷奇 · 发型精修参考",
+        "--type",
+        "face",
+        "--tags",
+        "刘海,表情",
+        "--notes",
+        "已补全侧面发束",
+    )
+    assert "安克雷奇 · 发型精修参考" in p_upd.stdout
+    assert "五官表情" in p_upd.stdout
+
+    fetched_jpg = tmp_path / "fetched_front.jpg"
+    p_fetch = run_mv(
+        "ref-fetch",
+        "ref-1",
+        "--index",
+        "0",
+        "--max-width",
+        "512",
+        "--format",
+        "jpeg",
+        "--out",
+        str(fetched_jpg),
+        "--json",
+    )
+    fetch_obj = json.loads(p_fetch.stdout)
+    assert fetch_obj["ok"] is True
+    assert fetch_obj["width"] == 512 and fetch_obj["height"] == 288
+    assert fetch_obj["mimeType"] == "image/jpeg"
+    assert fetched_jpg.is_file() and fetched_jpg.read_bytes().startswith(b"\xff\xd8\xff")
+
+    fetched_orig = tmp_path / "fetched_orig.png"
+    p_orig = run_mv("ref-image", "ref-1", "--file-id", "rf-1", "--original", "--out", str(fetched_orig), "--json")
+    orig_obj = json.loads(p_orig.stdout)
+    assert orig_obj["originalReturned"] is True
+    assert fetched_orig.read_bytes() == SAMPLE_REF_PNG_BYTES

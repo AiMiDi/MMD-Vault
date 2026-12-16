@@ -30,7 +30,7 @@ import {
   formatRelativeTime,
 } from '../utils/format';
 
-export type LibraryScopeKey = 'models' | 'scenes' | 'all';
+export type LibraryScopeKey = 'models' | 'scenes' | 'references' | 'all';
 
 interface ModelGridProps {
   breadcrumb: string[];
@@ -45,7 +45,7 @@ interface ModelGridProps {
   scanning: boolean;
   generatingThumbs: boolean;
   onScanWorkspace: () => void;
-  onRefreshThumbnails: () => void;
+  onRefreshThumbnails?: () => void;
   hasActiveSearchOrFilter: boolean;
   onResetFilters: () => void;
   categories?: CategoryRecord[];
@@ -53,7 +53,7 @@ interface ModelGridProps {
   assetKinds?: Record<string, string>;
   libraryScope?: LibraryScopeKey;
   onLibraryScopeChange?: (scope: LibraryScopeKey) => void;
-  scopeCounts?: { models: number; scenes: number; all: number };
+  scopeCounts?: { models: number; scenes: number; references?: number; all: number };
 }
 
 const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
@@ -274,6 +274,7 @@ export function ModelGrid({
                 [
                   ['models', '模型库', scopeCounts?.models],
                   ['scenes', '场景库', scopeCounts?.scenes],
+                  ['references', '参考图', scopeCounts?.references],
                   ['all', '全部资产', scopeCounts?.all],
                 ] as Array<[LibraryScopeKey, string, number | undefined]>
               ).map(([key, label, count]) => {
@@ -369,8 +370,8 @@ export function ModelGrid({
           <button
             type="button"
             onClick={onRefreshThumbnails}
-            disabled={generatingThumbs || variants.length === 0}
-            title="提取或渲染缺失的模型预览缩略图"
+            disabled={!onRefreshThumbnails || generatingThumbs || variants.length === 0}
+            title={onRefreshThumbnails ? '提取或渲染缺失的模型预览缩略图' : '批量渲染请使用本机桌面端，网页可手动上传封面'}
             className="h-7 px-2.5 rounded-lg bg-[#171B23] hover:bg-[#202634] disabled:opacity-45 border border-[#272D3A] text-[11.5px] text-[#C8D0DF] flex items-center gap-1.5 transition cursor-pointer"
           >
             <ImageIcon

@@ -4,6 +4,7 @@ import {
   Database,
   FolderGit2,
   HardDrive,
+  Image as ImageIcon,
   Layers,
   Music2,
   Plus,
@@ -19,12 +20,20 @@ import type { DataSourceMode } from '../api/vaultApi';
 import type { QuickFilterKey, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
 
-export type MainViewKey = 'library' | 'parts' | 'media' | 'outfit' | 'workspace' | 'storage';
+export type MainViewKey =
+  | 'library'
+  | 'references'
+  | 'parts'
+  | 'media'
+  | 'outfit'
+  | 'workspace'
+  | 'storage';
 
 interface TopHeaderProps {
   activeView: MainViewKey;
   onChangeView: (view: MainViewKey) => void;
   workspacePendingCount?: number;
+  referenceCount?: number;
   v2Enabled?: boolean;
   showDataSourceSwitcher?: boolean;
   dataSource?: DataSourceMode;
@@ -54,6 +63,7 @@ export function TopHeader({
   activeView,
   onChangeView,
   workspacePendingCount = 0,
+  referenceCount = 0,
   v2Enabled = true,
   showDataSourceSwitcher = false,
   dataSource = 'local',
@@ -95,7 +105,7 @@ export function TopHeader({
   const savedLabel = formatBytes(stats.savedBytes);
 
   return (
-    <header className="h-[54px] shrink-0 bg-[#14171D] border-b border-[#242934] px-3.5 flex items-center gap-3 select-none">
+    <header className="h-[54px] shrink-0 bg-[#14171D] border-b border-[#242934] px-3 flex items-center gap-2 select-none">
       {/* App Brand */}
       <div className="flex items-center gap-2.5 pr-2 shrink-0">
         <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#23324D] to-[#151A24] border border-[#3B82F6]/35 flex items-center justify-center shadow-[0_0_16px_rgba(79,140,255,0.16)]">
@@ -171,7 +181,7 @@ export function TopHeader({
         </div>
       )}
 
-      {/* Primary View Switcher: 资产库 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计 */}
+      {/* Primary View Switcher: 资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计 */}
       <nav
         aria-label="主视图切换"
         className="flex items-center gap-0.5 bg-[#0F1115] p-1 rounded-lg border border-[#232833] shrink-0"
@@ -187,6 +197,26 @@ export function TopHeader({
         >
           <Layers className="w-3.5 h-3.5 shrink-0" />
           <span>资产库</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('references')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? '参考图与三视图库：角色设定、三视图水平镜像核对与双图对照' : '需要后端 /api/v2 支持'}
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'references'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+          <span>参考图</span>
+          {referenceCount > 0 && (
+            <span className="px-1 py-0.2 rounded-full bg-violet-500/25 text-violet-200 font-mono-num text-[10px]">
+              {referenceCount}
+            </span>
+          )}
         </button>
 
         <button
@@ -272,7 +302,7 @@ export function TopHeader({
 
       {/* Instant Search (only on Library view to keep header uncluttered) */}
       {activeView === 'library' && (
-        <div className="relative flex-1 max-w-[240px] min-w-[140px]">
+        <div className="relative flex-1 max-w-[210px] min-w-[130px]">
         <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           ref={searchInputRef}
@@ -329,9 +359,7 @@ export function TopHeader({
         type="button"
         onClick={onOpenSettings}
         title="点击查看仓库去重健康状态与路径设置"
-        className={`${
-          showDataSourceSwitcher ? 'hidden 2xl:flex' : 'hidden xl:flex'
-        } items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0`}
+        className="hidden 2xl:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0"
       >
         <Database className="w-3.5 h-3.5 text-emerald-400" />
         <span className="font-mono-num">

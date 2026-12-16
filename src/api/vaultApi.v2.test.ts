@@ -371,4 +371,121 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     await vaultApi.getLibrary();
     expect(invokeMock).toHaveBeenCalledTimes(3);
   });
+
+  it('calls /api/v2/references CRUD & raw image upload endpoints cleanly (#203)', async () => {
+    setStoredWebApiToken('ref-token');
+
+    // 1. GET /api/v2/references with query params
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        references: [
+          {
+            assetId: 'ref-1',
+            variantId: null,
+            title: '安克雷奇三视图',
+            characterName: '安克雷奇',
+            refType: 'turnaround',
+            tags: ['三视图'],
+            notes: '正面参考',
+            categoryIds: ['cat-1'],
+            activeVersionId: 'ver-1',
+            activeVersionLabel: 'v1.0',
+            versionCount: 1,
+            imageCount: 1,
+            totalBytes: 1024,
+            coverUrl: '/api/blobs/hash001',
+            previewImages: ['/api/blobs/hash001'],
+            images: [
+              {
+                fileId: 'f-1',
+                relPath: 'front.png',
+                fileName: 'front.png',
+                blake3Hash: 'hash001',
+                rawSize: 1024,
+                width: 1024,
+                height: 1024,
+                format: 'png',
+                url: '/api/blobs/hash001',
+              },
+            ],
+            createdAt: '2026-12-16T00:00:00Z',
+            updatedAt: '2026-12-16T00:00:00Z',
+          },
+        ],
+        total: 1,
+        characters: ['安克雷奇'],
+        refTypes: ['turnaround'],
+        allTags: ['三视图'],
+      }),
+    );
+    const listed = await vaultApi.listReferences({ character: '安克雷奇', refType: 'turnaround' });
+    expect(listed.total).toBe(1);
+    expect(listed.references[0].coverUrl).toBe('/api/blobs/hash001?token=ref-token');
+    expect(listed.references[0].images[0].url).toBe('/api/blobs/hash001?token=ref-token');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/api/v2/references?');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('refType=turnaround');
+
+    // 2. POST /api/v2/references
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-2', title: '新三视图', images: [] }, 201),
+    );
+    const created = await vaultApi.createReference({
+      title: '新三视图',
+      characterName: '纳西莫夫',
+      refType: 'turnaround',
+      tags: ['赛车服'],
+    });
+    expect(created.assetId).toBe('ref-2');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v2/references');
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('POST');
+
+    // 3. POST /api/v2/references/:id/images raw bytes upload
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(
+        {
+          assetId: 'ref-2',
+          title: '新三视图',
+          imageCount: 1,
+          images: [
+            {
+              fileId: 'f-img-1',
+              relPath: 'front.png',
+              fileName: 'front.png',
+              blake3Hash: 'hash999',
+              rawSize: 4,
+              format: 'png',
+              url: '/api/blobs/hash999',
+            },
+          ],
+        },
+        201,
+      ),
+    );
+    const imgBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+    const uploaded = await vaultApi.uploadReferenceImage('ref-2', imgBlob, 'front.png');
+    expect(uploaded.imageCount).toBe(1);
+    expect(uploaded.images[0].url).toBe('/api/blobs/hash999?token=ref-token');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v2/references/ref-2/images?fileName=front.png');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('POST');
+    expect((fetchMock.mock.calls[2][1]?.headers as Record<string, string>)['X-Vault-Token']).toBe(
+      'ref-token',
+    );
+
+    // 4. PATCH /api/v2/references/:id & DELETE /api/v2/references/:id/images/:fileId
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-2', title: '纳西莫夫正侧背三视图', images: [] }),
+    );
+    const patched = await vaultApi.updateReference('ref-2', { title: '纳西莫夫正侧背三视图' });
+    expect(patched.title).toBe('纳西莫夫正侧背三视图');
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v2/references/ref-2');
+    expect(fetchMock.mock.calls[3][1]?.method).toBe('PATCH');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-2', title: '纳西莫夫正侧背三视图', imageCount: 0, images: [] }),
+    );
+    const afterDelete = await vaultApi.deleteReferenceImage('ref-2', 'f-img-1');
+    expect(afterDelete.imageCount).toBe(0);
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/v2/references/ref-2/images/f-img-1');
+    expect(fetchMock.mock.calls[4][1]?.method).toBe('DELETE');
+  });
 });

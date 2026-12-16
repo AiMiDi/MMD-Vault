@@ -437,6 +437,8 @@ pub struct SyncFinalizeRequest {
     #[serde(default)]
     pub variant_tags: Vec<String>,
     pub asset_id: Option<String>,
+    #[serde(default)]
+    pub asset_kind: Option<String>,
     pub commit_id: String,
     #[serde(default)]
     pub parent_commit_ids: Vec<String>,
@@ -1761,6 +1763,12 @@ pub fn handle_sync_finalize_preverified(
                 req.pmx_stats.as_ref(),
                 req.thumbnail_path.as_deref(),
             )?;
+        }
+        if let Some(ref k) = req.asset_kind {
+            let clean_k = k.trim();
+            if !clean_k.is_empty() {
+                let _ = engine.db().set_asset_kind(&asset_id, clean_k);
+            }
         }
         if !req.variant_tags.is_empty() {
             let _ = engine.db().update_variant_metadata(

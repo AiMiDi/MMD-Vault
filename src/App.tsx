@@ -22,6 +22,7 @@ import {
 import { ModelGrid, type LibraryScopeKey } from './components/ModelGrid';
 import { OutfitBuilderView } from './components/OutfitBuilderView';
 import { PartsWardrobeView } from './components/PartsWardrobeView';
+import { ReferenceGalleryView } from './components/ReferenceGalleryView';
 import { Sidebar, type NavSelection } from './components/Sidebar';
 import { StorageStatsView } from './components/StorageStatsView';
 import { ToastHost, type ToastMessage } from './components/ToastHost';
@@ -63,6 +64,7 @@ import type {
   CreateAdaptationRequest,
   CreateCategoryRequest,
   CreateRefRequest,
+  CreateReferenceRequest,
   CreateShelfRequest,
   CreateVersionRequest,
   DownloadPlanRequest,
@@ -81,6 +83,7 @@ import type {
   Preview3dResponse,
   QuickFilterKey,
   RefKind,
+  ReferenceSetDto,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
   RestorePlanRequest,
@@ -91,6 +94,7 @@ import type {
   TextureItem,
   UpdateCategoryRequest,
   UpdatePartBindingRequest,
+  UpdateReferenceRequest,
   VariantDetailResponse,
   VariantSummary,
   VaultVerifyResponse,
@@ -130,11 +134,17 @@ const EMPTY_SETTINGS: AppSettings = {
   extra: {},
 };
 
-function matchesLibraryScope(kind: string, scope: LibraryScopeKey): boolean {
+export function matchesLibraryScope(kind: string, scope: LibraryScopeKey): boolean {
   const normalized = kind.trim().toLowerCase();
   if (scope === 'scenes') return normalized === 'scene';
+  if (scope === 'references') return normalized === 'reference';
   if (scope === 'models') {
-    return normalized !== 'scene' && normalized !== 'motion' && normalized !== 'audio';
+    return (
+      normalized !== 'scene' &&
+      normalized !== 'motion' &&
+      normalized !== 'audio' &&
+      normalized !== 'reference'
+    );
   }
   return true;
 }
@@ -220,7 +230,11 @@ export function App() {
   const [assetCategories, setAssetCategories] = useState<Record<string, string[]>>({});
   const [assetKinds, setAssetKinds] = useState<Record<string, string>>({});
 
-  // Wave 3: M4 Parts Wardrobe, M5 Media Studio, M6 3D Preview, M7-M9 Outfit Builder
+  // Wave 3: M4 Parts Wardrobe, M5 Media Studio, M6 3D Preview, M7-M9 Outfit Builder, References (#203)
+  const [references, setReferences] = useState<ReferenceSetDto[]>([]);
+  const [referencesLoading, setReferencesLoading] = useState(false);
+  const referencesLoadedRef = useRef(false);
+
   const [parts, setParts] = useState<PartItem[]>([]);
   const [partsLoading, setPartsLoading] = useState(false);
   const [partsIndexing, setPartsIndexing] = useState(false);
@@ -452,16 +466,21 @@ export function App() {
         }
 
         const activeSource = getActiveDataSource();
-        const [lib, cfg, health, caps, catRes, assetsV2] = await Promise.all([
+        const [lib, cfg, health, caps, catRes, assetsV2, refRes] = await Promise.all([
           vaultApi.getLibrary(),
           vaultApi.getSettings().catch(() => null),
           vaultApi.getHealth().catch(() => null),
           vaultApi.getCapabilities().catch(() => ({ ...V1_FALLBACK_CAPABILITIES })),
           vaultApi.listCategories().catch(() => null),
           vaultApi.listAssetsV2().catch(() => []),
+          vaultApi.listReferences().catch(() => null),
         ]);
         setOfflineDemo(false);
         setLibrary(lib);
+        if (refRes) {
+          setReferences(refRes.references);
+          referencesLoadedRef.current = true;
+        }
         if (cfg) {
           setSettings(cfg);
           setSettingsLoaded(true);
@@ -557,15 +576,19 @@ export function App() {
             supports3dPreview: true,
             supportsOutfitAssembly: true,
             supportsBlendAssembly: true,
+            supportsReferences: true,
           });
           const demoLib = vaultApi.demo.library();
           const demoCats = vaultApi.demo.categories();
           const demoMedia = vaultApi.demo.mediaTracks();
+          const demoRefs = vaultApi.demo.references();
           setLibrary(demoLib);
           // Never overwrite settings with fake Windows DEMO_SETTINGS when offline (#145)
           setCategories(demoCats.categories);
           setAssetCategories(demoCats.assetCategories);
           setAssetKinds(demoCats.assetKinds ?? {});
+          setReferences(demoRefs.references);
+          referencesLoadedRef.current = true;
           setMediaAssets([
             {
               id: demoMedia.assetId,
@@ -670,13 +693,15 @@ export function App() {
   const scopeCounts = useMemo(() => {
     let models = 0;
     let scenes = 0;
+    const refIds = new Set<string>(references.map((r) => r.assetId));
     for (const v of allVariants) {
       const k = getEffectiveVariantKind(v);
       if (matchesLibraryScope(k, 'scenes')) scenes += 1;
       if (matchesLibraryScope(k, 'models')) models += 1;
+      if (matchesLibraryScope(k, 'references')) refIds.add(v.assetId ?? v.id);
     }
-    return { models, scenes, all: allVariants.length };
-  }, [allVariants, getEffectiveVariantKind]);
+    return { models, scenes, references: refIds.size, all: allVariants.length };
+  }, [allVariants, references, getEffectiveVariantKind]);
 
   const scopedCharacters = useMemo(() => {
     if (libraryScope === 'all') return library.characters;
@@ -697,6 +722,10 @@ export function App() {
 
   const handleLibraryScopeChange = useCallback(
     (nextScope: LibraryScopeKey) => {
+      if (nextScope === 'references') {
+        setActiveView('references');
+        return;
+      }
       setLibraryScope(nextScope);
       setNavSelection({ type: 'all' });
       const currentMatches =
@@ -2453,6 +2482,8 @@ export function App() {
       setDataSource(nextMode);
       // Clear cached views so every tab reloads fresh from the selected source
       setParts([]);
+      setReferences([]);
+      referencesLoadedRef.current = false;
       setMediaData(null);
       setMediaAssets([]);
       setSelectedMediaAssetId(null);
@@ -2927,9 +2958,261 @@ export function App() {
     }
   }, [offlineDemo, outfitSlots, selectedCommit?.id]);
 
+  // ---------- Reference Image / Concept & 3-View Library Handlers (#203) ----------
+
+  const loadReferences = useCallback(
+    async (silent = false) => {
+      if (offlineDemo) {
+        setReferences(vaultApi.demo.references().references);
+        referencesLoadedRef.current = true;
+        return;
+      }
+      setReferencesLoading(true);
+      try {
+        const res = await vaultApi.listReferences();
+        setReferences(res.references);
+        referencesLoadedRef.current = true;
+      } catch (err) {
+        if (!silent) {
+          pushToast(
+            'error',
+            '加载参考图库失败',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } finally {
+        setReferencesLoading(false);
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleCreateReference = useCallback(
+    async (
+      req: CreateReferenceRequest,
+      files: File[],
+      onProgress?: (current: number, total: number) => void,
+    ): Promise<ReferenceSetDto | null> => {
+      if (offlineDemo) {
+        const now = new Date().toISOString();
+        const images = files.map((file, idx) => {
+          const url =
+            typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+              ? URL.createObjectURL(file)
+              : '';
+          onProgress?.(idx + 1, files.length);
+          return {
+            fileId: `demo-rf-${Date.now()}-${idx}`,
+            relPath: file.name,
+            fileName: file.name,
+            blake3Hash: `demo${Date.now().toString(16)}${idx}`,
+            rawSize: file.size,
+            width: null,
+            height: null,
+            format: (file.name.split('.').pop() || 'png').toLowerCase(),
+            url,
+          };
+        });
+        const created: ReferenceSetDto = {
+          assetId: `ref-demo-${Date.now()}`,
+          variantId: null,
+          title: req.title,
+          characterName: req.characterName ?? '',
+          refType: req.refType ?? 'concept',
+          tags: req.tags ?? [],
+          notes: req.notes ?? '',
+          categoryIds: req.categoryIds ?? [],
+          activeVersionId: `ver-ref-demo-${Date.now()}`,
+          activeVersionLabel: 'v1.0',
+          versionCount: 1,
+          imageCount: images.length,
+          totalBytes: images.reduce((s, i) => s + i.rawSize, 0),
+          coverUrl: images[0]?.url ?? null,
+          previewImages: images.slice(0, 2).map((i) => i.url),
+          images,
+          createdAt: now,
+          updatedAt: now,
+        };
+        setReferences((prev) => [created, ...prev]);
+        pushToast('success', `离线演示：已创建参考图集「${created.title}」`, `包含 ${images.length} 张图片`);
+        return created;
+      }
+
+      try {
+        let current = await vaultApi.createReference(req);
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          current = await vaultApi.uploadReferenceImage(current.assetId, file, file.name);
+          onProgress?.(i + 1, files.length);
+        }
+        setReferences((prev) => [current, ...prev.filter((r) => r.assetId !== current.assetId)]);
+        pushToast(
+          'success',
+          `已创建参考图集「${current.title}」`,
+          files.length > 0 ? `成功上传 ${current.imageCount} 张参考图` : undefined,
+        );
+        return current;
+      } catch (err) {
+        pushToast(
+          'error',
+          '创建参考图集失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleUploadReferenceImage = useCallback(
+    async (assetId: string, file: File): Promise<ReferenceSetDto | null> => {
+      if (offlineDemo) {
+        const url =
+          typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(file)
+            : '';
+        let updatedSet: ReferenceSetDto | null = null;
+        setReferences((prev) =>
+          prev.map((r) => {
+            if (r.assetId !== assetId) return r;
+            const newImg = {
+              fileId: `demo-rf-${Date.now()}`,
+              relPath: file.name,
+              fileName: file.name,
+              blake3Hash: `demo${Date.now().toString(16)}`,
+              rawSize: file.size,
+              width: null,
+              height: null,
+              format: (file.name.split('.').pop() || 'png').toLowerCase(),
+              url,
+            };
+            const nextImages = [...r.images, newImg];
+            updatedSet = {
+              ...r,
+              imageCount: nextImages.length,
+              totalBytes: r.totalBytes + file.size,
+              coverUrl: r.coverUrl || url,
+              previewImages: nextImages.slice(0, 2).map((i) => i.url),
+              images: nextImages,
+              updatedAt: new Date().toISOString(),
+            };
+            return updatedSet;
+          }),
+        );
+        pushToast('success', `离线演示：已追加参考图「${file.name}」`);
+        return updatedSet;
+      }
+
+      try {
+        const updated = await vaultApi.uploadReferenceImage(assetId, file, file.name);
+        setReferences((prev) =>
+          prev.map((r) => (r.assetId === assetId ? updated : r)),
+        );
+        pushToast('success', `已上传参考图「${file.name}」`);
+        return updated;
+      } catch (err) {
+        pushToast(
+          'error',
+          `上传参考图「${file.name}」失败`,
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleUpdateReference = useCallback(
+    async (assetId: string, req: UpdateReferenceRequest): Promise<ReferenceSetDto | null> => {
+      if (offlineDemo) {
+        let updatedSet: ReferenceSetDto | null = null;
+        setReferences((prev) =>
+          prev.map((r) => {
+            if (r.assetId !== assetId) return r;
+            updatedSet = {
+              ...r,
+              title: req.title ?? r.title,
+              characterName: req.characterName ?? r.characterName,
+              refType: req.refType ?? r.refType,
+              tags: req.tags ?? r.tags,
+              notes: req.notes ?? r.notes,
+              categoryIds: req.categoryIds ?? r.categoryIds,
+              updatedAt: new Date().toISOString(),
+            };
+            return updatedSet;
+          }),
+        );
+        pushToast('success', '已保存参考图集信息');
+        return updatedSet;
+      }
+
+      try {
+        const updated = await vaultApi.updateReference(assetId, req);
+        setReferences((prev) =>
+          prev.map((r) => (r.assetId === assetId ? updated : r)),
+        );
+        pushToast('success', '已保存参考图集信息');
+        return updated;
+      } catch (err) {
+        pushToast(
+          'error',
+          '更新参考图集信息失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleDeleteReferenceImage = useCallback(
+    async (assetId: string, fileId: string): Promise<ReferenceSetDto | null> => {
+      if (offlineDemo) {
+        let updatedSet: ReferenceSetDto | null = null;
+        setReferences((prev) =>
+          prev.map((r) => {
+            if (r.assetId !== assetId) return r;
+            const nextImages = r.images.filter((i) => i.fileId !== fileId);
+            updatedSet = {
+              ...r,
+              imageCount: nextImages.length,
+              totalBytes: nextImages.reduce((s, i) => s + i.rawSize, 0),
+              coverUrl: nextImages[0]?.url ?? null,
+              previewImages: nextImages.slice(0, 2).map((i) => i.url),
+              images: nextImages,
+              updatedAt: new Date().toISOString(),
+            };
+            return updatedSet;
+          }),
+        );
+        pushToast('info', '已从当前版本移除该参考图（历史版本已保留）');
+        return updatedSet;
+      }
+
+      try {
+        const updated = await vaultApi.deleteReferenceImage(assetId, fileId);
+        setReferences((prev) =>
+          prev.map((r) => (r.assetId === assetId ? updated : r)),
+        );
+        pushToast('info', '已从当前版本移除该参考图（历史版本已保留）');
+        return updated;
+      } catch (err) {
+        pushToast(
+          'error',
+          '移除参考图失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
   // Lazy load Wave 3 tabs when activated
   useEffect(() => {
-    if (activeView === 'parts' && parts.length === 0) {
+    if (activeView === 'references' && !referencesLoadedRef.current) {
+      void loadReferences(false);
+    } else if (activeView === 'parts' && parts.length === 0) {
       void loadParts();
     } else if (activeView === 'media') {
       const preferredId = selectedMediaAssetId ?? mediaAssets[0]?.id;
@@ -2955,6 +3238,7 @@ export function App() {
     mediaData,
     mediaAssets,
     selectedMediaAssetId,
+    loadReferences,
     loadParts,
     loadMediaTracks,
   ]);
@@ -3063,6 +3347,7 @@ export function App() {
         activeView={activeView}
         onChangeView={setActiveView}
         workspacePendingCount={workspacePendingCount}
+        referenceCount={references.length}
         v2Enabled={v2Enabled}
         showDataSourceSwitcher={isDesktopTauri}
         dataSource={dataSource}
@@ -3080,9 +3365,21 @@ export function App() {
         canCreateSnapshot={Boolean(selectedVariant)}
       />
 
-      {/* 2+3+4. Main Studio Workspace (资产库 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
+      {/* 2+3+4. Main Studio Workspace (资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        {activeView === 'parts' ? (
+        {activeView === 'references' ? (
+          <ReferenceGalleryView
+            references={references}
+            loading={referencesLoading}
+            knownCharacters={library.characters.map((c) => c.name)}
+            categories={categories}
+            onRefresh={() => void loadReferences(false)}
+            onCreateReference={handleCreateReference}
+            onUploadImage={handleUploadReferenceImage}
+            onUpdateReference={handleUpdateReference}
+            onDeleteImage={handleDeleteReferenceImage}
+          />
+        ) : activeView === 'parts' ? (
           <PartsWardrobeView
             parts={parts}
             loading={partsLoading}
@@ -3172,11 +3469,23 @@ export function App() {
               treeUnit={libraryScope === 'scenes' ? '分类' : '角色'}
               stats={library.stats}
               selection={navSelection}
-              onSelect={setNavSelection}
+              onSelect={(sel) => {
+                if (sel.type === 'assetKind' && sel.assetKind === 'reference') {
+                  const hasVariantRef = allVariants.some(
+                    (v) => getEffectiveVariantKind(v) === 'reference',
+                  );
+                  if (!hasVariantRef) {
+                    setActiveView('references');
+                    return;
+                  }
+                }
+                setNavSelection(sel);
+              }}
               onOpenSettings={() => void handleOpenSettings()}
               categories={categories}
               assetCategories={assetCategories}
               assetKinds={assetKinds}
+              extraKindCounts={{ reference: references.length }}
               onCreateCategory={v2Enabled ? handleCreateCategory : undefined}
               onUpdateCategory={v2Enabled ? handleUpdateCategory : undefined}
               onDeleteCategory={v2Enabled ? handleDeleteCategory : undefined}
@@ -3195,7 +3504,7 @@ export function App() {
               scanning={scanning}
               generatingThumbs={generatingThumbs}
               onScanWorkspace={handleScanWorkspace}
-              onRefreshThumbnails={handleRefreshThumbnails}
+              onRefreshThumbnails={isDesktopTauri && dataSource === 'local' ? handleRefreshThumbnails : undefined}
               hasActiveSearchOrFilter={
                 searchQuery.trim().length > 0 ||
                 quickFilter !== 'all' ||

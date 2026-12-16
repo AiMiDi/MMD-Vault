@@ -160,12 +160,66 @@ export function getBaseName(path: string): string {
 
 export const PRESET_ASSET_KINDS: Array<{ key: string; label: string }> = [
   { key: 'model', label: '模型' },
+  { key: 'reference', label: '参考图' },
   { key: 'part', label: '部件' },
   { key: 'motion', label: '动作' },
   { key: 'audio', label: '音频' },
   { key: 'scene', label: '场景' },
   { key: 'outfit', label: '搭配' },
 ];
+
+export const REFERENCE_TYPE_OPTIONS: Array<{
+  key: 'turnaround' | 'concept' | 'outfit' | 'hair' | 'face' | 'prop' | 'other';
+  label: string;
+  badgeClass: string;
+}> = [
+  {
+    key: 'turnaround',
+    label: '三视图',
+    badgeClass: 'bg-sky-500/18 text-sky-300 border-sky-400/35',
+  },
+  {
+    key: 'concept',
+    label: '角色设定',
+    badgeClass: 'bg-violet-500/18 text-violet-300 border-violet-400/35',
+  },
+  {
+    key: 'outfit',
+    label: '服装细节',
+    badgeClass: 'bg-amber-500/18 text-amber-300 border-amber-400/35',
+  },
+  {
+    key: 'hair',
+    label: '发型参考',
+    badgeClass: 'bg-pink-500/18 text-pink-300 border-pink-400/35',
+  },
+  {
+    key: 'face',
+    label: '五官表情',
+    badgeClass: 'bg-rose-500/18 text-rose-300 border-rose-400/35',
+  },
+  {
+    key: 'prop',
+    label: '道具配饰',
+    badgeClass: 'bg-emerald-500/18 text-emerald-300 border-emerald-400/35',
+  },
+  {
+    key: 'other',
+    label: '其他',
+    badgeClass: 'bg-slate-500/18 text-slate-300 border-slate-400/35',
+  },
+];
+
+export function referenceTypeMeta(refType: string | null | undefined) {
+  const key = (refType || 'concept').trim().toLowerCase();
+  return (
+    REFERENCE_TYPE_OPTIONS.find((item) => item.key === key) ?? {
+      key: 'other' as const,
+      label: key || '其他',
+      badgeClass: 'bg-slate-500/18 text-slate-300 border-slate-400/35',
+    }
+  );
+}
 
 export function assetKindLabel(kind: string | null | undefined): string {
   const k = (kind || 'model').trim();

@@ -20,6 +20,7 @@ import {
   buildDemoMediaTracks,
   buildDemoParts,
   buildDemoPreview3d,
+  buildDemoReferences,
   buildDemoResolveAssembly,
 } from '../data/wave3DemoData';
 import type {
@@ -47,6 +48,7 @@ import type {
   CreateCategoryRequest,
   CreateCommitV2Request,
   CreateRefRequest,
+  CreateReferenceRequest,
   CreateShelfRequest,
   CreateVersionRequest,
   DownloadPlanEntry,
@@ -85,6 +87,10 @@ import type {
   PmxQuickStats,
   Preview3dResponse,
   RefKind,
+  ReferenceImageDto,
+  ReferenceListQuery,
+  ReferenceListResponse,
+  ReferenceSetDto,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
   RestorePlanRequest,
@@ -106,6 +112,7 @@ import type {
   TextureItem,
   UpdateCategoryRequest,
   UpdatePartBindingRequest,
+  UpdateReferenceRequest,
   UploadThumbnailResponse,
   VariantDetailResponse,
   VariantSummary,
@@ -191,6 +198,7 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supports3dPreview: false,
   supportsOutfitAssembly: false,
   supportsBlendAssembly: false,
+  supportsReferences: false,
 };
 
 export type DataSourceMode = 'local' | 'nas';
@@ -1343,8 +1351,10 @@ export const vaultApi = {
         supportsPartsIndex: Boolean(data.supportsPartsIndex ?? false),
         supportsMediaStudio: Boolean(data.supportsMediaStudio ?? false),
         supports3dPreview: Boolean(data.supports3dPreview ?? false),
+        clientPreviewOnly: data.clientPreviewOnly === true,
         supportsOutfitAssembly: Boolean(data.supportsOutfitAssembly ?? false),
         supportsBlendAssembly: Boolean(data.supportsBlendAssembly ?? false),
+        supportsReferences: Boolean(data.supportsReferences ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -2657,6 +2667,113 @@ export const vaultApi = {
     return { updatedCount: Number(data.updatedCount ?? req.assetIds.length) };
   },
 
+  // ===========================================================================
+  // Reference Image / Concept & 3-View Library (#202 / #203)
+  // ===========================================================================
+
+  async listReferences(params?: ReferenceListQuery): Promise<ReferenceListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.character?.trim()) qs.set('character', params.character.trim());
+    if (params?.refType?.trim()) qs.set('refType', params.refType.trim());
+    if (params?.tag?.trim()) qs.set('tag', params.tag.trim());
+    if (params?.categoryId?.trim()) qs.set('categoryId', params.categoryId.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const data = await callBackend<Record<string, unknown>>(
+      'list_references_v2',
+      { query: params ?? {} },
+      'GET',
+      `/api/v2/references${suffix}`,
+    );
+    const rawRefs = Array.isArray(data.references) ? data.references : [];
+    const references = rawRefs.map((item) => normalizeReferenceSet(item as Record<string, unknown>));
+    return {
+      references,
+      total: Number(data.total ?? references.length),
+      characters: Array.isArray(data.characters) ? data.characters.map(String) : [],
+      refTypes: Array.isArray(data.refTypes) ? data.refTypes.map(String) : [],
+      allTags: Array.isArray(data.allTags) ? data.allTags.map(String) : [],
+    };
+  },
+
+  async createReference(req: CreateReferenceRequest): Promise<ReferenceSetDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_reference_v2',
+      { request: req },
+      'POST',
+      '/api/v2/references',
+      req,
+    );
+    return normalizeReferenceSet(data);
+  },
+
+  async uploadReferenceImage(
+    assetId: string,
+    file: Blob,
+    fileName?: string,
+    message?: string,
+  ): Promise<ReferenceSetDto> {
+    const resolvedName =
+      fileName?.trim() ||
+      (typeof File !== 'undefined' && file instanceof File ? file.name : '') ||
+      'reference.png';
+    const qs = new URLSearchParams({ fileName: resolvedName });
+    if (message?.trim()) qs.set('message', message.trim());
+    const url = `${getApiBaseUrl()}/api/v2/references/${encodeURIComponent(assetId)}/images?${qs.toString()}`;
+    const headers: Record<string, string> = {
+      'Content-Type': file.type || 'image/png',
+    };
+    const authToken = getActiveAuthToken();
+    if (authToken) {
+      headers['X-Vault-Token'] = authToken;
+    }
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: file,
+      });
+    } catch (err) {
+      throw new ApiUnavailableError(
+        err instanceof Error ? err.message : '无法连接到模型仓库服务',
+      );
+    }
+    if (!response.ok) {
+      const msg = await response.text().catch(() => '');
+      throw new ApiHttpError(
+        msg || `上传参考图失败 (HTTP ${response.status})`,
+        response.status,
+      );
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    return normalizeReferenceSet(data);
+  },
+
+  async updateReference(
+    assetId: string,
+    req: UpdateReferenceRequest,
+  ): Promise<ReferenceSetDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'update_reference_v2',
+      { assetId, request: req },
+      'PATCH',
+      `/api/v2/references/${encodeURIComponent(assetId)}`,
+      req,
+    );
+    return normalizeReferenceSet(data);
+  },
+
+  async deleteReferenceImage(assetId: string, fileId: string): Promise<ReferenceSetDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'delete_reference_image_v2',
+      { assetId, fileId },
+      'DELETE',
+      `/api/v2/references/${encodeURIComponent(assetId)}/images/${encodeURIComponent(fileId)}`,
+    );
+    return normalizeReferenceSet(data);
+  },
+
   // Offline demo helpers (ONLY invoked when backend is unreachable)
   demo: {
     library: () => structuredClone(DEMO_LIBRARY),
@@ -2682,10 +2799,62 @@ export const vaultApi = {
     resolveAssembly: (req: ResolveAssemblyRequest) => buildDemoResolveAssembly(req),
     buildAssembly: (req: BuildAssemblyRequest) => buildDemoAssemblyBuild(req),
     categories: () => buildDemoCategories(),
+    references: () => buildDemoReferences(),
     compare: (a: VersionRecord, b: VersionRecord) => buildDemoCompare(a, b),
     textures: () => buildDemoTextures(),
   },
 };
+
+function normalizeReferenceSet(o: Record<string, unknown>): ReferenceSetDto {
+  const rawImages = Array.isArray(o.images) ? o.images : [];
+  const images: ReferenceImageDto[] = rawImages.map((img, idx) => {
+    const io = img as Record<string, unknown>;
+    const hash = String(io.blake3Hash ?? '');
+    const rawUrl = io.url ? String(io.url) : hash ? `/api/blobs/${encodeURIComponent(hash)}` : '';
+    const resolvedUrl = buildRawFileUrl(rawUrl) ?? rawUrl;
+    const relPath = String(io.relPath ?? io.fileName ?? `image_${idx + 1}.png`);
+    const fileName = String(io.fileName ?? relPath.split('/').pop() ?? relPath);
+    return {
+      fileId: String(io.fileId ?? io.id ?? `rf-${idx}`),
+      relPath,
+      fileName,
+      blake3Hash: hash,
+      rawSize: Number(io.rawSize ?? 0),
+      width: io.width != null ? Number(io.width) : null,
+      height: io.height != null ? Number(io.height) : null,
+      format: String(io.format ?? 'png'),
+      url: resolvedUrl,
+    };
+  });
+  const previewImages = Array.isArray(o.previewImages)
+    ? o.previewImages
+        .map((p) => buildRawFileUrl(String(p)) ?? String(p))
+        .filter((p) => p.length > 0)
+    : images.slice(0, 2).map((i) => i.url);
+  const coverUrl = o.coverUrl
+    ? (buildRawFileUrl(String(o.coverUrl)) ?? String(o.coverUrl))
+    : previewImages[0] ?? images[0]?.url ?? null;
+  return {
+    assetId: String(o.assetId ?? o.id ?? ''),
+    variantId: o.variantId ? String(o.variantId) : null,
+    title: String(o.title ?? o.name ?? '未命名参考图集'),
+    characterName: String(o.characterName ?? ''),
+    refType: String(o.refType ?? 'concept'),
+    tags: Array.isArray(o.tags) ? o.tags.map(String) : [],
+    notes: String(o.notes ?? ''),
+    categoryIds: Array.isArray(o.categoryIds) ? o.categoryIds.map(String) : [],
+    activeVersionId: o.activeVersionId ? String(o.activeVersionId) : null,
+    activeVersionLabel: o.activeVersionLabel ? String(o.activeVersionLabel) : null,
+    versionCount: Number(o.versionCount ?? 0),
+    imageCount: Number(o.imageCount ?? images.length),
+    totalBytes: Number(o.totalBytes ?? images.reduce((s, i) => s + i.rawSize, 0)),
+    coverUrl,
+    previewImages,
+    images,
+    createdAt: String(o.createdAt ?? ''),
+    updatedAt: String(o.updatedAt ?? o.createdAt ?? ''),
+  };
+}
 
 function normalizeWorkingCopy(co: Record<string, unknown>): WorkingCopyStatus {
   const rawFiles = Array.isArray(co.files) ? co.files : [];

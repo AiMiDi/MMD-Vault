@@ -339,8 +339,10 @@ export interface CapabilitiesV2 {
   supportsPartsIndex?: boolean;
   supportsMediaStudio?: boolean;
   supports3dPreview?: boolean;
+  clientPreviewOnly?: boolean;
   supportsOutfitAssembly?: boolean;
   supportsBlendAssembly?: boolean;
+  supportsReferences?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -1114,10 +1116,10 @@ export interface Preview3dSubmesh {
   toonTextureUrl?: string | null;
   isSharedToon?: boolean;
   sharedToonIndex?: number;
-  positions: number[];
-  normals: number[];
-  uvs?: number[];
-  indices: number[];
+  positions: number[] | Float32Array;
+  normals: number[] | Float32Array;
+  uvs?: number[] | Float32Array;
+  indices: number[] | Uint32Array;
 }
 
 export interface Preview3dBoneSegment {
@@ -1350,6 +1352,89 @@ export interface BatchAssignCategoryRequest {
   assetIds: string[];
   categoryId: string;
   mode: 'add' | 'remove';
+}
+
+// =============================================================================
+// Reference Image / Concept & 3-View Library (#202 / #203)
+// =============================================================================
+
+export type ReferenceType =
+  | 'turnaround'
+  | 'concept'
+  | 'outfit'
+  | 'hair'
+  | 'face'
+  | 'prop'
+  | 'other';
+
+export interface ReferenceImageDto {
+  fileId: string;
+  relPath: string;
+  fileName: string;
+  blake3Hash: string;
+  rawSize: number;
+  width?: number | null;
+  height?: number | null;
+  format: string;
+  url: string;
+}
+
+export interface ReferenceSetDto {
+  assetId: string;
+  variantId: string | null;
+  title: string;
+  characterName: string;
+  refType: ReferenceType | string;
+  tags: string[];
+  notes: string;
+  categoryIds: string[];
+  activeVersionId: string | null;
+  activeVersionLabel: string | null;
+  versionCount: number;
+  imageCount: number;
+  totalBytes: number;
+  coverUrl: string | null;
+  previewImages: string[];
+  images: ReferenceImageDto[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReferenceListResponse {
+  references: ReferenceSetDto[];
+  total: number;
+  characters: string[];
+  refTypes: string[];
+  allTags: string[];
+}
+
+export interface ReferenceListQuery {
+  q?: string;
+  character?: string;
+  refType?: string;
+  tag?: string;
+  categoryId?: string;
+}
+
+export interface CreateReferenceRequest {
+  title: string;
+  characterName?: string;
+  refType?: ReferenceType | string;
+  tags?: string[];
+  notes?: string;
+  categoryIds?: string[];
+  sourceDir?: string;
+  sourceFiles?: string[];
+  message?: string;
+}
+
+export interface UpdateReferenceRequest {
+  title?: string;
+  characterName?: string;
+  refType?: ReferenceType | string;
+  tags?: string[];
+  notes?: string;
+  categoryIds?: string[];
 }
 
 export interface ScanSummary {

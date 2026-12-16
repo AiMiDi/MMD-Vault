@@ -20,6 +20,9 @@ use crate::v2_m4l::CompatibilityPreviewRequest;
 use crate::v2_media::{PreviewAudioPairingsRequest, SaveMediaTracksRequest};
 use crate::v2_parts::{ExtractPartRequest, IndexPartsRequest, SearchPartsQuery};
 use crate::v2_preview3d::Preview3dQuery;
+use crate::v2_references::{
+    CreateReferenceRequest, ListReferencesQuery, UpdateReferenceRequest, UploadReferenceImageQuery,
+};
 use crate::v2_streaming::body_from_blocking_reader;
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
@@ -185,6 +188,10 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             "/api/variants/:id/thumbnail",
             put(handle_upload_variant_thumbnail).delete(handle_delete_variant_thumbnail),
         )
+        .route(
+            "/api/v2/references/:id/images",
+            post(handle_v2_upload_reference_image),
+        )
         .layer(DefaultBodyLimit::disable());
 
     let api = Router::new()
@@ -342,6 +349,19 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route(
             "/api/v2/assets/:id/categories",
             put(handle_v2_set_asset_categories),
+        )
+        // Reference Image / Concept & 3-View Library (#202)
+        .route(
+            "/api/v2/references",
+            get(handle_v2_list_references).post(handle_v2_create_reference),
+        )
+        .route(
+            "/api/v2/references/:id",
+            patch(handle_v2_update_reference),
+        )
+        .route(
+            "/api/v2/references/:id/images/:file_id",
+            delete(handle_v2_delete_reference_image),
         )
         .merge(blob_routes)
         .layer(middleware::from_fn_with_state(
@@ -1554,5 +1574,66 @@ async fn handle_v2_batch_assign_category(
     Json(req): Json<vault_core::BatchAssignCategoryInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.batch_assign_category_v2(req)).await?;
+    Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// Reference Image / Concept & 3-View Library Handlers (#202)
+// -----------------------------------------------------------------------------
+
+async fn handle_v2_list_references(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListReferencesQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_references_v2(query)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_create_reference(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateReferenceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.create_reference_v2(req)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_upload_reference_image(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<UploadReferenceImageQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let res = run_blocking(move || {
+        state.upload_reference_image_v2(
+            &id,
+            &body,
+            query.file_name.as_deref(),
+            content_type.as_deref(),
+            query.message.as_deref(),
+        )
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_update_reference(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateReferenceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.update_reference_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_delete_reference_image(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, file_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.delete_reference_image_v2(&id, &file_id)).await?;
     Ok(Json(res))
 }

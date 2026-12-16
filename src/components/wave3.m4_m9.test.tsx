@@ -5,13 +5,16 @@ import {
   buildDemoMediaTracks,
   buildDemoParts,
   buildDemoPreview3d,
+  buildDemoReferences,
   buildDemoResolveAssembly,
 } from '../data/wave3DemoData';
 import { DEMO_LIBRARY, buildDemoVariantDetail, buildDemoAssetGraph } from '../data/demoData';
+import { matchesLibraryScope } from '../App';
 import { MediaStudioView, type MediaAssetOption } from './MediaStudioView';
 import { ModelGrid } from './ModelGrid';
 import { OutfitBuilderView } from './OutfitBuilderView';
 import { PartsWardrobeView } from './PartsWardrobeView';
+import { ReferenceGalleryView } from './ReferenceGalleryView';
 import { Sidebar } from './Sidebar';
 import { TopHeader } from './TopHeader';
 import { VersionInspector } from './VersionInspector';
@@ -826,5 +829,153 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     expect(within(sidebar).queryByText('夜曲_WAV原曲')).not.toBeInTheDocument();
     fireEvent.click(within(sidebar).getByRole('button', { name: /武斗_剑舞连招/ }));
     expect(onSelectMediaAsset).toHaveBeenCalledWith('m-wudou-1');
+  });
+
+  it('ReferenceGalleryView (#203): filters by refType/character/search, creates & uploads reference set, toggles Lightbox mirror flip + dual-sheet compare, and excludes reference from 模型库 scope', async () => {
+    // 1. Scope separation strictly excludes reference, scene, motion, audio from default 模型库
+    expect(matchesLibraryScope('reference', 'models')).toBe(false);
+    expect(matchesLibraryScope('scene', 'models')).toBe(false);
+    expect(matchesLibraryScope('motion', 'models')).toBe(false);
+    expect(matchesLibraryScope('audio', 'models')).toBe(false);
+    expect(matchesLibraryScope('model', 'models')).toBe(true);
+    expect(matchesLibraryScope('part', 'models')).toBe(true);
+    expect(matchesLibraryScope('outfit', 'models')).toBe(true);
+    expect(matchesLibraryScope('reference', 'references')).toBe(true);
+    expect(matchesLibraryScope('reference', 'all')).toBe(true);
+
+    // 2. TopHeader renders 参考图 tab cleanly
+    const onChangeView = vi.fn();
+    render(
+      <TopHeader
+        activeView="library"
+        onChangeView={onChangeView}
+        referenceCount={3}
+        searchQuery=""
+        onSearchChange={vi.fn()}
+        quickFilter="all"
+        onQuickFilterChange={vi.fn()}
+        stats={DEMO_LIBRARY.stats}
+        scanning={false}
+        onScanWorkspace={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        canCreateSnapshot={true}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /参考图/ }));
+    expect(onChangeView).toHaveBeenCalledWith('references');
+
+    // 3. ReferenceGalleryView filtering, create+upload modal, and Symmetry Lightbox
+    const demoRefs = buildDemoReferences();
+    const demoCats = buildDemoCategories();
+    const onCreateReference = vi.fn().mockResolvedValue(demoRefs.references[0]);
+    const onUploadImage = vi.fn().mockResolvedValue(demoRefs.references[0]);
+    const onUpdateReference = vi.fn().mockResolvedValue(demoRefs.references[0]);
+    const onDeleteImage = vi.fn().mockResolvedValue(demoRefs.references[0]);
+
+    render(
+      <ReferenceGalleryView
+        references={demoRefs.references}
+        loading={false}
+        knownCharacters={['安克雷奇', '纳西莫夫']}
+        categories={demoCats.categories}
+        onRefresh={vi.fn()}
+        onCreateReference={onCreateReference}
+        onUploadImage={onUploadImage}
+        onUpdateReference={onUpdateReference}
+        onDeleteImage={onDeleteImage}
+      />,
+    );
+
+    // Filter by refType chip (服装细节)
+    const typeFilters = screen.getByTestId('reference-type-filters');
+    fireEvent.click(within(typeFilters).getByRole('button', { name: /服装细节/ }));
+    expect(screen.getByText('纳西莫夫 · 赛车服漆皮材质设定')).toBeInTheDocument();
+    expect(screen.queryByText('安克雷奇 · 睡衣三视图正侧背')).not.toBeInTheDocument();
+
+    // Reset refType to 全部 and filter by character chip (安克雷奇)
+    fireEvent.click(within(typeFilters).getByRole('button', { name: /全部/ }));
+    const charFilters = screen.getByTestId('reference-character-filters');
+    fireEvent.click(within(charFilters).getByRole('button', { name: /安克雷奇/ }));
+    expect(screen.getByText('安克雷奇 · 睡衣三视图正侧背')).toBeInTheDocument();
+    expect(screen.getByText('舟畔共明月 · 双辫发束拆分参考')).toBeInTheDocument();
+    expect(screen.queryByText('纳西莫夫 · 赛车服漆皮材质设定')).not.toBeInTheDocument();
+
+    // Instant search query narrows further
+    fireEvent.change(screen.getByLabelText('搜索参考图'), { target: { value: '双辫' } });
+    expect(screen.getByText('舟畔共明月 · 双辫发束拆分参考')).toBeInTheDocument();
+    expect(screen.queryByText('安克雷奇 · 睡衣三视图正侧背')).not.toBeInTheDocument();
+
+    // Clear search and character filter
+    fireEvent.change(screen.getByLabelText('搜索参考图'), { target: { value: '' } });
+    fireEvent.click(within(charFilters).getByRole('button', { name: '全部角色' }));
+
+    // Open Create / Upload Reference Modal, stage 2 images, and submit
+    fireEvent.click(screen.getByRole('button', { name: /新建 \/ 上传参考图/ }));
+    const modal = screen.getByTestId('create-reference-modal');
+    const file1 = new File(['png1'], 'front.png', { type: 'image/png' });
+    const file2 = new File(['png2'], 'side.png', { type: 'image/png' });
+    fireEvent.change(within(modal).getByLabelText('选择参考图片文件'), {
+      target: { files: [file1, file2] },
+    });
+    fireEvent.change(within(modal).getByLabelText('图集标题'), {
+      target: { value: '安克雷奇 · 校服三视图' },
+    });
+    fireEvent.change(within(modal).getByLabelText('关联角色'), {
+      target: { value: '安克雷奇' },
+    });
+    fireEvent.change(within(modal).getByLabelText('参考图标签'), {
+      target: { value: '三视图, 校服' },
+    });
+    fireEvent.click(within(modal).getByRole('button', { name: /创建并上传 2 张/ }));
+
+    await waitFor(() => {
+      expect(onCreateReference).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: '安克雷奇 · 校服三视图',
+          characterName: '安克雷奇',
+          refType: 'turnaround',
+          tags: ['三视图', '校服'],
+        }),
+        [file1, file2],
+        expect.any(Function),
+      );
+    });
+
+    // Open Lightbox on 3-image turnaround set -> verify Zoom, Horizontal Mirror Flip, Dual-Sheet Compare, and Metadata Save
+    fireEvent.click(screen.getByTestId('reference-card-ref-anch-turnaround'));
+    const lightbox = screen.getByTestId('reference-lightbox');
+
+    fireEvent.click(within(lightbox).getByLabelText('放大参考图'));
+    expect(within(lightbox).getByText('125%')).toBeInTheDocument();
+
+    const mirrorBtn = within(lightbox).getByRole('button', { name: '水平镜像' });
+    expect(mirrorBtn).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(mirrorBtn);
+    expect(mirrorBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(within(lightbox).getByTestId('reference-mirror-indicator')).toBeInTheDocument();
+    expect(within(lightbox).getByTestId('reference-lightbox-image')).toHaveAttribute(
+      'data-flipped',
+      'true',
+    );
+
+    // Toggle Dual-Sheet Compare mode (Front + Side side-by-side)
+    const dualBtn = within(lightbox).getByRole('button', { name: '双图对照' });
+    expect(dualBtn).not.toBeDisabled();
+    fireEvent.click(dualBtn);
+    expect(dualBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(within(lightbox).getByTestId('reference-dual-compare-stage')).toBeInTheDocument();
+
+    // Inline metadata save inside Lightbox
+    fireEvent.change(within(lightbox).getByLabelText('编辑参考图标题'), {
+      target: { value: '安克雷奇 · 睡衣三视图 (精校版)' },
+    });
+    fireEvent.click(within(lightbox).getByRole('button', { name: '保存图集信息' }));
+    await waitFor(() => {
+      expect(onUpdateReference).toHaveBeenCalledWith(
+        'ref-anch-turnaround',
+        expect.objectContaining({ title: '安克雷奇 · 睡衣三视图 (精校版)' }),
+      );
+    });
   });
 });
