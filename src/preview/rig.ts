@@ -1,3 +1,4 @@
+import { loopAnimation } from './loop';
 import { orderedBones } from './rigOrder';
 import type { Mesh } from '@babylonjs/core/Meshes/mesh';
 import type { Scene } from '@babylonjs/core/scene';
@@ -24,10 +25,12 @@ export async function readAnimation(scene: Scene, clip: Clip) {
 }
 
 // Evaluate at the clip's clock, independent of display refresh, scrubbing, or playback speed.
-// Bullet uses two 1/60 s substeps per MMD frame.
+// Drive the skeleton, IK and colliders every half VMD frame, not just Bullet.
+const dt = 1 / 60;
+const maxCatchUp = 16;
 class ClipPhysics extends MmdWasmPhysics {
   override createPhysicsClock() {
-    return { getDeltaTime: () => 1 / 30 };
+    return { getDeltaTime: () => dt };
   }
 }
 
@@ -36,7 +39,8 @@ export class ActorRig {
   private actor?: MmdWasmModel;
   private animation?: MmdAnimation;
   private enabled = false;
-  private last = -1;
+  private lastTick = -1;
+  private loop?: MmdAnimation | null;
   private resetPending = false;
   constructor(
     instance: IMmdWasmInstance,
@@ -46,8 +50,8 @@ export class ActorRig {
     mesh.metadata.bones = orderedBones(mesh.metadata.bones);
     this.runtime = new MmdWasmRuntime(instance, scene, new ClipPhysics(scene));
     this.runtime.autoPhysicsInitialization = false;
-    this.runtime.physics!.fixedTimeStep = 1 / 60;
-    this.runtime.physics!.maxSubSteps = 2;
+    this.runtime.physics!.fixedTimeStep = dt;
+    this.runtime.physics!.maxSubSteps = 1;
     this.runtime.setManualAnimationDuration(Number.MAX_SAFE_INTEGER);
     void this.runtime.playAnimation();
   }
@@ -57,7 +61,7 @@ export class ActorRig {
   get bodyCount() {
     return this.actor?.rigidBodyStates.length ?? 0;
   }
-  bind(animation: MmdAnimation, physics: boolean) {
+  bind(animation: MmdAnimation, physics: boolean, cycle = false) {
     const tracks = [...animation.boneTracks, ...animation.movableBoneTracks];
     const names = new Set<string>(this.mesh.metadata.bones.map((b: { name: string }) => b.name));
     const morphs = new Set<string>(this.mesh.metadata.morphs.map((m: { name: string }) => m.name));
@@ -75,40 +79,54 @@ export class ActorRig {
       trimMetadata: false,
     }));
     this.enabled = physics;
+    if (!cycle) this.loop = null;
+    else if (!this.loop || animation !== this.animation) this.loop = loopAnimation(animation);
     this.animation = animation;
-    actor.setRuntimeAnimation(actor.createRuntimeAnimation(animation));
-    this.last = -1;
+    actor.setRuntimeAnimation(actor.createRuntimeAnimation(this.loop ?? animation));
+    this.lastTick = -1;
     this.resetPending = true;
-    return { end: animation.endFrame, matched: n, tracks: tracks.length, morphs: m };
+    return {
+      end: animation.endFrame,
+      matched: n,
+      tracks: tracks.length,
+      morphs: m,
+      seamless: !!this.loop,
+    };
   }
   setPhysics(enabled: boolean) {
-    if (this.animation && enabled !== this.enabled) this.bind(this.animation, enabled);
+    if (this.animation && enabled !== this.enabled) this.bind(this.animation, enabled, !!this.loop);
   }
   reset() {
     this.resetPending = true;
   }
-  private step(frame: number) {
+  private step(tick: number) {
     // There is no audio player or registered render callback. Seeking sets the frame
     // synchronously, and exactly one before/after pair evaluates the rig.
-    void this.runtime.seekAnimation(frame);
+    const offset = this.loop ? this.animation!.endFrame : 0;
+    void this.runtime.seekAnimation(offset + tick / 2);
     this.runtime.beforePhysics(0);
     this.runtime.afterPhysics();
   }
-  evaluate(frame: number) {
-    if (!this.actor || (!this.resetPending && this.last === frame)) return;
-    if (!this.enabled) this.step(frame);
-    else if (this.resetPending || frame < this.last || frame - this.last > 8) {
-      // Never integrate a teleport between the end and the start of a clip. A short,
-      // bounded preroll also handles VPD poses and backwards timeline jumps.
-      const start = Math.max(0, frame - 8);
+  evaluate(frame: number, wrapped = false) {
+    const tick = Math.round(frame * 2);
+    if (!this.actor || (!this.resetPending && this.lastTick === tick && !wrapped)) return;
+    const period = this.loop ? this.animation!.endFrame * 2 : 0;
+    const delta = tick - this.lastTick + (wrapped ? period : 0);
+    if (!this.enabled) this.step(tick);
+    else if (this.resetPending || delta < 0 || delta > maxCatchUp || (wrapped && !period)) {
+      // Only a seek or a discontinuous cut needs a fresh solver state. A short
+      // lead-in from the previous cycle gives hair and clothing initial velocity.
+      const start = period ? tick - Math.min(period, maxCatchUp) : Math.max(0, tick - maxCatchUp);
+      const sample = (t: number) => (period ? (t + period) % period : t);
       this.runtime.initializeMmdModelPhysics(this.actor);
-      const settle = this.animation?.endFrame === 0 ? 20 : 6;
-      for (let i = 0; i < settle; i++) this.step(start);
-      for (let i = start + 1; i <= frame; i++) this.step(i);
+      const settle = this.animation?.endFrame === 0 ? 40 : 12;
+      for (let i = 0; i < settle; i++) this.step(sample(start));
+      for (let t = start + 1; t <= tick; t++) this.step(sample(t));
     } else {
-      for (let i = this.last + 1; i <= frame; i++) this.step(i);
+      for (let t = this.lastTick + 1; t <= this.lastTick + delta; t++)
+        this.step(wrapped ? t % period : t);
     }
-    this.last = frame;
+    this.lastTick = tick;
     this.resetPending = false;
   }
 }

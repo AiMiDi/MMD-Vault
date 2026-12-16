@@ -82,3 +82,44 @@ describe('PMX motion preview', () => {
     expect(request.mock.calls[0][0]).toContain('/commits/v1/files/full.pmx/content');
   });
 });
+
+describe('motion preview mesh detail', () => {
+  it('restores the original indices and outlines on pause without touching skin weights', async () => {
+    const { playbackMesh } = await import('./playbackMesh');
+    const side = 48;
+    const positions: number[] = [],
+      faces: number[] = [];
+    for (let y = 0; y < side; y++)
+      for (let x = 0; x < side; x++) {
+        positions.push(x, y, 0);
+        const i = y * side + x;
+        if (x && y) faces.push(i - side - 1, i - side, i, i - side - 1, i, i - 1);
+      }
+    const original = Uint32Array.from(faces);
+    let current = original;
+    const material = { renderOutline: true };
+    const grid = {
+      material,
+      subMeshes: [{}],
+      getTotalVertices: () => side * side,
+      getVerticesData: () => positions,
+      getIndices: () => original,
+      setIndices: (ids: Uint32Array<ArrayBuffer>) => {
+        current = ids;
+      },
+    };
+    const small = grid as unknown as import('@babylonjs/core/Meshes/mesh').Mesh;
+    const large = { ...grid, getTotalVertices: () => 120000 } as unknown as typeof small;
+    const token = new AbortController().signal;
+    expect(await playbackMesh([small], token)).toBeNull();
+    const detail = await playbackMesh([large], token);
+    expect(detail).toBeTruthy();
+    detail!(true);
+    expect(current.length).toBeLessThan(original.length);
+    expect(Math.max(...current)).toBeLessThan(side * side);
+    expect(material.renderOutline).toBe(false);
+    detail!(false);
+    expect(current).toBe(original);
+    expect(material.renderOutline).toBe(true);
+  });
+});

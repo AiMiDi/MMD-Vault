@@ -18,6 +18,7 @@ import { GetMmdWasmInstance } from 'babylon-mmd/esm/Runtime/Optimized/mmdWasmIns
 import { MmdWasmInstanceTypeSPR } from 'babylon-mmd/esm/Runtime/Optimized/InstanceType/singlePhysicsRelease';
 import wasmUrl from 'babylon-mmd/esm/Runtime/Optimized/wasm/spr/index_bg.wasm?url';
 import { type ActorSource, isModel } from './actorFiles';
+import { playbackMesh } from './playbackMesh';
 import { fileResolver } from './pmx';
 import { ActorRig, readAnimation, type Clip } from './rig';
 
@@ -119,7 +120,12 @@ export async function createActor(
     throw e;
   }));
   signal.throwIfAborted();
-  const engine = new Engine(canvas, true, { alpha: true, preserveDrawingBuffer: true }, false);
+  const engine = new Engine(
+    canvas,
+    true,
+    { alpha: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' },
+    false,
+  );
   const scene = new Scene(engine);
   function dispose() {
     scene.dispose();
@@ -128,6 +134,9 @@ export async function createActor(
   try {
     scene.clearColor = new Color4(0, 0, 0, 0);
     scene.skipFrustumClipping = true;
+    scene.skipPointerMovePicking = true;
+    scene.skipPointerDownPicking = true;
+    scene.skipPointerUpPicking = true;
     const camera = new FreeCamera('preview', new Vector3(0, 9, -50), scene);
     camera.fov = 0.42;
     camera.minZ = 0.05;
@@ -161,21 +170,31 @@ export async function createActor(
       index < 0 ? 0 : -mesh.metadata.skeleton.bones[index].getAbsoluteInverseBindMatrix().m[13];
     const leftY = restY(left),
       rightY = restY(right);
+    const detail = await playbackMesh(mesh.metadata.meshes, signal).catch(() => null);
+    signal.throwIfAborted();
     await scene.whenReadyAsync();
     signal.throwIfAborted();
     return {
       missing,
+      detail,
       dynamic,
       bodies: rigidBodies.length as number,
       joints: joints.length as number,
-      async loadClip(clip: Clip, physics: boolean, token: AbortSignal) {
+      async loadClip(clip: Clip, physics: boolean, token: AbortSignal, cycle: boolean) {
         const anim = await readAnimation(scene, clip);
         token.throwIfAborted();
-        return rig.bind(anim, physics && dynamic > 0);
+        return rig.bind(anim, physics && dynamic > 0, cycle);
       },
-      draw(frame: number, angle: number, zoom: number, physics: boolean, pan: number) {
+      draw(
+        frame: number,
+        angle: number,
+        zoom: number,
+        physics: boolean,
+        pan: number,
+        wrapped = false,
+      ) {
         rig.setPhysics(physics && dynamic > 0);
-        rig.evaluate(frame);
+        rig.evaluate(frame, wrapped);
         const ratio = Math.min(1.5, window.devicePixelRatio || 1);
         const w = Math.max(1, Math.round(canvas.clientWidth * ratio)),
           h = Math.max(1, Math.round(canvas.clientHeight * ratio));

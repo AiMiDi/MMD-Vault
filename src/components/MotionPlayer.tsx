@@ -24,6 +24,7 @@ import { buildCommitFileDownloadUrl } from '../api/vaultApi';
 import type { MediaTracksResponse } from '../types/models';
 import { downloadBytes } from '../preview/load';
 import type { Motion } from '../preview/motion';
+import { playbackStamp } from '../preview/clock';
 import { createPuppet } from '../preview/puppet';
 
 const btn =
@@ -69,7 +70,9 @@ function Viewer({
   const [frame, setFrame] = useState(0);
   const [playing, setPlaying] = useState(false);
   const frameRef = useRef(0);
-  const active = useRef<(() => void) | null>(null);
+  const active = useRef<((wrapped?: boolean) => void) | null>(null);
+  const [fast, setFast] = useState(true);
+  const [fps, setFps] = useState(0);
   const drag = useRef<{ x: number; y: number; angle: number; pan: number } | null>(null);
   const display = useRef({ angle, bones, physics, zoom, pan });
   const motion = loaded?.motion;
@@ -126,7 +129,7 @@ function Viewer({
     async function bind() {
       let last = 0;
       if (actor && loaded) {
-        const stats = await actor.loadClip(loaded.clip, display.current.physics, signal);
+        const stats = await actor.loadClip(loaded.clip, display.current.physics, signal, cycle);
         if (signal.aborted) return;
         setBound({ loaded, binding: stats });
         last = stats.end;
@@ -135,18 +138,18 @@ function Viewer({
         setBound({ loaded });
         last = motion.end;
       } else return;
-      const draw = () => {
+      const draw = (wrapped = false) => {
         if (signal.aborted) return;
         const d = display.current;
         try {
-          if (actor) actor.draw(frameRef.current, d.angle, d.zoom, d.physics, d.pan);
+          if (actor) actor.draw(frameRef.current, d.angle, d.zoom, d.physics, d.pan, wrapped);
           else if (motion) puppet?.draw(motion, frameRef.current, d.angle, d.bones, cycle);
         } catch (e) {
           fail(e);
         }
       };
       active.current = draw;
-      observer = new ResizeObserver(draw);
+      observer = new ResizeObserver(() => draw());
       observer.observe(canvas);
       // Allow comparing two models at the same paused frame.
       const resume = bookmark.current?.id === loaded.id ? bookmark.current : null;
@@ -171,22 +174,52 @@ function Viewer({
     active.current?.();
   }, [angle, bones, zoom, physics, pan]);
   useEffect(() => {
+    if (!ready || !actor?.detail) return;
+    actor.detail(fast && playing);
+    active.current?.();
+  }, [fast, playing, ready, actor]);
+
+  useEffect(() => {
     if (!playing || !ready || !end) return;
-    let raf = 0;
-    const start = performance.now(),
-      initial = frameRef.current;
-    const period = cycle ? end : end + 1;
+    let raf = 0,
+      start = -1,
+      count = 0,
+      measuredAt = 0;
+    let initial = frameRef.current,
+      previousLoop = 0;
+    setFps(0);
     const tick = (now: number) => {
-      const f = (initial + Math.floor(Math.max(0, now - start) * 0.03 * speed)) % period;
-      if (f !== frameRef.current) {
+      if (start < 0) {
+        start = measuredAt = now;
+        initial = frameRef.current;
+        previousLoop = 0;
+        count = 0;
+      }
+      const { frame: f, lap } = playbackStamp(now - start, initial, end, speed, cycle);
+      const wrapped = lap !== previousLoop;
+      previousLoop = lap;
+      if (f !== frameRef.current || wrapped) {
         frameRef.current = f;
         setFrame(f);
-        active.current?.();
+        active.current?.(wrapped);
+        count++;
+      }
+      if (now - measuredAt >= 1000) {
+        setFps(Math.round((count * 1000) / (now - measuredAt)));
+        measuredAt = now;
+        count = 0;
       }
       raf = requestAnimationFrame(tick);
     };
+    const restart = () => {
+      start = -1;
+    };
+    document.addEventListener('visibilitychange', restart);
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', restart);
+    };
   }, [playing, ready, speed, end, cycle, loaded]);
   function seek(value: number) {
     setPlaying(false);
@@ -216,6 +249,16 @@ function Viewer({
         ))}
         {source ? (
           <div className="mv-physics">
+            {actor?.detail && !!end && (
+              <button
+                type="button"
+                aria-pressed={fast}
+                title="播放时简化网格并关闭描边，暂停恢复原画。物理精度保持不变。"
+                onClick={() => setFast(!fast)}
+              >
+                流畅
+              </button>
+            )}
             <button
               type="button"
               aria-pressed={physical}
@@ -328,7 +371,8 @@ function Viewer({
           本机预览
         </span>
         <span className="mv-readout">
-          {Math.round(((angle % 360) + 360) % 360)}°&ensp; / &ensp;{end ? '30 FPS' : 'POSE'}
+          {Math.round(((angle % 360) + 360) % 360)}°&ensp; / &ensp;
+          {!end ? 'POSE' : !playing ? '暂停' : fps ? fps + ' FPS' : '播放中'}
         </span>
       </div>
       {ready &&
@@ -349,7 +393,7 @@ function Viewer({
             <button
               type="button"
               className={btn}
-              onClick={() => seek(frame - 1)}
+              onClick={() => seek(Math.ceil(frame) - 1)}
               disabled={!frame}
               aria-label="上一帧"
             >
@@ -361,20 +405,27 @@ function Viewer({
               className="flex-1 min-w-20 accent-[#6fa9ff]"
               min={0}
               max={end}
+              step={0.5}
               value={frame}
               onChange={(e) => seek(+e.target.value)}
             />
             <button
               type="button"
               className={btn}
-              onClick={() => seek(frame + 1)}
+              onClick={() => seek(Math.floor(frame) + 1)}
               disabled={frame === end}
               aria-label="下一帧"
             >
               <ChevronRight size={15} />
             </button>
             <span className="tabular-nums">
-              {frame} / {end} 帧 · {(end / 30).toFixed(2)} 秒
+              <span
+                className="inline-block text-right"
+                style={{ minWidth: String(end).length + 2 + 'ch' }}
+              >
+                {frame}
+              </span>{' '}
+              / {end} 帧 · {(end / 30).toFixed(2)} 秒
             </span>
             <select
               aria-label="动作速度"
@@ -399,6 +450,7 @@ function Viewer({
               {binding.matched}/{binding.tracks} 骨骼 · {binding.morphs} 表情 · {actor.bodies} 刚体
               · {actor.joints} 关节
               {physical ? ' · Bullet 60 Hz' : !actor.dynamic ? ' · 无动态刚体' : ''}
+              {binding.seamless && ' · 连续循环'}
               {actor.missing > 0 && (
                 <span className="text-amber-300"> · 缺 {actor.missing} 张贴图</span>
               )}
@@ -565,7 +617,7 @@ export function MotionPlayer({
             setPhysics={setPhysics}
             loaded={loaded?.id === id ? loaded : null}
             loadError={error}
-            cycle={/L[_\d]|loop|循环/i.test(track.trackName)}
+            cycle={track.loopFlag || /L[_\d]|loop|循环/i.test(track.trackName)}
           />
         )}
       </div>
