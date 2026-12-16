@@ -4,8 +4,10 @@ import { wavInfo } from '../preview/media';
 import type { AudioInfoResponse } from '../types/models';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clapperboard,
+  Copy,
   Download,
   Film,
   Loader2,
@@ -29,6 +31,7 @@ import type {
   SaveMediaTracksRequest,
 } from '../types/models';
 import type { ActorSource } from '../preview/actorFiles';
+import { copyTextToClipboard, formatMediaRef } from '../utils/aiRef';
 import { assetKindLabel, formatNumber, shortHash } from '../utils/format';
 
 const MotionPlayer = lazy(() =>
@@ -60,6 +63,7 @@ interface MediaStudioViewProps {
   onRefresh: () => void;
   onSaveTracks: (req: SaveMediaTracksRequest) => Promise<void>;
   onDownloadCategory: (category: MediaDownloadCategory) => void;
+  onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
 const DOWNLOAD_CATEGORIES: Array<{ key: MediaDownloadCategory; label: string }> = [
@@ -90,6 +94,7 @@ export function MediaStudioView({
   onRefresh,
   onSaveTracks,
   onDownloadCategory,
+  onCopiedAiRef,
 }: MediaStudioViewProps) {
   const [source, setSource] = useState<ActorSource | null>(null);
   const [physics, setPhysics] = useState(false);
@@ -103,6 +108,54 @@ export function MediaStudioView({
   const hasMotion = Boolean(puppetEnabled && data?.tracks.some(t=>t.fileId && t.trackKind!=='audio'));
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
+  const [copiedMediaRef, setCopiedMediaRef] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const activeMediaAsset = useMemo(() => {
+    const targetId = selectedMediaAssetId ?? data?.assetId ?? null;
+    if (!targetId) return null;
+    return mediaAssets.find((a) => a.id === targetId) ?? null;
+  }, [mediaAssets, selectedMediaAssetId, data?.assetId]);
+
+  const activeMediaRefText = useMemo(() => {
+    if (!activeMediaAsset && !data) return '';
+    const target = activeMediaAsset
+      ? {
+          id: activeMediaAsset.legacyVariantId || activeMediaAsset.id,
+          name: activeMediaAsset.name,
+          characterName: activeMediaAsset.characterName,
+          skinName: activeMediaAsset.skinName,
+          kind: activeMediaAsset.kind,
+        }
+      : {
+          id: data!.assetId,
+          name: data!.assetName,
+          kind: 'motion',
+        };
+    const ver =
+      data && (data.commitId || data.versionLabel)
+        ? { id: data.commitId, versionLabel: data.versionLabel }
+        : null;
+    return formatMediaRef(target, ver);
+  }, [activeMediaAsset, data]);
+
+  const handleCopyMediaRef = async () => {
+    if (!activeMediaRefText) return;
+    const ok = await copyTextToClipboard(activeMediaRefText);
+    if (ok) {
+      setCopiedMediaRef(true);
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedMediaRef(false), 1800);
+      onCopiedAiRef?.(activeMediaRefText, '动作音频 AI 引用');
+    }
+  };
 
   // Left sidebar search / type / subgroup filters (#196)
   const [searchQuery, setSearchQuery] = useState('');
@@ -489,6 +542,31 @@ export function MediaStudioView({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {activeMediaRefText && (
+                  <button
+                    type="button"
+                    data-testid="media-copy-ai-ref"
+                    onClick={() => void handleCopyMediaRef()}
+                    title={`复制 AI 引用路径：${activeMediaRefText}`}
+                    className={`h-7.5 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                      copiedMediaRef
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                        : 'bg-[#1A2438] hover:bg-[#23324D] border-[#31466E] text-[#A5C6FF] hover:text-white'
+                    }`}
+                  >
+                    {copiedMediaRef ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        <span>已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>复制引用</span>
+                      </>
+                    )}
+                  </button>
+                )}
                 {hasMotion && <button type="button" className="h-8 px-3 rounded-lg text-xs bg-[#253956] text-[#bad5ff] cursor-pointer" onClick={()=>setMix(!mix)}>{mix?'返回动作预览':'音频与轨道'}</button>}
                 {(!hasMotion || mix) && DOWNLOAD_CATEGORIES.map((cat) => (
                   <button

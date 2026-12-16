@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Copy,
   Download,
   FlipHorizontal2,
   ListChecks,
@@ -15,6 +16,7 @@ import {
   PanelRightOpen,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Tag,
@@ -26,7 +28,20 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { BatchOrganizer, CharacterFolders, ReferenceDirectory } from './ReferenceDirectory';
+import {
+  clampZoom,
+  DEFAULT_ZOOM_PAN,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  ZoomPanImagePane,
+  type ZoomPanState,
+} from './ZoomPanImagePane';
 import { ModalShell } from './modals/ModalShell';
+import {
+  copyTextToClipboard,
+  formatReferenceImageRef,
+  formatReferenceSetRef,
+} from '../utils/aiRef';
 import {
   allRefs,
   filterReferences,
@@ -39,6 +54,7 @@ import type {
   CategoryRecord,
   CreateCategoryRequest,
   CreateReferenceRequest,
+  ReferenceImageDto,
   ReferenceSetDto,
   ReferenceType,
   UpdateReferenceRequest,
@@ -71,6 +87,7 @@ interface ReferenceGalleryViewProps {
   ) => Promise<ReferenceSetDto | null>;
   onDeleteReference?: (assetId: string) => Promise<boolean>;
   onDeleteImage: (assetId: string, fileId: string) => Promise<ReferenceSetDto | null>;
+  onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
 const IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp,image/bmp,image/*';
@@ -87,6 +104,7 @@ export function ReferenceGalleryView({
   onUpdateReference,
   onDeleteImage,
   onDeleteReference,
+  onCopiedAiRef,
 }: ReferenceGalleryViewProps) {
   const [filters, setFilters] = useState(allRefs);
   const [folders, setFolders] = useState(true);
@@ -171,7 +189,8 @@ export function ReferenceGalleryView({
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [activeImageIdx, setActiveImageIdx] = useState(0);
   const [compareImageIdx, setCompareImageIdx] = useState(1);
-  const [zoomPct, setZoomPct] = useState(100);
+  const [primaryView, setPrimaryView] = useState<ZoomPanState>(DEFAULT_ZOOM_PAN);
+  const [secondaryView, setSecondaryView] = useState<ZoomPanState>(DEFAULT_ZOOM_PAN);
   const [flippedH, setFlippedH] = useState(false);
   const [dualCompare, setDualCompare] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
@@ -190,6 +209,47 @@ export function ReferenceGalleryView({
   const [editNotes, setEditNotes] = useState('');
   const [editCategoryIds, setEditCategoryIds] = useState<string[]>([]);
   const [savingMeta, setSavingMeta] = useState(false);
+
+  // Copy AI Ref inline feedback (#221)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopyRefSet = async (refSet: ReferenceSetDto) => {
+    const refText = formatReferenceSetRef(refSet);
+    const ok = await copyTextToClipboard(refText);
+    if (ok) {
+      const key = `set:${refSet.assetId}`;
+      setCopiedKey(key);
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
+      onCopiedAiRef?.(refText, '参考图集 AI 引用');
+    }
+  };
+
+  const handleCopyRefImage = async (
+    refSet: ReferenceSetDto,
+    image: ReferenceImageDto | null,
+    keySuffix = 'primary',
+  ) => {
+    const refText = image
+      ? formatReferenceImageRef(refSet, image)
+      : formatReferenceSetRef(refSet);
+    const ok = await copyTextToClipboard(refText);
+    if (ok) {
+      const key = image ? `img:${image.fileId}:${keySuffix}` : `set:${refSet.assetId}:${keySuffix}`;
+      setCopiedKey(key);
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
+      onCopiedAiRef?.(refText, image ? '参考图片 AI 引用' : '参考图集 AI 引用');
+    }
+  };
 
   const lightboxAppendInputRef = useRef<HTMLInputElement>(null);
 
@@ -220,7 +280,16 @@ export function ReferenceGalleryView({
     }
   }, [activeSet]);
 
-  // Keyboard navigation in Lightbox (Left/Right/Escape)
+  // Reset pan & zoom cleanly when switching active images or sets (#224)
+  useEffect(() => {
+    setPrimaryView(DEFAULT_ZOOM_PAN);
+  }, [activeSetId, activeImageIdx]);
+
+  useEffect(() => {
+    setSecondaryView(DEFAULT_ZOOM_PAN);
+  }, [activeSetId, compareImageIdx]);
+
+  // Keyboard navigation in Lightbox (Left/Right/0/Escape)
   useEffect(() => {
     if (!activeSet || deleteTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -234,7 +303,14 @@ export function ReferenceGalleryView({
         setActiveSetId(null);
         return;
       }
-      if (inInput || activeSet.images.length <= 1) return;
+      if (inInput) return;
+      if (e.key === '0') {
+        e.preventDefault();
+        setPrimaryView(DEFAULT_ZOOM_PAN);
+        setSecondaryView(DEFAULT_ZOOM_PAN);
+        return;
+      }
+      if (activeSet.images.length <= 1) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setActiveImageIdx((i) => (i - 1 + activeSet.images.length) % activeSet.images.length);
@@ -364,11 +440,34 @@ export function ReferenceGalleryView({
     setActiveSetId(ref.assetId);
     setActiveImageIdx(0);
     setCompareImageIdx(ref.images.length > 1 ? 1 : 0);
-    setZoomPct(100);
+    setPrimaryView(DEFAULT_ZOOM_PAN);
+    setSecondaryView(DEFAULT_ZOOM_PAN);
     setFlippedH(false);
     setDualCompare(false);
     setShowInspector(true);
   };
+
+  const resetLightboxView = () => {
+    setPrimaryView(DEFAULT_ZOOM_PAN);
+    setSecondaryView(DEFAULT_ZOOM_PAN);
+  };
+
+  const stepToolbarZoom = (delta: number) => {
+    setPrimaryView((prev) => ({
+      ...prev,
+      zoom: clampZoom(Math.round((prev.zoom + delta) * 100) / 100),
+    }));
+  };
+
+  const primaryZoomPct = Math.round(primaryView.zoom * 100);
+  const isViewTransformed =
+    primaryZoomPct !== 100 ||
+    Math.round(primaryView.panX) !== 0 ||
+    Math.round(primaryView.panY) !== 0 ||
+    (dualCompare &&
+      (Math.round(secondaryView.zoom * 100) !== 100 ||
+        Math.round(secondaryView.panX) !== 0 ||
+        Math.round(secondaryView.panY) !== 0));
 
   const handleSaveMeta = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -740,23 +839,52 @@ export function ReferenceGalleryView({
                         </span>
 
                         {!selection && (
-                          <button
-                            type="button"
-                            disabled={isAppending}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleTriggerQuickAppend(ref.assetId);
-                            }}
-                            title="快速追加图片到此参考图集"
-                            className="absolute bottom-2 right-2 z-10 h-6.5 px-2 rounded-md bg-[#121722]/90 hover:bg-[#4F8CFF] border border-[#344058] hover:border-[#4F8CFF] text-[11px] text-[#DCE4F5] hover:text-white flex items-center gap-1 opacity-0 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer"
-                          >
-                            {isAppending ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <ImagePlus className="w-3 h-3" />
-                            )}
-                            <span>追加</span>
-                          </button>
+                          <div className="absolute bottom-2 right-2 z-10 flex items-center gap-1">
+                            <button
+                              type="button"
+                              data-testid={`reference-copy-ref-${ref.assetId}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCopyRefSet(ref);
+                              }}
+                              title={`复制 AI 引用路径：${formatReferenceSetRef(ref)}`}
+                              aria-label={`复制 ${ref.title} AI 引用`}
+                              className={`h-6.5 px-2 rounded-md border text-[11px] flex items-center gap-1 transition cursor-pointer ${
+                                copiedKey === `set:${ref.assetId}`
+                                  ? 'opacity-100 bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                                  : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-[#121722]/90 hover:bg-[#24334F] border-[#344058] text-[#DCE4F5] hover:text-white'
+                              }`}
+                            >
+                              {copiedKey === `set:${ref.assetId}` ? (
+                                <>
+                                  <Check className="w-3 h-3" />
+                                  <span>已复制</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>复制引用</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isAppending}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleTriggerQuickAppend(ref.assetId);
+                              }}
+                              title="快速追加图片到此参考图集"
+                              className="h-6.5 px-2 rounded-md bg-[#121722]/90 hover:bg-[#4F8CFF] border border-[#344058] hover:border-[#4F8CFF] text-[11px] text-[#DCE4F5] hover:text-white flex items-center gap-1 opacity-0 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer"
+                            >
+                              {isAppending ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <ImagePlus className="w-3 h-3" />
+                              )}
+                              <span>追加</span>
+                            </button>
+                          </div>
                         )}
                       </div>
 
@@ -1188,35 +1316,46 @@ export function ReferenceGalleryView({
 
             {/* Artist Inspection Controls: Zoom 50-300%, Horizontal Mirror Flip, Dual-Sheet Compare */}
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
-              {/* Zoom Step Controls */}
+              {/* Zoom Step & Reset Controls (25%-600% + Wheel/Drag Pan #224) */}
               <div className="flex items-center bg-[#0D1016] border border-[#272F40] rounded-lg p-0.5">
                 <button
                   type="button"
-                  onClick={() => setZoomPct((z) => Math.max(50, z - 25))}
-                  disabled={zoomPct <= 50}
+                  onClick={() => stepToolbarZoom(-0.25)}
+                  disabled={primaryView.zoom <= MIN_ZOOM + 1e-4}
                   aria-label="缩小参考图"
-                  title="缩小 (-25%)"
+                  title="缩小 (-25%，支持滚轮平滑缩放至 25%)"
                   className="p-1.5 rounded text-[#A6B1C6] hover:text-white disabled:opacity-35 cursor-pointer"
                 >
                   <ZoomOut className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => setZoomPct(100)}
-                  title="点击重置为 100%"
+                  onClick={resetLightboxView}
+                  title="点击复位为 100% 居中（也可双击画面或按 0）"
                   className="px-2 text-[11.5px] font-mono-num text-[#DCE4F5] hover:text-white cursor-pointer"
                 >
-                  {zoomPct}%
+                  {primaryZoomPct}%
                 </button>
                 <button
                   type="button"
-                  onClick={() => setZoomPct((z) => Math.min(300, z + 25))}
-                  disabled={zoomPct >= 300}
+                  onClick={() => stepToolbarZoom(0.25)}
+                  disabled={primaryView.zoom >= MAX_ZOOM - 1e-4}
                   aria-label="放大参考图"
-                  title="放大 (+25%)"
+                  title="放大 (+25%，支持滚轮平滑缩放至 600%)"
                   className="p-1.5 rounded text-[#A6B1C6] hover:text-white disabled:opacity-35 cursor-pointer"
                 >
                   <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={resetLightboxView}
+                  disabled={!isViewTransformed}
+                  aria-label="复位缩放与位置"
+                  title="复位缩放与拖拽位置（快捷键 0 / 双击画面）"
+                  className="px-1.5 py-1 rounded text-[11px] text-[#A6B1C6] hover:text-white disabled:opacity-35 flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span className="hidden xl:inline">复位</span>
                 </button>
               </div>
 
@@ -1255,6 +1394,41 @@ export function ReferenceGalleryView({
               >
                 <Columns2 className="w-3.5 h-3.5" />
                 <span>双图对照</span>
+              </button>
+
+              {/* Prominent Copy AI Image Reference Button (#221) */}
+              <button
+                type="button"
+                data-testid="lightbox-copy-image-ref"
+                onClick={() => void handleCopyRefImage(activeSet, primaryImage, 'toolbar')}
+                title={`复制 AI 引用路径：${
+                  primaryImage
+                    ? formatReferenceImageRef(activeSet, primaryImage)
+                    : formatReferenceSetRef(activeSet)
+                }`}
+                className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                  copiedKey ===
+                  (primaryImage
+                    ? `img:${primaryImage.fileId}:toolbar`
+                    : `set:${activeSet.assetId}:toolbar`)
+                    ? 'bg-emerald-500/22 border-emerald-400/55 text-emerald-200'
+                    : 'bg-[#1A263C] hover:bg-[#243656] border-[#35507D] text-[#A8CAFF] hover:text-white'
+                }`}
+              >
+                {copiedKey ===
+                (primaryImage
+                  ? `img:${primaryImage.fileId}:toolbar`
+                  : `set:${activeSet.assetId}:toolbar`) ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{primaryImage ? '复制图片引用' : '复制图集引用'}</span>
+                  </>
+                )}
               </button>
 
               {primaryImage && (
@@ -1329,12 +1503,12 @@ export function ReferenceGalleryView({
           <div className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left Canvas + Filmstrip */}
             <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-              <div className="flex-1 min-h-0 relative overflow-auto flex items-center justify-center p-4 bg-[#090C11]">
+              <div className="flex-1 min-h-0 relative overflow-hidden flex items-center justify-center bg-[#090C11]">
                 {/* Mirror active badge */}
                 {flippedH && (
                   <div
                     data-testid="reference-mirror-indicator"
-                    className="absolute top-3 left-3 z-20 px-2.5 py-1 rounded-md bg-sky-500/20 border border-sky-400/50 text-sky-200 text-[11px] font-semibold flex items-center gap-1.5 backdrop-blur-sm"
+                    className="absolute top-3 left-3 z-20 px-2.5 py-1 rounded-md bg-sky-500/20 border border-sky-400/50 text-sky-200 text-[11px] font-semibold flex items-center gap-1.5 backdrop-blur-sm pointer-events-none"
                   >
                     <FlipHorizontal2 className="w-3.5 h-3.5" />
                     <span>已启用水平镜像</span>
@@ -1342,7 +1516,7 @@ export function ReferenceGalleryView({
                 )}
 
                 {activeSet.images.length === 0 ? (
-                  <div className="text-center space-y-3">
+                  <div className="text-center space-y-3 p-4">
                     <ImageIcon className="w-12 h-12 text-[#546078] mx-auto" />
                     <div className="text-[13.5px] text-[#A2AEC4]">该参考图集暂无图片</div>
                     <button
@@ -1357,57 +1531,115 @@ export function ReferenceGalleryView({
                 ) : dualCompare && primaryImage && secondaryImage ? (
                   <div
                     data-testid="reference-dual-compare-stage"
-                    className="w-full h-full grid grid-cols-1 md:grid-cols-2 gap-3"
+                    className="w-full h-full grid grid-cols-1 md:grid-cols-2 gap-3 p-3"
                   >
                     {[
-                      { label: '主图', img: primaryImage, idx: activeImageIdx, isSecondary: false },
+                      {
+                        label: '主图',
+                        img: primaryImage,
+                        isSecondary: false,
+                        paneView: primaryView,
+                        setPaneView: setPrimaryView,
+                      },
                       {
                         label: '对照图',
                         img: secondaryImage,
-                        idx: compareImageIdx,
                         isSecondary: true,
+                        paneView: secondaryView,
+                        setPaneView: setSecondaryView,
                       },
                     ].map((pane) => (
                       <div
                         key={pane.label}
                         className="rounded-xl bg-[#0D1118] border border-[#222938] flex flex-col overflow-hidden min-h-0"
                       >
-                        <div className="px-3 py-1.5 border-b border-[#1E2534] flex items-center justify-between text-[11px] text-[#9EABC2] shrink-0">
+                        <div className="px-3 py-1.5 border-b border-[#1E2534] flex items-center justify-between gap-2 text-[11px] text-[#9EABC2] shrink-0">
                           <span className="font-semibold text-[#D6E1F5] truncate">
                             {pane.label} · {pane.img.fileName}
                           </span>
-                          {pane.isSecondary && activeSet.images.length > 2 && (
-                            <select
-                              value={compareImageIdx}
-                              onChange={(e) => setCompareImageIdx(Number(e.target.value))}
-                              aria-label="选择对照参考图"
-                              className="bg-[#151B27] border border-[#2B3549] rounded px-1.5 py-0.5 text-[11px] text-white"
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="font-mono-num text-[10.5px] text-[#8E9BB4]">
+                              {Math.round(pane.paneView.zoom * 100)}%
+                            </span>
+                            <button
+                              type="button"
+                              data-testid={`lightbox-dual-copy-${pane.isSecondary ? 'secondary' : 'primary'}`}
+                              onClick={() =>
+                                void handleCopyRefImage(
+                                  activeSet,
+                                  pane.img,
+                                  pane.isSecondary ? 'dual-b' : 'dual-a',
+                                )
+                              }
+                              title={`复制${pane.label} AI 引用：${formatReferenceImageRef(activeSet, pane.img)}`}
+                              className={`h-6 px-2 rounded border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                                copiedKey ===
+                                `img:${pane.img.fileId}:${pane.isSecondary ? 'dual-b' : 'dual-a'}`
+                                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                                  : 'bg-[#151B27] hover:bg-[#202B40] border-[#2B3549] text-[#A8C6FF] hover:text-white'
+                              }`}
                             >
-                              {activeSet.images.map((im, i) => (
-                                <option key={im.fileId} value={i}>
-                                  图 {i + 1}: {im.fileName}
-                                </option>
-                              ))}
-                            </select>
-                          )}
+                              {copiedKey ===
+                              `img:${pane.img.fileId}:${pane.isSecondary ? 'dual-b' : 'dual-a'}` ? (
+                                <>
+                                  <Check className="w-3 h-3" />
+                                  <span>已复制</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>复制引用</span>
+                                </>
+                              )}
+                            </button>
+                            {pane.isSecondary && activeSet.images.length > 2 && (
+                              <select
+                                value={compareImageIdx}
+                                onChange={(e) => setCompareImageIdx(Number(e.target.value))}
+                                aria-label="选择对照参考图"
+                                className="bg-[#151B27] border border-[#2B3549] rounded px-1.5 py-0.5 text-[11px] text-white"
+                              >
+                                {activeSet.images.map((im, i) => (
+                                  <option key={im.fileId} value={i}>
+                                    图 {i + 1}: {im.fileName}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center p-2">
-                          <img
-                            src={pane.img.url}
-                            alt={pane.img.fileName}
-                            data-flipped={flippedH ? 'true' : 'false'}
-                            style={{
-                              transform: `scale(${(flippedH ? -1 : 1) * (zoomPct / 100)}, ${zoomPct / 100})`,
-                              transformOrigin: 'center center',
-                            }}
-                            className="max-w-full max-h-full object-contain transition-transform duration-150 select-none"
-                          />
-                        </div>
+                        <ZoomPanImagePane
+                          src={pane.img.url}
+                          alt={pane.img.fileName}
+                          flippedH={flippedH}
+                          view={pane.paneView}
+                          onChangeView={pane.setPaneView}
+                          viewportTestId={
+                            pane.isSecondary
+                              ? 'reference-dual-viewport-secondary'
+                              : 'reference-dual-viewport-primary'
+                          }
+                          imageTestId={
+                            pane.isSecondary
+                              ? 'reference-dual-image-secondary'
+                              : 'reference-dual-image-primary'
+                          }
+                          showHint={!pane.isSecondary}
+                        />
                       </div>
                     ))}
                   </div>
                 ) : primaryImage ? (
-                  <>
+                  <ZoomPanImagePane
+                    src={primaryImage.url}
+                    alt={primaryImage.fileName}
+                    flippedH={flippedH}
+                    view={primaryView}
+                    onChangeView={setPrimaryView}
+                    viewportTestId="reference-lightbox-viewport"
+                    imageTestId="reference-lightbox-image"
+                    showHint={true}
+                  >
                     {activeSet.images.length > 1 && (
                       <button
                         type="button"
@@ -1423,19 +1655,6 @@ export function ReferenceGalleryView({
                       </button>
                     )}
 
-                    <img
-                      src={primaryImage.url}
-                      alt={primaryImage.fileName}
-                      data-testid="reference-lightbox-image"
-                      data-flipped={flippedH ? 'true' : 'false'}
-                      data-zoom={zoomPct}
-                      style={{
-                        transform: `scale(${(flippedH ? -1 : 1) * (zoomPct / 100)}, ${zoomPct / 100})`,
-                        transformOrigin: 'center center',
-                      }}
-                      className="max-w-full max-h-full object-contain transition-transform duration-150 select-none"
-                    />
-
                     {activeSet.images.length > 1 && (
                       <button
                         type="button"
@@ -1446,7 +1665,7 @@ export function ReferenceGalleryView({
                         <ChevronRight className="w-5 h-5" />
                       </button>
                     )}
-                  </>
+                  </ZoomPanImagePane>
                 ) : null}
               </div>
 

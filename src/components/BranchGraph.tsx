@@ -1,6 +1,8 @@
 import { useMemo } from 'react';
 import {
+  Check,
   CloudOff,
+  Copy,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
@@ -25,6 +27,8 @@ interface BranchGraphProps {
   onToggleCompareSelection: (commitId: string) => void;
   onCreateBranchFromCommit: (commit: GraphCommitNode) => void;
   onDeleteRef?: (kind: RefKind, name: string) => void;
+  onCopyCommitRef?: (commit: GraphCommitNode) => void;
+  copiedCommitId?: string | null;
 }
 
 const LANE_COLORS = [
@@ -52,6 +56,8 @@ export function BranchGraph({
   onToggleCompareSelection,
   onCreateBranchFromCommit,
   onDeleteRef,
+  onCopyCommitRef,
+  copiedCommitId = null,
 }: BranchGraphProps) {
   const mainHeadId = useMemo(
     () =>
@@ -389,12 +395,37 @@ export function BranchGraph({
                       )}
                     </div>
 
-                    <span
-                      className="text-[10px] text-[#7D879B] shrink-0 mt-0.5"
-                      title={formatExactTime(commit.createdAt)}
-                    >
-                      {formatRelativeTime(commit.createdAt)}
-                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        className="text-[10px] text-[#7D879B] mt-0.5"
+                        title={formatExactTime(commit.createdAt)}
+                      >
+                        {formatRelativeTime(commit.createdAt)}
+                      </span>
+                      {onCopyCommitRef && (
+                        <button
+                          type="button"
+                          data-testid={`commit-copy-ref-${commit.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCopyCommitRef(commit);
+                          }}
+                          title="复制该版本 AI 引用"
+                          aria-label={`复制版本 ${commit.versionLabel} AI 引用`}
+                          className={`p-1 rounded transition cursor-pointer ${
+                            copiedCommitId === commit.id
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'hover:bg-[#232D42] text-[#7D889E] hover:text-[#CFE0FF]'
+                          }`}
+                        >
+                          {copiedCommitId === commit.id ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Branch & Tag Pointer Pins */}

@@ -978,4 +978,238 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
       );
     });
   });
+
+  it('Copy AI Reference (#221) across views & Lightbox Wheel Zoom + Drag Pan + Double-Click Reset (#224)', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      writable: true,
+      value: { writeText },
+    });
+
+    const onCopiedAiRef = vi.fn();
+    const baseVariant = DEMO_LIBRARY.characters[0].skins[2].variants[0];
+    const detail = buildDemoVariantDetail(baseVariant.id)!;
+    const graph = buildDemoAssetGraph(baseVariant.id)!;
+
+    // 1. ModelGrid card quick-copy AI ref (does not trigger card selection)
+    const onSelectVariant = vi.fn();
+    render(
+      <ModelGrid
+        breadcrumb={['安克雷奇', '睡衣']}
+        variants={[baseVariant]}
+        selectedVariantId={null}
+        onSelectVariant={onSelectVariant}
+        sortKey="updatedAt"
+        onSortChange={vi.fn()}
+        cardSize="medium"
+        onCardSizeChange={vi.fn()}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        onScanWorkspace={vi.fn()}
+        hasActiveSearchOrFilter={false}
+        onResetFilters={vi.fn()}
+        onCopiedAiRef={onCopiedAiRef}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId(`card-copy-ref-${baseVariant.id}`));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        expect.stringContaining(`mmd-vault://asset/${baseVariant.id} | `),
+      );
+    });
+    expect(onSelectVariant).not.toHaveBeenCalled();
+
+    // 2. VersionInspector header & per-commit copy AI ref
+    render(
+      <VersionInspector
+        variant={baseVariant}
+        detail={detail}
+        graph={graph}
+        v2Enabled={true}
+        loading={false}
+        selectedVersionId={detail.versions[0].id}
+        onSelectVersion={vi.fn()}
+        compareSelection={[]}
+        onToggleCompareSelection={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onOpenCompare={vi.fn()}
+        onOpenRestore={vi.fn()}
+        onOpenCreateBranch={vi.fn()}
+        onOpenDownload={vi.fn()}
+        onOpenMerge={vi.fn()}
+        onToggleRelease={vi.fn()}
+        onImportSavePoints={vi.fn()}
+        importingSavePoints={false}
+        nasConfigured={false}
+        pushingToNas={false}
+        onPushToNas={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onCopyPath={vi.fn()}
+        onCopiedAiRef={onCopiedAiRef}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('inspector-copy-ai-ref'));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining(
+          `mmd-vault://version/${baseVariant.id}@${detail.versions[0].versionLabel}`,
+        ),
+      );
+    });
+
+    const secondCommit = graph.commits[1];
+    if (secondCommit) {
+      fireEvent.click(screen.getByTestId(`commit-copy-ref-${secondCommit.id}`));
+      await waitFor(() => {
+        expect(writeText).toHaveBeenLastCalledWith(
+          expect.stringContaining(
+            `mmd-vault://version/${baseVariant.id}@${secondCommit.versionLabel}`,
+          ),
+        );
+      });
+    }
+
+    // 3. PartsWardrobeView & MediaStudioView copy AI ref
+    const demoParts = buildDemoParts();
+    render(
+      <PartsWardrobeView
+        parts={[demoParts[0]]}
+        loading={false}
+        indexing={false}
+        canIndexCurrent={true}
+        onRefresh={vi.fn()}
+        onIndexCurrentCommit={vi.fn()}
+        onUpdateBinding={vi.fn().mockResolvedValue(undefined)}
+        onExtractPart={vi.fn().mockResolvedValue(undefined)}
+        onCopiedAiRef={onCopiedAiRef}
+      />,
+    );
+    fireEvent.click(screen.getByTestId(`part-copy-ref-${demoParts[0].id}`));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining(`mmd-vault://part/${demoParts[0].id} | `),
+      );
+    });
+
+    const demoMedia = buildDemoMediaTracks();
+    render(
+      <MediaStudioView
+        data={demoMedia}
+        loading={false}
+        mediaAssets={[
+          {
+            id: demoMedia.assetId,
+            kind: 'motion',
+            name: demoMedia.assetName,
+            legacyVariantId: null,
+            origin: 'workspace_scan',
+            status: 'active',
+            workspaceId: null,
+            createdAt: '2026-12-16T00:00:00Z',
+            updatedAt: '2026-12-16T00:00:00Z',
+          },
+        ]}
+        selectedMediaAssetId={demoMedia.assetId}
+        onRefresh={vi.fn()}
+        onSaveTracks={vi.fn().mockResolvedValue(undefined)}
+        onDownloadCategory={vi.fn()}
+        onCopiedAiRef={onCopiedAiRef}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('media-copy-ai-ref'));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining(`mmd-vault://media/${demoMedia.assetId}@${demoMedia.versionLabel}`),
+      );
+    });
+
+    // 4. ReferenceGalleryView card copy + Lightbox image copy + Wheel Zoom + Drag Pan + Double-Click Reset (#221 + #224)
+    const demoRefs = buildDemoReferences();
+    const demoCats = buildDemoCategories();
+    const { container } = render(
+      <ReferenceGalleryView
+        references={demoRefs.references}
+        loading={false}
+        knownCharacters={['安克雷奇', '纳西莫夫']}
+        categories={demoCats.categories}
+        onRefresh={vi.fn()}
+        onCreateReference={vi.fn().mockResolvedValue(null)}
+        onUploadImage={vi.fn().mockResolvedValue(null)}
+        onUpdateReference={vi.fn().mockResolvedValue(null)}
+        onDeleteImage={vi.fn().mockResolvedValue(null)}
+        onCopiedAiRef={onCopiedAiRef}
+      />,
+    );
+
+    // Switch out of folder overview into "全部图集" to see reference cards
+    fireEvent.click(within(container).getByRole('button', { name: /全部图集/ }));
+
+    const refCard = await screen.findByTestId('reference-card-ref-anch-turnaround');
+    fireEvent.click(within(refCard).getByTestId('reference-copy-ref-ref-anch-turnaround'));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining('mmd-vault://reference/ref-anch-turnaround | '),
+      );
+    });
+
+    // Open Lightbox -> copy image AI ref
+    fireEvent.click(refCard);
+    const lightbox = screen.getByTestId('reference-lightbox');
+    fireEvent.click(within(lightbox).getByTestId('lightbox-copy-image-ref'));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining('mmd-vault://reference/ref-anch-turnaround/rf-anch-1 | '),
+      );
+    });
+
+    // Wheel zoom in (> 100%) on viewport
+    const viewport = within(lightbox).getByTestId('reference-lightbox-viewport');
+    const img = within(lightbox).getByTestId('reference-lightbox-image');
+    expect(Number(img.getAttribute('data-zoom'))).toBe(100);
+
+    fireEvent.wheel(viewport, { deltaY: -100, clientX: 200, clientY: 150 });
+    expect(Number(img.getAttribute('data-zoom'))).toBeGreaterThan(100);
+
+    // Drag pan with pointer events (left button)
+    fireEvent.pointerDown(viewport, { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(viewport, { pointerId: 1, clientX: 160, clientY: 145 });
+    fireEvent.pointerUp(viewport, { pointerId: 1, clientX: 160, clientY: 145 });
+    expect(Number(img.getAttribute('data-pan-x'))).toBe(60);
+    expect(Number(img.getAttribute('data-pan-y'))).toBe(45);
+    expect(img.style.transform).toContain('translate3d(60px, 45px, 0)');
+
+    // Double-click resets zoom = 100% and pan = (0, 0)
+    fireEvent.doubleClick(viewport);
+    expect(Number(img.getAttribute('data-zoom'))).toBe(100);
+    expect(Number(img.getAttribute('data-pan-x'))).toBe(0);
+    expect(Number(img.getAttribute('data-pan-y'))).toBe(0);
+
+    // Wheel zoom + keyboard '0' reset also works
+    fireEvent.wheel(viewport, { deltaY: -120 });
+    expect(Number(img.getAttribute('data-zoom'))).toBeGreaterThan(100);
+    fireEvent.keyDown(window, { key: '0' });
+    expect(Number(img.getAttribute('data-zoom'))).toBe(100);
+
+    // Dual-compare mode: independent secondary pane zoom + secondary copy button
+    fireEvent.click(within(lightbox).getByRole('button', { name: '双图对照' }));
+    const secViewport = within(lightbox).getByTestId('reference-dual-viewport-secondary');
+    const priImg = within(lightbox).getByTestId('reference-dual-image-primary');
+    const secImg = within(lightbox).getByTestId('reference-dual-image-secondary');
+
+    fireEvent.wheel(secViewport, { deltaY: -100 });
+    expect(Number(secImg.getAttribute('data-zoom'))).toBeGreaterThan(100);
+    expect(Number(priImg.getAttribute('data-zoom'))).toBe(100);
+
+    fireEvent.click(within(lightbox).getByTestId('lightbox-dual-copy-secondary'));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining('mmd-vault://reference/ref-anch-turnaround/rf-anch-2 | '),
+      );
+    });
+  });
 });

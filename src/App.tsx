@@ -50,6 +50,7 @@ import {
   type SnapshotSubmitOptions,
 } from './components/modals/SnapshotModal';
 import { TextureBrowserModal } from './components/modals/TextureBrowserModal';
+import { copyTextToClipboard } from './utils/aiRef';
 import { assetKindLabel, formatBytes } from './utils/format';
 import type {
   AppSettings,
@@ -1887,13 +1888,16 @@ export function App() {
   };
 
   const handleCopyPath = async (path: string) => {
-    try {
-      await navigator.clipboard.writeText(path);
-      pushToast('info', '已复制目录路径', path);
-    } catch {
-      pushToast('info', '工作目录路径', path);
-    }
+    const ok = await copyTextToClipboard(path);
+    pushToast('info', ok ? '已复制目录路径' : '工作目录路径', path);
   };
+
+  const handleCopiedAiRef = useCallback(
+    (refText: string, label: string) => {
+      pushToast('success', `已复制${label}`, refText);
+    },
+    [pushToast],
+  );
 
   const handleOpenSettings = useCallback(async () => {
     setVerifyResult(null);
@@ -3465,6 +3469,7 @@ export function App() {
             onUpdateReference={handleUpdateReference}
             onDeleteImage={handleDeleteReferenceImage}
             onDeleteReference={handleDeleteReference}
+            onCopiedAiRef={handleCopiedAiRef}
           />
         ) : activeView === 'parts' ? (
           <PartsWardrobeView
@@ -3482,6 +3487,7 @@ export function App() {
             onUpdateBinding={handleUpdatePartBinding}
             onExtractPart={handleExtractPart}
             onSendToOutfit={handleSendPartToOutfit}
+            onCopiedAiRef={handleCopiedAiRef}
           />
         ) : activeView === 'media' ? (
           <MediaStudioView
@@ -3496,6 +3502,7 @@ export function App() {
             onRefresh={() => void loadMediaTracks(selectedMediaAssetId ?? undefined, true)}
             onSaveTracks={handleSaveMediaTracks}
             onDownloadCategory={handleDownloadMediaCategory}
+            onCopiedAiRef={handleCopiedAiRef}
           />
         ) : activeView === 'outfit' ? (
           <OutfitBuilderView
@@ -3618,6 +3625,7 @@ export function App() {
               libraryScope={libraryScope}
               onLibraryScopeChange={handleLibraryScopeChange}
               scopeCounts={scopeCounts}
+              onCopiedAiRef={handleCopiedAiRef}
             />
 
             {inspectorOpen && selectedVariant && <VersionInspector
@@ -3668,6 +3676,7 @@ export function App() {
               }}
               onOpenFolder={(p) => handleLaunchApp('explorer', p)}
               onCopyPath={handleCopyPath}
+              onCopiedAiRef={handleCopiedAiRef}
               categories={categories}
               assignedCategoryIds={selectedAssignedCategoryIds}
               assetKind={selectedAssetKind}

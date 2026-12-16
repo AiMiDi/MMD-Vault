@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import type { CoverChoice } from '../utils/gallery';
+import { copyTextToClipboard, formatAssetRef, formatVersionRef } from '../utils/aiRef';
 import { buildRawFileUrl } from '../api/vaultApi';
 import type {
   AssetAvailability,
@@ -85,6 +86,7 @@ interface VersionInspectorProps {
   onOpenSnapshot: () => void;
   onOpenFolder: (path: string) => void;
   onCopyPath: (path: string) => void;
+  onCopiedAiRef?: (refText: string, label: string) => void;
   categories?: CategoryRecord[];
   assignedCategoryIds?: string[];
   assetKind?: string;
@@ -153,6 +155,7 @@ export function VersionInspector({
   onOpenSnapshot,
   onOpenFolder,
   onCopyPath,
+  onCopiedAiRef,
   categories = [],
   assignedCategoryIds = [],
   assetKind = 'model',
@@ -161,6 +164,10 @@ export function VersionInspector({
   const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [compareMode, setCompareMode] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [copiedHeaderRef, setCopiedHeaderRef] = useState(false);
+  const [copiedCommitId, setCopiedCommitId] = useState<string | null>(null);
+  const copyRefTimerRef = useRef<number | null>(null);
+  const copyCommitTimerRef = useRef<number | null>(null);
   const [groupPopoverOpen, setGroupPopoverOpen] = useState(false);
   const [draftCategoryIds, setDraftCategoryIds] = useState<string[]>([]);
   const [draftAssetKind, setDraftAssetKind] = useState<string>('model');
@@ -175,7 +182,17 @@ export function VersionInspector({
     setFailedUrl(null);
     setPreviewSlot(coverChoice === 1 ? 1 : 0);
     setLightboxUrl(null);
+    setCopiedHeaderRef(false);
+    setCopiedCommitId(null);
   }, [variant?.id, coverChoice]);
+
+  useEffect(
+    () => () => {
+      if (copyRefTimerRef.current != null) window.clearTimeout(copyRefTimerRef.current);
+      if (copyCommitTimerRef.current != null) window.clearTimeout(copyCommitTimerRef.current);
+    },
+    [],
+  );
 
   const slot0Raw = variant?.thumbnailPath ?? variant?.previewImages?.[0] ?? null;
   const slot1Raw =
@@ -307,6 +324,39 @@ export function VersionInspector({
     window.setTimeout(() => setCopiedPath(false), 1600);
   };
 
+  const activeAiRefPreview = useMemo(() => {
+    if (!variant) return '';
+    return selectedCommit
+      ? formatVersionRef(variant, selectedCommit, { assetKind })
+      : formatAssetRef(variant, { assetKind });
+  }, [variant, selectedCommit, assetKind]);
+
+  const handleCopyHeaderAiRef = async () => {
+    if (!activeAiRefPreview) return;
+    const ok = await copyTextToClipboard(activeAiRefPreview);
+    if (ok) {
+      setCopiedHeaderRef(true);
+      if (copyRefTimerRef.current != null) window.clearTimeout(copyRefTimerRef.current);
+      copyRefTimerRef.current = window.setTimeout(() => setCopiedHeaderRef(false), 1800);
+      onCopiedAiRef?.(
+        activeAiRefPreview,
+        selectedCommit ? `版本 ${selectedCommit.versionLabel} AI 引用` : '资产 AI 引用',
+      );
+    }
+  };
+
+  const handleCopyCommitAiRef = async (commit: GraphCommitNode) => {
+    if (!variant) return;
+    const refText = formatVersionRef(variant, commit, { assetKind });
+    const ok = await copyTextToClipboard(refText);
+    if (ok) {
+      setCopiedCommitId(commit.id);
+      if (copyCommitTimerRef.current != null) window.clearTimeout(copyCommitTimerRef.current);
+      copyCommitTimerRef.current = window.setTimeout(() => setCopiedCommitId(null), 1800);
+      onCopiedAiRef?.(refText, `版本 ${commit.versionLabel} AI 引用`);
+    }
+  };
+
   const handleCompareButton = () => {
     if (compareSelection.length === 2) {
       onOpenCompare(compareSelection[0], compareSelection[1]);
@@ -367,20 +417,51 @@ export function VersionInspector({
             </h2>
           </div>
           <div className="flex flex-col items-end gap-1 shrink-0">
-            <InspectorAvailabilityBadge availability={effectiveAvailability} />
-            {selectedCommit?.isRelease && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
-                <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
-                正式版
-              </span>
-            )}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="inspector-copy-ai-ref"
+                onClick={() => void handleCopyHeaderAiRef()}
+                title={`复制 AI 引用路径：${activeAiRefPreview}`}
+                className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                  copiedHeaderRef
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                    : 'bg-[#1A2233] hover:bg-[#24324D] border-[#2E3C59] text-[#A8C6FF] hover:text-white'
+                }`}
+              >
+                {copiedHeaderRef ? (
+                  <>
+                    <Check className="w-3 h-3 shrink-0" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3 shrink-0" />
+                    <span>复制引用</span>
+                  </>
+                )}
+              </button>
+              {onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="收起详情"
+                  className="rounded-md p-1.5 hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1">
+              <InspectorAvailabilityBadge availability={effectiveAvailability} />
+              {selectedCommit?.isRelease && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
+                  <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+                  正式版
+                </span>
+              )}
+            </div>
           </div>
-          {onClose && (
-            <button type="button" onClick={onClose} aria-label="收起详情"
-              className="rounded-md p-2 hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer">
-              <X size={16} />
-            </button>
-          )}
         </div>
 
         {/* Dual Preview Card (#158): 图 1 / 图 2 switcher + Lightbox + Slot Upload */}
@@ -867,6 +948,8 @@ export function VersionInspector({
                   onToggleCompareSelection={onToggleCompareSelection}
                   onCreateBranchFromCommit={onOpenCreateBranch}
                   onDeleteRef={onDeleteRef}
+                  onCopyCommitRef={(commit) => void handleCopyCommitAiRef(commit)}
+                  copiedCommitId={copiedCommitId}
                 />
               )}
             </div>

@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Copy,
   Edit3,
   EyeOff,
   Layers,
@@ -20,6 +21,7 @@ import type {
   PartSlot,
   UpdatePartBindingRequest,
 } from '../types/models';
+import { copyTextToClipboard, formatPartRef } from '../utils/aiRef';
 import { formatCompactCount } from '../utils/format';
 
 interface PartsWardrobeViewProps {
@@ -33,6 +35,7 @@ interface PartsWardrobeViewProps {
   onUpdateBinding: (partId: string, req: UpdatePartBindingRequest) => Promise<void>;
   onExtractPart: (part: PartItem) => Promise<void>;
   onSendToOutfit?: (part: PartItem) => void;
+  onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
 export const SLOT_OPTIONS: Array<{ key: PartSlot | 'all'; label: string }> = [
@@ -65,6 +68,7 @@ export function PartsWardrobeView({
   onUpdateBinding,
   onExtractPart,
   onSendToOutfit,
+  onCopiedAiRef,
 }: PartsWardrobeViewProps) {
   const [slotFilter, setSlotFilter] = useState<PartSlot | 'all'>('all');
   const [formatFilter, setFormatFilter] = useState<'all' | 'pmx' | 'blend'>('all');
@@ -77,6 +81,26 @@ export function PartsWardrobeView({
   const [editSlot, setEditSlot] = useState<PartSlot>('top');
   const [editGroup, setEditGroup] = useState('');
   const [busyPartId, setBusyPartId] = useState<string | null>(null);
+  const [copiedPartId, setCopiedPartId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopyPartRef = async (part: PartItem) => {
+    const refText = formatPartRef(part);
+    const ok = await copyTextToClipboard(refText);
+    if (ok) {
+      setCopiedPartId(part.id);
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedPartId(null), 1800);
+      onCopiedAiRef?.(refText, '部件 AI 引用');
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -353,14 +377,40 @@ export function PartsWardrobeView({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => (isEditing ? setEditingId(null) : startEdit(part))}
-                      title="重命名、改槽位或手动分组（重扫保留人工绑定）"
-                      className="p-1.5 rounded-lg bg-[#1A202B] hover:bg-[#242C3C] text-[#9BA5B8] hover:text-white cursor-pointer shrink-0"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid={`part-copy-ref-${part.id}`}
+                        onClick={() => void handleCopyPartRef(part)}
+                        title={`复制 AI 引用路径：${formatPartRef(part)}`}
+                        aria-label={`复制部件 ${part.displayName || part.name} AI 引用`}
+                        className={`h-7 px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                          copiedPartId === part.id
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                            : 'bg-[#1A202B] hover:bg-[#242C3C] border-[#293245] text-[#9BA5B8] hover:text-white'
+                        }`}
+                      >
+                        {copiedPartId === part.id ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>复制引用</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => (isEditing ? setEditingId(null) : startEdit(part))}
+                        title="重命名、改槽位或手动分组（重扫保留人工绑定）"
+                        className="p-1.5 rounded-lg bg-[#1A202B] hover:bg-[#242C3C] text-[#9BA5B8] hover:text-white cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   {/* Inline Manual Binding Editor */}

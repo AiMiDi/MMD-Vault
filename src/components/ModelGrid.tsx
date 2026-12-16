@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  Check,
+  Copy,
   Footprints,
   Mountain,
   UserRound,
@@ -18,6 +20,7 @@ import {
   Star,
 } from 'lucide-react';
 import './gallery.css';
+import { copyTextToClipboard, formatAssetRef } from '../utils/aiRef';
 import { coverPaths, type CoverChoice, type CoverChoices } from '../utils/gallery';
 import { buildRawFileUrl } from '../api/vaultApi';
 import type {
@@ -60,6 +63,7 @@ interface ModelGridProps {
   libraryScope?: LibraryScopeKey;
   onLibraryScopeChange?: (scope: LibraryScopeKey) => void;
   scopeCounts?: { models: number; scenes: number; references?: number; all: number };
+  onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
 const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
@@ -293,8 +297,30 @@ export function ModelGrid({
   libraryScope = 'models',
   onLibraryScopeChange,
   scopeCounts,
+  onCopiedAiRef,
 }: ModelGridProps) {
   const [details, setDetails] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopyCardRef = async (variant: VariantSummary, kind?: string) => {
+    const refText = formatAssetRef(variant, { assetKind: kind });
+    const ok = await copyTextToClipboard(refText);
+    if (ok) {
+      setCopiedId(variant.id);
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
+      onCopiedAiRef?.(refText, '资产 AI 引用');
+    }
+  };
+
   const categoryById = new Map(categories.map((c) => [c.id, c]));
   const sizeValue = cardSize === 'compact' ? 0 : cardSize === 'medium' ? 1 : 2;
 
@@ -525,6 +551,38 @@ export function ModelGrid({
                     }`}
                   >
                     <VariantThumbnail variant={variant} kind={kind} choice={coverChoices[variant.id]} />
+
+                    {/* Cover-First Subtle Quick-Copy AI Ref Button (#221) */}
+                    {!details && (
+                      <button
+                        type="button"
+                        data-testid={`card-copy-ref-${variant.id}`}
+                        title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
+                        aria-label={`复制 ${variant.name} AI 引用`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCopyCardRef(variant, kind);
+                        }}
+                        className={`absolute top-2 right-2 z-20 h-6 px-1.5 rounded-md backdrop-blur-sm border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                          copiedId === variant.id
+                            ? 'opacity-100 bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                            : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-[#0D1016]/82 hover:bg-[#1E2A40]/95 border-white/15 text-[#DCE5F5]'
+                        }`}
+                      >
+                        {copiedId === variant.id ? (
+                          <>
+                            <Check className="w-3 h-3 shrink-0" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3 shrink-0" />
+                            <span>引用</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
                     {details && <>
 
                     {/* Top-left Version Pill */}
@@ -574,23 +632,49 @@ export function ModelGrid({
                       <small>{variant.versionCount > 1 ? variant.versionCount + ' 版' : format}</small>
                     </div>
                   ) : <div className="p-3 flex-1 flex flex-col gap-2">
-                    <div className="min-w-0">
-                      <h3
-                        className="text-[13.5px] font-semibold text-[#F0F3F8] truncate leading-snug"
-                        title={variant.name}
-                      >
-                        {variant.name}
-                      </h3>
-                      <div className="text-[11.5px] text-[#8A94A6] truncate mt-0.5">
-                        {variant.characterName}
-                        <span className="mx-1 text-[#50596B]">·</span>
-                        {variant.skinName}
-                        {variant.versionCount > 0 && (
-                          <span className="ml-1.5 text-[#6D778B] font-mono-num">
-                            ({variant.versionCount} 版)
-                          </span>
-                        )}
+                    <div className="flex items-start justify-between gap-1.5 min-w-0">
+                      <div className="min-w-0">
+                        <h3
+                          className="text-[13.5px] font-semibold text-[#F0F3F8] truncate leading-snug"
+                          title={variant.name}
+                        >
+                          {variant.name}
+                        </h3>
+                        <div className="text-[11.5px] text-[#8A94A6] truncate mt-0.5">
+                          {variant.characterName}
+                          <span className="mx-1 text-[#50596B]">·</span>
+                          {variant.skinName}
+                          {variant.versionCount > 0 && (
+                            <span className="ml-1.5 text-[#6D778B] font-mono-num">
+                              ({variant.versionCount} 版)
+                            </span>
+                          )}
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        data-testid={`card-copy-ref-${variant.id}`}
+                        title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
+                        aria-label={`复制 ${variant.name} AI 引用`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCopyCardRef(variant, kind);
+                        }}
+                        className={`shrink-0 h-6 px-1.5 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                          copiedId === variant.id
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                            : 'bg-[#101319] hover:bg-[#1F293B] border-[#283144] text-[#9BA7BC] hover:text-white'
+                        }`}
+                      >
+                        {copiedId === variant.id ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
                     </div>
 
                     {/* Color-coded File Association Badges */}
