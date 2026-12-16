@@ -1016,8 +1016,10 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "upload_reference_image",
         "update_reference_meta",
         "get_reference_image",
+        "delete_reference_image",
+        "delete_reference_set",
     }
-    assert len(tools) == 31
+    assert len(tools) == 33
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1156,7 +1158,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 31
+    assert len(json.loads(lines[1])["result"]["tools"]) == 33
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -1959,6 +1961,41 @@ def test_mcp_reference_library_tools(mock_api, tmp_path: Path):
     # Invalid update (no fields) -> JSON-RPC -32602
     bad_upd = call_raw(507, "update_reference_meta", {"assetId": "ref-2"})
     assert bad_upd["error"]["code"] == -32602
+
+
+def test_mcp_reference_delete_dispatch_and_confirmation(monkeypatch):
+    api = ModelVaultApiClient(base_url="http://127.0.0.1:17420")
+    mcp = ModelVaultMcpServer(api)
+    calls = []
+
+    def request_json(method, path):
+        calls.append((method, path))
+        return {"imageCount": 0, "versionCount": 2} if "/images/" in path else {"deleted": True}
+
+    monkeypatch.setattr(api, "request_json", request_json)
+
+    def call(name, args):
+        return mcp.handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        })
+
+    for invalid in (None, False, "true", 1):
+        resp = call("delete_reference_set", {"assetId": "ref-1", "confirmPermanentDeletion": invalid})
+        assert resp["error"]["code"] == -32602
+    assert call("delete_reference_image", {"assetId": "ref-1"})["error"]["code"] == -32602
+    assert not calls
+
+    image = call("delete_reference_image", {"assetId": "ref 1", "fileId": "f+1"})["result"]
+    assert image["isError"] is False
+    assert json.loads(image["content"][0]["text"]) == {"imageCount": 0, "versionCount": 2}
+    deleted = call("delete_reference_set", {"assetId": "ref 1", "confirmPermanentDeletion": True})["result"]
+    assert deleted["isError"] is False
+    assert json.loads(deleted["content"][0]["text"]) == {"deleted": True}
+    assert calls == [
+        ("DELETE", "/api/v2/references/ref%201/images/f%2B1"),
+        ("DELETE", "/api/v2/references/ref%201"),
+    ]
 
 
 def test_mcp_get_reference_image_multimodal_deterministic_and_original(mock_api):

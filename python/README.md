@@ -130,7 +130,7 @@ python -m model_vault_worker assemble-blend `
 
 ## MCP Server Configuration (`mcp_server.py`)
 
-Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**31 tools**) bridging AI agents to the Model Manager HTTP API (`http://127.0.0.1:17420`).
+Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**33 tools**) bridging AI agents to the Model Manager HTTP API (`http://127.0.0.1:17420`).
 
 ### Exposed MCP Tools
 | Tool | Backend Endpoint | Purpose |
@@ -166,6 +166,8 @@ Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**31 tools**) bridging 
 | `create_reference_set` | `POST /api/v2/references` (+ optional `POST /api/v2/references/:id/images`) | Create a reference sheet set and optionally archive local PNG/JPEG/WebP/BMP images over HTTP (no SMB needed) |
 | `upload_reference_image` | `POST /api/v2/references/:id/images` | Upload a local PNG/JPEG/WebP/BMP image read-only into an existing reference set with CAS BLAKE3 dedup |
 | `update_reference_meta` | `PATCH /api/v2/references/:id` | Update a reference set's title, characterName, refType, tags, notes, and/or categoryIds |
+| `delete_reference_image` | `DELETE /api/v2/references/:id/images/:fileId` | Remove a single image from the current version and retain prior versions |
+| `delete_reference_set` | `DELETE /api/v2/references/:id` | Permanently delete a set and its version history after explicit user confirmation |
 
 ### Reference Image / Concept & 3-View Library Workflow (KV-Cache-Friendly 2-Step Multimodal Reading)
 
@@ -174,6 +176,7 @@ AI agents (and `mvault.py`) archive and inspect character turnarounds, concept a
 1. **Discover (lightweight metadata only)**: Call `list_references` (`character`, `refType`, `tag`, `categoryId`, `q`) — returns compact metadata and `images[].fileId` with **zero inline base64**, keeping context lean.
 2. **Inspect on demand (standard MCP multimodal image)**: Call `get_reference_image` with `assetId` (+ optional `fileId` / `fileName` / `imageIndex`, default `maxWidth=1024`, `format="jpeg"`, `quality=85`). Returns a native MCP `{"type": "image", "data": "<base64>", "mimeType": "image/jpeg"}` content block plus compact JSON metadata. Encoding strips EXIF/timestamps and flattens transparent PNG lineart onto `#ffffff` deterministically so repeated calls produce byte-identical base64 (preserving LLM KV/prompt cache hits); pass `original=true` for unmodified raw bytes (<= 8 MiB PNG/JPEG/WebP).
 3. **Archive & maintain**: Call `create_reference_set` (with optional local `imagePaths: [...]`), `upload_reference_image`, or `update_reference_meta`.
+4. Use `delete_reference_image` with `assetId` and the current `fileId` to remove a picture. To delete the entire set, use `delete_reference_set` with `assetId` and `confirmPermanentDeletion: true` after the user confirms. This requires a vault server that supports reference set deletion.
 
 ### Optional Native MMD Cross-Check Adapter (`mmd_analyzer_client.py`)
 

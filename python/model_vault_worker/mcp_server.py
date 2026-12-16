@@ -1457,6 +1457,47 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "delete_reference_image",
+        "description": (
+            "Remove one image from the current version of a reference set. "
+            "The server creates a new version and keeps the image in older versions. "
+            "Use list_references to identify the assetId and the current images[].fileId. "
+            "Call only when the user has authorized removing that image."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {"type": "string", "minLength": 1},
+                "fileId": {"type": "string", "minLength": 1},
+            },
+            "required": ["assetId", "fileId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "delete_reference_set",
+        "description": (
+            "Permanently delete one reference set and its entire version history. "
+            "Identify the exact set with list_references and ask the user to confirm "
+            "that permanent deletion before setting confirmPermanentDeletion to true."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {"type": "string", "minLength": 1},
+                "confirmPermanentDeletion": {
+                    "type": "boolean",
+                    "enum": [True],
+                    "description": "True only after the user explicitly confirms permanent deletion.",
+                },
+            },
+            "required": ["assetId", "confirmPermanentDeletion"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "get_reference_image",
         "description": (
             "Fetch a single image from a Reference Image set on demand and return it as a "
@@ -2289,6 +2330,34 @@ class ModelVaultMcpServer:
                 )
             encoded_aid = urllib.parse.quote(str(asset_id).strip(), safe="")
             return self.api.request_json("PATCH", f"/api/v2/references/{encoded_aid}", payload=body)
+
+        if name in ("delete_reference_image", "delete_reference_set"):
+            asset_id = args.get("assetId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Provide a reference set assetId from list_references")
+            encoded_id = urllib.parse.quote(asset_id.strip(), safe="")
+            path = f"/api/v2/references/{encoded_id}"
+            if name == "delete_reference_image":
+                file_id = args.get("fileId")
+                if not isinstance(file_id, str) or file_id.strip() in ("", ".", ".."):
+                    raise ValueError("Provide an image fileId from the current reference version")
+                encoded_file = urllib.parse.quote(file_id.strip(), safe="")
+                return self.api.request_json("DELETE", f"{path}/images/{encoded_file}")
+
+            if args.get("confirmPermanentDeletion") is not True:
+                raise ValueError("confirmPermanentDeletion must be true to delete a set and its history")
+            try:
+                result = self.api.request_json("DELETE", path)
+            except ApiError as exc:
+                if exc.status_code == 405:
+                    raise ApiError(
+                        "The selected vault server does not support reference set deletion. Update the server.",
+                        status_code=exc.status_code,
+                        body=exc.body,
+                        error_code=exc.error_code,
+                    ) from exc
+                raise
+            return result
 
         if name == "get_reference_image":
             asset_id = args.get("assetId")
