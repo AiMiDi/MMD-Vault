@@ -6,7 +6,8 @@ import {
   Columns2,
   Download,
   FlipHorizontal2,
-  FolderOpen,
+  ListChecks,
+  PanelLeft,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
@@ -24,8 +25,18 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { BatchOrganizer, CharacterFolders, ReferenceDirectory } from './ReferenceDirectory';
+import {
+  allRefs,
+  filterReferences,
+  indexReferences,
+  parseTagInput,
+  type ReferenceFilter,
+  type ReferenceSort,
+} from '../utils/references';
 import type {
   CategoryRecord,
+  CreateCategoryRequest,
   CreateReferenceRequest,
   ReferenceSetDto,
   ReferenceType,
@@ -45,6 +56,7 @@ interface ReferenceGalleryViewProps {
   knownCharacters: string[];
   categories: CategoryRecord[];
   onRefresh: () => void;
+  onCreateGroup?: (req: CreateCategoryRequest) => Promise<CategoryRecord | null>;
   onCreateReference: (
     req: CreateReferenceRequest,
     files: File[],
@@ -54,22 +66,12 @@ interface ReferenceGalleryViewProps {
   onUpdateReference: (
     assetId: string,
     req: UpdateReferenceRequest,
+    quiet?: boolean,
   ) => Promise<ReferenceSetDto | null>;
   onDeleteImage: (assetId: string, fileId: string) => Promise<ReferenceSetDto | null>;
 }
 
 const IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp,image/bmp,image/*';
-
-function parseTagInput(raw: string): string[] {
-  return Array.from(
-    new Set(
-      raw
-        .split(/[,，、\n]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0),
-    ),
-  );
-}
 
 export function ReferenceGalleryView({
   references,
@@ -77,16 +79,69 @@ export function ReferenceGalleryView({
   knownCharacters,
   categories,
   onRefresh,
+  onCreateGroup,
   onCreateReference,
   onUploadImage,
   onUpdateReference,
   onDeleteImage,
 }: ReferenceGalleryViewProps) {
-  // Filter state
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedRefType, setSelectedRefType] = useState<string>('ALL');
-  const [selectedCharacter, setSelectedCharacter] = useState<string>('ALL');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
+  const [filters, setFilters] = useState(allRefs);
+  const [folders, setFolders] = useState(true);
+  const [directoryOpen, setDirectoryOpen] = useState(() => window.innerWidth > 820);
+  const [sort, setSort] = useState<ReferenceSort>('recent');
+  const [selection, setSelection] = useState<string[] | null>(null);
+  const [batch, setBatch] = useState<ReferenceSetDto[] | null>(null);
+  const [notice, setNotice] = useState('');
+  const gridRef = useRef<HTMLDivElement>(null);
+  const index = useMemo(() => indexReferences(references, categories), [references, categories]);
+  const { results: filteredReferences, typeCounts } = useMemo(
+    () => filterReferences(references, index, filters, sort),
+    [references, index, filters, sort],
+  );
+  const selectedIds = useMemo(() => new Set(selection), [selection]);
+  const selected = selection ? filteredReferences.filter((r) => selectedIds.has(r.assetId)) : [];
+  const hasActiveFilter = Boolean(
+    filters.query ||
+    filters.type ||
+    filters.tags.length ||
+    filters.category !== null ||
+    filters.character !== null ||
+    filters.untagged,
+  );
+
+  const navigate = (next: ReferenceFilter, albums = false) => {
+    setFilters(
+      !next.query &&
+        !next.type &&
+        next.character === null &&
+        next.category === null &&
+        !next.tags.length &&
+        !next.untagged
+        ? allRefs
+        : next,
+    );
+    setFolders(albums);
+    setNotice('');
+    setSelection(null);
+    if (gridRef.current) gridRef.current.scrollTop = 0;
+  };
+  const resetFilters = () => navigate(allRefs);
+  const filter = (change: Partial<ReferenceFilter>) => navigate({ ...filters, ...change });
+  const toggle = (id: string) =>
+    setSelection((prev) =>
+      !prev ? null : prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id],
+    );
+  const activeChips: [string, Partial<ReferenceFilter>][] = [];
+  if (filters.character !== null)
+    activeChips.push([filters.character || '未关联角色', { character: null }]);
+  if (filters.category !== null)
+    activeChips.push([
+      filters.category === '' ? '未分组' : (index.labels.get(filters.category) ?? '失效分组'),
+      { category: null },
+    ]);
+  if (filters.untagged) activeChips.push(['无标签', { untagged: false }]);
+  for (const tag of filters.tags)
+    activeChips.push(['#' + tag, { tags: filters.tags.filter((t) => t !== tag) }]);
 
   // Create/Upload modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -132,7 +187,7 @@ export function ReferenceGalleryView({
   const lightboxAppendInputRef = useRef<HTMLInputElement>(null);
 
   const activeSet = useMemo(
-    () => (activeSetId ? references.find((r) => r.assetId === activeSetId) ?? null : null),
+    () => (activeSetId ? (references.find((r) => r.assetId === activeSetId) ?? null) : null),
     [references, activeSetId],
   );
 
@@ -186,134 +241,65 @@ export function ReferenceGalleryView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeSet]);
 
-  // Revoke staged object URLs on unmount
+  // Keep existing thumbnail URLs alive when the user adds a second batch of files.
+  const stagedUrls = useRef(new Set<string>());
   useEffect(() => {
-    return () => {
-      for (const s of stagedFiles) {
-        if (s.previewUrl.startsWith('blob:')) {
-          URL.revokeObjectURL(s.previewUrl);
-        }
-      }
-    };
-  }, [stagedFiles]);
-
-  // Collect character suggestions (library characters + reference characters)
-  const characterOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const r of references) {
-      const name = r.characterName.trim();
-      if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
-    }
-    const allNames = Array.from(
-      new Set([
-        ...Array.from(counts.keys()),
-        ...knownCharacters.map((c) => c.trim()).filter(Boolean),
-      ]),
+    const current = new Set(
+      stagedFiles.map((s) => s.previewUrl).filter((url) => url.startsWith('blob:')),
     );
-    return {
-      filterChips: Array.from(counts.entries()).sort((a, b) => b[1] - a[1]),
-      datalist: allNames.sort((a, b) => a.localeCompare(b, 'zh-CN')),
-    };
-  }, [references, knownCharacters]);
-
-  const refTypeCounts = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const r of references) {
-      const k = (r.refType || 'other').toLowerCase();
-      map.set(k, (map.get(k) ?? 0) + 1);
-    }
-    return map;
-  }, [references]);
-
-  const categoryById = useMemo(
-    () => new Map(categories.map((c) => [c.id, c])),
-    [categories],
+    for (const url of stagedUrls.current) if (!current.has(url)) URL.revokeObjectURL(url);
+    stagedUrls.current = current;
+  }, [stagedFiles]);
+  useEffect(
+    () => () => {
+      for (const url of stagedUrls.current) URL.revokeObjectURL(url);
+    },
+    [],
   );
 
-  // Filtered references
-  const filteredReferences = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return references.filter((ref) => {
-      if (selectedRefType !== 'ALL' && (ref.refType || 'other').toLowerCase() !== selectedRefType) {
-        return false;
-      }
-      if (selectedCharacter !== 'ALL' && ref.characterName.trim() !== selectedCharacter) {
-        return false;
-      }
-      if (selectedCategoryId !== 'ALL' && !ref.categoryIds.includes(selectedCategoryId)) {
-        return false;
-      }
-      if (q) {
-        const typeLabel = referenceTypeMeta(ref.refType).label;
-        const haystack = [
-          ref.title,
-          ref.characterName,
-          ref.refType,
-          typeLabel,
-          ref.notes,
-          ...ref.tags,
-          ...ref.images.map((i) => i.fileName),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [references, searchQuery, selectedRefType, selectedCharacter, selectedCategoryId]);
-
-  const hasActiveFilter =
-    searchQuery.trim().length > 0 ||
-    selectedRefType !== 'ALL' ||
-    selectedCharacter !== 'ALL' ||
-    selectedCategoryId !== 'ALL';
-
-  const resetFilters = () => {
-    setSearchQuery('');
-    setSelectedRefType('ALL');
-    setSelectedCharacter('ALL');
-    setSelectedCategoryId('ALL');
-  };
+  const characterOptions = useMemo(
+    () =>
+      [
+        ...new Set(
+          [...index.characters.map((c) => c.name), ...knownCharacters.map((c) => c.trim())].filter(
+            Boolean,
+          ),
+        ),
+      ].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    [index, knownCharacters],
+  );
 
   const addStagedFiles = (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList).filter(
       (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(f.name),
     );
     if (incoming.length === 0) return;
-    setStagedFiles((prev) => [
-      ...prev,
-      ...incoming.map((file) => ({
-        file,
-        previewUrl:
-          typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-            ? URL.createObjectURL(file)
-            : '',
-      })),
-    ]);
+    const additions = incoming.map((file) => ({
+      file,
+      previewUrl:
+        typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(file)
+          : '',
+    }));
+    setStagedFiles((prev) => [...prev, ...additions]);
     if (!newTitle.trim() && incoming[0]) {
       setNewTitle(incoming[0].name.replace(/\.[^.]+$/, ''));
     }
   };
 
   const removeStagedFile = (idx: number) => {
-    setStagedFiles((prev) => {
-      const target = prev[idx];
-      if (target?.previewUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(target.previewUrl);
-      }
-      return prev.filter((_, i) => i !== idx);
-    });
+    setStagedFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const openCreateModal = () => {
     setNewTitle('');
-    setNewCharacter(selectedCharacter !== 'ALL' ? selectedCharacter : '');
-    setNewRefType(
-      selectedRefType !== 'ALL' ? (selectedRefType as ReferenceType) : 'turnaround',
-    );
-    setNewTagsRaw('');
+    setNewCharacter(filters.character || '');
+    setNewRefType((filters.type || 'turnaround') as ReferenceType);
+    setNewTagsRaw(filters.tags.join(', '));
     setNewNotes('');
-    setNewCategoryIds(selectedCategoryId !== 'ALL' ? [selectedCategoryId] : []);
+    setNewCategoryIds(
+      filters.category && index.byId.has(filters.category) ? [filters.category] : [],
+    );
     setStagedFiles([]);
     setUploadProgress(null);
     setCreateOpen(true);
@@ -324,9 +310,7 @@ export function ReferenceGalleryView({
     const title = newTitle.trim();
     if (!title) return;
     setCreating(true);
-    setUploadProgress(
-      stagedFiles.length > 0 ? { current: 0, total: stagedFiles.length } : null,
-    );
+    setUploadProgress(stagedFiles.length > 0 ? { current: 0, total: stagedFiles.length } : null);
     try {
       const created = await onCreateReference(
         {
@@ -412,7 +396,8 @@ export function ReferenceGalleryView({
   const primaryImage = activeSet?.images[activeImageIdx] ?? null;
   const secondaryImage =
     activeSet && activeSet.images.length > 1
-      ? activeSet.images[compareImageIdx] ?? activeSet.images[(activeImageIdx + 1) % activeSet.images.length]
+      ? (activeSet.images[compareImageIdx] ??
+        activeSet.images[(activeImageIdx + 1) % activeSet.images.length])
       : null;
 
   return (
@@ -437,357 +422,392 @@ export function ReferenceGalleryView({
 
       {/* Character Autocomplete Datalist */}
       <datalist id="ref-character-suggestions">
-        {characterOptions.datalist.map((name) => (
+        {characterOptions.map((name) => (
           <option key={name} value={name} />
         ))}
       </datalist>
 
-      {/* Top Header & Multi-Facet Filter Bar */}
-      <div className="shrink-0 bg-[#131720] border-b border-[#232936] px-5 py-3 space-y-2.5 select-none">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-violet-500/15 border border-violet-400/35 flex items-center justify-center shrink-0">
-              <ImageIcon className="w-4 h-4 text-violet-300" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-[14.5px] font-semibold text-[#F1F4FA] truncate">
-                  参考图与三视图库
-                </h1>
-                <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[#1C2332] text-[#9EB2D4]">
-                  {filteredReferences.length} / {references.length} 组
-                </span>
-              </div>
-              <p className="text-[11px] text-[#7E899E] truncate">
-                角色三视图、服装材质设定、发型与五官参考 · 支持水平镜像对称检查与双图对照
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {/* Search Input */}
-            <div className="relative w-64 sm:w-72">
-              <Search className="w-3.5 h-3.5 text-[#707A8E] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜索角色名、标题、三视图、设定图、标签..."
-                aria-label="搜索参考图"
-                className="w-full h-8 pl-8 pr-7 rounded-lg bg-[#0D1016] border border-[#272F40] text-[12px] text-[#ECEEF2] placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
-              />
-              {searchQuery && (
+      <div className="ref-split" data-open={directoryOpen}>
+        {directoryOpen && (
+          <ReferenceDirectory
+            index={index}
+            count={references.length}
+            folders={folders}
+            filters={filters}
+            onCreateGroup={onCreateGroup}
+            onChange={(next, albums) => {
+              navigate(next, albums);
+              if (window.innerWidth <= 820) setDirectoryOpen(false);
+            }}
+          />
+        )}
+        <div className="ref-main">
+          {directoryOpen && (
+            <button
+              className="ref-dismiss"
+              aria-label="关闭目录"
+              onClick={() => setDirectoryOpen(false)}
+            />
+          )}
+          <div className="ref-tools">
+            <div className="ref-line">
+              <button
+                className="ref-action"
+                aria-label="切换参考图目录"
+                aria-expanded={directoryOpen}
+                title="切换目录"
+                onClick={() => setDirectoryOpen(!directoryOpen)}
+              >
+                <PanelLeft size={16} />
+              </button>
+              {!folders && (
                 <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="清空参考图搜索"
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#7D879B] hover:text-white cursor-pointer"
+                  className="ref-action"
+                  title="返回角色目录"
+                  aria-label="返回角色目录"
+                  onClick={() => navigate(allRefs, true)}
                 >
-                  <X className="w-3 h-3" />
+                  <ChevronLeft size={16} />
                 </button>
               )}
+              <h1>{folders ? '角色目录' : (filters.character ?? '全部图集') || '未关联角色'}</h1>
+              <span className="ref-total">
+                {folders ? index.characters.length + ' 个目录 · ' : ''}
+                {filteredReferences.length} 组
+              </span>
+              <label className="ref-query">
+                <Search size={15} />
+                <input
+                  value={filters.query}
+                  placeholder="搜索图集、角色、标签或文件"
+                  aria-label="搜索参考图"
+                  onChange={(e) => filter({ query: e.target.value })}
+                />
+                {filters.query && (
+                  <button aria-label="清空参考图搜索" onClick={() => filter({ query: '' })}>
+                    <X size={14} />
+                  </button>
+                )}
+              </label>
+              <button
+                className="ref-action"
+                onClick={onRefresh}
+                disabled={loading}
+                title="刷新参考图库"
+                aria-label="刷新参考图库"
+              >
+                <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+              </button>
+              <button
+                className="ref-action ref-blue"
+                onClick={openCreateModal}
+                aria-label="新建 / 上传参考图"
+              >
+                <Plus size={16} />
+                新建图集
+              </button>
             </div>
-
-            {/* Custom Group Filter Dropdown */}
-            {categories.length > 0 && (
-              <div className="flex items-center gap-1.5 h-8 px-2 rounded-lg bg-[#0D1016] border border-[#272F40]">
-                <FolderOpen className="w-3.5 h-3.5 text-[#7D879B] shrink-0" />
-                <select
-                  value={selectedCategoryId}
-                  onChange={(e) => setSelectedCategoryId(e.target.value)}
-                  aria-label="按自定义分组筛选参考图"
-                  className="bg-transparent text-[12px] text-[#D7DFEE] focus:outline-none cursor-pointer"
-                >
-                  <option value="ALL" className="bg-[#14171D]">
-                    全部分组
-                  </option>
-                  {categories.map((cat) => (
-                    <option key={cat.id} value={cat.id} className="bg-[#14171D]">
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
+            <div className="ref-line">
+              <div
+                className="ref-types"
+                data-testid="reference-type-filters"
+                aria-label="参考图类型"
+              >
+                <button aria-pressed={!filters.type} onClick={() => filter({ type: '' })}>
+                  全部
+                </button>
+                {REFERENCE_TYPE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.key}
+                    aria-pressed={filters.type === opt.key}
+                    onClick={() => filter({ type: filters.type === opt.key ? '' : opt.key })}
+                  >
+                    {opt.label}
+                    {!!typeCounts.get(opt.key) && <small>{typeCounts.get(opt.key)}</small>}
+                  </button>
+                ))}
+              </div>
+              <select
+                aria-label="参考图排序"
+                className="ref-action"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as ReferenceSort)}
+              >
+                <option value="recent">最近更新</option>
+                <option value="name">按名称</option>
+                <option value="images">图片最多</option>
+              </select>
+              <button
+                className="ref-action"
+                disabled={!filteredReferences.length && !selection}
+                aria-pressed={!!selection}
+                onClick={() => {
+                  setNotice('');
+                  setFolders(false);
+                  setSelection(selection ? null : []);
+                }}
+              >
+                <ListChecks size={15} />
+                {selection ? '退出多选' : '多选'}
+              </button>
+            </div>
+            {hasActiveFilter && (
+              <div className="ref-line ref-chips">
+                {activeChips.map(([label, patch], i) => (
+                  <button key={i} onClick={() => filter(patch)} title={'移除筛选 ' + label}>
+                    <span>{label}</span>
+                    <X size={13} />
+                  </button>
+                ))}
+                <button onClick={resetFilters}>清除筛选</button>
               </div>
             )}
-
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={loading}
-              title="刷新参考图库"
-              className="h-8 px-2.5 rounded-lg bg-[#1A202C] hover:bg-[#232B3A] border border-[#2B3345] text-[12px] text-[#CBD4E6] flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>刷新</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={openCreateModal}
-              className="h-8 px-3 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-white text-[12px] font-semibold flex items-center gap-1.5 shadow-[0_0_16px_rgba(79,140,255,0.28)] transition cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span>新建 / 上传参考图</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Row 2: RefType Chips + Character Quick-Filter Chips */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Reference Type Chips */}
-          <div
-            data-testid="reference-type-filters"
-            className="flex flex-wrap items-center gap-1"
-          >
-            <button
-              type="button"
-              onClick={() => setSelectedRefType('ALL')}
-              className={`h-6.5 px-2.5 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
-                selectedRefType === 'ALL'
-                  ? 'bg-[#22304A] border-[#4F8CFF]/55 text-[#A5C6FF]'
-                  : 'bg-[#0F1218] border-[#242B39] text-[#8E98AC] hover:text-white'
-              }`}
-            >
-              全部 ({references.length})
-            </button>
-            {REFERENCE_TYPE_OPTIONS.map((opt) => {
-              const cnt = refTypeCounts.get(opt.key) ?? 0;
-              const active = selectedRefType === opt.key;
-              return (
+            {selection && (
+              <div className="ref-line ref-select">
                 <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setSelectedRefType(opt.key)}
-                  className={`h-6.5 px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                    active
-                      ? opt.badgeClass
-                      : 'bg-[#0F1218] border-[#242B39] text-[#8E98AC] hover:text-white'
-                  }`}
+                  className="ref-action"
+                  onClick={() =>
+                    setSelection(
+                      selected.length === filteredReferences.length
+                        ? []
+                        : filteredReferences.map((r) => r.assetId),
+                    )
+                  }
                 >
-                  <span>{opt.label}</span>
-                  {cnt > 0 && <span className="font-mono-num text-[10px] opacity-80">{cnt}</span>}
+                  {selected.length === filteredReferences.length ? '取消全选' : '全选当前结果'}
                 </button>
-              );
-            })}
+                <span>已选 {selected.length} 组</span>
+                <button
+                  className="ref-action ref-blue"
+                  disabled={!selected.length}
+                  onClick={() => setBatch(selected)}
+                >
+                  批量整理
+                </button>
+              </div>
+            )}
+            {notice && (
+              <div className="ref-line" role="status">
+                {notice}
+                <button aria-label="关闭提示" onClick={() => setNotice('')}>
+                  <X size={14} />
+                </button>
+              </div>
+            )}
           </div>
 
-          {/* Character Quick-Filter Chips */}
-          {characterOptions.filterChips.length > 0 && (
-            <div
-              data-testid="reference-character-filters"
-              className="flex flex-wrap items-center gap-1"
-            >
-              <span className="text-[11px] text-[#6D778C] flex items-center gap-1 mr-0.5">
-                <UserRound className="w-3 h-3" />
-                <span>角色:</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => setSelectedCharacter('ALL')}
-                className={`h-6 px-2 rounded-md border text-[11px] font-medium transition cursor-pointer ${
-                  selectedCharacter === 'ALL'
-                    ? 'bg-[#212C40] border-[#4F8CFF]/45 text-[#9CC0FF]'
-                    : 'bg-[#0F1218] border-[#242B39] text-[#8A94A8] hover:text-white'
-                }`}
-              >
-                全部角色
-              </button>
-              {characterOptions.filterChips.map(([charName, count]) => (
-                <button
-                  key={charName}
-                  type="button"
-                  onClick={() => setSelectedCharacter(charName)}
-                  className={`h-6 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                    selectedCharacter === charName
-                      ? 'bg-[#212C40] border-[#4F8CFF]/45 text-[#9CC0FF]'
-                      : 'bg-[#0F1218] border-[#242B39] text-[#8A94A8] hover:text-white'
-                  }`}
-                >
-                  <span>{charName}</span>
-                  <span className="font-mono-num text-[10px] opacity-75">{count}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Main High-Res Reference Card Grid */}
-      <div className="flex-1 overflow-y-auto p-5">
-        {loading && references.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center gap-3 text-[#8E98AC]">
-            <Loader2 className="w-7 h-7 animate-spin text-[#4F8CFF]" />
-            <span className="text-[13px]">正在加载参考图库...</span>
-          </div>
-        ) : filteredReferences.length === 0 ? (
-          <div className="h-full min-h-[340px] flex flex-col items-center justify-center text-center max-w-md mx-auto">
-            <div className="w-16 h-16 rounded-2xl bg-[#161B24] border border-[#262E3E] flex items-center justify-center mb-4">
-              <Sparkles className="w-8 h-8 text-violet-400" />
-            </div>
-            <h2 className="text-[16px] font-semibold text-[#F0F3F9]">
-              {hasActiveFilter ? '没有匹配的参考图集' : '参考图库还是空的'}
-            </h2>
-            <p className="text-[12.5px] text-[#8B95A8] mt-1.5 leading-relaxed">
-              {hasActiveFilter
-                ? '可以清空搜索关键词，或切换角色与参考类型筛选。'
-                : '上传角色三视图、原画设定、发型/服装材质参考图；支持 BLAKE3 去重归档、水平镜像核对与双图对照。'}
-            </p>
-            <div className="mt-5 flex items-center gap-2.5">
-              {hasActiveFilter ? (
-                <button
-                  type="button"
-                  onClick={resetFilters}
-                  className="h-9 px-4 rounded-lg bg-[#1F2736] hover:bg-[#283246] border border-[#344058] text-[#D7E0F0] text-[12.5px] font-medium cursor-pointer transition"
-                >
-                  重置筛选
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={openCreateModal}
-                  className="h-9 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-white text-[12.5px] font-semibold flex items-center gap-2 shadow-[0_0_20px_rgba(79,140,255,0.3)] cursor-pointer transition"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>新建 / 上传第一组参考图</span>
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-            {filteredReferences.map((ref) => {
-              const typeMeta = referenceTypeMeta(ref.refType);
-              const cover = ref.coverUrl || ref.previewImages[0] || ref.images[0]?.url || null;
-              const isAppending = appendingAssetId === ref.assetId;
-              const catBadges = ref.categoryIds
-                .map((id) => categoryById.get(id))
-                .filter((c): c is CategoryRecord => Boolean(c));
-
-              return (
-                <div
-                  key={ref.assetId}
-                  data-testid={`reference-card-${ref.assetId}`}
-                  onClick={() => openLightbox(ref)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      openLightbox(ref);
-                    }
-                  }}
-                  className="group rounded-xl bg-[#151922] border border-[#242B38] hover:border-[#4F8CFF]/60 hover:bg-[#191E2A] overflow-hidden flex flex-col transition shadow-[0_6px_18px_rgba(0,0,0,0.22)] cursor-pointer text-left"
-                >
-                  {/* Aspect-friendly preview canvas (object-contain so heads & 3-views are never cropped) */}
-                  <div className="relative aspect-[4/3] bg-[#0B0E14] border-b border-[#202634] overflow-hidden flex items-center justify-center">
-                    {cover ? (
-                      <img
-                        src={cover}
-                        alt={ref.title}
-                        loading="lazy"
-                        className="w-full h-full object-contain p-1 group-hover:scale-[1.02] transition-transform duration-200"
-                      />
-                    ) : (
-                      <div className="flex flex-col items-center gap-1.5 text-[#626D82]">
-                        <ImageIcon className="w-8 h-8 opacity-60" />
-                        <span className="text-[11px]">暂无图片 · 点击追加</span>
-                      </div>
-                    )}
-
-                    {/* Top-Left RefType Badge */}
-                    <span
-                      className={`absolute top-2 left-2 z-10 px-2 py-0.5 rounded-md border text-[10.5px] font-semibold backdrop-blur-sm ${typeMeta.badgeClass}`}
-                    >
-                      {typeMeta.label}
-                    </span>
-
-                    {/* Top-Right Sheet Count Badge */}
-                    <span className="absolute top-2 right-2 z-10 px-2 py-0.5 rounded-md bg-[#0B0E14]/85 border border-[#2C3548] text-[#D8E1F0] font-mono-num text-[10.5px] font-semibold">
-                      {ref.imageCount} 张
-                    </span>
-
-                    {/* Bottom-Right Quick Append Button */}
+          {/* Main High-Res Reference Card Grid */}
+          <div className="ref-content" ref={gridRef}>
+            {loading && references.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center gap-3 text-[#8E98AC]">
+                <Loader2 className="w-7 h-7 animate-spin text-[#4F8CFF]" />
+                <span className="text-[13px]">正在加载参考图库...</span>
+              </div>
+            ) : filteredReferences.length === 0 ? (
+              <div className="h-full min-h-[340px] flex flex-col items-center justify-center text-center max-w-md mx-auto">
+                <div className="w-16 h-16 rounded-2xl bg-[#161B24] border border-[#262E3E] flex items-center justify-center mb-4">
+                  <Sparkles className="w-8 h-8 text-violet-400" />
+                </div>
+                <h2 className="text-[16px] font-semibold text-[#F0F3F9]">
+                  {hasActiveFilter ? '没有匹配的参考图集' : '参考图库还是空的'}
+                </h2>
+                <p className="text-[12.5px] text-[#8B95A8] mt-1.5 leading-relaxed">
+                  {hasActiveFilter
+                    ? '可以清空搜索关键词，或切换角色与参考类型筛选。'
+                    : '上传三视图或设定稿，填好关联角色就会自动归入角色目录。'}
+                </p>
+                <div className="mt-5 flex items-center gap-2.5">
+                  {hasActiveFilter ? (
                     <button
                       type="button"
-                      disabled={isAppending}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleTriggerQuickAppend(ref.assetId);
-                      }}
-                      title="快速追加图片到此参考图集"
-                      className="absolute bottom-2 right-2 z-10 h-6.5 px-2 rounded-md bg-[#121722]/90 hover:bg-[#4F8CFF] border border-[#344058] hover:border-[#4F8CFF] text-[11px] text-[#DCE4F5] hover:text-white flex items-center gap-1 opacity-0 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer"
+                      onClick={resetFilters}
+                      className="h-9 px-4 rounded-lg bg-[#1F2736] hover:bg-[#283246] border border-[#344058] text-[#D7E0F0] text-[12.5px] font-medium cursor-pointer transition"
                     >
-                      {isAppending ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <ImagePlus className="w-3 h-3" />
-                      )}
-                      <span>追加</span>
+                      重置筛选
                     </button>
-                  </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={openCreateModal}
+                      className="h-9 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-white text-[12.5px] font-semibold flex items-center gap-2 shadow-[0_0_20px_rgba(79,140,255,0.3)] cursor-pointer transition"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>新建 / 上传第一组参考图</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : folders ? (
+              <CharacterFolders
+                index={index}
+                sort={sort}
+                onOpen={(name) => filter({ character: name })}
+              />
+            ) : (
+              <div className="ref-grid">
+                {filteredReferences.map((ref) => {
+                  const typeMeta = referenceTypeMeta(ref.refType);
+                  const cover = ref.coverUrl || ref.previewImages[0] || ref.images[0]?.url || null;
+                  const isAppending = appendingAssetId === ref.assetId;
+                  const catBadges = ref.categoryIds
+                    .map((id) => index.byId.get(id))
+                    .filter((c): c is CategoryRecord => Boolean(c));
 
-                  {/* Card Info */}
-                  <div className="p-3 flex-1 flex flex-col gap-1.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="text-[13px] font-semibold text-[#F0F3F9] leading-snug line-clamp-1">
-                        {ref.title}
-                      </h3>
-                      {ref.activeVersionLabel && (
-                        <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[#0F1218] border border-[#273042] text-[#8FA2C4] shrink-0">
-                          {ref.activeVersionLabel}
+                  return (
+                    <div
+                      key={ref.assetId}
+                      data-testid={`reference-card-${ref.assetId}`}
+                      onClick={() => (selection ? toggle(ref.assetId) : openLightbox(ref))}
+                      aria-pressed={selection ? selectedIds.has(ref.assetId) : undefined}
+                      aria-label={selection ? '选择图集 ' + ref.title : ref.title}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          if (selection) toggle(ref.assetId);
+                          else openLightbox(ref);
+                        }
+                      }}
+                      className="group rounded-xl bg-[#151922] border border-[#242B38] hover:border-[#4F8CFF]/60 hover:bg-[#191E2A] overflow-hidden flex flex-col transition shadow-[0_6px_18px_rgba(0,0,0,0.22)] cursor-pointer text-left"
+                    >
+                      {/* Aspect-friendly preview canvas (object-contain so heads & 3-views are never cropped) */}
+                      <div className="relative aspect-[4/3] bg-[#0B0E14] border-b border-[#202634] overflow-hidden flex items-center justify-center">
+                        {cover ? (
+                          <img
+                            src={cover}
+                            alt={ref.title}
+                            loading="lazy"
+                            className="w-full h-full object-contain p-1 group-hover:scale-[1.02] transition-transform duration-200"
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center gap-1.5 text-[#626D82]">
+                            <ImageIcon className="w-8 h-8 opacity-60" />
+                            <span className="text-[11px]">暂无图片 · 点击追加</span>
+                          </div>
+                        )}
+
+                        {selection && (
+                          <span className="ref-check">
+                            {selectedIds.has(ref.assetId) && <Check size={16} />}
+                          </span>
+                        )}
+                        <span
+                          className={`absolute top-2 left-2 z-10 px-2 py-0.5 rounded-md border text-[10.5px] font-semibold backdrop-blur-sm ${typeMeta.badgeClass}`}
+                        >
+                          {typeMeta.label}
                         </span>
-                      )}
-                    </div>
 
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#8E98AC]">
-                      <span className="flex items-center gap-1 truncate">
-                        <UserRound className="w-3 h-3 text-[#6F82A6] shrink-0" />
-                        <span className="truncate">{ref.characterName || '未指定角色'}</span>
-                      </span>
-                      <span className="font-mono-num text-[10.5px] text-[#758096] shrink-0">
-                        {formatBytes(ref.totalBytes)}
-                      </span>
-                    </div>
+                        {/* Top-Right Sheet Count Badge */}
+                        <span className="absolute top-2 right-2 z-10 px-2 py-0.5 rounded-md bg-[#0B0E14]/85 border border-[#2C3548] text-[#D8E1F0] font-mono-num text-[10.5px] font-semibold">
+                          {ref.imageCount} 张
+                        </span>
 
-                    {(ref.tags.length > 0 || catBadges.length > 0) && (
-                      <div className="flex flex-wrap items-center gap-1 pt-1">
-                        {catBadges.slice(0, 2).map((cat) => (
-                          <span
-                            key={cat.id}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#10141C] border border-[#262F40] text-[10px] text-[#C5D0E4]"
+                        {!selection && (
+                          <button
+                            type="button"
+                            disabled={isAppending}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleTriggerQuickAppend(ref.assetId);
+                            }}
+                            title="快速追加图片到此参考图集"
+                            className="absolute bottom-2 right-2 z-10 h-6.5 px-2 rounded-md bg-[#121722]/90 hover:bg-[#4F8CFF] border border-[#344058] hover:border-[#4F8CFF] text-[11px] text-[#DCE4F5] hover:text-white flex items-center gap-1 opacity-0 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer"
                           >
-                            <span
-                              className="w-1.5 h-1.5 rounded-full"
-                              style={{ backgroundColor: cat.color || '#38bdf8' }}
-                            />
-                            <span>{cat.name}</span>
-                          </span>
-                        ))}
-                        {ref.tags.slice(0, 3).map((tag) => (
-                          <span
-                            key={tag}
-                            className="px-1.5 py-0.5 rounded bg-[#1C2230] text-[#98A6C0] text-[10px]"
-                          >
-                            #{tag}
-                          </span>
-                        ))}
-                        {ref.tags.length > 3 && (
-                          <span className="text-[10px] text-[#6E788E]">+{ref.tags.length - 3}</span>
+                            {isAppending ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <ImagePlus className="w-3 h-3" />
+                            )}
+                            <span>追加</span>
+                          </button>
                         )}
                       </div>
-                    )}
 
-                    <div className="mt-auto pt-1.5 border-t border-[#1E2431] flex items-center justify-between text-[10.5px] text-[#6E788E]">
-                      <span className="truncate">{ref.notes || '点击打开高清三视图检视器'}</span>
-                      <span className="shrink-0 ml-2">{formatRelativeTime(ref.updatedAt)}</span>
+                      {/* Card Info */}
+                      <div className="p-3 flex-1 flex flex-col gap-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 className="text-[13px] font-semibold text-[#F0F3F9] leading-snug line-clamp-1">
+                            {ref.title}
+                          </h3>
+                          {ref.activeVersionLabel && (
+                            <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[#0F1218] border border-[#273042] text-[#8FA2C4] shrink-0">
+                              {ref.activeVersionLabel}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#8E98AC]">
+                          <span className="flex items-center gap-1 truncate">
+                            <UserRound className="w-3 h-3 text-[#6F82A6] shrink-0" />
+                            <span className="truncate">{ref.characterName || '未指定角色'}</span>
+                          </span>
+                          <span className="font-mono-num text-[10.5px] text-[#758096] shrink-0">
+                            {formatBytes(ref.totalBytes)}
+                          </span>
+                        </div>
+
+                        {(ref.tags.length > 0 || catBadges.length > 0) && (
+                          <div className="flex flex-wrap items-center gap-1 pt-1">
+                            {catBadges.slice(0, 2).map((cat) => (
+                              <span
+                                key={cat.id}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#10141C] border border-[#262F40] text-[10px] text-[#C5D0E4]"
+                              >
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full"
+                                  style={{ backgroundColor: cat.color || '#38bdf8' }}
+                                />
+                                <span>{cat.name}</span>
+                              </span>
+                            ))}
+                            {ref.tags.slice(0, 3).map((tag) => (
+                              <span
+                                key={tag}
+                                className="px-1.5 py-0.5 rounded bg-[#1C2230] text-[#98A6C0] text-[10px]"
+                              >
+                                #{tag}
+                              </span>
+                            ))}
+                            {ref.tags.length > 3 && (
+                              <span className="text-[10px] text-[#6E788E]">
+                                +{ref.tags.length - 3}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="mt-auto pt-1.5 border-t border-[#1E2431] flex items-center justify-between text-[10.5px] text-[#6E788E]">
+                          <span className="truncate">{ref.notes}</span>
+                          <span className="shrink-0 ml-2">{formatRelativeTime(ref.updatedAt)}</span>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              );
-            })}
+                  );
+                })}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
+
+      {batch && (
+        <BatchOrganizer
+          selected={batch}
+          index={index}
+          onSave={onUpdateReference}
+          onClose={() => setBatch(null)}
+          onComplete={(failed) => {
+            setBatch(null);
+            setSelection(failed.length ? failed : null);
+            setNotice(
+              failed.length
+                ? failed.length + ' 组保存失败，已保留勾选，可重试'
+                : '已整理 ' + batch.length + ' 个图集',
+            );
+          }}
+        />
+      )}
 
       {/* Create / Upload Reference Modal */}
       {createOpen && (
@@ -806,9 +826,7 @@ export function ReferenceGalleryView({
             <div className="px-5 py-3.5 border-b border-[#232A38] flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Upload className="w-4 h-4 text-[#5E9BFF]" />
-                <h2 className="text-[14.5px] font-semibold text-[#F1F4FA]">
-                  新建 / 上传参考图集
-                </h2>
+                <h2 className="text-[14.5px] font-semibold text-[#F1F4FA]">新建 / 上传参考图集</h2>
               </div>
               <button
                 type="button"
@@ -957,9 +975,7 @@ export function ReferenceGalleryView({
               </div>
 
               <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-[#B8C2D6]">
-                  标签（逗号分隔）
-                </span>
+                <span className="text-[11.5px] font-medium text-[#B8C2D6]">标签（逗号分隔）</span>
                 <input
                   type="text"
                   value={newTagsRaw}
@@ -987,7 +1003,7 @@ export function ReferenceGalleryView({
                 <div className="space-y-1.5">
                   <span className="text-[11.5px] font-medium text-[#B8C2D6]">归入自定义分组</span>
                   <div className="flex flex-wrap gap-1.5">
-                    {categories.map((cat) => {
+                    {index.tree.map((cat) => {
                       const checked = newCategoryIds.includes(cat.id);
                       return (
                         <button
@@ -1010,7 +1026,7 @@ export function ReferenceGalleryView({
                             className="w-2 h-2 rounded-full"
                             style={{ backgroundColor: cat.color || '#38bdf8' }}
                           />
-                          <span>{cat.name}</span>
+                          <span>{cat.label}</span>
                           {checked && <Check className="w-3 h-3" />}
                         </button>
                       );
@@ -1356,9 +1372,7 @@ export function ReferenceGalleryView({
                     {activeSet.images.length > 1 && (
                       <button
                         type="button"
-                        onClick={() =>
-                          setActiveImageIdx((i) => (i + 1) % activeSet.images.length)
-                        }
+                        onClick={() => setActiveImageIdx((i) => (i + 1) % activeSet.images.length)}
                         aria-label="下一张参考图"
                         className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-[#141924]/85 hover:bg-[#232D42] border border-[#303B52] text-white flex items-center justify-center cursor-pointer transition"
                       >
@@ -1512,7 +1526,7 @@ export function ReferenceGalleryView({
                     <div className="space-y-1.5">
                       <span className="text-[11px] text-[#8E98AC]">自定义分组</span>
                       <div className="flex flex-wrap gap-1">
-                        {categories.map((cat) => {
+                        {index.tree.map((cat) => {
                           const checked = editCategoryIds.includes(cat.id);
                           return (
                             <button
@@ -1535,7 +1549,7 @@ export function ReferenceGalleryView({
                                 className="w-1.5 h-1.5 rounded-full"
                                 style={{ backgroundColor: cat.color || '#38bdf8' }}
                               />
-                              <span>{cat.name}</span>
+                              <span>{cat.label}</span>
                             </button>
                           );
                         })}

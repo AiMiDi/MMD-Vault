@@ -2260,18 +2260,20 @@ export function App() {
         };
         setCategories((prev) => [...prev, created]);
         pushToast('success', `已创建分组「${created.name}」`);
-        return;
+        return created;
       }
       try {
         const created = await vaultApi.createCategory(req);
         await reloadCategories();
         pushToast('success', `已创建分组「${created.name}」`);
+        return created;
       } catch (err) {
         pushToast(
           'error',
           '创建自定义分组失败',
           err instanceof Error ? err.message : String(err),
         );
+        return null;
       }
     },
     [offlineDemo, categories.length, reloadCategories, pushToast],
@@ -3195,46 +3197,34 @@ export function App() {
   );
 
   const handleUpdateReference = useCallback(
-    async (assetId: string, req: UpdateReferenceRequest): Promise<ReferenceSetDto | null> => {
-      if (offlineDemo) {
-        let updatedSet: ReferenceSetDto | null = null;
-        setReferences((prev) =>
-          prev.map((r) => {
-            if (r.assetId !== assetId) return r;
-            updatedSet = {
-              ...r,
-              title: req.title ?? r.title,
-              characterName: req.characterName ?? r.characterName,
-              refType: req.refType ?? r.refType,
-              tags: req.tags ?? r.tags,
-              notes: req.notes ?? r.notes,
-              categoryIds: req.categoryIds ?? r.categoryIds,
-              updatedAt: new Date().toISOString(),
-            };
-            return updatedSet;
-          }),
-        );
-        pushToast('success', '已保存参考图集信息');
-        return updatedSet;
-      }
-
+    async (assetId: string, req: UpdateReferenceRequest, quiet = false): Promise<ReferenceSetDto | null> => {
       try {
-        const updated = await vaultApi.updateReference(assetId, req);
-        setReferences((prev) =>
-          prev.map((r) => (r.assetId === assetId ? updated : r)),
-        );
-        pushToast('success', '已保存参考图集信息');
+        if (getActiveDataSource() !== dataSource) return null;
+        const original = references.find(r => r.assetId === assetId);
+        if (!original) return null;
+        const updated = offlineDemo
+          ? { ...original, ...req, updatedAt: new Date().toISOString() }
+          : await vaultApi.updateReference(assetId, req);
+        if (getActiveDataSource() !== dataSource) return null;
+        setReferences(prev => prev.map(r => r.assetId === assetId ? updated : r));
+        if (req.categoryIds) {
+          setAssetCategories(prev => ({
+            ...prev,
+            [assetId]: updated.categoryIds,
+            ...(updated.variantId ? { [updated.variantId]: updated.categoryIds } : {}),
+          }));
+        }
+        if (!quiet) pushToast('success', '已保存参考图集信息');
         return updated;
       } catch (err) {
-        pushToast(
-          'error',
-          '更新参考图集信息失败',
+        if (!quiet) pushToast(
+          'error', '更新参考图集信息失败',
           err instanceof Error ? err.message : String(err),
         );
         return null;
       }
     },
-    [offlineDemo, pushToast],
+    [offlineDemo, pushToast, references, dataSource],
   );
 
   const handleDeleteReferenceImage = useCallback(
@@ -3446,11 +3436,13 @@ export function App() {
       <main className="flex-1 min-h-0 flex overflow-hidden">
         {activeView === 'references' ? (
           <ReferenceGalleryView
+            key={dataSource}
             references={references}
             loading={referencesLoading}
             knownCharacters={library.characters.map((c) => c.name)}
             categories={categories}
-            onRefresh={() => void loadReferences(false)}
+            onRefresh={() => { void loadReferences(false); void reloadCategories(); }}
+            onCreateGroup={v2Enabled ? handleCreateCategory : undefined}
             onCreateReference={handleCreateReference}
             onUploadImage={handleUploadReferenceImage}
             onUpdateReference={handleUpdateReference}
@@ -3566,7 +3558,7 @@ export function App() {
               assetCategories={assetCategories}
               assetKinds={assetKinds}
               extraKindCounts={{ reference: references.length }}
-              onCreateCategory={v2Enabled ? handleCreateCategory : undefined}
+              onCreateCategory={v2Enabled ? async req => { await handleCreateCategory(req); } : undefined}
               onUpdateCategory={v2Enabled ? handleUpdateCategory : undefined}
               onDeleteCategory={v2Enabled ? handleDeleteCategory : undefined}
             />
