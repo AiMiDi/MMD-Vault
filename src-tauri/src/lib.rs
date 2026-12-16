@@ -168,6 +168,7 @@ pub fn run_tauri_desktop(
             tauri_commands::create_reference_v2,
             tauri_commands::upload_reference_image_v2,
             tauri_commands::update_reference_v2,
+            tauri_commands::delete_reference_v2,
             tauri_commands::delete_reference_image_v2,
         ])
         .run(tauri::generate_context!())
@@ -3677,5 +3678,22 @@ mod tests {
             blob_resp.headers().get("content-type").unwrap().to_str().unwrap(),
             "image/png"
         );
+
+        // Delete the populated set with its history while keeping the other set and its shared blob.
+        let (st, deleted) = json_request(
+            &app, "DELETE", &format!("/api/v2/references/{ref_id}"), None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "delete set failed: {deleted}");
+        assert_eq!(deleted["deleted"], true);
+        let (st, list) = json_request(&app, "GET", "/api/v2/references", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list["total"], 1);
+        assert_ne!(list["references"][0]["assetId"], ref_id);
+        let (st, _) = json_request(
+            &app, "DELETE", &format!("/api/v2/references/{ref_id}"), None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
     }
 }

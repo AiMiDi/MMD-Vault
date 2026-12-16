@@ -3286,6 +3286,26 @@ impl AppState {
         Ok(hydrate_reference_dto(raw))
     }
 
+    pub fn delete_reference_v2(&self, asset_id: &str) -> Result<DeleteVariantResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+        let asset = db.get_asset_record(asset_id)?;
+        if asset.kind != "reference" {
+            return Err(ApiError::bad_request(format!(
+                "Asset {} is kind '{}', expected 'reference'",
+                asset.id, asset.kind
+            )));
+        }
+        let variant_id = asset.legacy_variant_id.ok_or_else(|| {
+            ApiError::internal(format!("Reference asset {} has no backing variant", asset.id))
+        })?;
+        db.delete_variant(&variant_id, true)?;
+        Ok(DeleteVariantResponse {
+            deleted: true,
+            variant_id,
+        })
+    }
+
     pub fn delete_reference_image_v2(
         &self,
         asset_id: &str,

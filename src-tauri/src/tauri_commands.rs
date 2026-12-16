@@ -999,6 +999,15 @@ pub async fn update_reference_v2(
 }
 
 #[tauri::command]
+pub async fn delete_reference_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<DeleteVariantResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_reference_v2(&asset_id)).await
+}
+
+#[tauri::command]
 pub async fn delete_reference_image_v2(
     state: State<'_, Arc<AppState>>,
     asset_id: String,

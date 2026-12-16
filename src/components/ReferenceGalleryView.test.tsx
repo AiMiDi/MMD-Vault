@@ -33,6 +33,7 @@ const refs = [
 const index = indexReferences(refs, cats);
 const renderGallery = () => {
   const save = vi.fn().mockResolvedValue(base);
+  const remove = vi.fn().mockResolvedValue(true);
   const createGroup = vi.fn().mockResolvedValue({ ...cats[2], id: 'new' });
   const create = vi.fn().mockResolvedValue(base);
   render(
@@ -45,11 +46,12 @@ const renderGallery = () => {
       onRefresh={vi.fn()}
       onUploadImage={vi.fn()}
       onDeleteImage={vi.fn()}
+      onDeleteReference={remove}
       onUpdateReference={save}
       onCreateGroup={createGroup}
     />,
   );
-  return { save, create, createGroup };
+  return { save, create, createGroup, remove };
 };
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
 
@@ -158,5 +160,20 @@ describe('reference organization', () => {
     click('应用到 1 个图集');
     await screen.findByText('已整理 1 个图集');
     expect(save).toHaveBeenLastCalledWith('1', { characterName: '玫瑰' }, true);
+  });
+  it('requires confirmation and only deletes selected sets', async () => {
+    const { remove } = renderGallery();
+    click(/白芷.*组/);
+    click('多选');
+    click('选择图集 正面图');
+    click('删除所选');
+    expect(screen.getByRole('dialog')).toHaveTextContent('正面图');
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('背面图');
+    click('取消');
+    expect(remove).not.toHaveBeenCalled();
+    click('删除所选');
+    click('永久删除');
+    await screen.findByText('已删除 1 个图集');
+    expect(remove).toHaveBeenCalledExactlyOnceWith('1');
   });
 });

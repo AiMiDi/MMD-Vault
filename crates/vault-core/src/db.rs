@@ -1094,21 +1094,15 @@ impl VaultDb {
                 "Variant {variant_id} has {ver_count} version(s); pass force=true to delete"
             )));
         }
-        // Clear refs pointing to versions of this variant when force-deleting
-        if let Some(asset_id) = self
-            .conn
-            .query_row(
-                "SELECT id FROM assets WHERE legacy_variant_id = ?1",
-                params![variant_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            self.conn
-                .execute("DELETE FROM refs WHERE asset_id = ?1", params![asset_id])?;
-        }
-        self.conn.execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
-        let _ = self.recompute_blob_ref_counts()?;
+        let transaction = self.conn.unchecked_transaction()?;
+        // Remove this asset's refs in the same transaction as its backing variant.
+        transaction.execute(
+            "DELETE FROM refs WHERE asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1)",
+            params![variant_id],
+        )?;
+        transaction.execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
+        self.recompute_blob_ref_counts()?;
+        transaction.commit()?;
         Ok(())
     }
 

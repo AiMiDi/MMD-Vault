@@ -3270,6 +3270,23 @@ export function App() {
     [offlineDemo, pushToast],
   );
 
+  const handleDeleteReference = useCallback(
+    async (assetId: string): Promise<boolean> => {
+      if (getActiveDataSource() !== dataSource) return false;
+      try {
+        if (!offlineDemo) await vaultApi.deleteReference(assetId);
+        if (getActiveDataSource() === dataSource) {
+          setReferences(prev => prev.filter(ref => ref.assetId !== assetId));
+        }
+        return true;
+      } catch (err) {
+        pushToast('error', '删除参考图集失败', err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [dataSource, offlineDemo, pushToast],
+  );
+
   // Lazy load Wave 3 tabs when activated
   useEffect(() => {
     if (activeView === 'references' && !referencesLoadedRef.current) {
@@ -3447,6 +3464,7 @@ export function App() {
             onUploadImage={handleUploadReferenceImage}
             onUpdateReference={handleUpdateReference}
             onDeleteImage={handleDeleteReferenceImage}
+            onDeleteReference={handleDeleteReference}
           />
         ) : activeView === 'parts' ? (
           <PartsWardrobeView

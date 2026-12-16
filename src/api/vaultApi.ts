@@ -2771,6 +2771,15 @@ export const vaultApi = {
     return normalizeReferenceSet(data);
   },
 
+  async deleteReference(assetId: string): Promise<void> {
+    await callBackend<{ deleted: boolean }>(
+      'delete_reference_v2',
+      { assetId },
+      'DELETE',
+      `/api/v2/references/${encodeURIComponent(assetId)}`,
+    );
+  },
+
   async deleteReferenceImage(assetId: string, fileId: string): Promise<ReferenceSetDto> {
     const data = await callBackend<Record<string, unknown>>(
       'delete_reference_image_v2',

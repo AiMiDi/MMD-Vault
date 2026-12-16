@@ -357,7 +357,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         )
         .route(
             "/api/v2/references/:id",
-            patch(handle_v2_update_reference),
+            patch(handle_v2_update_reference).delete(handle_v2_delete_reference),
         )
         .route(
             "/api/v2/references/:id/images/:file_id",
@@ -1627,6 +1627,14 @@ async fn handle_v2_update_reference(
     Json(req): Json<UpdateReferenceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.update_reference_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_delete_reference(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.delete_reference_v2(&id)).await?;
     Ok(Json(res))
 }
 

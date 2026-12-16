@@ -26,6 +26,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { BatchOrganizer, CharacterFolders, ReferenceDirectory } from './ReferenceDirectory';
+import { ModalShell } from './modals/ModalShell';
 import {
   allRefs,
   filterReferences,
@@ -68,6 +69,7 @@ interface ReferenceGalleryViewProps {
     req: UpdateReferenceRequest,
     quiet?: boolean,
   ) => Promise<ReferenceSetDto | null>;
+  onDeleteReference?: (assetId: string) => Promise<boolean>;
   onDeleteImage: (assetId: string, fileId: string) => Promise<ReferenceSetDto | null>;
 }
 
@@ -84,6 +86,7 @@ export function ReferenceGalleryView({
   onUploadImage,
   onUpdateReference,
   onDeleteImage,
+  onDeleteReference,
 }: ReferenceGalleryViewProps) {
   const [filters, setFilters] = useState(allRefs);
   const [folders, setFolders] = useState(true);
@@ -172,8 +175,12 @@ export function ReferenceGalleryView({
   const [flippedH, setFlippedH] = useState(false);
   const [dualCompare, setDualCompare] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
-  const [confirmDeleteFileId, setConfirmDeleteFileId] = useState<string | null>(null);
-  const [deletingImage, setDeletingImage] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'image'; assetId: string; fileId: string; name: string }
+    | { kind: 'sets'; sets: ReferenceSetDto[] }
+    | null
+  >(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Inline metadata edit state inside Lightbox
   const [editTitle, setEditTitle] = useState('');
@@ -200,7 +207,6 @@ export function ReferenceGalleryView({
     setEditTagsRaw(activeSet.tags.join(', '));
     setEditNotes(activeSet.notes || '');
     setEditCategoryIds(activeSet.categoryIds ?? []);
-    setConfirmDeleteFileId(null);
     setActiveImageIdx((prev) =>
       activeSet.images.length === 0 ? 0 : Math.min(prev, activeSet.images.length - 1),
     );
@@ -216,7 +222,7 @@ export function ReferenceGalleryView({
 
   // Keyboard navigation in Lightbox (Left/Right/Escape)
   useEffect(() => {
-    if (!activeSet) return;
+    if (!activeSet || deleteTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -239,7 +245,7 @@ export function ReferenceGalleryView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSet]);
+  }, [activeSet, deleteTarget]);
 
   // Keep existing thumbnail URLs alive when the user adds a second batch of files.
   const stagedUrls = useRef(new Set<string>());
@@ -382,14 +388,33 @@ export function ReferenceGalleryView({
     }
   };
 
-  const handleConfirmDeleteImage = async (fileId: string) => {
-    if (!activeSet) return;
-    setDeletingImage(true);
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
     try {
-      await onDeleteImage(activeSet.assetId, fileId);
-      setConfirmDeleteFileId(null);
+      if (deleteTarget.kind === 'image') {
+        if (await onDeleteImage(deleteTarget.assetId, deleteTarget.fileId)) setDeleteTarget(null);
+        return;
+      }
+      if (!onDeleteReference) return;
+      const failed: string[] = [];
+      for (const { assetId } of deleteTarget.sets) {
+        if (!(await onDeleteReference(assetId))) {
+          failed.push(assetId);
+        } else if (assetId === activeSetId) {
+          setActiveSetId(null);
+        }
+      }
+      const removedCount = deleteTarget.sets.length - failed.length;
+      setSelection(failed.length && selection ? failed : null);
+      setNotice(
+        failed.length
+          ? `已删除 ${removedCount} 组，${failed.length} 组删除失败`
+          : `已删除 ${removedCount} 个图集`,
+      );
+      setDeleteTarget(null);
     } finally {
-      setDeletingImage(false);
+      setDeleting(false);
     }
   };
 
@@ -584,6 +609,17 @@ export function ReferenceGalleryView({
                 >
                   批量整理
                 </button>
+                {onDeleteReference && (
+                  <button
+                    type="button"
+                    className="ref-action ref-delete"
+                    disabled={!selected.length}
+                    onClick={() => setDeleteTarget({ kind: 'sets', sets: selected })}
+                  >
+                    <Trash2 size={15} />
+                    删除所选
+                  </button>
+                )}
               </div>
             )}
             {notice && (
@@ -1123,7 +1159,7 @@ export function ReferenceGalleryView({
           />
 
           {/* Lightbox Top Controls */}
-          <div className="h-13 shrink-0 px-4 bg-[#12161F] border-b border-[#232A38] flex items-center justify-between gap-3 select-none">
+          <div className="shrink-0 px-3 py-2 bg-[#12161F] border-b border-[#232A38] flex flex-wrap items-center justify-between gap-2 select-none">
             <div className="flex items-center gap-2.5 min-w-0">
               <span
                 className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold shrink-0 ${referenceTypeMeta(activeSet.refType).badgeClass}`}
@@ -1151,7 +1187,7 @@ export function ReferenceGalleryView({
             </div>
 
             {/* Artist Inspection Controls: Zoom 50-300%, Horizontal Mirror Flip, Dual-Sheet Compare */}
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex max-w-full flex-wrap items-center gap-1.5">
               {/* Zoom Step Controls */}
               <div className="flex items-center bg-[#0D1016] border border-[#272F40] rounded-lg p-0.5">
                 <button
@@ -1233,6 +1269,37 @@ export function ReferenceGalleryView({
                 </a>
               )}
 
+              {primaryImage && (
+                <button
+                  type="button"
+                  className="ref-action ref-delete"
+                  title="移除当前图片"
+                  aria-label="移除当前图片"
+                  onClick={() =>
+                    setDeleteTarget({
+                      kind: 'image',
+                      assetId: activeSet.assetId,
+                      fileId: primaryImage.fileId,
+                      name: primaryImage.fileName,
+                    })
+                  }
+                >
+                  <Trash2 size={15} />
+                  <span className="hidden sm:inline">移除图片</span>
+                </button>
+              )}
+              {onDeleteReference && (
+                <button
+                  type="button"
+                  className="ref-action ref-delete"
+                  title="删除图集"
+                  aria-label="删除图集"
+                  onClick={() => setDeleteTarget({ kind: 'sets', sets: [activeSet] })}
+                >
+                  <Trash2 size={15} />
+                  <span className="hidden sm:inline">删除图集</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowInspector((v) => !v)}
@@ -1591,40 +1658,6 @@ export function ReferenceGalleryView({
                         BLAKE3: {shortHash(primaryImage.blake3Hash, 12)}
                       </div>
                     </div>
-
-                    {confirmDeleteFileId === primaryImage.fileId ? (
-                      <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-500/35 space-y-2">
-                        <div className="text-[11px] text-rose-200 leading-snug">
-                          确认从当前版本移除「{primaryImage.fileName}」？（历史快照仍完整保留）
-                        </div>
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteFileId(null)}
-                            className="px-2 py-1 rounded bg-[#1B202B] text-[#B8C2D6] hover:text-white text-[11px] cursor-pointer"
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingImage}
-                            onClick={() => void handleConfirmDeleteImage(primaryImage.fileId)}
-                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer"
-                          >
-                            确认移除
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteFileId(primaryImage.fileId)}
-                        className="w-full h-8 rounded-lg bg-[#1A1F2B] hover:bg-rose-500/18 border border-[#2B3345] hover:border-rose-500/40 text-[#B4BECE] hover:text-rose-200 text-[11.5px] flex items-center justify-center gap-1.5 transition cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>从当前版本移除此图片</span>
-                      </button>
-                    )}
                   </div>
                 )}
               </aside>
@@ -1632,6 +1665,51 @@ export function ReferenceGalleryView({
           </div>
         </div>
       )}
+      <ModalShell
+        open={deleteTarget !== null}
+        onClose={() => !deleting && setDeleteTarget(null)}
+        title={deleteTarget?.kind === 'image' ? '移除当前图片' : '删除参考图集'}
+        maxWidthClass="max-w-md"
+      >
+        {deleteTarget && (
+          <div className="space-y-4 text-[13px] text-[#cad3e4]">
+            {deleteTarget.kind === 'image' ? (
+              <p>从当前版本移除「{deleteTarget.name}」，以前的版本仍可查看这张图。</p>
+            ) : (
+              <>
+                <p>永久删除以下 {deleteTarget.sets.length} 个图集及其历史版本。此操作无法撤销。</p>
+                <ul className="max-h-44 overflow-auto space-y-1.5 rounded-lg bg-[#0f131a] px-3 py-2">
+                  {deleteTarget.sets.map((set) => (
+                    <li key={set.assetId} className="flex justify-between gap-2">
+                      <span>{set.title}</span>
+                      <span className="shrink-0 text-[#92a2bb]">{set.imageCount} 张</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                autoFocus
+                className="ref-action"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="ref-action ref-delete-confirm"
+                disabled={deleting}
+                onClick={() => void confirmDelete()}
+              >
+                {deleting ? '处理中…' : deleteTarget.kind === 'image' ? '确认移除' : '永久删除'}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalShell>
     </section>
   );
 }

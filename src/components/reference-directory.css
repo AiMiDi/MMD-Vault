@@ -451,3 +451,19 @@
     aspect-ratio: 4 / 3;
   }
 }
+
+.ref-action.ref-delete {
+  color: #fecdd3;
+}
+.ref-action.ref-delete:hover {
+  background: #422536;
+  border-color: #9f5063;
+}
+.ref-action.ref-delete-confirm {
+  background: #a51f3b;
+  border-color: #bf3650;
+  color: #fff;
+}
+.ref-action.ref-delete-confirm:hover {
+  background: #bf2848;
+}
