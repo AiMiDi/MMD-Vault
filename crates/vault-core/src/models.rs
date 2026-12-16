@@ -636,6 +636,8 @@ pub struct ReferenceMetaRecord {
     pub asset_id: String,
     pub ref_type: String,
     pub character_name: String,
+    #[serde(default)]
+    pub skin_name: String,
     pub notes: String,
     pub updated_at: String,
 }

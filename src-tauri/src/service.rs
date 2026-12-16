@@ -44,11 +44,15 @@ use crate::v2_parts::{
 };
 use crate::v2_preview3d::{get_commit_preview_3d_v2, Preview3dQuery, Preview3dResponse};
 use crate::v2_references::{
-    commit_delete_reference_image, commit_new_reference_set, commit_uploaded_reference_image,
-    detect_reference_image_ext, filter_and_build_reference_list, hydrate_reference_dto,
-    sanitize_upload_image_name, snapshot_all_references, snapshot_single_reference,
-    stage_reference_source_images, CreateReferenceRequest, ListReferencesQuery,
-    ReferenceListResponse, ReferenceSetDto, UpdateReferenceRequest,
+    commit_create_reference_version, commit_delete_reference_image, commit_new_reference_set,
+    commit_restore_reference_version, commit_update_reference_version,
+    commit_uploaded_reference_image, detect_reference_image_ext, filter_and_build_reference_list,
+    hydrate_reference_dto, hydrate_reference_version_detail, list_reference_versions,
+    sanitize_upload_image_name, snapshot_all_references, snapshot_reference_version_detail,
+    snapshot_single_reference, stage_reference_source_images, CreateReferenceRequest,
+    CreateReferenceVersionRequest, ListReferencesQuery, ReferenceListResponse, ReferenceSetDto,
+    ReferenceVersionDetailDto, ReferenceVersionListResponse, RestoreReferenceVersionRequest,
+    UpdateReferenceRequest, UpdateReferenceVersionRequest,
 };
 use crate::v2_workspace_service::{
     build_workspace_summary_dto, check_sync_finalize_idempotent, collect_sync_prepare_db_snapshot,
@@ -3211,6 +3215,7 @@ impl AppState {
         Ok(hydrate_reference_dto(raw))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_reference_image_v2(
         &self,
         asset_id: &str,
@@ -3218,6 +3223,8 @@ impl AppState {
         file_name: Option<&str>,
         content_type: Option<&str>,
         message: Option<&str>,
+        version_label: Option<&str>,
+        replace_existing: bool,
     ) -> Result<ReferenceSetDto, ApiError> {
         if bytes.is_empty() {
             return Err(ApiError::bad_request("Reference image payload cannot be empty"));
@@ -3243,6 +3250,8 @@ impl AppState {
                 &stored,
                 &clean_name,
                 message,
+                version_label,
+                replace_existing,
             )?
         };
         Ok(hydrate_reference_dto(raw))
@@ -3272,6 +3281,7 @@ impl AppState {
                 &existing.id,
                 req.title.as_deref(),
                 req.character_name.as_deref(),
+                req.skin_name.as_deref(),
                 req.ref_type.as_deref(),
                 clean_tags.as_deref(),
                 req.notes.as_deref(),
@@ -3314,6 +3324,64 @@ impl AppState {
         let raw = {
             let engine = self.lock_engine()?;
             commit_delete_reference_image(&engine, asset_id, file_id)?
+        };
+        Ok(hydrate_reference_dto(raw))
+    }
+
+    pub fn list_reference_versions_v2(
+        &self,
+        asset_id: &str,
+    ) -> Result<ReferenceVersionListResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        list_reference_versions(&engine, asset_id)
+    }
+
+    pub fn get_reference_version_v2(
+        &self,
+        asset_id: &str,
+        version_id: &str,
+    ) -> Result<ReferenceVersionDetailDto, ApiError> {
+        let raw = {
+            let engine = self.lock_engine()?;
+            snapshot_reference_version_detail(&engine, asset_id, version_id)?
+        };
+        Ok(hydrate_reference_version_detail(raw))
+    }
+
+    pub fn create_reference_version_v2(
+        &self,
+        asset_id: &str,
+        req: CreateReferenceVersionRequest,
+    ) -> Result<ReferenceSetDto, ApiError> {
+        let raw = {
+            let engine = self.lock_engine()?;
+            commit_create_reference_version(&engine, asset_id, &req)?
+        };
+        Ok(hydrate_reference_dto(raw))
+    }
+
+    pub fn update_reference_version_v2(
+        &self,
+        asset_id: &str,
+        version_id: &str,
+        req: UpdateReferenceVersionRequest,
+    ) -> Result<ReferenceVersionDetailDto, ApiError> {
+        let raw = {
+            let engine = self.lock_engine()?;
+            commit_update_reference_version(&engine, asset_id, version_id, &req)?
+        };
+        Ok(hydrate_reference_version_detail(raw))
+    }
+
+    pub fn restore_reference_version_v2(
+        &self,
+        asset_id: &str,
+        version_id: &str,
+        req: RestoreReferenceVersionRequest,
+    ) -> Result<ReferenceSetDto, ApiError> {
+        let raw = {
+            let engine = self.lock_engine()?;
+            commit_restore_reference_version(&engine, asset_id, version_id, &req)?
         };
         Ok(hydrate_reference_dto(raw))
     }

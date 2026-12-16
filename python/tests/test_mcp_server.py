@@ -60,6 +60,7 @@ class _MockApiState:
                 "variantId": "var-ref-1",
                 "title": "安克雷奇 · 睡衣三视图",
                 "characterName": "安克雷奇",
+                "skinName": "睡衣",
                 "refType": "turnaround",
                 "tags": ["三视图", "睡衣"],
                 "notes": "官方正侧背设定",
@@ -87,6 +88,18 @@ class _MockApiState:
                 "createdAt": "2026-12-16T06:00:00Z",
                 "updatedAt": "2026-12-16T06:00:00Z",
             }
+        }
+        self.ref_versions: Dict[str, List[Dict[str, Any]]] = {
+            "ref-1": [
+                {
+                    "versionId": "ref-ver-1",
+                    "versionLabel": "v1.0",
+                    "message": "初始三视图",
+                    "isRelease": False,
+                    "createdAt": "2026-12-16T06:00:00Z",
+                    "images": [dict(self.references["ref-1"]["images"][0])],
+                }
+            ]
         }
         self.ref_seq: int = 1
 
@@ -775,14 +788,70 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
-            # --- Reference Image / Concept & 3-View Library endpoints (#202) ---
+            # --- Reference Image / Concept & 3-View Library endpoints (#202 + #233) ---
             parsed_url = urllib.parse.urlsplit(self.path)
             route_path = parsed_url.path
             query_map = urllib.parse.parse_qs(parsed_url.query)
 
+            def _record_ref_version(
+                ref_obj: Dict[str, Any],
+                images_snapshot: List[Dict[str, Any]],
+                *,
+                version_label: str | None = None,
+                message: str = "",
+                is_release: bool = False,
+            ) -> Dict[str, Any]:
+                aid_k = ref_obj["assetId"]
+                hist = state.ref_versions.setdefault(aid_k, [])
+                next_num = len(hist) + 1
+                vid = f"{aid_k}-v{next_num}"
+                lbl = version_label or f"v{next_num}"
+                cloned = [dict(im) for im in images_snapshot]
+                v_rec = {
+                    "versionId": vid,
+                    "versionLabel": lbl,
+                    "message": message,
+                    "isRelease": bool(is_release),
+                    "createdAt": f"2026-12-17T02:{next_num:02d}:00Z",
+                    "images": cloned,
+                }
+                hist.append(v_rec)
+                ref_obj["images"] = [dict(im) for im in cloned]
+                ref_obj["imageCount"] = len(cloned)
+                ref_obj["totalBytes"] = sum(int(im.get("rawSize", 0)) for im in cloned)
+                ref_obj["versionCount"] = len(hist)
+                ref_obj["activeVersionId"] = vid
+                ref_obj["activeVersionLabel"] = lbl
+                ref_obj["previewImages"] = [im["url"] for im in cloned[:2]]
+                ref_obj["coverUrl"] = ref_obj["previewImages"][0] if ref_obj["previewImages"] else None
+                ref_obj["updatedAt"] = v_rec["createdAt"]
+                return v_rec
+
+            def _build_version_detail(ref_obj: Dict[str, Any], v_rec: Dict[str, Any]) -> Dict[str, Any]:
+                imgs = [dict(im) for im in v_rec["images"]]
+                return {
+                    "assetId": ref_obj["assetId"],
+                    "variantId": ref_obj["variantId"],
+                    "title": ref_obj["title"],
+                    "characterName": ref_obj.get("characterName", ""),
+                    "skinName": ref_obj.get("skinName", ""),
+                    "refType": ref_obj.get("refType", "concept"),
+                    "versionId": v_rec["versionId"],
+                    "versionLabel": v_rec["versionLabel"],
+                    "message": v_rec.get("message", ""),
+                    "isCurrent": v_rec["versionId"] == ref_obj.get("activeVersionId"),
+                    "isRelease": bool(v_rec.get("isRelease", False)),
+                    "imageCount": len(imgs),
+                    "totalBytes": sum(int(im.get("rawSize", 0)) for im in imgs),
+                    "createdAt": v_rec["createdAt"],
+                    "coverUrl": imgs[0]["url"] if imgs else None,
+                    "images": imgs,
+                }
+
             if method == "GET" and route_path == "/api/v2/references":
                 q_kw = (query_map.get("q", [""])[0] or "").strip().lower()
                 ch_f = (query_map.get("character", [""])[0] or "").strip().lower()
+                skin_f = (query_map.get("skin", [""])[0] or "").strip()
                 rt_f = (query_map.get("refType", [""])[0] or "").strip().lower()
                 tag_f = (query_map.get("tag", [""])[0] or "").strip().lower()
                 cat_f = (query_map.get("categoryId", [""])[0] or "").strip()
@@ -791,6 +860,13 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 for ref in state.references.values():
                     if ch_f and ch_f not in str(ref.get("characterName", "")).lower():
                         continue
+                    if skin_f:
+                        ref_skin = str(ref.get("skinName", "")).strip()
+                        if skin_f == "__none__":
+                            if ref_skin != "":
+                                continue
+                        elif ref_skin.lower() != skin_f.lower():
+                            continue
                     if rt_f and str(ref.get("refType", "")).lower() != rt_f:
                         continue
                     if tag_f and not any(tag_f == str(t).lower() for t in ref.get("tags", [])):
@@ -802,6 +878,7 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                             [
                                 str(ref.get("title", "")),
                                 str(ref.get("characterName", "")),
+                                str(ref.get("skinName", "")),
                                 str(ref.get("notes", "")),
                                 " ".join(ref.get("tags") or []),
                             ]
@@ -811,6 +888,17 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                     matched.append(ref)
 
                 all_chars = sorted({r["characterName"] for r in state.references.values() if r.get("characterName")})
+                all_skins = sorted({r.get("skinName", "") for r in state.references.values() if r.get("skinName")})
+                skins_by_char: Dict[str, List[str]] = {}
+                for r in state.references.values():
+                    cn = str(r.get("characterName") or "").strip()
+                    sn = str(r.get("skinName") or "").strip()
+                    if cn and sn:
+                        lst = skins_by_char.setdefault(cn, [])
+                        if sn not in lst:
+                            lst.append(sn)
+                for cn in skins_by_char:
+                    skins_by_char[cn].sort()
                 all_types = sorted({r["refType"] for r in state.references.values() if r.get("refType")})
                 all_tags = sorted({t for r in state.references.values() for t in (r.get("tags") or [])})
                 self._send_json(
@@ -819,6 +907,8 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                         "references": matched,
                         "total": len(matched),
                         "characters": all_chars,
+                        "skins": all_skins,
+                        "skinsByCharacter": skins_by_char,
                         "refTypes": all_types,
                         "allTags": all_tags,
                     },
@@ -833,6 +923,7 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                     "variantId": f"var-{aid}",
                     "title": body["title"],
                     "characterName": body.get("characterName", ""),
+                    "skinName": body.get("skinName", ""),
                     "refType": body.get("refType", "concept"),
                     "tags": list(body.get("tags") or []),
                     "notes": body.get("notes", ""),
@@ -849,6 +940,7 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                     "updatedAt": "2026-12-16T06:30:00Z",
                 }
                 state.references[aid] = new_ref
+                state.ref_versions[aid] = []
                 self._send_json(201, new_ref)
                 return
 
@@ -873,50 +965,156 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                     self._send_json(404, {"error": f"Reference {aid} not found"})
                     return
                 fname = (query_map.get("fileName", ["image.png"])[0] or "image.png").strip()
+                msg = (query_map.get("message", [""])[0] or "").strip()
+                v_lbl = (query_map.get("versionLabel", [""])[0] or "").strip() or None
+                replace_existing = (query_map.get("replaceExisting", ["false"])[0] or "").lower() == "true"
                 digest = blake3_hex_bytes(raw_body)
                 state.blobs[digest] = (raw_body, ctype or "application/octet-stream")
-                if not any(im["blake3Hash"] == digest for im in ref["images"]):
-                    fmt = ctype.split("/", 1)[-1].upper() if "/" in ctype else "PNG"
-                    img_url = f"/api/blobs/{digest}"
-                    ref["images"].append(
-                        {
-                            "fileId": f"rf-{len(ref['images']) + 1}",
-                            "relPath": fname,
-                            "fileName": fname,
-                            "blake3Hash": digest,
-                            "rawSize": len(raw_body),
-                            "width": 512,
-                            "height": 512,
-                            "format": fmt,
-                            "url": img_url,
-                        }
-                    )
-                ref["imageCount"] = len(ref["images"])
-                ref["totalBytes"] = sum(im["rawSize"] for im in ref["images"])
-                ref["versionCount"] = int(ref.get("versionCount") or 0) + 1
-                ref["activeVersionId"] = f"{aid}-v{ref['versionCount']}"
-                ref["activeVersionLabel"] = f"v1.{ref['versionCount'] - 1}"
-                ref["previewImages"] = [im["url"] for im in ref["images"][:2]]
-                ref["coverUrl"] = ref["previewImages"][0] if ref["previewImages"] else None
+                fmt = ctype.split("/", 1)[-1].upper() if "/" in ctype else "PNG"
+                img_url = f"/api/blobs/{digest}"
+                next_imgs = [dict(im) for im in ref["images"]]
+                new_entry = {
+                    "fileId": f"rf-{len(state.ref_versions.get(aid, [])) + 1}-{len(next_imgs) + 1}",
+                    "relPath": fname,
+                    "fileName": fname,
+                    "blake3Hash": digest,
+                    "rawSize": len(raw_body),
+                    "width": 512,
+                    "height": 512,
+                    "format": fmt,
+                    "url": img_url,
+                }
+                if replace_existing:
+                    replaced = False
+                    for i, im in enumerate(next_imgs):
+                        if str(im.get("fileName", "")).lower() == fname.lower():
+                            next_imgs[i] = new_entry
+                            replaced = True
+                            break
+                    if not replaced:
+                        next_imgs.append(new_entry)
+                elif not any(im["blake3Hash"] == digest for im in next_imgs):
+                    next_imgs.append(new_entry)
+                _record_ref_version(ref, next_imgs, version_label=v_lbl, message=msg)
                 self._send_json(201, ref)
                 return
 
-            if method == "PATCH" and route_path.startswith("/api/v2/references/"):
-                aid = urllib.parse.unquote(route_path[len("/api/v2/references/") :])
-                ref = state.references.get(aid)
-                if not ref:
-                    self._send_json(404, {"error": f"Reference {aid} not found"})
+            if route_path.startswith("/api/v2/references/"):
+                rest = route_path[len("/api/v2/references/") :]
+                parts = [urllib.parse.unquote(p) for p in rest.split("/") if p]
+
+                # GET / POST /api/v2/references/:id/versions
+                if len(parts) == 2 and parts[1] == "versions":
+                    aid = parts[0]
+                    ref = state.references.get(aid)
+                    if not ref:
+                        self._send_json(404, {"error": f"Reference {aid} not found"})
+                        return
+                    if method == "GET":
+                        hist = state.ref_versions.get(aid, [])
+                        summaries = []
+                        for v_rec in reversed(hist):
+                            imgs = v_rec["images"]
+                            summaries.append(
+                                {
+                                    "versionId": v_rec["versionId"],
+                                    "versionLabel": v_rec["versionLabel"],
+                                    "message": v_rec.get("message", ""),
+                                    "isCurrent": v_rec["versionId"] == ref.get("activeVersionId"),
+                                    "isRelease": bool(v_rec.get("isRelease", False)),
+                                    "imageCount": len(imgs),
+                                    "totalBytes": sum(int(im.get("rawSize", 0)) for im in imgs),
+                                    "createdAt": v_rec["createdAt"],
+                                    "coverUrl": imgs[0]["url"] if imgs else None,
+                                    "fileNames": [im["fileName"] for im in imgs],
+                                }
+                            )
+                        self._send_json(
+                            200,
+                            {
+                                "assetId": ref["assetId"],
+                                "variantId": ref["variantId"],
+                                "title": ref["title"],
+                                "characterName": ref.get("characterName", ""),
+                                "skinName": ref.get("skinName", ""),
+                                "activeVersionId": ref.get("activeVersionId"),
+                                "activeVersionLabel": ref.get("activeVersionLabel"),
+                                "versions": summaries,
+                            },
+                        )
+                        return
+                    if method == "POST":
+                        v_lbl = (body or {}).get("versionLabel")
+                        msg = (body or {}).get("message", "")
+                        is_rel = bool((body or {}).get("isRelease", False))
+                        _record_ref_version(
+                            ref, ref["images"], version_label=v_lbl, message=msg, is_release=is_rel
+                        )
+                        self._send_json(201, ref)
+                        return
+
+                # GET / PATCH /api/v2/references/:id/versions/:version_id
+                if len(parts) == 3 and parts[1] == "versions":
+                    aid, vid = parts[0], parts[2]
+                    ref = state.references.get(aid)
+                    if not ref:
+                        self._send_json(404, {"error": f"Reference {aid} not found"})
+                        return
+                    hist = state.ref_versions.get(aid, [])
+                    v_rec = next((x for x in hist if x["versionId"] == vid), None)
+                    if not v_rec:
+                        self._send_json(404, {"error": f"Version {vid} not found for reference {aid}"})
+                        return
+                    if method == "GET":
+                        self._send_json(200, _build_version_detail(ref, v_rec))
+                        return
+                    if method == "PATCH":
+                        if "versionLabel" in (body or {}):
+                            v_rec["versionLabel"] = body["versionLabel"]
+                            if ref.get("activeVersionId") == vid:
+                                ref["activeVersionLabel"] = body["versionLabel"]
+                        if "message" in (body or {}):
+                            v_rec["message"] = body["message"]
+                        if "isRelease" in (body or {}):
+                            v_rec["isRelease"] = bool(body["isRelease"])
+                        self._send_json(200, _build_version_detail(ref, v_rec))
+                        return
+
+                # POST /api/v2/references/:id/versions/:version_id/restore
+                if len(parts) == 4 and parts[1] == "versions" and parts[3] == "restore" and method == "POST":
+                    aid, vid = parts[0], parts[2]
+                    ref = state.references.get(aid)
+                    if not ref:
+                        self._send_json(404, {"error": f"Reference {aid} not found"})
+                        return
+                    hist = state.ref_versions.get(aid, [])
+                    v_rec = next((x for x in hist if x["versionId"] == vid), None)
+                    if not v_rec:
+                        self._send_json(404, {"error": f"Version {vid} not found for reference {aid}"})
+                        return
+                    v_lbl = (body or {}).get("versionLabel")
+                    msg = (body or {}).get("message") or f"恢复自版本 {v_rec['versionLabel']}"
+                    _record_ref_version(ref, v_rec["images"], version_label=v_lbl, message=msg)
+                    self._send_json(200, ref)
                     return
-                for field in ("title", "characterName", "refType", "notes"):
-                    if field in body:
-                        ref[field] = body[field]
-                if "tags" in body:
-                    ref["tags"] = list(body["tags"])
-                if "categoryIds" in body:
-                    ref["categoryIds"] = list(body["categoryIds"])
-                ref["updatedAt"] = "2026-12-16T06:45:00Z"
-                self._send_json(200, ref)
-                return
+
+                # PATCH /api/v2/references/:id
+                if len(parts) == 1 and method == "PATCH":
+                    aid = parts[0]
+                    ref = state.references.get(aid)
+                    if not ref:
+                        self._send_json(404, {"error": f"Reference {aid} not found"})
+                        return
+                    for field in ("title", "characterName", "skinName", "refType", "notes"):
+                        if field in body:
+                            ref[field] = body[field]
+                    if "tags" in body:
+                        ref["tags"] = list(body["tags"])
+                    if "categoryIds" in body:
+                        ref["categoryIds"] = list(body["categoryIds"])
+                    ref["updatedAt"] = "2026-12-16T06:45:00Z"
+                    self._send_json(200, ref)
+                    return
 
             self._send_json(404, {"error": f"Unknown route {method} {self.path}"})
 
@@ -1018,8 +1216,13 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "get_reference_image",
         "delete_reference_image",
         "delete_reference_set",
+        "list_reference_versions",
+        "get_reference_version",
+        "create_reference_version",
+        "update_reference_version",
+        "restore_reference_version",
     }
-    assert len(tools) == 33
+    assert len(tools) == 38
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1158,7 +1361,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 33
+    assert len(json.loads(lines[1])["result"]["tools"]) == 38
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -2103,6 +2306,195 @@ def test_mcp_get_reference_image_multimodal_deterministic_and_original(mock_api)
     orig_meta = json.loads(orig_blocks[1]["text"])
     assert orig_meta["originalReturned"] is True
     assert orig_meta["width"] == 1600 and orig_meta["height"] == 900
+    assert orig_meta["skinName"] == "睡衣"
+    assert orig_meta["versionId"] == "ref-ver-1"
+    assert orig_meta["versionLabel"] == "v1.0"
+
+
+def test_mcp_reference_versioning_historical_image_and_skin_classification(mock_api, tmp_path: Path):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    def call_json(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = call_raw(req_id, name, args)
+        assert "result" in resp, resp
+        assert resp["result"]["isError"] is False, resp["result"]["content"][0]["text"]
+        assert len(resp["result"]["content"]) == 1
+        assert resp["result"]["content"][0]["type"] == "text"
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. Create a set with skinName + an unassigned-skin set and verify skin filtering & skinsByCharacter
+    v1_png = tmp_path / "turnaround.png"
+    v2_png = tmp_path / "turnaround_v2.png"
+    v1_bytes = SAMPLE_REF_PNG_BYTES  # 1600x900 dark-ink center on transparent bg
+    # Create a visually distinct 800x600 solid crimson PNG for v2 replacement
+    v2_im = Image.new("RGBA", (800, 600), (220, 20, 40, 255))
+    v2_buf = io.BytesIO()
+    v2_im.save(v2_buf, format="PNG")
+    v2_bytes = v2_buf.getvalue()
+    v1_png.write_bytes(v1_bytes)
+    v2_png.write_bytes(v2_bytes)
+
+    created = call_json(
+        701,
+        "create_reference_set",
+        {
+            "title": "安克雷奇 · 舟畔共明月三视图",
+            "characterName": "安克雷奇",
+            "skinName": "舟畔共明月",
+            "refType": "turnaround",
+            "imagePaths": [str(v1_png)],
+            "message": "初版三视图",
+        },
+    )
+    aid = created["assetId"]
+    v1_id = created["activeVersionId"]
+    assert created["skinName"] == "舟畔共明月"
+    assert created["imageCount"] == 1
+
+    unassigned = call_json(
+        702,
+        "create_reference_set",
+        {"title": "未分皮肤草图", "characterName": "安克雷奇", "refType": "concept"},
+    )
+    assert unassigned["skinName"] == ""
+
+    # Filter by skin + check skinsByCharacter
+    by_skin = call_json(703, "list_references", {"character": "安克雷奇", "skin": "舟畔共明月"})
+    assert by_skin["total"] == 1
+    assert by_skin["references"][0]["assetId"] == aid
+    assert "舟畔共明月" in by_skin["skins"]
+    assert "舟畔共明月" in by_skin["skinsByCharacter"]["安克雷奇"]
+    assert "睡衣" in by_skin["skinsByCharacter"]["安克雷奇"]
+
+    by_none = call_json(704, "list_references", {"character": "安克雷奇", "skin": "__none__"})
+    assert by_none["total"] == 1
+    assert by_none["references"][0]["assetId"] == unassigned["assetId"]
+
+    # update_reference_meta supports updating skinName
+    patched_meta = call_json(705, "update_reference_meta", {"assetId": unassigned["assetId"], "skinName": "泳装"})
+    assert patched_meta["skinName"] == "泳装"
+
+    # 2. Replace same filename as v2 (replaceExisting=True + versionLabel="v2") while preserving v1 intact!
+    replaced = call_json(
+        706,
+        "upload_reference_image",
+        {
+            "assetId": aid,
+            "imagePath": str(v2_png),
+            "fileName": "turnaround.png",
+            "versionLabel": "v2",
+            "replaceExisting": True,
+            "message": "重绘正面比例",
+        },
+    )
+    v2_id = replaced["activeVersionId"]
+    assert v2_id != v1_id
+    assert replaced["activeVersionLabel"] == "v2"
+    assert replaced["imageCount"] == 1
+    assert replaced["images"][0]["fileName"] == "turnaround.png"
+    assert replaced["images"][0]["blake3Hash"] == blake3_hex_bytes(v2_bytes)
+    assert "replaceExisting=true" in state.requests[-1][1]
+    assert "versionLabel=v2" in state.requests[-1][1]
+
+    # 3. list_reference_versions & get_reference_version (ZERO base64, newest-first)
+    ver_list = call_json(707, "list_reference_versions", {"assetId": aid})
+    assert ver_list["skinName"] == "舟畔共明月"
+    assert len(ver_list["versions"]) == 2
+    assert ver_list["versions"][0]["versionId"] == v2_id
+    assert ver_list["versions"][0]["isCurrent"] is True
+    assert ver_list["versions"][1]["versionId"] == v1_id
+    assert ver_list["versions"][1]["isCurrent"] is False
+
+    v1_detail = call_json(708, "get_reference_version", {"assetId": aid, "versionId": v1_id})
+    assert v1_detail["versionId"] == v1_id
+    assert v1_detail["isCurrent"] is False
+    assert v1_detail["images"][0]["blake3Hash"] == SAMPLE_REF_PNG_HASH
+
+    # 4. get_reference_image(versionId=v1_id) inspects HISTORICAL v1 image with deterministic MCP type:image block!
+    hist_resp1 = call_raw(
+        709,
+        "get_reference_image",
+        {"assetId": aid, "versionId": v1_id, "maxWidth": 512, "format": "jpeg", "quality": 85},
+    )
+    hist_resp2 = call_raw(
+        710,
+        "get_reference_image",
+        {"assetId": aid, "versionId": v1_id, "maxWidth": 512, "format": "jpeg", "quality": 85},
+    )
+    assert hist_resp1["result"]["isError"] is False
+    h_blocks = hist_resp1["result"]["content"]
+    assert len(h_blocks) == 2
+    assert h_blocks[0]["type"] == "image" and h_blocks[0]["mimeType"] == "image/jpeg"
+    assert h_blocks[0]["data"] == hist_resp2["result"]["content"][0]["data"]
+    h_meta = json.loads(h_blocks[1]["text"])
+    assert h_meta["versionId"] == v1_id
+    assert h_meta["skinName"] == "舟畔共明月"
+    assert h_meta["originalWidth"] == 1600 and h_meta["originalHeight"] == 900
+    assert h_meta["width"] == 512 and h_meta["height"] == 288
+
+    # Confirm current (v2) image is visually different (crimson 800x600 -> 512x384)
+    cur_resp = call_raw(
+        711,
+        "get_reference_image",
+        {"assetId": aid, "maxWidth": 512, "format": "jpeg", "quality": 85},
+    )
+    cur_blocks = cur_resp["result"]["content"]
+    cur_meta = json.loads(cur_blocks[1]["text"])
+    assert cur_meta["versionId"] == v2_id
+    assert cur_meta["versionLabel"] == "v2"
+    assert cur_meta["width"] == 512 and cur_meta["height"] == 384
+    assert cur_blocks[0]["data"] != h_blocks[0]["data"]
+
+    # 5. create_reference_version + update_reference_version + restore_reference_version
+    snap = call_json(
+        712,
+        "create_reference_version",
+        {"assetId": aid, "versionLabel": "v2.0-定稿", "message": "定稿备份", "isRelease": True},
+    )
+    v3_id = snap["activeVersionId"]
+    assert snap["activeVersionLabel"] == "v2.0-定稿"
+    assert snap["versionCount"] == 3
+
+    upd_v = call_json(
+        713,
+        "update_reference_version",
+        {"assetId": aid, "versionId": v3_id, "message": "已核对全部比例", "isRelease": False},
+    )
+    assert upd_v["message"] == "已核对全部比例"
+    assert upd_v["isRelease"] is False
+
+    # Empty update_reference_version rejected with -32602
+    bad_uv = call_raw(714, "update_reference_version", {"assetId": aid, "versionId": v3_id})
+    assert bad_uv["error"]["code"] == -32602
+
+    restored = call_json(
+        715,
+        "restore_reference_version",
+        {"assetId": aid, "versionId": v1_id, "versionLabel": "v4-restore", "message": "回退到初版三视图"},
+    )
+    assert restored["versionCount"] == 4
+    assert restored["activeVersionLabel"] == "v4-restore"
+    assert restored["images"][0]["blake3Hash"] == SAMPLE_REF_PNG_HASH
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("GET", f"/api/v2/references/{aid}/versions") in seen
+    assert ("GET", f"/api/v2/references/{aid}/versions/{v1_id}") in seen
+    assert ("POST", f"/api/v2/references/{aid}/versions") in seen
+    assert ("PATCH", f"/api/v2/references/{aid}/versions/{v3_id}") in seen
+    assert ("POST", f"/api/v2/references/{aid}/versions/{v1_id}/restore") in seen
 
 
 def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: Path):
@@ -2128,8 +2520,9 @@ def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: P
     img2.write_bytes(b"RIFF\x10\x00\x00\x00WEBP" + b"cli-side")
     img3.write_bytes(b"\xff\xd8\xff\xe0" + b"cli-hair")
 
-    p_list = run_mv("refs", "--character", "安克雷奇", "--type", "turnaround")
+    p_list = run_mv("refs", "--character", "安克雷奇", "--skin", "睡衣", "--type", "turnaround")
     assert "安克雷奇 · 睡衣三视图" in p_list.stdout
+    assert "睡衣" in p_list.stdout
 
     p_create = run_mv(
         "ref-create",
@@ -2137,6 +2530,8 @@ def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: P
         "安克雷奇 · 发型细节",
         "--character",
         "安克雷奇",
+        "--skin",
+        "睡衣",
         "--type",
         "hair",
         "--tags",
@@ -2150,19 +2545,34 @@ def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: P
     )
     created = json.loads(p_create.stdout)
     assert created["assetId"] == "ref-2"
+    assert created["skinName"] == "睡衣"
     assert created["refType"] == "hair"
     assert created["imageCount"] == 2
+    v_before_replace = created["activeVersionId"]
 
-    p_up = run_mv("ref-upload", "ref-2", "--file", str(img3), "--json")
+    p_up = run_mv(
+        "ref-upload",
+        "ref-2",
+        "--file",
+        str(img3),
+        "--file-name",
+        "sheet_front.png",
+        "--version-label",
+        "v3-revised",
+        "--replace",
+        "--json",
+    )
     uploaded = json.loads(p_up.stdout)
-    assert uploaded["imageCount"] == 3
-    assert uploaded["images"][-1]["fileName"] == "sheet_hair.jpg"
+    assert uploaded["imageCount"] == 2
+    assert uploaded["activeVersionLabel"] == "v3-revised"
 
     p_upd = run_mv(
         "ref-update",
         "ref-2",
         "--title",
         "安克雷奇 · 发型精修参考",
+        "--skin",
+        "舟畔共明月",
         "--type",
         "face",
         "--tags",
@@ -2171,12 +2581,27 @@ def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: P
         "已补全侧面发束",
     )
     assert "安克雷奇 · 发型精修参考" in p_upd.stdout
+    assert "舟畔共明月" in p_upd.stdout
     assert "五官表情" in p_upd.stdout
+
+    p_vers = run_mv("ref-versions", "ref-2")
+    assert "v3-revised" in p_vers.stdout
+
+    p_vdet = run_mv("ref-version", "ref-2", v_before_replace)
+    assert "sheet_front.png" in p_vdet.stdout
+
+    p_snap = run_mv("ref-snapshot", "ref-2", "--version-label", "v4-release", "-m", "定稿", "--release", "--json")
+    assert json.loads(p_snap.stdout)["activeVersionLabel"] == "v4-release"
+
+    p_rest = run_mv("ref-restore", "ref-2", v_before_replace, "-m", "回滚测试", "--json")
+    assert json.loads(p_rest.stdout)["versionCount"] == 5
 
     fetched_jpg = tmp_path / "fetched_front.jpg"
     p_fetch = run_mv(
         "ref-fetch",
         "ref-1",
+        "--version-id",
+        "ref-ver-1",
         "--index",
         "0",
         "--max-width",
@@ -2189,6 +2614,8 @@ def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: P
     )
     fetch_obj = json.loads(p_fetch.stdout)
     assert fetch_obj["ok"] is True
+    assert fetch_obj["versionId"] == "ref-ver-1"
+    assert fetch_obj["skinName"] == "睡衣"
     assert fetch_obj["width"] == 512 and fetch_obj["height"] == 288
     assert fetch_obj["mimeType"] == "image/jpeg"
     assert fetched_jpg.is_file() and fetched_jpg.read_bytes().startswith(b"\xff\xd8\xff")

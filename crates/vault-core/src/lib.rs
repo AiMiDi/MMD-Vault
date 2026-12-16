@@ -2107,4 +2107,82 @@ mod tests {
         assert_eq!(asset_after.category_ids, vec![child_cat.id.clone()]);
         assert_eq!(asset_after.version_count, 2);
     }
+
+    #[test]
+    fn reference_meta_skin_name_migration_from_legacy_db() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let db_path = vault_root.join("vault.db");
+
+        // Open once to seed schema, then recreate legacy `reference_meta` WITHOUT `skin_name`
+        // to simulate upgrading an existing database from before #233.
+        let legacy_asset_id = {
+            let engine = VaultEngine::open(&vault_root).unwrap();
+            let (aid, _) = engine
+                .db()
+                .create_reference_asset(
+                    "旧库三视图",
+                    "references/legacy",
+                    "reference",
+                    &["三视图".to_string()],
+                    Some("turnaround"),
+                    "安克雷奇",
+                    "",
+                    "旧库备注",
+                )
+                .unwrap();
+            let conn = engine.db().connection();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_reference_meta_char_skin;
+                 CREATE TABLE reference_meta_old (
+                     asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                     ref_type TEXT NOT NULL DEFAULT 'concept',
+                     character_name TEXT NOT NULL DEFAULT '',
+                     notes TEXT NOT NULL DEFAULT '',
+                     updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO reference_meta_old (asset_id, ref_type, character_name, notes, updated_at)
+                 SELECT asset_id, ref_type, character_name, notes, updated_at FROM reference_meta;
+                 DROP TABLE reference_meta;
+                 ALTER TABLE reference_meta_old RENAME TO reference_meta;",
+            )
+            .unwrap();
+            aid
+        };
+
+        assert!(db_path.is_file());
+        // Re-opening must run PRAGMA table_info + ALTER TABLE ADD COLUMN skin_name cleanly
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let meta = engine
+            .db()
+            .get_reference_meta(&legacy_asset_id)
+            .unwrap()
+            .expect("legacy reference_meta row must survive migration");
+        assert_eq!(meta.character_name, "安克雷奇");
+        assert_eq!(meta.skin_name, "");
+        assert_eq!(meta.notes, "旧库备注");
+
+        // Updating skin_name persists cleanly and surfaces on get_asset_record
+        engine
+            .db()
+            .update_reference_asset(
+                &legacy_asset_id,
+                None,
+                None,
+                Some("睡衣"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let meta_after = engine
+            .db()
+            .get_reference_meta(&legacy_asset_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_after.skin_name, "睡衣");
+        let asset_rec = engine.db().get_asset_record(&legacy_asset_id).unwrap();
+        assert_eq!(asset_rec.character_name.as_deref(), Some("安克雷奇"));
+        assert_eq!(asset_rec.skin_name.as_deref(), Some("睡衣"));
+    }
 }

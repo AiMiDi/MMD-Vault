@@ -498,6 +498,7 @@ impl VaultDb {
                 asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
                 ref_type TEXT NOT NULL DEFAULT 'concept',
                 character_name TEXT NOT NULL DEFAULT '',
+                skin_name TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
@@ -511,6 +512,11 @@ impl VaultDb {
         self.ensure_column("categories", "color", "TEXT NOT NULL DEFAULT '#38bdf8'")?;
         self.ensure_column("categories", "icon", "TEXT NOT NULL DEFAULT 'folder'")?;
         self.ensure_column("variants", "secondary_thumbnail_path", "TEXT")?;
+        self.ensure_column("reference_meta", "skin_name", "TEXT NOT NULL DEFAULT ''")?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reference_meta_char_skin ON reference_meta(character_name, skin_name)",
+            [],
+        )?;
 
         self.run_v2_idempotent_backfills()?;
         Ok(())
@@ -1692,6 +1698,35 @@ impl VaultDb {
         self.get_version(version_id)
     }
 
+    pub fn update_version_metadata(
+        &self,
+        version_id: &str,
+        version_label: Option<&str>,
+        message: Option<&str>,
+        is_release: Option<bool>,
+    ) -> VaultResult<Version> {
+        let existing = self.get_version(version_id)?;
+        let final_label = version_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(existing.version_label);
+        let final_message = message
+            .map(|s| s.trim().to_string())
+            .unwrap_or(existing.message);
+        let final_release = is_release.unwrap_or(existing.is_release);
+        self.conn.execute(
+            "UPDATE versions SET version_label = ?1, message = ?2, is_release = ?3 WHERE id = ?4",
+            params![
+                final_label,
+                final_message,
+                if final_release { 1 } else { 0 },
+                version_id
+            ],
+        )?;
+        self.get_version(version_id)
+    }
+
     pub fn delete_version(&self, version_id: &str) -> VaultResult<()> {
         let v = self.get_version(version_id)?;
         // Refuse deleting a version still referenced by a protected tag/branch
@@ -1807,7 +1842,7 @@ impl VaultDb {
 
         let (
             mut character_name,
-            skin_name,
+            mut skin_name,
             work_dir,
             thumbnail_path,
             secondary_thumbnail_path,
@@ -1840,8 +1875,19 @@ impl VaultDb {
                 } else {
                     Some(c.to_string())
                 };
-            } else if character_name.as_deref() == Some("_参考图库") {
-                character_name = None;
+                let s = rmeta.skin_name.trim();
+                skin_name = if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                };
+            } else {
+                if character_name.as_deref() == Some("_参考图库") {
+                    character_name = None;
+                }
+                if skin_name.as_deref() == Some("参考图集") {
+                    skin_name = None;
+                }
             }
         }
 
@@ -3739,6 +3785,7 @@ impl VaultDb {
         tags: &[String],
         ref_type: Option<&str>,
         character_name: &str,
+        skin_name: &str,
         notes: &str,
     ) -> VaultResult<(String, String)> {
         let clean_title = title.trim();
@@ -3786,7 +3833,13 @@ impl VaultDb {
         )?;
 
         let clean_type = Self::normalize_ref_type(ref_type);
-        self.upsert_reference_meta(&id, &clean_type, character_name.trim(), notes.trim())?;
+        self.upsert_reference_meta(
+            &id,
+            &clean_type,
+            character_name.trim(),
+            skin_name.trim(),
+            notes.trim(),
+        )?;
         Ok((id.clone(), id))
     }
 
@@ -3795,26 +3848,30 @@ impl VaultDb {
         asset_id: &str,
         ref_type: &str,
         character_name: &str,
+        skin_name: &str,
         notes: &str,
     ) -> VaultResult<ReferenceMetaRecord> {
         let now = Utc::now().to_rfc3339();
         let clean_type = Self::normalize_ref_type(Some(ref_type));
         let clean_char = character_name.trim().to_string();
+        let clean_skin = skin_name.trim().to_string();
         let clean_notes = notes.trim().to_string();
         self.conn.execute(
-            "INSERT INTO reference_meta (asset_id, ref_type, character_name, notes, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO reference_meta (asset_id, ref_type, character_name, skin_name, notes, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(asset_id) DO UPDATE SET
                ref_type = excluded.ref_type,
                character_name = excluded.character_name,
+               skin_name = excluded.skin_name,
                notes = excluded.notes,
                updated_at = excluded.updated_at",
-            params![asset_id, clean_type, clean_char, clean_notes, now],
+            params![asset_id, clean_type, clean_char, clean_skin, clean_notes, now],
         )?;
         Ok(ReferenceMetaRecord {
             asset_id: asset_id.to_string(),
             ref_type: clean_type,
             character_name: clean_char,
+            skin_name: clean_skin,
             notes: clean_notes,
             updated_at: now,
         })
@@ -3824,7 +3881,7 @@ impl VaultDb {
         let row = self
             .conn
             .query_row(
-                "SELECT asset_id, ref_type, character_name, notes, updated_at
+                "SELECT asset_id, ref_type, character_name, skin_name, notes, updated_at
                  FROM reference_meta WHERE asset_id = ?1",
                 params![asset_id],
                 |r| {
@@ -3832,8 +3889,9 @@ impl VaultDb {
                         asset_id: r.get(0)?,
                         ref_type: r.get(1)?,
                         character_name: r.get(2)?,
-                        notes: r.get(3)?,
-                        updated_at: r.get(4)?,
+                        skin_name: r.get(3)?,
+                        notes: r.get(4)?,
+                        updated_at: r.get(5)?,
                     })
                 },
             )
@@ -3843,15 +3901,16 @@ impl VaultDb {
 
     pub fn list_all_reference_meta(&self) -> VaultResult<HashMap<String, ReferenceMetaRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT asset_id, ref_type, character_name, notes, updated_at FROM reference_meta",
+            "SELECT asset_id, ref_type, character_name, skin_name, notes, updated_at FROM reference_meta",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ReferenceMetaRecord {
                 asset_id: r.get(0)?,
                 ref_type: r.get(1)?,
                 character_name: r.get(2)?,
-                notes: r.get(3)?,
-                updated_at: r.get(4)?,
+                skin_name: r.get(3)?,
+                notes: r.get(4)?,
+                updated_at: r.get(5)?,
             })
         })?;
         let mut map = HashMap::new();
@@ -3860,6 +3919,16 @@ impl VaultDb {
             map.insert(rec.asset_id.clone(), rec);
         }
         Ok(map)
+    }
+
+    /// Updates `assets.updated_at` timestamp for an existing asset.
+    pub fn touch_asset_updated_at(&self, asset_id: &str) -> VaultResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE assets SET updated_at = ?1 WHERE id = ?2",
+            params![now, asset_id],
+        )?;
+        Ok(())
     }
 
     /// Updates `assets.kind` for an existing asset (e.g. during sync finalize).
@@ -3883,6 +3952,7 @@ impl VaultDb {
         asset_id_or_variant: &str,
         title: Option<&str>,
         character_name: Option<&str>,
+        skin_name: Option<&str>,
         ref_type: Option<&str>,
         tags: Option<&[String]>,
         notes: Option<&str>,
@@ -3928,12 +3998,22 @@ impl VaultDb {
             .map(|s| s.trim().to_string())
             .or_else(|| existing_meta.as_ref().map(|m| m.character_name.clone()))
             .unwrap_or_default();
+        let final_skin = skin_name
+            .map(|s| s.trim().to_string())
+            .or_else(|| existing_meta.as_ref().map(|m| m.skin_name.clone()))
+            .unwrap_or_default();
         let final_notes = notes
             .map(|s| s.trim().to_string())
             .or_else(|| existing_meta.as_ref().map(|m| m.notes.clone()))
             .unwrap_or_default();
 
-        self.upsert_reference_meta(&asset_id, &final_type, &final_char, &final_notes)?;
+        self.upsert_reference_meta(
+            &asset_id,
+            &final_type,
+            &final_char,
+            &final_skin,
+            &final_notes,
+        )?;
         self.conn.execute(
             "UPDATE assets SET updated_at = ?1 WHERE id = ?2",
             params![now, asset_id],

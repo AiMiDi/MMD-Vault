@@ -21,7 +21,9 @@ use crate::v2_media::{PreviewAudioPairingsRequest, SaveMediaTracksRequest};
 use crate::v2_parts::{ExtractPartRequest, IndexPartsRequest, SearchPartsQuery};
 use crate::v2_preview3d::Preview3dQuery;
 use crate::v2_references::{
-    CreateReferenceRequest, ListReferencesQuery, UpdateReferenceRequest, UploadReferenceImageQuery,
+    CreateReferenceRequest, CreateReferenceVersionRequest, ListReferencesQuery,
+    RestoreReferenceVersionRequest, UpdateReferenceRequest, UpdateReferenceVersionRequest,
+    UploadReferenceImageQuery,
 };
 use crate::v2_streaming::body_from_blocking_reader;
 use crate::v2_workspace_service::{
@@ -350,7 +352,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             "/api/v2/assets/:id/categories",
             put(handle_v2_set_asset_categories),
         )
-        // Reference Image / Concept & 3-View Library (#202)
+        // Reference Image / Concept & 3-View Library (#202, #233)
         .route(
             "/api/v2/references",
             get(handle_v2_list_references).post(handle_v2_create_reference),
@@ -362,6 +364,18 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route(
             "/api/v2/references/:id/images/:file_id",
             delete(handle_v2_delete_reference_image),
+        )
+        .route(
+            "/api/v2/references/:id/versions",
+            get(handle_v2_list_reference_versions).post(handle_v2_create_reference_version),
+        )
+        .route(
+            "/api/v2/references/:id/versions/:version_id",
+            get(handle_v2_get_reference_version).patch(handle_v2_update_reference_version),
+        )
+        .route(
+            "/api/v2/references/:id/versions/:version_id/restore",
+            post(handle_v2_restore_reference_version),
         )
         .merge(blob_routes)
         .layer(middleware::from_fn_with_state(
@@ -1615,6 +1629,8 @@ async fn handle_v2_upload_reference_image(
             query.file_name.as_deref(),
             content_type.as_deref(),
             query.message.as_deref(),
+            query.version_label.as_deref(),
+            query.replace_existing.unwrap_or(false),
         )
     })
     .await?;
@@ -1643,5 +1659,52 @@ async fn handle_v2_delete_reference_image(
     AxumPath((id, file_id)): AxumPath<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.delete_reference_image_v2(&id, &file_id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_list_reference_versions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_reference_versions_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_get_reference_version(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, version_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_reference_version_v2(&id, &version_id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_create_reference_version(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    req: Option<Json<CreateReferenceVersionRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let body = req.map(|Json(r)| r).unwrap_or_default();
+    let res = run_blocking(move || state.create_reference_version_v2(&id, body)).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_update_reference_version(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, version_id)): AxumPath<(String, String)>,
+    Json(req): Json<UpdateReferenceVersionRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res =
+        run_blocking(move || state.update_reference_version_v2(&id, &version_id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_restore_reference_version(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, version_id)): AxumPath<(String, String)>,
+    req: Option<Json<RestoreReferenceVersionRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let body = req.map(|Json(r)| r).unwrap_or_default();
+    let res =
+        run_blocking(move || state.restore_reference_version_v2(&id, &version_id, body)).await?;
     Ok(Json(res))
 }

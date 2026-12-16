@@ -170,6 +170,11 @@ pub fn run_tauri_desktop(
             tauri_commands::update_reference_v2,
             tauri_commands::delete_reference_v2,
             tauri_commands::delete_reference_image_v2,
+            tauri_commands::list_reference_versions_v2,
+            tauri_commands::get_reference_version_v2,
+            tauri_commands::create_reference_version_v2,
+            tauri_commands::update_reference_version_v2,
+            tauri_commands::restore_reference_version_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3695,5 +3700,305 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reference_versions_skin_subclassification_replace_and_non_destructive_rollback() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let work_root = tmp.path().join("models");
+        fs::create_dir_all(&work_root).unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&work_root)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let make_png = |w: u32, h: u32, marker: u8| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            b.extend_from_slice(&13u32.to_be_bytes());
+            b.extend_from_slice(b"IHDR");
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0]);
+            b.extend_from_slice(&[0, 0, 0, marker]);
+            b
+        };
+        let front_v1 = make_png(1024, 1024, 11);
+        let side_v1 = make_png(1024, 1024, 22);
+        let front_v2 = make_png(2048, 1536, 33);
+
+        // 1. Create 3 reference sets under same character with different skins + unassigned skin
+        let (st, ref_pajama) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "安克雷奇 睡衣三视图",
+                "characterName": "安克雷奇",
+                "skinName": "睡衣",
+                "refType": "turnaround",
+                "tags": ["三视图"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create pajama ref failed: {ref_pajama}");
+        assert_eq!(ref_pajama["skinName"], "睡衣");
+        let ref_id = ref_pajama["assetId"].as_str().unwrap().to_string();
+
+        let (st, ref_wedding) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "安克雷奇 婚纱设定",
+                "characterName": "安克雷奇",
+                "skinName": "婚纱",
+                "refType": "outfit"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let wedding_id = ref_wedding["assetId"].as_str().unwrap().to_string();
+
+        let (st, ref_unassigned) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "安克雷奇 通用脸部参考",
+                "characterName": "安克雷奇",
+                "refType": "face"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(ref_unassigned["skinName"], "");
+        let unassigned_id = ref_unassigned["assetId"].as_str().unwrap().to_string();
+
+        // 2. Verify skin facets (`skins`, `skinsByCharacter`) & `skin` / `__none__` filtering
+        let (st, list_all) = json_request(&app, "GET", "/api/v2/references", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_all["total"], 3);
+        assert_eq!(list_all["skins"], json!(["婚纱", "睡衣"]));
+        assert_eq!(
+            list_all["skinsByCharacter"]["安克雷奇"],
+            json!(["婚纱", "睡衣"])
+        );
+
+        let (st, list_pajama) = json_request(
+            &app,
+            "GET",
+            "/api/v2/references?character=%E5%AE%89%E5%85%8B%E9%9B%B7%E5%A5%87&skin=%E7%9D%A1%E8%A1%A3",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_pajama["total"], 1);
+        assert_eq!(list_pajama["references"][0]["assetId"], ref_id);
+        // Facet tree remains populated even when filtered!
+        assert_eq!(
+            list_pajama["skinsByCharacter"]["安克雷奇"],
+            json!(["婚纱", "睡衣"])
+        );
+
+        let (st, list_none_skin) = json_request(
+            &app,
+            "GET",
+            "/api/v2/references?character=%E5%AE%89%E5%85%8B%E9%9B%B7%E5%A5%87&skin=__none__",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_none_skin["total"], 1);
+        assert_eq!(list_none_skin["references"][0]["assetId"], unassigned_id);
+
+        // PATCH updates skinName cleanly
+        let (st, patched) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/references/{unassigned_id}"),
+            Some(json!({ "skinName": "默认皮肤" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(patched["skinName"], "默认皮肤");
+
+        // 3. Upload v1 images (`front.png`, `side.png`)
+        let upload_img = |uri: String, bytes: Vec<u8>| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header("content-type", "image/png")
+                    .body(Body::from(bytes))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let raw = resp.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                (status, val)
+            }
+        };
+
+        let (st, up1) = upload_img(
+            format!("/api/v2/references/{ref_id}/images?fileName=front.png&versionLabel=v1.0&message=v1_front"),
+            front_v1.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "up1 failed: {up1}");
+        let front_v1_hash = up1["images"][0]["blake3Hash"].as_str().unwrap().to_string();
+
+        let (st, up2) = upload_img(
+            format!("/api/v2/references/{ref_id}/images?fileName=side.png&versionLabel=v1.1&message=v1_side"),
+            side_v1.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "up2 failed: {up2}");
+        assert_eq!(up2["imageCount"], 2);
+        let ver_v1_1_id = up2["activeVersionId"].as_str().unwrap().to_string();
+
+        // 4. Replace `front.png` in-place via `replaceExisting=true` -> creates v2.0 WITHOUT losing v1.1!
+        let (st, up_replace) = upload_img(
+            format!(
+                "/api/v2/references/{ref_id}/images?fileName=front.png&replaceExisting=true&versionLabel=v2.0&message=redraw_front"
+            ),
+            front_v2.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "replace upload failed: {up_replace}");
+        assert_eq!(up_replace["imageCount"], 2);
+        assert_eq!(up_replace["activeVersionLabel"], "v2.0");
+        let replaced_front = up_replace["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|img| img["fileName"] == "front.png")
+            .expect("front.png should be replaced in place without _2 suffix");
+        assert_eq!(replaced_front["width"], 2048);
+        assert_eq!(replaced_front["height"], 1536);
+        let front_v2_hash = replaced_front["blake3Hash"].as_str().unwrap().to_string();
+        assert_ne!(front_v2_hash, front_v1_hash);
+
+        // 5. GET /api/v2/references/:id/versions returns newest-first timeline
+        let (st, ver_list) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/references/{ref_id}/versions"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "list versions failed: {ver_list}");
+        assert_eq!(ver_list["skinName"], "睡衣");
+        assert_eq!(ver_list["activeVersionLabel"], "v2.0");
+        let versions_arr = ver_list["versions"].as_array().unwrap();
+        assert_eq!(versions_arr.len(), 3);
+        assert_eq!(versions_arr[0]["versionLabel"], "v2.0");
+        assert_eq!(versions_arr[0]["isCurrent"], true);
+        assert_eq!(versions_arr[1]["versionId"], ver_v1_1_id);
+        assert_eq!(versions_arr[1]["isCurrent"], false);
+
+        // 6. GET /api/v2/references/:id/versions/:versionId inspects v1.1 historical bytes cleanly
+        let (st, hist_detail) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/references/{ref_id}/versions/{ver_v1_1_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "get version detail failed: {hist_detail}");
+        assert_eq!(hist_detail["isCurrent"], false);
+        assert_eq!(hist_detail["imageCount"], 2);
+        let hist_front = hist_detail["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|img| img["fileName"] == "front.png")
+            .unwrap();
+        assert_eq!(hist_front["blake3Hash"], front_v1_hash);
+        assert_eq!(hist_front["width"], 1024);
+        assert_eq!(hist_front["height"], 1024);
+
+        // Cross-asset version lookup MUST return 404
+        let (st, _) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/references/{wedding_id}/versions/{ver_v1_1_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 7. POST /api/v2/references/:id/versions creates explicit release snapshot
+        let (st, snap) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/references/{ref_id}/versions"),
+            Some(json!({
+                "versionLabel": "v2.0-final",
+                "message": "定稿快照",
+                "isRelease": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create snapshot failed: {snap}");
+        assert_eq!(snap["activeVersionLabel"], "v2.0-final");
+        assert_eq!(snap["versionCount"], 4);
+
+        // 8. PATCH /api/v2/references/:id/versions/:versionId updates annotation & release flag
+        let (st, patched_ver) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/references/{ref_id}/versions/{ver_v1_1_id}"),
+            Some(json!({
+                "versionLabel": "v1.1-baseline",
+                "message": "初版三视图基线",
+                "isRelease": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "patch version failed: {patched_ver}");
+        assert_eq!(patched_ver["versionLabel"], "v1.1-baseline");
+        assert_eq!(patched_ver["message"], "初版三视图基线");
+        assert_eq!(patched_ver["isRelease"], true);
+
+        // 9. POST /api/v2/references/:id/versions/:versionId/restore performs non-destructive rollback
+        let (st, restored) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/references/{ref_id}/versions/{ver_v1_1_id}/restore"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "restore version failed: {restored}");
+        assert_eq!(restored["versionCount"], 5);
+        assert_eq!(restored["imageCount"], 2);
+        let restored_front = restored["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|img| img["fileName"] == "front.png")
+            .unwrap();
+        assert_eq!(restored_front["blake3Hash"], front_v1_hash);
+        assert_eq!(restored_front["width"], 1024);
+        assert_eq!(
+            restored["coverUrl"],
+            format!("/api/blobs/{front_v1_hash}")
+        );
+
+        // All 5 versions remain in history and newest restore commit carries default restore message
+        let (st, final_vers) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/references/{ref_id}/versions"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let final_arr = final_vers["versions"].as_array().unwrap();
+        assert_eq!(final_arr.len(), 5);
+        assert_eq!(final_arr[0]["isCurrent"], true);
+        assert_eq!(final_arr[0]["message"], "恢复自版本 v1.1-baseline");
+        assert!(final_arr.iter().any(|v| v["versionLabel"] == "v2.0-final" && v["isRelease"] == true));
     }
 }

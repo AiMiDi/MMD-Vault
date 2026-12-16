@@ -52,6 +52,7 @@ export function ReferenceDirectory({
   const [tab, setTab] = useState('角色');
   const [query, setQuery] = useState('');
   const [closed, setClosed] = useState<string[]>([]);
+  const [closedChars, setClosedChars] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
   const [parent, setParent] = useState('');
   const [name, setName] = useState('');
@@ -59,7 +60,9 @@ export function ReferenceDirectory({
   const match = (s: string) => s.toLowerCase().includes(query.trim().toLowerCase());
   const choose = (changes: Partial<ReferenceFilter>) => onChange({ ...filters, ...changes });
   const all = filters === allRefs;
-  const characters = index.characters.filter((c) => c.name && match(c.name));
+  const characters = index.characters.filter(
+    (c) => c.name && (match(c.name) || c.skins.some((s) => s.name && match(s.name))),
+  );
   const groups = index.tree.filter((c) =>
     query.trim() ? match(c.label) : !c.parents.some((p) => closed.includes(p)),
   );
@@ -148,24 +151,79 @@ export function ReferenceDirectory({
           <div data-testid="reference-character-filters">
             <button
               className="ref-row"
-              onClick={() => choose({ character: null })}
-              aria-pressed={!folders && filters.character === null}
+              onClick={() => choose({ character: null, skin: null })}
+              aria-pressed={!folders && filters.character === null && filters.skin === null}
             >
               全部角色
             </button>
-            {characters.map((c) => (
-              <button
-                className="ref-row"
-                key={c.name}
-                title={c.name}
-                aria-pressed={filters.character === c.name}
-                onClick={() => choose({ character: c.name })}
-              >
-                <UserRound />
-                <span>{c.name}</span>
-                <small>{c.sets.length}</small>
-              </button>
-            ))}
+            {characters.map((c) => {
+              const hasSkins = c.skins.length > 0;
+              const charOpen = query.trim().length > 0 || !closedChars.includes(c.name);
+              const charActive = filters.character === c.name && filters.skin === null;
+              return (
+                <div key={c.name}>
+                  <div className="ref-branch">
+                    {hasSkins ? (
+                      <button
+                        type="button"
+                        aria-label={charOpen ? '折叠皮肤列表' : '展开皮肤列表'}
+                        title={`${charOpen ? '折叠' : '展开'} ${c.name} 的皮肤分类`}
+                        aria-expanded={charOpen}
+                        onClick={() =>
+                          setClosedChars((prev) =>
+                            charOpen ? [...prev, c.name] : prev.filter((n) => n !== c.name),
+                          )
+                        }
+                      >
+                        {charOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      </button>
+                    ) : (
+                      <i />
+                    )}
+                    <button
+                      type="button"
+                      className="ref-row"
+                      title={c.name}
+                      aria-pressed={charActive}
+                      onClick={() => choose({ character: c.name, skin: null })}
+                    >
+                      <UserRound />
+                      <span>{c.name}</span>
+                      <small>{c.sets.length}</small>
+                    </button>
+                  </div>
+
+                  {hasSkins && charOpen && (
+                    <div
+                      data-testid={`reference-char-skins-${c.name}`}
+                      style={{ paddingLeft: 22 }}
+                    >
+                      {c.skins
+                        .filter((s) => !query.trim() || match(c.name) || match(s.name || '未分皮肤'))
+                        .map((s) => {
+                          const skinActive =
+                            filters.character === c.name && filters.skin === s.name;
+                          const label = s.name || '未分皮肤';
+                          return (
+                            <button
+                              key={`${c.name}::${s.name}`}
+                              type="button"
+                              className="ref-row"
+                              title={`${c.name} / ${label}`}
+                              aria-pressed={skinActive}
+                              onClick={() => choose({ character: c.name, skin: s.name })}
+                            >
+                              <Tag />
+                              <span>{label}</span>
+                              <small>{s.count}</small>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             {!characters.length && <p>{query ? '没有匹配的角色' : '给图集关联角色后会自动归类'}</p>}
           </div>
         )}
@@ -375,7 +433,7 @@ export function BatchOrganizer({
   onClose: () => void;
   onComplete: (failed: string[]) => void;
 }) {
-  const [edits, setEdits] = useState({ character: '', type: '', tags: '', group: '' });
+  const [edits, setEdits] = useState({ character: '', skin: '', type: '', tags: '', group: '' });
   const [progress, setProgress] = useState<number | null>(null);
   const changes = useMemo(
     () =>
@@ -420,6 +478,15 @@ export function BatchOrganizer({
             placeholder="保留原角色"
             value={edits.character}
             onChange={(e) => setEdits({ ...edits, character: e.target.value })}
+          />
+        </label>
+        <label>
+          设为皮肤
+          <input
+            list="ref-skin-suggestions"
+            placeholder="保留原皮肤（如 睡衣 / 赛车服）"
+            value={edits.skin}
+            onChange={(e) => setEdits({ ...edits, skin: e.target.value })}
           />
         </label>
         <label>

@@ -505,4 +505,153 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(fetchMock.mock.calls[4][0]).toBe('/api/v2/references/ref-2/images/f-img-1');
     expect(fetchMock.mock.calls[4][1]?.method).toBe('DELETE');
   });
+
+  it('calls Reference Version Management & skin filter API contracts cleanly (#234)', async () => {
+    setStoredWebApiToken('ver-tok');
+
+    // 1. listReferences with skin query param + skinsByCharacter parsing
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        references: [
+          {
+            assetId: 'ref-skin-1',
+            title: '安克雷奇睡衣三视图',
+            characterName: '安克雷奇',
+            skinName: '睡衣',
+            refType: 'turnaround',
+            tags: [],
+            notes: '',
+            categoryIds: [],
+            activeVersionId: 'v-2',
+            activeVersionLabel: 'v2',
+            versionCount: 2,
+            imageCount: 1,
+            totalBytes: 512,
+            images: [],
+          },
+        ],
+        total: 1,
+        characters: ['安克雷奇'],
+        skins: ['睡衣'],
+        skinsByCharacter: { 安克雷奇: ['睡衣'] },
+        refTypes: ['turnaround'],
+        allTags: [],
+      }),
+    );
+    const listed = await vaultApi.listReferences({ character: '安克雷奇', skin: '睡衣' });
+    expect(listed.skins).toEqual(['睡衣']);
+    expect(listed.skinsByCharacter).toEqual({ 安克雷奇: ['睡衣'] });
+    expect(listed.references[0].skinName).toBe('睡衣');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('skin=%E7%9D%A1%E8%A1%A3');
+
+    // 2. uploadReferenceImage with replaceExisting & versionLabel options
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-skin-1', activeVersionLabel: 'v3', versionCount: 3, images: [] }, 201),
+    );
+    const blob = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+    const replaced = await vaultApi.uploadReferenceImage('ref-skin-1', blob, {
+      fileName: 'front.png',
+      versionLabel: 'v3',
+      message: '修正正面轮廓',
+      replaceExisting: true,
+    });
+    expect(replaced.activeVersionLabel).toBe('v3');
+    expect(String(fetchMock.mock.calls[1][0])).toContain('replaceExisting=true');
+    expect(String(fetchMock.mock.calls[1][0])).toContain('versionLabel=v3');
+
+    // 3. listReferenceVersions
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        assetId: 'ref-skin-1',
+        variantId: null,
+        title: '安克雷奇睡衣三视图',
+        characterName: '安克雷奇',
+        skinName: '睡衣',
+        activeVersionId: 'v-3',
+        activeVersionLabel: 'v3',
+        versions: [
+          {
+            versionId: 'v-3',
+            versionLabel: 'v3',
+            message: '修正正面轮廓',
+            isCurrent: true,
+            isRelease: false,
+            imageCount: 1,
+            totalBytes: 512,
+            createdAt: '2026-12-17T00:00:00Z',
+            coverUrl: '/api/blobs/h3',
+            fileNames: ['front.png'],
+          },
+        ],
+      }),
+    );
+    const verList = await vaultApi.listReferenceVersions('ref-skin-1');
+    expect(verList.versions).toHaveLength(1);
+    expect(verList.versions[0].coverUrl).toBe('/api/blobs/h3?token=ver-tok');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v2/references/ref-skin-1/versions');
+
+    // 4. getReferenceVersion
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        assetId: 'ref-skin-1',
+        versionId: 'v-1',
+        versionLabel: 'v1',
+        message: '初稿',
+        isCurrent: false,
+        isRelease: false,
+        imageCount: 1,
+        totalBytes: 400,
+        createdAt: '2026-12-16T00:00:00Z',
+        images: [
+          {
+            fileId: 'f-old',
+            relPath: 'front.png',
+            fileName: 'front.png',
+            blake3Hash: 'hashold',
+            rawSize: 400,
+            format: 'png',
+            url: '/api/blobs/hashold',
+          },
+        ],
+      }),
+    );
+    const verDetail = await vaultApi.getReferenceVersion('ref-skin-1', 'v-1');
+    expect(verDetail.versionLabel).toBe('v1');
+    expect(verDetail.images[0].url).toBe('/api/blobs/hashold?token=ver-tok');
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v2/references/ref-skin-1/versions/v-1');
+
+    // 5. createReferenceVersion, updateReferenceVersion, restoreReferenceVersion
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-skin-1', activeVersionLabel: 'v4', versionCount: 4, images: [] }, 201),
+    );
+    const snap = await vaultApi.createReferenceVersion('ref-skin-1', {
+      versionLabel: 'v4',
+      message: '定稿快照',
+      isRelease: true,
+    });
+    expect(snap.activeVersionLabel).toBe('v4');
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/v2/references/ref-skin-1/versions');
+    expect(fetchMock.mock.calls[4][1]?.method).toBe('POST');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-skin-1', versionId: 'v-1', versionLabel: 'v1', isRelease: true, images: [] }),
+    );
+    const updatedVer = await vaultApi.updateReferenceVersion('ref-skin-1', 'v-1', {
+      isRelease: true,
+      message: '初稿存档',
+    });
+    expect(updatedVer.isRelease).toBe(true);
+    expect(fetchMock.mock.calls[5][0]).toBe('/api/v2/references/ref-skin-1/versions/v-1');
+    expect(fetchMock.mock.calls[5][1]?.method).toBe('PATCH');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ assetId: 'ref-skin-1', activeVersionLabel: 'v5', versionCount: 5, images: [] }),
+    );
+    const restored = await vaultApi.restoreReferenceVersion('ref-skin-1', 'v-1', {
+      message: '恢复自版本 v1',
+    });
+    expect(restored.activeVersionLabel).toBe('v5');
+    expect(fetchMock.mock.calls[6][0]).toBe('/api/v2/references/ref-skin-1/versions/v-1/restore');
+    expect(fetchMock.mock.calls[6][1]?.method).toBe('POST');
+  });
 });

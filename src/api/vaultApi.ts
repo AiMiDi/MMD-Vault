@@ -21,6 +21,8 @@ import {
   buildDemoParts,
   buildDemoPreview3d,
   buildDemoReferences,
+  buildDemoReferenceVersionDetail,
+  buildDemoReferenceVersions,
   buildDemoResolveAssembly,
 } from '../data/wave3DemoData';
 import type {
@@ -49,6 +51,7 @@ import type {
   CreateCommitV2Request,
   CreateRefRequest,
   CreateReferenceRequest,
+  CreateReferenceVersionRequest,
   CreateShelfRequest,
   CreateVersionRequest,
   DownloadPlanEntry,
@@ -91,10 +94,14 @@ import type {
   ReferenceListQuery,
   ReferenceListResponse,
   ReferenceSetDto,
+  ReferenceVersionDetailDto,
+  ReferenceVersionListResponse,
+  ReferenceVersionSummaryDto,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
   RestorePlanRequest,
   RestorePlanResponse,
+  RestoreReferenceVersionRequest,
   RestoreVersionRequest,
   RestoreVersionResponse,
   SaveAssemblyRequest,
@@ -113,6 +120,8 @@ import type {
   UpdateCategoryRequest,
   UpdatePartBindingRequest,
   UpdateReferenceRequest,
+  UpdateReferenceVersionRequest,
+  UploadReferenceImageOptions,
   UploadThumbnailResponse,
   VariantDetailResponse,
   VariantSummary,
@@ -2682,6 +2691,7 @@ export const vaultApi = {
     const qs = new URLSearchParams();
     if (params?.q?.trim()) qs.set('q', params.q.trim());
     if (params?.character?.trim()) qs.set('character', params.character.trim());
+    if (params?.skin !== undefined && params.skin.trim()) qs.set('skin', params.skin.trim());
     if (params?.refType?.trim()) qs.set('refType', params.refType.trim());
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim());
     if (params?.categoryId?.trim()) qs.set('categoryId', params.categoryId.trim());
@@ -2694,10 +2704,20 @@ export const vaultApi = {
     );
     const rawRefs = Array.isArray(data.references) ? data.references : [];
     const references = rawRefs.map((item) => normalizeReferenceSet(item as Record<string, unknown>));
+    const rawSkinsByChar =
+      data.skinsByCharacter && typeof data.skinsByCharacter === 'object'
+        ? (data.skinsByCharacter as Record<string, unknown>)
+        : {};
+    const skinsByCharacter: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rawSkinsByChar)) {
+      if (Array.isArray(v)) skinsByCharacter[k] = v.map(String);
+    }
     return {
       references,
       total: Number(data.total ?? references.length),
       characters: Array.isArray(data.characters) ? data.characters.map(String) : [],
+      skins: Array.isArray(data.skins) ? data.skins.map(String) : [],
+      skinsByCharacter,
       refTypes: Array.isArray(data.refTypes) ? data.refTypes.map(String) : [],
       allTags: Array.isArray(data.allTags) ? data.allTags.map(String) : [],
     };
@@ -2717,15 +2737,21 @@ export const vaultApi = {
   async uploadReferenceImage(
     assetId: string,
     file: Blob,
-    fileName?: string,
-    message?: string,
+    fileNameOrOptions?: string | UploadReferenceImageOptions,
+    messageArg?: string,
   ): Promise<ReferenceSetDto> {
+    const opts: UploadReferenceImageOptions =
+      typeof fileNameOrOptions === 'object' && fileNameOrOptions !== null
+        ? fileNameOrOptions
+        : { fileName: fileNameOrOptions, message: messageArg };
     const resolvedName =
-      fileName?.trim() ||
+      opts.fileName?.trim() ||
       (typeof File !== 'undefined' && file instanceof File ? file.name : '') ||
       'reference.png';
     const qs = new URLSearchParams({ fileName: resolvedName });
-    if (message?.trim()) qs.set('message', message.trim());
+    if (opts.message?.trim()) qs.set('message', opts.message.trim());
+    if (opts.versionLabel?.trim()) qs.set('versionLabel', opts.versionLabel.trim());
+    if (opts.replaceExisting) qs.set('replaceExisting', 'true');
     const url = `${getApiBaseUrl()}/api/v2/references/${encodeURIComponent(assetId)}/images?${qs.toString()}`;
     const headers: Record<string, string> = {
       'Content-Type': file.type || 'image/png',
@@ -2790,6 +2816,98 @@ export const vaultApi = {
     return normalizeReferenceSet(data);
   },
 
+  async listReferenceVersions(assetId: string): Promise<ReferenceVersionListResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'list_reference_versions_v2',
+      { assetId },
+      'GET',
+      `/api/v2/references/${encodeURIComponent(assetId)}/versions`,
+    );
+    const rawVersions = Array.isArray(data.versions) ? data.versions : [];
+    const versions: ReferenceVersionSummaryDto[] = rawVersions.map((v) => {
+      const vo = v as Record<string, unknown>;
+      return {
+        versionId: String(vo.versionId ?? vo.id ?? ''),
+        versionLabel: String(vo.versionLabel ?? ''),
+        message: String(vo.message ?? ''),
+        isCurrent: Boolean(vo.isCurrent ?? false),
+        isRelease: Boolean(vo.isRelease ?? false),
+        imageCount: Number(vo.imageCount ?? 0),
+        totalBytes: Number(vo.totalBytes ?? 0),
+        createdAt: String(vo.createdAt ?? ''),
+        coverUrl: vo.coverUrl ? (buildRawFileUrl(String(vo.coverUrl)) ?? String(vo.coverUrl)) : null,
+        fileNames: Array.isArray(vo.fileNames) ? vo.fileNames.map(String) : [],
+      };
+    });
+    return {
+      assetId: String(data.assetId ?? assetId),
+      variantId: data.variantId ? String(data.variantId) : null,
+      title: String(data.title ?? ''),
+      characterName: String(data.characterName ?? ''),
+      skinName: String(data.skinName ?? ''),
+      activeVersionId: data.activeVersionId ? String(data.activeVersionId) : null,
+      activeVersionLabel: data.activeVersionLabel ? String(data.activeVersionLabel) : null,
+      versions,
+    };
+  },
+
+  async getReferenceVersion(
+    assetId: string,
+    versionId: string,
+  ): Promise<ReferenceVersionDetailDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_reference_version_v2',
+      { assetId, versionId },
+      'GET',
+      `/api/v2/references/${encodeURIComponent(assetId)}/versions/${encodeURIComponent(versionId)}`,
+    );
+    return normalizeReferenceVersionDetail(data, assetId, versionId);
+  },
+
+  async createReferenceVersion(
+    assetId: string,
+    request: CreateReferenceVersionRequest,
+  ): Promise<ReferenceSetDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'create_reference_version_v2',
+      { assetId, request },
+      'POST',
+      `/api/v2/references/${encodeURIComponent(assetId)}/versions`,
+      request,
+    );
+    return normalizeReferenceSet(data);
+  },
+
+  async updateReferenceVersion(
+    assetId: string,
+    versionId: string,
+    request: UpdateReferenceVersionRequest,
+  ): Promise<ReferenceVersionDetailDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'update_reference_version_v2',
+      { assetId, versionId, request },
+      'PATCH',
+      `/api/v2/references/${encodeURIComponent(assetId)}/versions/${encodeURIComponent(versionId)}`,
+      request,
+    );
+    return normalizeReferenceVersionDetail(data, assetId, versionId);
+  },
+
+  async restoreReferenceVersion(
+    assetId: string,
+    versionId: string,
+    request: RestoreReferenceVersionRequest = {},
+  ): Promise<ReferenceSetDto> {
+    const data = await callBackend<Record<string, unknown>>(
+      'restore_reference_version_v2',
+      { assetId, versionId, request },
+      'POST',
+      `/api/v2/references/${encodeURIComponent(assetId)}/versions/${encodeURIComponent(versionId)}/restore`,
+      request,
+    );
+    return normalizeReferenceSet(data);
+  },
+
   // Offline demo helpers (ONLY invoked when backend is unreachable)
   demo: {
     library: () => structuredClone(DEMO_LIBRARY),
@@ -2816,14 +2934,16 @@ export const vaultApi = {
     buildAssembly: (req: BuildAssemblyRequest) => buildDemoAssemblyBuild(req),
     categories: () => buildDemoCategories(),
     references: () => buildDemoReferences(),
+    referenceVersions: (refSet: ReferenceSetDto) => buildDemoReferenceVersions(refSet),
+    referenceVersionDetail: (refSet: ReferenceSetDto, versionId: string) =>
+      buildDemoReferenceVersionDetail(refSet, versionId),
     compare: (a: VersionRecord, b: VersionRecord) => buildDemoCompare(a, b),
     textures: () => buildDemoTextures(),
   },
 };
 
-function normalizeReferenceSet(o: Record<string, unknown>): ReferenceSetDto {
-  const rawImages = Array.isArray(o.images) ? o.images : [];
-  const images: ReferenceImageDto[] = rawImages.map((img, idx) => {
+function normalizeReferenceImages(rawImages: unknown[]): ReferenceImageDto[] {
+  return rawImages.map((img, idx) => {
     const io = img as Record<string, unknown>;
     const hash = String(io.blake3Hash ?? '');
     const rawUrl = io.url ? String(io.url) : hash ? `/api/blobs/${encodeURIComponent(hash)}` : '';
@@ -2842,6 +2962,39 @@ function normalizeReferenceSet(o: Record<string, unknown>): ReferenceSetDto {
       url: resolvedUrl,
     };
   });
+}
+
+function normalizeReferenceVersionDetail(
+  o: Record<string, unknown>,
+  fallbackAssetId: string,
+  fallbackVersionId: string,
+): ReferenceVersionDetailDto {
+  const images = normalizeReferenceImages(Array.isArray(o.images) ? o.images : []);
+  const coverUrl = o.coverUrl
+    ? (buildRawFileUrl(String(o.coverUrl)) ?? String(o.coverUrl))
+    : images[0]?.url ?? null;
+  return {
+    assetId: String(o.assetId ?? fallbackAssetId),
+    variantId: o.variantId ? String(o.variantId) : null,
+    title: String(o.title ?? ''),
+    characterName: String(o.characterName ?? ''),
+    skinName: String(o.skinName ?? ''),
+    versionId: String(o.versionId ?? fallbackVersionId),
+    versionLabel: String(o.versionLabel ?? ''),
+    message: String(o.message ?? ''),
+    isCurrent: Boolean(o.isCurrent ?? false),
+    isRelease: Boolean(o.isRelease ?? false),
+    imageCount: Number(o.imageCount ?? images.length),
+    totalBytes: Number(o.totalBytes ?? images.reduce((s, i) => s + i.rawSize, 0)),
+    createdAt: String(o.createdAt ?? ''),
+    coverUrl,
+    images,
+  };
+}
+
+function normalizeReferenceSet(o: Record<string, unknown>): ReferenceSetDto {
+  const rawImages = Array.isArray(o.images) ? o.images : [];
+  const images = normalizeReferenceImages(rawImages);
   const previewImages = Array.isArray(o.previewImages)
     ? o.previewImages
         .map((p) => buildRawFileUrl(String(p)) ?? String(p))
@@ -2855,6 +3008,7 @@ function normalizeReferenceSet(o: Record<string, unknown>): ReferenceSetDto {
     variantId: o.variantId ? String(o.variantId) : null,
     title: String(o.title ?? o.name ?? '未命名参考图集'),
     characterName: String(o.characterName ?? ''),
+    skinName: String(o.skinName ?? ''),
     refType: String(o.refType ?? 'concept'),
     tags: Array.isArray(o.tags) ? o.tags.map(String) : [],
     notes: String(o.notes ?? ''),

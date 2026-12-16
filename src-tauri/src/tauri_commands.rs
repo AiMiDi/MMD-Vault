@@ -34,8 +34,10 @@ use crate::v2_parts::{
 };
 use crate::v2_preview3d::{Preview3dQuery, Preview3dResponse};
 use crate::v2_references::{
-    CreateReferenceRequest, ListReferencesQuery, ReferenceListResponse, ReferenceSetDto,
-    UpdateReferenceRequest,
+    CreateReferenceRequest, CreateReferenceVersionRequest, ListReferencesQuery,
+    ReferenceListResponse, ReferenceSetDto, ReferenceVersionDetailDto,
+    ReferenceVersionListResponse, RestoreReferenceVersionRequest, UpdateReferenceRequest,
+    UpdateReferenceVersionRequest,
 };
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
@@ -967,6 +969,7 @@ pub async fn create_reference_v2(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn upload_reference_image_v2(
     state: State<'_, Arc<AppState>>,
     asset_id: String,
@@ -974,6 +977,8 @@ pub async fn upload_reference_image_v2(
     file_name: Option<String>,
     content_type: Option<String>,
     message: Option<String>,
+    version_label: Option<String>,
+    replace_existing: Option<bool>,
 ) -> Result<ReferenceSetDto, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || {
@@ -983,6 +988,8 @@ pub async fn upload_reference_image_v2(
             file_name.as_deref(),
             content_type.as_deref(),
             message.as_deref(),
+            version_label.as_deref(),
+            replace_existing.unwrap_or(false),
         )
     })
     .await
@@ -1015,4 +1022,58 @@ pub async fn delete_reference_image_v2(
 ) -> Result<ReferenceSetDto, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.delete_reference_image_v2(&asset_id, &file_id)).await
+}
+
+#[tauri::command]
+pub async fn list_reference_versions_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<ReferenceVersionListResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_reference_versions_v2(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn get_reference_version_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    version_id: String,
+) -> Result<ReferenceVersionDetailDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_reference_version_v2(&asset_id, &version_id)).await
+}
+
+#[tauri::command]
+pub async fn create_reference_version_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: Option<CreateReferenceVersionRequest>,
+) -> Result<ReferenceSetDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.create_reference_version_v2(&asset_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn update_reference_version_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    version_id: String,
+    request: UpdateReferenceVersionRequest,
+) -> Result<ReferenceVersionDetailDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.update_reference_version_v2(&asset_id, &version_id, request)).await
+}
+
+#[tauri::command]
+pub async fn restore_reference_version_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    version_id: String,
+    request: Option<RestoreReferenceVersionRequest>,
+) -> Result<ReferenceSetDto, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        s.restore_reference_version_v2(&asset_id, &version_id, request.unwrap_or_default())
+    })
+    .await
 }

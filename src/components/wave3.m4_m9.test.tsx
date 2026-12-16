@@ -6,6 +6,8 @@ import {
   buildDemoParts,
   buildDemoPreview3d,
   buildDemoReferences,
+  buildDemoReferenceVersionDetail,
+  buildDemoReferenceVersions,
   buildDemoResolveAssembly,
 } from '../data/wave3DemoData';
 import { DEMO_LIBRARY, buildDemoVariantDetail, buildDemoAssetGraph } from '../data/demoData';
@@ -1210,6 +1212,162 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
       expect(writeText).toHaveBeenLastCalledWith(
         expect.stringContaining('mmd-vault://reference/ref-anch-turnaround/rf-anch-2 | '),
       );
+    });
+  });
+
+  it('Reference Versioning & Skin Sub-Classification (#234): nested character->skin filter, time-travel inspection, historical vs current dual compare, restore, replaceExisting upload, and version-aware AI ref copy', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      writable: true,
+      value: { writeText },
+    });
+
+    const demoRefs = buildDemoReferences();
+    const demoCats = buildDemoCategories();
+    const targetRef = demoRefs.references[0]; // 安克雷奇 · 睡衣 (2 versions)
+    const demoVerList = buildDemoReferenceVersions(targetRef);
+    const histVerSummary = demoVerList.versions[1];
+    const histVerDetail = buildDemoReferenceVersionDetail(targetRef, histVerSummary.versionId);
+
+    const onCreateReference = vi.fn().mockResolvedValue(targetRef);
+    const onUploadImage = vi.fn().mockResolvedValue(targetRef);
+    const onListVersions = vi.fn().mockResolvedValue(demoVerList);
+    const onGetVersion = vi.fn().mockResolvedValue(histVerDetail);
+    const onCreateVersion = vi.fn().mockResolvedValue(targetRef);
+    const onUpdateVersion = vi.fn().mockResolvedValue({ ...histVerDetail, isRelease: true });
+    const onRestoreVersion = vi.fn().mockResolvedValue(targetRef);
+
+    render(
+      <ReferenceGalleryView
+        references={demoRefs.references}
+        loading={false}
+        knownCharacters={['安克雷奇', '纳西莫夫']}
+        knownSkinsByCharacter={{ 安克雷奇: ['睡衣', '舟畔共明月', '素体'] }}
+        categories={demoCats.categories}
+        onRefresh={vi.fn()}
+        onCreateReference={onCreateReference}
+        onUploadImage={onUploadImage}
+        onUpdateReference={vi.fn().mockResolvedValue(targetRef)}
+        onDeleteImage={vi.fn().mockResolvedValue(targetRef)}
+        onListVersions={onListVersions}
+        onGetVersion={onGetVersion}
+        onCreateVersion={onCreateVersion}
+        onUpdateVersion={onUpdateVersion}
+        onRestoreVersion={onRestoreVersion}
+      />,
+    );
+
+    // 1. Nested character -> skin sub-item filtering in ReferenceDirectory
+    const skinTree = screen.getByTestId('reference-char-skins-安克雷奇');
+    fireEvent.click(within(skinTree).getByRole('button', { name: /睡衣/ }));
+    expect(screen.getByText('安克雷奇 · 睡衣三视图正侧背')).toBeInTheDocument();
+    expect(screen.queryByText('舟畔共明月 · 双辫发束拆分参考')).not.toBeInTheDocument();
+    expect(screen.queryByText('纳西莫夫 · 赛车服漆皮材质设定')).not.toBeInTheDocument();
+
+    // Card shows character · skin and version badge
+    const card = screen.getByTestId('reference-card-ref-anch-turnaround');
+    expect(within(card).getByText('安克雷奇 · 睡衣')).toBeInTheDocument();
+    expect(within(card).getByText('v1.1 · 2 版')).toBeInTheDocument();
+
+    // 2. Create modal pre-fills character & skin from active filter
+    fireEvent.click(screen.getByRole('button', { name: /新建 \/ 上传参考图/ }));
+    const createModal = screen.getByTestId('create-reference-modal');
+    expect(within(createModal).getByLabelText('关联皮肤')).toHaveValue('睡衣');
+    fireEvent.change(within(createModal).getByLabelText('图集标题'), {
+      target: { value: '睡衣细节补充' },
+    });
+    fireEvent.click(within(createModal).getByRole('button', { name: '创建参考图集' }));
+    await waitFor(() => {
+      expect(onCreateReference).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: '睡衣细节补充',
+          characterName: '安克雷奇',
+          skinName: '睡衣',
+        }),
+        [],
+        expect.any(Function),
+      );
+    });
+
+    // 3. Open Lightbox -> open Version History drawer -> inspect historical v1.0 -> copy version-aware AI ref
+    fireEvent.click(card);
+    const lightbox = screen.getByTestId('reference-lightbox');
+    await waitFor(() => expect(onListVersions).toHaveBeenCalledWith('ref-anch-turnaround'));
+
+    fireEvent.click(within(lightbox).getByTestId('lightbox-versions-toggle'));
+    const drawer = within(lightbox).getByTestId('reference-version-drawer');
+    const histRow = within(drawer).getByTestId(`ref-version-item-${histVerSummary.versionId}`);
+    fireEvent.click(within(histRow).getByRole('button', { name: '回看' }));
+
+    await waitFor(() => {
+      expect(onGetVersion).toHaveBeenCalledWith('ref-anch-turnaround', histVerSummary.versionId);
+    });
+    const histBanner = await within(lightbox).findByTestId('reference-historical-banner');
+    expect(histBanner).toHaveTextContent('正在回看历史版本 v1.0（只读）');
+
+    // Copy AI image ref while viewing historical v1.0 emits @v1.0 & versionId=...
+    fireEvent.click(within(lightbox).getByTestId('lightbox-copy-image-ref'));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining(
+          `mmd-vault://reference/ref-anch-turnaround@v1.0/rf-anch-1 | `,
+        ),
+      );
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining(`versionId=${histVerSummary.versionId}`),
+      );
+      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('skin=睡衣'));
+    });
+
+    // 4. Historical vs Current side-by-side compare
+    fireEvent.click(within(histBanner).getByTestId('reference-compare-current-btn'));
+    const dualStage = within(lightbox).getByTestId('reference-dual-compare-stage');
+    expect(dualStage).toHaveTextContent('历史 v1.0');
+    expect(dualStage).toHaveTextContent('当前 v1.1');
+
+    // 5. Non-destructive restore to current version
+    fireEvent.click(within(histBanner).getByTestId('reference-restore-version-btn'));
+    await waitFor(() => {
+      expect(onRestoreVersion).toHaveBeenCalledWith('ref-anch-turnaround', histVerSummary.versionId, {
+        message: '恢复自版本 v1.0',
+      });
+    });
+    expect(within(lightbox).queryByTestId('reference-historical-banner')).not.toBeInTheDocument();
+
+    // 6. Replace-as-new-version upload toggle in Lightbox filmstrip
+    fireEvent.click(within(lightbox).getByLabelText('同名覆盖为新版本'));
+    fireEvent.change(within(lightbox).getByLabelText('上传版本备注'), {
+      target: { value: '重绘正面线稿' },
+    });
+    const revisedFile = new File(['png-v2'], 'anchorage_pajama_front.png', { type: 'image/png' });
+    fireEvent.change(within(lightbox).getByLabelText('在检视器中追加参考图片'), {
+      target: { files: [revisedFile] },
+    });
+    await waitFor(() => {
+      expect(onUploadImage).toHaveBeenCalledWith('ref-anch-turnaround', revisedFile, {
+        fileName: 'anchorage_pajama_front.png',
+        replaceExisting: true,
+        message: '重绘正面线稿',
+      });
+    });
+
+    // 7. Create explicit snapshot from Version History drawer
+    fireEvent.click(within(drawer).getByRole('button', { name: '新建版本快照' }));
+    const snapForm = within(drawer).getByTestId('reference-snapshot-form');
+    fireEvent.change(within(snapForm).getByLabelText('新快照版本号'), {
+      target: { value: 'v2.0' },
+    });
+    fireEvent.change(within(snapForm).getByLabelText('新快照版本备注'), {
+      target: { value: '三视图定稿' },
+    });
+    fireEvent.click(within(snapForm).getByRole('button', { name: '创建快照' }));
+    await waitFor(() => {
+      expect(onCreateVersion).toHaveBeenCalledWith('ref-anch-turnaround', {
+        versionLabel: 'v2.0',
+        message: '三视图定稿',
+        isRelease: false,
+      });
     });
   });
 });

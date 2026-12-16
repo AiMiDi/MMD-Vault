@@ -8,6 +8,9 @@ import type {
   Preview3dResponse,
   Preview3dSubmesh,
   ReferenceListResponse,
+  ReferenceSetDto,
+  ReferenceVersionDetailDto,
+  ReferenceVersionListResponse,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
 } from '../types/models';
@@ -684,13 +687,14 @@ export function buildDemoReferences(): ReferenceListResponse {
         variantId: null,
         title: '安克雷奇 · 睡衣三视图正侧背',
         characterName: '安克雷奇',
+        skinName: '睡衣',
         refType: 'turnaround',
         tags: ['三视图', '睡衣', '比例基准'],
         notes: '建模与物理下摆长度对齐基准图；头身比 1:6.5，注意肩部自然垂落。',
         categoryIds: ['cat-azur', 'cat-wip'],
-        activeVersionId: 'ver-ref-anch-1',
-        activeVersionLabel: 'v1.0',
-        versionCount: 1,
+        activeVersionId: 'ver-ref-anch-2',
+        activeVersionLabel: 'v1.1',
+        versionCount: 2,
         imageCount: 3,
         totalBytes: 4_820_000,
         coverUrl: anchFront,
@@ -738,6 +742,7 @@ export function buildDemoReferences(): ReferenceListResponse {
         variantId: null,
         title: '纳西莫夫 · 赛车服漆皮材质设定',
         characterName: '纳西莫夫',
+        skinName: '赛车服',
         refType: 'outfit',
         tags: ['赛车服', '漆皮', '金属配饰'],
         notes: '重点参考领口拉链、袖口贴布与腿环比例。',
@@ -770,6 +775,7 @@ export function buildDemoReferences(): ReferenceListResponse {
         variantId: null,
         title: '舟畔共明月 · 双辫发束拆分参考',
         characterName: '安克雷奇',
+        skinName: '舟畔共明月',
         refType: 'hair',
         tags: ['发型', '双辫', '物理分束'],
         notes: '前发 5 束 + 侧发 2 束 + 后发蓬松分层，避免大动作下发片撕裂。',
@@ -800,7 +806,86 @@ export function buildDemoReferences(): ReferenceListResponse {
     ],
     total: 3,
     characters: ['安克雷奇', '纳西莫夫'],
+    skins: ['睡衣', '舟畔共明月', '赛车服'],
+    skinsByCharacter: {
+      安克雷奇: ['睡衣', '舟畔共明月'],
+      纳西莫夫: ['赛车服'],
+    },
     refTypes: ['turnaround', 'outfit', 'hair'],
     allTags: ['三视图', '睡衣', '比例基准', '赛车服', '漆皮', '金属配饰', '发型', '双辫', '物理分束'],
+  };
+}
+
+export function buildDemoReferenceVersions(refSet: ReferenceSetDto): ReferenceVersionListResponse {
+  const now = Date.now();
+  const currentId = refSet.activeVersionId || `ver-${refSet.assetId}-curr`;
+  const currentLabel = refSet.activeVersionLabel || 'v1.1';
+  const prevId = `ver-${refSet.assetId}-prev`;
+  const prevImages = refSet.images.slice(0, Math.max(1, refSet.images.length - 1));
+  const versions = [
+    {
+      versionId: currentId,
+      versionLabel: currentLabel,
+      message: refSet.versionCount > 1 ? '精校背面发束与裙摆比例' : '初始导入参考图集',
+      isCurrent: true,
+      isRelease: true,
+      imageCount: refSet.images.length,
+      totalBytes: refSet.totalBytes,
+      createdAt: refSet.updatedAt || new Date(now).toISOString(),
+      coverUrl: refSet.coverUrl,
+      fileNames: refSet.images.map((i) => i.fileName),
+    },
+  ];
+  if (refSet.versionCount > 1) {
+    versions.push({
+      versionId: prevId,
+      versionLabel: 'v1.0',
+      message: '初版正侧两视图草稿',
+      isCurrent: false,
+      isRelease: false,
+      imageCount: prevImages.length,
+      totalBytes: prevImages.reduce((s, i) => s + i.rawSize, 0),
+      createdAt: new Date(now - 86_400_000).toISOString(),
+      coverUrl: prevImages[0]?.url ?? refSet.coverUrl,
+      fileNames: prevImages.map((i) => i.fileName),
+    });
+  }
+  return {
+    assetId: refSet.assetId,
+    variantId: refSet.variantId,
+    title: refSet.title,
+    characterName: refSet.characterName,
+    skinName: refSet.skinName,
+    activeVersionId: currentId,
+    activeVersionLabel: currentLabel,
+    versions,
+  };
+}
+
+export function buildDemoReferenceVersionDetail(
+  refSet: ReferenceSetDto,
+  versionId: string,
+): ReferenceVersionDetailDto {
+  const list = buildDemoReferenceVersions(refSet);
+  const found = list.versions.find((v) => v.versionId === versionId) ?? list.versions[0];
+  const images = found.isCurrent
+    ? refSet.images
+    : refSet.images.slice(0, Math.max(1, refSet.images.length - 1));
+  return {
+    assetId: refSet.assetId,
+    variantId: refSet.variantId,
+    title: refSet.title,
+    characterName: refSet.characterName,
+    skinName: refSet.skinName,
+    versionId: found.versionId,
+    versionLabel: found.versionLabel,
+    message: found.message,
+    isCurrent: found.isCurrent,
+    isRelease: found.isRelease,
+    imageCount: images.length,
+    totalBytes: images.reduce((s, i) => s + i.rawSize, 0),
+    createdAt: found.createdAt,
+    coverUrl: images[0]?.url ?? refSet.coverUrl,
+    images,
   };
 }

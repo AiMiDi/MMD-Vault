@@ -145,23 +145,37 @@ export function formatVersionRef(
   return `mmd-vault://version/${variant.id}@${label} | ${pathLabel} [variantId=${variant.id}, versionId=${version.id}, kind=${kind}${dirSegment}]`;
 }
 
+export interface ReferenceImageVersionRef {
+  versionId: string;
+  versionLabel: string;
+}
+
 export function formatReferenceSetRef(refSet: ReferenceSetDto): string {
   const title = cleanInline(refSet.title) || refSet.assetId;
   const character = cleanInline(refSet.characterName) || '未指定';
+  const skin = cleanInline(refSet.skinName);
+  const skinPart = skin ? `, skin=${skin}` : '';
   const refType = cleanInline(refSet.refType) || 'concept';
-  return `mmd-vault://reference/${refSet.assetId} | ${title} [character=${character}, refType=${refType}, images=${refSet.imageCount}]`;
+  return `mmd-vault://reference/${refSet.assetId} | ${title} [character=${character}${skinPart}, refType=${refType}, images=${refSet.imageCount}]`;
 }
 
 export function formatReferenceImageRef(
   refSet: ReferenceSetDto,
   image: ReferenceImageDto,
+  version?: ReferenceImageVersionRef | null,
 ): string {
   const title = cleanInline(refSet.title) || refSet.assetId;
   const fileName = cleanInline(image.fileName || image.relPath) || image.fileId;
   const character = cleanInline(refSet.characterName) || '未指定';
+  const skin = cleanInline(refSet.skinName);
+  const skinPart = skin ? `, skin=${skin}` : '';
   const refType = cleanInline(refSet.refType) || 'concept';
   const blake3 = cleanInline(image.blake3Hash);
-  return `mmd-vault://reference/${refSet.assetId}/${image.fileId} | ${title}/${fileName} [character=${character}, refType=${refType}, assetId=${refSet.assetId}, fileId=${image.fileId}, blake3=${blake3}]`;
+  const verId = cleanInline(version?.versionId);
+  const verLabel = cleanInline(version?.versionLabel) || verId;
+  const atVersion = verId ? `@${verLabel}` : '';
+  const verSegment = verId ? `, versionId=${verId}` : '';
+  return `mmd-vault://reference/${refSet.assetId}${atVersion}/${image.fileId} | ${title}/${fileName} [character=${character}${skinPart}, refType=${refType}, assetId=${refSet.assetId}${verSegment}, fileId=${image.fileId}, blake3=${blake3}]`;
 }
 
 export function formatMediaRef(

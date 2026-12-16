@@ -1384,6 +1384,7 @@ export interface ReferenceSetDto {
   variantId: string | null;
   title: string;
   characterName: string;
+  skinName: string;
   refType: ReferenceType | string;
   tags: string[];
   notes: string;
@@ -1404,6 +1405,8 @@ export interface ReferenceListResponse {
   references: ReferenceSetDto[];
   total: number;
   characters: string[];
+  skins: string[];
+  skinsByCharacter: Record<string, string[]>;
   refTypes: string[];
   allTags: string[];
 }
@@ -1411,6 +1414,7 @@ export interface ReferenceListResponse {
 export interface ReferenceListQuery {
   q?: string;
   character?: string;
+  skin?: string;
   refType?: string;
   tag?: string;
   categoryId?: string;
@@ -1419,6 +1423,7 @@ export interface ReferenceListQuery {
 export interface CreateReferenceRequest {
   title: string;
   characterName?: string;
+  skinName?: string;
   refType?: ReferenceType | string;
   tags?: string[];
   notes?: string;
@@ -1431,10 +1436,77 @@ export interface CreateReferenceRequest {
 export interface UpdateReferenceRequest {
   title?: string;
   characterName?: string;
+  skinName?: string;
   refType?: ReferenceType | string;
   tags?: string[];
   notes?: string;
   categoryIds?: string[];
+}
+
+export interface UploadReferenceImageOptions {
+  fileName?: string;
+  message?: string;
+  versionLabel?: string;
+  replaceExisting?: boolean;
+}
+
+export interface ReferenceVersionSummaryDto {
+  versionId: string;
+  versionLabel: string;
+  message: string;
+  isCurrent: boolean;
+  isRelease: boolean;
+  imageCount: number;
+  totalBytes: number;
+  createdAt: string;
+  coverUrl: string | null;
+  fileNames: string[];
+}
+
+export interface ReferenceVersionListResponse {
+  assetId: string;
+  variantId: string | null;
+  title: string;
+  characterName: string;
+  skinName: string;
+  activeVersionId: string | null;
+  activeVersionLabel: string | null;
+  versions: ReferenceVersionSummaryDto[];
+}
+
+export interface ReferenceVersionDetailDto {
+  assetId: string;
+  variantId: string | null;
+  title: string;
+  characterName: string;
+  skinName: string;
+  versionId: string;
+  versionLabel: string;
+  message: string;
+  isCurrent: boolean;
+  isRelease: boolean;
+  imageCount: number;
+  totalBytes: number;
+  createdAt: string;
+  coverUrl: string | null;
+  images: ReferenceImageDto[];
+}
+
+export interface CreateReferenceVersionRequest {
+  versionLabel?: string;
+  message?: string;
+  isRelease?: boolean;
+}
+
+export interface UpdateReferenceVersionRequest {
+  versionLabel?: string;
+  message?: string;
+  isRelease?: boolean;
+}
+
+export interface RestoreReferenceVersionRequest {
+  versionLabel?: string;
+  message?: string;
 }
 
 export interface ScanSummary {

@@ -16,6 +16,7 @@ const names = new Intl.Collator('zh-CN', { numeric: true });
 export type ReferenceSort = 'recent' | 'name' | 'images';
 export type ReferenceFilter = {
   character: string | null;
+  skin: string | null;
   category: string | null;
   tags: string[];
   type: string;
@@ -26,6 +27,7 @@ export type ReferenceFilter = {
 // null means unrestricted. An empty string selects sets without an assignment.
 export const allRefs: ReferenceFilter = {
   character: null,
+  skin: null,
   category: null,
   tags: [],
   type: '',
@@ -87,15 +89,51 @@ export function indexReferences(refs: ReferenceSetDto[], categories: CategoryRec
     }
   }
   const characters = [...byCharacter]
-    .map(([name, sets]) => ({
-      name,
-      sets,
-      images: sets.reduce((n, r) => n + r.imageCount, 0),
-      updatedAt: sets.reduce((date, r) => (r.updatedAt > date ? r.updatedAt : date), ''),
-    }))
+    .map(([name, sets]) => {
+      const skinCounts = new Map<string, number>();
+      for (const s of sets) {
+        const sk = (s.skinName || '').trim();
+        skinCounts.set(sk, (skinCounts.get(sk) ?? 0) + 1);
+      }
+      const hasNamedSkin = [...skinCounts.keys()].some((k) => k.length > 0);
+      const skins = hasNamedSkin
+        ? [...skinCounts.entries()]
+            .map(([skinName, count]) => ({ name: skinName, count }))
+            .sort((a, b) => Number(!a.name) - Number(!b.name) || names.compare(a.name, b.name))
+        : [];
+      return {
+        name,
+        sets,
+        skins,
+        images: sets.reduce((n, r) => n + r.imageCount, 0),
+        updatedAt: sets.reduce((date, r) => (r.updatedAt > date ? r.updatedAt : date), ''),
+      };
+    })
     .sort((a, b) => Number(!a.name) - Number(!b.name) || names.compare(a.name, b.name));
+  const skinsByCharacter: Record<string, string[]> = {};
+  const allSkinSet = new Set<string>();
+  for (const ch of characters) {
+    const namedSkins = ch.skins.map((s) => s.name).filter(Boolean);
+    if (ch.name && namedSkins.length > 0) {
+      skinsByCharacter[ch.name] = namedSkins;
+    }
+    for (const sk of namedSkins) allSkinSet.add(sk);
+  }
+  const allSkins = [...allSkinSet].sort((a, b) => names.compare(a, b));
   const tagList = [...tags].sort(([a, x], [b, y]) => y - x || names.compare(a, b));
-  return { byId, tree, groups, labels, parentIds, characters, tagList, untagged, ungrouped };
+  return {
+    byId,
+    tree,
+    groups,
+    labels,
+    parentIds,
+    characters,
+    allSkins,
+    skinsByCharacter,
+    tagList,
+    untagged,
+    ungrouped,
+  };
 }
 
 export type ReferenceIndex = ReturnType<typeof indexReferences>;
@@ -111,6 +149,7 @@ export function filterReferences(
   const typeCounts = new Map<string, number>();
   const results = refs.filter((r) => {
     if (f.character !== null && r.characterName.trim() !== f.character) return false;
+    if (f.skin !== null && (r.skinName || '').trim() !== f.skin) return false;
     if (f.category !== null && !group?.has(r.assetId)) return false;
     if (f.untagged && r.tags.length) return false;
     if (!f.tags.every((tag) => r.tags.includes(tag))) return false;
@@ -119,6 +158,7 @@ export function filterReferences(
       ![
         r.title,
         r.characterName,
+        r.skinName,
         r.refType,
         referenceTypeMeta(r.refType).label,
         r.notes,
@@ -146,11 +186,13 @@ export function filterReferences(
 
 export function batchPatch(
   ref: ReferenceSetDto,
-  edits: { character: string; type: string; tags: string; group: string },
+  edits: { character: string; skin?: string; type: string; tags: string; group: string },
 ): UpdateReferenceRequest {
   const patch: UpdateReferenceRequest = {};
   if (edits.character.trim() && edits.character.trim() !== ref.characterName)
     patch.characterName = edits.character.trim();
+  if (edits.skin && edits.skin.trim() && edits.skin.trim() !== (ref.skinName || ''))
+    patch.skinName = edits.skin.trim();
   if (edits.type && edits.type !== ref.refType) patch.refType = edits.type;
   if (edits.group && !ref.categoryIds.includes(edits.group))
     patch.categoryIds = [...ref.categoryIds, edits.group];

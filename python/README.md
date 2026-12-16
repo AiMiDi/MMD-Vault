@@ -130,7 +130,7 @@ python -m model_vault_worker assemble-blend `
 
 ## MCP Server Configuration (`mcp_server.py`)
 
-Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**33 tools**) bridging AI agents to the Model Manager HTTP API (`http://127.0.0.1:17420`).
+Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**38 tools**) bridging AI agents to the Model Manager HTTP API (`http://127.0.0.1:17420`).
 
 ### Exposed MCP Tools
 | Tool | Backend Endpoint | Purpose |
@@ -161,22 +161,27 @@ Exposes a zero-dependency JSON-RPC 2.0 MCP stdio server (**33 tools**) bridging 
 | `build_outfit_assembly` | `POST /api/v2/assemblies/build` | Build M8 L3 assembled outfit (BL Pass-2 verify and/or PMX `libMMD` round-trip check) |
 | `list_categories` | `GET /api/v2/categories` | List custom library groups/categories and multi-category asset memberships |
 | `assign_asset_categories` | `PUT /api/v2/assets/:id/categories` (+ optional `POST /api/v2/categories`) | Create custom groups and/or assign an asset to groups & custom `assetKind` |
-| `list_references` | `GET /api/v2/references` | Search and filter the Reference Image / Concept & 3-View Library (lightweight metadata only, never embeds base64) |
-| `get_reference_image` | `GET /api/v2/references` + `GET /api/blobs/:hash` | Fetch one reference sheet on demand as a standard MCP multimodal `type: "image"` block (EXIF-stripped deterministic encoding for KV cache stability) |
-| `create_reference_set` | `POST /api/v2/references` (+ optional `POST /api/v2/references/:id/images`) | Create a reference sheet set and optionally archive local PNG/JPEG/WebP/BMP images over HTTP (no SMB needed) |
-| `upload_reference_image` | `POST /api/v2/references/:id/images` | Upload a local PNG/JPEG/WebP/BMP image read-only into an existing reference set with CAS BLAKE3 dedup |
-| `update_reference_meta` | `PATCH /api/v2/references/:id` | Update a reference set's title, characterName, refType, tags, notes, and/or categoryIds |
+| `list_references` | `GET /api/v2/references` | Search and filter Reference Image sets (`q`, `character`, `skin`, `refType`, `tag`, `categoryId`; lightweight metadata + `skinsByCharacter`, never embeds base64) |
+| `get_reference_image` | `GET /api/v2/references` (or `/versions/:vid`) + `GET /api/blobs/:hash` | Fetch one reference sheet (current or historical `versionId`) on demand as a standard MCP multimodal `type: "image"` block (EXIF-stripped deterministic encoding for KV cache stability) |
+| `create_reference_set` | `POST /api/v2/references` (+ optional `POST /api/v2/references/:id/images`) | Create a reference sheet set (with optional `skinName`) and optionally archive local PNG/JPEG/WebP/BMP images over HTTP (no SMB needed) |
+| `upload_reference_image` | `POST /api/v2/references/:id/images` | Upload a local PNG/JPEG/WebP/BMP image read-only into an existing reference set (`versionLabel` & `replaceExisting=true` supported for clean same-filename revisions) |
+| `update_reference_meta` | `PATCH /api/v2/references/:id` | Update a reference set's title, characterName, skinName, refType, tags, notes, and/or categoryIds |
 | `delete_reference_image` | `DELETE /api/v2/references/:id/images/:fileId` | Remove a single image from the current version and retain prior versions |
 | `delete_reference_set` | `DELETE /api/v2/references/:id` | Permanently delete a set and its version history after explicit user confirmation |
+| `list_reference_versions` | `GET /api/v2/references/:id/versions` | List all historical versions of a reference set (lightweight metadata only, zero base64) |
+| `get_reference_version` | `GET /api/v2/references/:id/versions/:versionId` | Inspect full metadata & image manifest (`fileId`, dimensions, hashes) for any historical reference version (zero base64) |
+| `create_reference_version` | `POST /api/v2/references/:id/versions` | Create a named immutable snapshot version cloning the current reference set images |
+| `update_reference_version` | `PATCH /api/v2/references/:id/versions/:versionId` | Update `versionLabel`, `message`, or `isRelease` annotation on an existing reference version |
+| `restore_reference_version` | `POST /api/v2/references/:id/versions/:versionId/restore` | Non-destructively roll back a reference set to a historical version (creates a new current commit preserving all history) |
 
-### Reference Image / Concept & 3-View Library Workflow (KV-Cache-Friendly 2-Step Multimodal Reading)
+### Reference Image / Concept & 3-View Library Workflow (Skin Sub-Classification, Versioning & KV-Cache-Friendly Multimodal Reading)
 
-AI agents (and `mvault.py`) archive and inspect character turnarounds, concept art, and outfit/hair/face/prop sheets directly over HTTP without mounting SMB:
+AI agents (and `mvault.py`) organize character turnarounds, concept art, and outfit/hair/face/prop sheets under `character -> skin` (`skinName`), manage full version history, and inspect current or historical sheets directly over HTTP without mounting SMB:
 
-1. **Discover (lightweight metadata only)**: Call `list_references` (`character`, `refType`, `tag`, `categoryId`, `q`) — returns compact metadata and `images[].fileId` with **zero inline base64**, keeping context lean.
-2. **Inspect on demand (standard MCP multimodal image)**: Call `get_reference_image` with `assetId` (+ optional `fileId` / `fileName` / `imageIndex`, default `maxWidth=1024`, `format="jpeg"`, `quality=85`). Returns a native MCP `{"type": "image", "data": "<base64>", "mimeType": "image/jpeg"}` content block plus compact JSON metadata. Encoding strips EXIF/timestamps and flattens transparent PNG lineart onto `#ffffff` deterministically so repeated calls produce byte-identical base64 (preserving LLM KV/prompt cache hits); pass `original=true` for unmodified raw bytes (<= 8 MiB PNG/JPEG/WebP).
-3. **Archive & maintain**: Call `create_reference_set` (with optional local `imagePaths: [...]`), `upload_reference_image`, or `update_reference_meta`.
-4. Use `delete_reference_image` with `assetId` and the current `fileId` to remove a picture. To delete the entire set, use `delete_reference_set` with `assetId` and `confirmPermanentDeletion: true` after the user confirms. This requires a vault server that supports reference set deletion.
+1. **Discover (lightweight metadata only)**: Call `list_references` (`character`, `skin`, `refType`, `tag`, `categoryId`, `q`) — returns compact metadata, `skinsByCharacter`, and `images[].fileId` with **zero inline base64**, keeping context lean.
+2. **Inspect current or historical versions on demand (standard MCP multimodal image)**: Call `list_reference_versions` / `get_reference_version` to browse history without base64, then call `get_reference_image` with `assetId` (+ optional `versionId`, `fileId` / `fileName` / `imageIndex`, default `maxWidth=1024`, `format="jpeg"`, `quality=85`). Returns a native MCP `{"type": "image", "data": "<base64>", "mimeType": "image/jpeg"}` content block plus compact JSON metadata (including `skinName`, `versionId`, `versionLabel`). Encoding strips EXIF/timestamps and flattens transparent PNG lineart onto `#ffffff` deterministically so repeated calls produce byte-identical base64 (preserving LLM KV/prompt cache hits); pass `original=true` for unmodified raw bytes (<= 8 MiB PNG/JPEG/WebP).
+3. **Revise, snapshot & roll back**: Upload revised sheets via `upload_reference_image` (pass `replaceExisting=true` + optional `versionLabel` to supersede the same filename cleanly while preserving prior blobs), tag formal milestones via `create_reference_version` / `update_reference_version`, or non-destructively roll back via `restore_reference_version`.
+4. **Archive & maintain**: Call `create_reference_set` (with optional `skinName` and local `imagePaths: [...]`), `update_reference_meta`, `delete_reference_image`, or `delete_reference_set` (`confirmPermanentDeletion: true` after explicit user confirmation).
 
 ### Optional Native MMD Cross-Check Adapter (`mmd_analyzer_client.py`)
 

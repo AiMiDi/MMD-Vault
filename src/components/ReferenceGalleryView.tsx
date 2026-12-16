@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   FlipHorizontal2,
+  History,
   ListChecks,
   PanelLeft,
   Image as ImageIcon,
@@ -19,6 +20,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Star,
   Tag,
   Trash2,
   Upload,
@@ -54,10 +56,16 @@ import type {
   CategoryRecord,
   CreateCategoryRequest,
   CreateReferenceRequest,
+  CreateReferenceVersionRequest,
   ReferenceImageDto,
   ReferenceSetDto,
   ReferenceType,
+  ReferenceVersionDetailDto,
+  ReferenceVersionListResponse,
+  RestoreReferenceVersionRequest,
   UpdateReferenceRequest,
+  UpdateReferenceVersionRequest,
+  UploadReferenceImageOptions,
 } from '../types/models';
 import {
   formatBytes,
@@ -71,6 +79,7 @@ interface ReferenceGalleryViewProps {
   references: ReferenceSetDto[];
   loading: boolean;
   knownCharacters: string[];
+  knownSkinsByCharacter?: Record<string, string[]>;
   categories: CategoryRecord[];
   onRefresh: () => void;
   onCreateGroup?: (req: CreateCategoryRequest) => Promise<CategoryRecord | null>;
@@ -79,7 +88,11 @@ interface ReferenceGalleryViewProps {
     files: File[],
     onProgress?: (current: number, total: number) => void,
   ) => Promise<ReferenceSetDto | null>;
-  onUploadImage: (assetId: string, file: File) => Promise<ReferenceSetDto | null>;
+  onUploadImage: (
+    assetId: string,
+    file: File,
+    options?: UploadReferenceImageOptions,
+  ) => Promise<ReferenceSetDto | null>;
   onUpdateReference: (
     assetId: string,
     req: UpdateReferenceRequest,
@@ -87,6 +100,22 @@ interface ReferenceGalleryViewProps {
   ) => Promise<ReferenceSetDto | null>;
   onDeleteReference?: (assetId: string) => Promise<boolean>;
   onDeleteImage: (assetId: string, fileId: string) => Promise<ReferenceSetDto | null>;
+  onListVersions?: (assetId: string) => Promise<ReferenceVersionListResponse | null>;
+  onGetVersion?: (assetId: string, versionId: string) => Promise<ReferenceVersionDetailDto | null>;
+  onCreateVersion?: (
+    assetId: string,
+    req: CreateReferenceVersionRequest,
+  ) => Promise<ReferenceSetDto | null>;
+  onUpdateVersion?: (
+    assetId: string,
+    versionId: string,
+    req: UpdateReferenceVersionRequest,
+  ) => Promise<ReferenceVersionDetailDto | null>;
+  onRestoreVersion?: (
+    assetId: string,
+    versionId: string,
+    req?: RestoreReferenceVersionRequest,
+  ) => Promise<ReferenceSetDto | null>;
   onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
@@ -96,6 +125,7 @@ export function ReferenceGalleryView({
   references,
   loading,
   knownCharacters,
+  knownSkinsByCharacter = {},
   categories,
   onRefresh,
   onCreateGroup,
@@ -104,6 +134,11 @@ export function ReferenceGalleryView({
   onUpdateReference,
   onDeleteImage,
   onDeleteReference,
+  onListVersions,
+  onGetVersion,
+  onCreateVersion,
+  onUpdateVersion,
+  onRestoreVersion,
   onCopiedAiRef,
 }: ReferenceGalleryViewProps) {
   const [filters, setFilters] = useState(allRefs);
@@ -127,6 +162,7 @@ export function ReferenceGalleryView({
     filters.tags.length ||
     filters.category !== null ||
     filters.character !== null ||
+    filters.skin !== null ||
     filters.untagged,
   );
 
@@ -135,6 +171,7 @@ export function ReferenceGalleryView({
       !next.query &&
         !next.type &&
         next.character === null &&
+        next.skin === null &&
         next.category === null &&
         !next.tags.length &&
         !next.untagged
@@ -154,7 +191,9 @@ export function ReferenceGalleryView({
     );
   const activeChips: [string, Partial<ReferenceFilter>][] = [];
   if (filters.character !== null)
-    activeChips.push([filters.character || '未关联角色', { character: null }]);
+    activeChips.push([filters.character || '未关联角色', { character: null, skin: null }]);
+  if (filters.skin !== null)
+    activeChips.push(['皮肤: ' + (filters.skin || '未分皮肤'), { skin: null }]);
   if (filters.category !== null)
     activeChips.push([
       filters.category === '' ? '未分组' : (index.labels.get(filters.category) ?? '失效分组'),
@@ -168,6 +207,7 @@ export function ReferenceGalleryView({
   const [createOpen, setCreateOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newCharacter, setNewCharacter] = useState('');
+  const [newSkin, setNewSkin] = useState('');
   const [newRefType, setNewRefType] = useState<ReferenceType>('turnaround');
   const [newTagsRaw, setNewTagsRaw] = useState('');
   const [newNotes, setNewNotes] = useState('');
@@ -204,11 +244,31 @@ export function ReferenceGalleryView({
   // Inline metadata edit state inside Lightbox
   const [editTitle, setEditTitle] = useState('');
   const [editCharacter, setEditCharacter] = useState('');
+  const [editSkin, setEditSkin] = useState('');
   const [editRefType, setEditRefType] = useState<string>('concept');
   const [editTagsRaw, setEditTagsRaw] = useState('');
   const [editNotes, setEditNotes] = useState('');
   const [editCategoryIds, setEditCategoryIds] = useState<string[]>([]);
   const [savingMeta, setSavingMeta] = useState(false);
+
+  // Reference Version Management state inside Lightbox (#234)
+  const [showVersions, setShowVersions] = useState(false);
+  const [versionList, setVersionList] = useState<ReferenceVersionListResponse | null>(null);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [viewedVersion, setViewedVersion] = useState<ReferenceVersionDetailDto | null>(null);
+  const [loadingVersionId, setLoadingVersionId] = useState<string | null>(null);
+  const [historicalCompareMode, setHistoricalCompareMode] = useState(false);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+  const [updatingVersionId, setUpdatingVersionId] = useState<string | null>(null);
+  const [snapshotFormOpen, setSnapshotFormOpen] = useState(false);
+  const [snapLabel, setSnapLabel] = useState('');
+  const [snapMessage, setSnapMessage] = useState('');
+  const [snapRelease, setSnapRelease] = useState(false);
+  const [creatingSnapshot, setCreatingSnapshot] = useState(false);
+  const [replaceExistingUpload, setReplaceExistingUpload] = useState(false);
+  const [uploadVersionNote, setUploadVersionNote] = useState('');
+  const [editingNoteVersionId, setEditingNoteVersionId] = useState<string | null>(null);
+  const [editingNoteText, setEditingNoteText] = useState('');
 
   // Copy AI Ref inline feedback (#221)
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -237,9 +297,10 @@ export function ReferenceGalleryView({
     refSet: ReferenceSetDto,
     image: ReferenceImageDto | null,
     keySuffix = 'primary',
+    versionOverride?: { versionId: string; versionLabel: string } | null,
   ) => {
     const refText = image
-      ? formatReferenceImageRef(refSet, image)
+      ? formatReferenceImageRef(refSet, image, versionOverride)
       : formatReferenceSetRef(refSet);
     const ok = await copyTextToClipboard(refText);
     if (ok) {
@@ -247,7 +308,130 @@ export function ReferenceGalleryView({
       setCopiedKey(key);
       if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
-      onCopiedAiRef?.(refText, image ? '参考图片 AI 引用' : '参考图集 AI 引用');
+      onCopiedAiRef?.(
+        refText,
+        image
+          ? versionOverride
+            ? `历史版本 ${versionOverride.versionLabel} 图片 AI 引用`
+            : '参考图片 AI 引用'
+          : '参考图集 AI 引用',
+      );
+    }
+  };
+
+  const refreshVersionHistory = async (assetId: string) => {
+    if (!onListVersions) return;
+    setVersionsLoading(true);
+    try {
+      const res = await onListVersions(assetId);
+      setVersionList(res);
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+
+  const handleInspectVersion = async (assetId: string, versionId: string, isCurrent: boolean) => {
+    if (isCurrent) {
+      setViewedVersion(null);
+      setHistoricalCompareMode(false);
+      setActiveImageIdx(0);
+      return;
+    }
+    if (!onGetVersion) return;
+    setLoadingVersionId(versionId);
+    try {
+      const detail = await onGetVersion(assetId, versionId);
+      if (detail) {
+        setViewedVersion(detail);
+        setHistoricalCompareMode(false);
+        setActiveImageIdx(0);
+        setPrimaryView(DEFAULT_ZOOM_PAN);
+        setSecondaryView(DEFAULT_ZOOM_PAN);
+      }
+    } finally {
+      setLoadingVersionId(null);
+    }
+  };
+
+  const handleCreateSnapshot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSet || !onCreateVersion) return;
+    setCreatingSnapshot(true);
+    try {
+      const updated = await onCreateVersion(activeSet.assetId, {
+        versionLabel: snapLabel.trim() || undefined,
+        message: snapMessage.trim() || undefined,
+        isRelease: snapRelease,
+      });
+      if (updated) {
+        setSnapLabel('');
+        setSnapMessage('');
+        setSnapRelease(false);
+        setSnapshotFormOpen(false);
+        setViewedVersion(null);
+        setHistoricalCompareMode(false);
+        await refreshVersionHistory(activeSet.assetId);
+      }
+    } finally {
+      setCreatingSnapshot(false);
+    }
+  };
+
+  const handleToggleVersionRelease = async (
+    assetId: string,
+    versionId: string,
+    nextRelease: boolean,
+  ) => {
+    if (!onUpdateVersion) return;
+    setUpdatingVersionId(versionId);
+    try {
+      const updated = await onUpdateVersion(assetId, versionId, { isRelease: nextRelease });
+      if (updated) {
+        if (viewedVersion?.versionId === versionId) setViewedVersion(updated);
+        await refreshVersionHistory(assetId);
+      }
+    } finally {
+      setUpdatingVersionId(null);
+    }
+  };
+
+  const handleSaveVersionNote = async (assetId: string, versionId: string) => {
+    if (!onUpdateVersion) return;
+    setUpdatingVersionId(versionId);
+    try {
+      const updated = await onUpdateVersion(assetId, versionId, {
+        message: editingNoteText.trim(),
+      });
+      if (updated) {
+        if (viewedVersion?.versionId === versionId) setViewedVersion(updated);
+        setEditingNoteVersionId(null);
+        await refreshVersionHistory(assetId);
+      }
+    } finally {
+      setUpdatingVersionId(null);
+    }
+  };
+
+  const handleRestoreVersion = async (
+    assetId: string,
+    versionId: string,
+    versionLabel: string,
+  ) => {
+    if (!onRestoreVersion) return;
+    setRestoringVersionId(versionId);
+    try {
+      const restored = await onRestoreVersion(assetId, versionId, {
+        message: `恢复自版本 ${versionLabel}`,
+      });
+      if (restored) {
+        setViewedVersion(null);
+        setHistoricalCompareMode(false);
+        setDualCompare(false);
+        setActiveImageIdx(0);
+        await refreshVersionHistory(assetId);
+      }
+    } finally {
+      setRestoringVersionId(null);
     }
   };
 
@@ -263,22 +447,38 @@ export function ReferenceGalleryView({
     if (!activeSet) return;
     setEditTitle(activeSet.title);
     setEditCharacter(activeSet.characterName);
+    setEditSkin(activeSet.skinName || '');
     setEditRefType(activeSet.refType || 'concept');
     setEditTagsRaw(activeSet.tags.join(', '));
     setEditNotes(activeSet.notes || '');
     setEditCategoryIds(activeSet.categoryIds ?? []);
+    const activeImgs =
+      viewedVersion && !viewedVersion.isCurrent ? viewedVersion.images : activeSet.images;
     setActiveImageIdx((prev) =>
-      activeSet.images.length === 0 ? 0 : Math.min(prev, activeSet.images.length - 1),
+      activeImgs.length === 0 ? 0 : Math.min(prev, activeImgs.length - 1),
     );
     setCompareImageIdx((prev) => {
-      if (activeSet.images.length < 2) return 0;
-      const clamped = Math.min(prev, activeSet.images.length - 1);
+      if (activeImgs.length < 2) return 0;
+      const clamped = Math.min(prev, activeImgs.length - 1);
       return clamped === 0 ? 1 : clamped;
     });
-    if (activeSet.images.length < 2) {
+    if (activeImgs.length < 2 && !historicalCompareMode) {
       setDualCompare(false);
     }
-  }, [activeSet]);
+  }, [activeSet, viewedVersion, historicalCompareMode]);
+
+  // Load version list whenever a reference set opens in Lightbox
+  useEffect(() => {
+    if (!activeSetId) {
+      setVersionList(null);
+      setViewedVersion(null);
+      setHistoricalCompareMode(false);
+      return;
+    }
+    setViewedVersion(null);
+    setHistoricalCompareMode(false);
+    void refreshVersionHistory(activeSetId);
+  }, [activeSetId]);
 
   // Reset pan & zoom cleanly when switching active images or sets (#224)
   useEffect(() => {
@@ -351,6 +551,23 @@ export function ReferenceGalleryView({
     [index, knownCharacters],
   );
 
+  const skinSuggestions = useMemo(() => {
+    const activeChar = (createOpen ? newCharacter : editCharacter).trim();
+    const charScoped = activeChar
+      ? [
+          ...(knownSkinsByCharacter[activeChar] ?? []),
+          ...(index.skinsByCharacter[activeChar] ?? []),
+        ]
+      : [];
+    const globalSkins = [
+      ...Object.values(knownSkinsByCharacter).flat(),
+      ...index.allSkins,
+    ];
+    return [...new Set([...charScoped, ...globalSkins].map((s) => s.trim()).filter(Boolean))].sort(
+      (a, b) => a.localeCompare(b, 'zh-CN'),
+    );
+  }, [createOpen, newCharacter, editCharacter, knownSkinsByCharacter, index]);
+
   const addStagedFiles = (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList).filter(
       (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(f.name),
@@ -376,6 +593,7 @@ export function ReferenceGalleryView({
   const openCreateModal = () => {
     setNewTitle('');
     setNewCharacter(filters.character || '');
+    setNewSkin(filters.skin || '');
     setNewRefType((filters.type || 'turnaround') as ReferenceType);
     setNewTagsRaw(filters.tags.join(', '));
     setNewNotes('');
@@ -398,6 +616,7 @@ export function ReferenceGalleryView({
         {
           title,
           characterName: newCharacter.trim() || undefined,
+          skinName: newSkin.trim() || undefined,
           refType: newRefType,
           tags: parseTagInput(newTagsRaw),
           notes: newNotes.trim() || undefined,
@@ -424,12 +643,26 @@ export function ReferenceGalleryView({
     }
   };
 
-  const handleAppendFiles = async (assetId: string, files: FileList | null) => {
+  const handleAppendFiles = async (
+    assetId: string,
+    files: FileList | null,
+    options?: UploadReferenceImageOptions,
+  ) => {
     if (!files || files.length === 0) return;
     setAppendingAssetId(assetId);
     try {
       for (const file of Array.from(files)) {
-        await onUploadImage(assetId, file);
+        if (options && (options.replaceExisting || options.message || options.versionLabel)) {
+          await onUploadImage(assetId, file, { ...options, fileName: file.name });
+        } else {
+          await onUploadImage(assetId, file);
+        }
+      }
+      if (activeSetId === assetId) {
+        setViewedVersion(null);
+        setHistoricalCompareMode(false);
+        setUploadVersionNote('');
+        await refreshVersionHistory(assetId);
       }
     } finally {
       setAppendingAssetId(null);
@@ -444,7 +677,12 @@ export function ReferenceGalleryView({
     setSecondaryView(DEFAULT_ZOOM_PAN);
     setFlippedH(false);
     setDualCompare(false);
+    setHistoricalCompareMode(false);
+    setViewedVersion(null);
     setShowInspector(true);
+    setShowVersions(false);
+    setReplaceExistingUpload(false);
+    setUploadVersionNote('');
   };
 
   const resetLightboxView = () => {
@@ -477,6 +715,7 @@ export function ReferenceGalleryView({
       await onUpdateReference(activeSet.assetId, {
         title: editTitle.trim() || activeSet.title,
         characterName: editCharacter.trim(),
+        skinName: editSkin.trim(),
         refType: editRefType,
         tags: parseTagInput(editTagsRaw),
         notes: editNotes.trim(),
@@ -517,11 +756,27 @@ export function ReferenceGalleryView({
     }
   };
 
-  const primaryImage = activeSet?.images[activeImageIdx] ?? null;
-  const secondaryImage =
-    activeSet && activeSet.images.length > 1
-      ? (activeSet.images[compareImageIdx] ??
-        activeSet.images[(activeImageIdx + 1) % activeSet.images.length])
+  const isViewingHistorical = Boolean(viewedVersion && !viewedVersion.isCurrent);
+  const displayedImages = isViewingHistorical && viewedVersion ? viewedVersion.images : (activeSet?.images ?? []);
+  const primaryImage = displayedImages[activeImageIdx] ?? null;
+  const currentCounterpartImage = useMemo(() => {
+    if (!activeSet || !isViewingHistorical || !primaryImage) return activeSet?.images[0] ?? null;
+    const byName = activeSet.images.find(
+      (im) => im.fileName.toLowerCase() === primaryImage.fileName.toLowerCase(),
+    );
+    return byName ?? activeSet.images[Math.min(activeImageIdx, Math.max(0, activeSet.images.length - 1))] ?? null;
+  }, [activeSet, isViewingHistorical, primaryImage, activeImageIdx]);
+
+  const secondaryImage = historicalCompareMode && isViewingHistorical
+    ? currentCounterpartImage
+    : displayedImages.length > 1
+      ? (displayedImages[compareImageIdx] ??
+        displayedImages[(activeImageIdx + 1) % displayedImages.length])
+      : null;
+
+  const activeHistoricalVersionRef =
+    isViewingHistorical && viewedVersion
+      ? { versionId: viewedVersion.versionId, versionLabel: viewedVersion.versionLabel }
       : null;
 
   return (
@@ -544,10 +799,15 @@ export function ReferenceGalleryView({
         }}
       />
 
-      {/* Character Autocomplete Datalist */}
+      {/* Character & Skin Autocomplete Datalists */}
       <datalist id="ref-character-suggestions">
         {characterOptions.map((name) => (
           <option key={name} value={name} />
+        ))}
+      </datalist>
+      <datalist id="ref-skin-suggestions">
+        {skinSuggestions.map((skin) => (
+          <option key={skin} value={skin} />
         ))}
       </datalist>
 
@@ -594,7 +854,13 @@ export function ReferenceGalleryView({
                   <ChevronLeft size={16} />
                 </button>
               )}
-              <h1>{folders ? '角色目录' : (filters.character ?? '全部图集') || '未关联角色'}</h1>
+              <h1>
+                {folders
+                  ? '角色目录'
+                  : filters.character !== null && filters.skin !== null
+                    ? `${filters.character || '未关联角色'} · ${filters.skin || '未分皮肤'}`
+                    : (filters.character ?? '全部图集') || '未关联角色'}
+              </h1>
               <span className="ref-total">
                 {folders ? index.characters.length + ' 个目录 · ' : ''}
                 {filteredReferences.length} 组
@@ -894,9 +1160,13 @@ export function ReferenceGalleryView({
                           <h3 className="text-[13px] font-semibold text-[#F0F3F9] leading-snug line-clamp-1">
                             {ref.title}
                           </h3>
-                          {ref.activeVersionLabel && (
-                            <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[#0F1218] border border-[#273042] text-[#8FA2C4] shrink-0">
-                              {ref.activeVersionLabel}
+                          {(ref.activeVersionLabel || ref.versionCount > 0) && (
+                            <span
+                              title={`当前版本 ${ref.activeVersionLabel || 'v1.0'}，共 ${Math.max(1, ref.versionCount)} 个历史版本`}
+                              className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[#0F1218] border border-[#273042] text-[#8FA2C4] shrink-0"
+                            >
+                              {ref.activeVersionLabel || `v${ref.versionCount}`}
+                              {ref.versionCount > 1 ? ` · ${ref.versionCount} 版` : ''}
                             </span>
                           )}
                         </div>
@@ -904,7 +1174,10 @@ export function ReferenceGalleryView({
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[#8E98AC]">
                           <span className="flex items-center gap-1 truncate">
                             <UserRound className="w-3 h-3 text-[#6F82A6] shrink-0" />
-                            <span className="truncate">{ref.characterName || '未指定角色'}</span>
+                            <span className="truncate">
+                              {ref.characterName || '未指定角色'}
+                              {ref.skinName ? ` · ${ref.skinName}` : ''}
+                            </span>
                           </span>
                           <span className="font-mono-num text-[10.5px] text-[#758096] shrink-0">
                             {formatBytes(ref.totalBytes)}
@@ -1087,7 +1360,7 @@ export function ReferenceGalleryView({
               </div>
 
               {/* Metadata Fields */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label className="block space-y-1">
                   <span className="text-[11.5px] font-medium text-[#B8C2D6]">
                     图集标题 <span className="text-rose-400">*</span>
@@ -1112,6 +1385,19 @@ export function ReferenceGalleryView({
                     onChange={(e) => setNewCharacter(e.target.value)}
                     placeholder="输入或选择角色名（如 安克雷奇）"
                     aria-label="关联角色"
+                    className="w-full h-8.5 px-3 rounded-lg bg-[#0E1117] border border-[#283042] text-[12.5px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11.5px] font-medium text-[#B8C2D6]">关联皮肤</span>
+                  <input
+                    type="text"
+                    list="ref-skin-suggestions"
+                    value={newSkin}
+                    onChange={(e) => setNewSkin(e.target.value)}
+                    placeholder="可选（如 睡衣 / 赛车服）"
+                    aria-label="关联皮肤"
                     className="w-full h-8.5 px-3 rounded-lg bg-[#0E1117] border border-[#283042] text-[12.5px] text-white focus:outline-none focus:border-[#4F8CFF]"
                   />
                 </label>
@@ -1281,7 +1567,10 @@ export function ReferenceGalleryView({
             className="hidden"
             aria-label="在检视器中追加参考图片"
             onChange={(e) => {
-              void handleAppendFiles(activeSet.assetId, e.target.files);
+              void handleAppendFiles(activeSet.assetId, e.target.files, {
+                replaceExisting: replaceExistingUpload,
+                message: uploadVersionNote.trim() || undefined,
+              });
               e.target.value = '';
             }}
           />
@@ -1297,15 +1586,18 @@ export function ReferenceGalleryView({
               <h2 className="text-[14px] font-semibold text-[#F1F4FA] truncate">
                 {activeSet.title}
               </h2>
-              {activeSet.characterName && (
+              {(activeSet.characterName || activeSet.skinName) && (
                 <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1B2230] text-[11px] text-[#A8B6CE] shrink-0">
                   <UserRound className="w-3 h-3" />
-                  {activeSet.characterName}
+                  <span>
+                    {activeSet.characterName || '未指定角色'}
+                    {activeSet.skinName ? ` · ${activeSet.skinName}` : ''}
+                  </span>
                 </span>
               )}
               {primaryImage && (
                 <span className="hidden xl:inline font-mono-num text-[11px] text-[#7D89A0] shrink-0">
-                  {activeImageIdx + 1} / {activeSet.images.length}
+                  {activeImageIdx + 1} / {displayedImages.length}
                   {primaryImage.width && primaryImage.height
                     ? ` · ${primaryImage.width}×${primaryImage.height}`
                     : ''}
@@ -1379,10 +1671,17 @@ export function ReferenceGalleryView({
               <button
                 type="button"
                 aria-pressed={dualCompare}
-                disabled={activeSet.images.length < 2}
-                onClick={() => setDualCompare((v) => !v)}
+                disabled={displayedImages.length < 2 && !historicalCompareMode}
+                onClick={() => {
+                  if (dualCompare) {
+                    setDualCompare(false);
+                    setHistoricalCompareMode(false);
+                  } else {
+                    setDualCompare(true);
+                  }
+                }}
                 title={
-                  activeSet.images.length < 2
+                  displayedImages.length < 2
                     ? '该图集需至少 2 张图片才可开启双图对照'
                     : '双图并排对照（如正面 + 侧面/背面三视图对照）'
                 }
@@ -1396,14 +1695,48 @@ export function ReferenceGalleryView({
                 <span>双图对照</span>
               </button>
 
-              {/* Prominent Copy AI Image Reference Button (#221) */}
+              {/* Version History Drawer Toggle (#234) */}
+              {onListVersions && (
+                <button
+                  type="button"
+                  data-testid="lightbox-versions-toggle"
+                  aria-pressed={showVersions}
+                  onClick={() => {
+                    const next = !showVersions;
+                    setShowVersions(next);
+                    if (next && !versionList) {
+                      void refreshVersionHistory(activeSet.assetId);
+                    }
+                  }}
+                  title="查看参考图历史版本、回看对照与无损回滚"
+                  className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                    showVersions || isViewingHistorical
+                      ? 'bg-amber-500/20 border-amber-400/55 text-amber-200'
+                      : 'bg-[#181E2B] border-[#2A3346] text-[#B8C2D6] hover:text-white'
+                  }`}
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span>
+                    版本历史 ({versionList?.versions.length ?? Math.max(1, activeSet.versionCount)})
+                  </span>
+                </button>
+              )}
+
+              {/* Prominent Copy AI Image Reference Button (#221 + #234 version-aware) */}
               <button
                 type="button"
                 data-testid="lightbox-copy-image-ref"
-                onClick={() => void handleCopyRefImage(activeSet, primaryImage, 'toolbar')}
+                onClick={() =>
+                  void handleCopyRefImage(
+                    activeSet,
+                    primaryImage,
+                    'toolbar',
+                    activeHistoricalVersionRef,
+                  )
+                }
                 title={`复制 AI 引用路径：${
                   primaryImage
-                    ? formatReferenceImageRef(activeSet, primaryImage)
+                    ? formatReferenceImageRef(activeSet, primaryImage, activeHistoricalVersionRef)
                     : formatReferenceSetRef(activeSet)
                 }`}
                 className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
@@ -1426,7 +1759,13 @@ export function ReferenceGalleryView({
                 ) : (
                   <>
                     <Copy className="w-3.5 h-3.5" />
-                    <span>{primaryImage ? '复制图片引用' : '复制图集引用'}</span>
+                    <span>
+                      {primaryImage
+                        ? isViewingHistorical
+                          ? '复制历史图引用'
+                          : '复制图片引用'
+                        : '复制图集引用'}
+                    </span>
                   </>
                 )}
               </button>
@@ -1443,7 +1782,7 @@ export function ReferenceGalleryView({
                 </a>
               )}
 
-              {primaryImage && (
+              {primaryImage && !isViewingHistorical && (
                 <button
                   type="button"
                   className="ref-action ref-delete"
@@ -1503,6 +1842,82 @@ export function ReferenceGalleryView({
           <div className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left Canvas + Filmstrip */}
             <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+              {/* Historical Version Time-Travel Read-Only Banner (#234) */}
+              {isViewingHistorical && viewedVersion && (
+                <div
+                  data-testid="reference-historical-banner"
+                  className="shrink-0 px-4 py-2 bg-amber-500/14 border-b border-amber-400/40 flex flex-wrap items-center justify-between gap-2 text-[12px] text-amber-100 select-none"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <History className="w-4 h-4 text-amber-300 shrink-0" />
+                    <span className="font-semibold">
+                      正在回看历史版本 {viewedVersion.versionLabel}（只读）
+                    </span>
+                    {viewedVersion.message && (
+                      <span className="text-amber-200/80 truncate max-w-[300px]">
+                        · {viewedVersion.message}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {activeSet.images.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="reference-compare-current-btn"
+                        aria-pressed={historicalCompareMode}
+                        onClick={() => {
+                          const next = !historicalCompareMode;
+                          setHistoricalCompareMode(next);
+                          setDualCompare(next);
+                        }}
+                        className={`h-7 px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                          historicalCompareMode
+                            ? 'bg-violet-500/30 border-violet-300/60 text-violet-100'
+                            : 'bg-[#1D2434] hover:bg-[#27324A] border-amber-300/35 text-amber-100'
+                        }`}
+                      >
+                        <Columns2 className="w-3.5 h-3.5" />
+                        <span>{historicalCompareMode ? '退出版本对照' : '与当前版本对照'}</span>
+                      </button>
+                    )}
+                    {onRestoreVersion && (
+                      <button
+                        type="button"
+                        data-testid="reference-restore-version-btn"
+                        disabled={restoringVersionId === viewedVersion.versionId}
+                        onClick={() =>
+                          void handleRestoreVersion(
+                            activeSet.assetId,
+                            viewedVersion.versionId,
+                            viewedVersion.versionLabel,
+                          )
+                        }
+                        className="h-7 px-2.5 rounded-md bg-amber-500/30 hover:bg-amber-500/45 border border-amber-300/60 text-amber-50 text-[11.5px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                      >
+                        {restoringVersionId === viewedVersion.versionId ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        <span>恢复为当前版本</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setViewedVersion(null);
+                        setHistoricalCompareMode(false);
+                        setDualCompare(false);
+                        setActiveImageIdx(0);
+                      }}
+                      className="h-7 px-2.5 rounded-md bg-[#182030] hover:bg-[#222D42] border border-[#35435E] text-[#D8E2F4] text-[11.5px] font-medium cursor-pointer transition"
+                    >
+                      返回当前版本
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex-1 min-h-0 relative overflow-hidden flex items-center justify-center bg-[#090C11]">
                 {/* Mirror active badge */}
                 {flippedH && (
@@ -1515,18 +1930,22 @@ export function ReferenceGalleryView({
                   </div>
                 )}
 
-                {activeSet.images.length === 0 ? (
+                {displayedImages.length === 0 ? (
                   <div className="text-center space-y-3 p-4">
                     <ImageIcon className="w-12 h-12 text-[#546078] mx-auto" />
-                    <div className="text-[13.5px] text-[#A2AEC4]">该参考图集暂无图片</div>
-                    <button
-                      type="button"
-                      onClick={() => lightboxAppendInputRef.current?.click()}
-                      className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <ImagePlus className="w-3.5 h-3.5" />
-                      <span>立即上传参考图</span>
-                    </button>
+                    <div className="text-[13.5px] text-[#A2AEC4]">
+                      {isViewingHistorical ? '该历史版本暂无图片' : '该参考图集暂无图片'}
+                    </div>
+                    {!isViewingHistorical && (
+                      <button
+                        type="button"
+                        onClick={() => lightboxAppendInputRef.current?.click()}
+                        className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>立即上传参考图</span>
+                      </button>
+                    )}
                   </div>
                 ) : dualCompare && primaryImage && secondaryImage ? (
                   <div
@@ -1535,18 +1954,26 @@ export function ReferenceGalleryView({
                   >
                     {[
                       {
-                        label: '主图',
+                        label:
+                          historicalCompareMode && viewedVersion
+                            ? `历史 ${viewedVersion.versionLabel}`
+                            : '主图',
                         img: primaryImage,
                         isSecondary: false,
                         paneView: primaryView,
                         setPaneView: setPrimaryView,
+                        versionRef: activeHistoricalVersionRef,
                       },
                       {
-                        label: '对照图',
+                        label:
+                          historicalCompareMode && viewedVersion
+                            ? `当前 ${activeSet.activeVersionLabel || '当前'}`
+                            : '对照图',
                         img: secondaryImage,
                         isSecondary: true,
                         paneView: secondaryView,
                         setPaneView: setSecondaryView,
+                        versionRef: historicalCompareMode ? null : activeHistoricalVersionRef,
                       },
                     ].map((pane) => (
                       <div
@@ -1569,9 +1996,10 @@ export function ReferenceGalleryView({
                                   activeSet,
                                   pane.img,
                                   pane.isSecondary ? 'dual-b' : 'dual-a',
+                                  pane.versionRef,
                                 )
                               }
-                              title={`复制${pane.label} AI 引用：${formatReferenceImageRef(activeSet, pane.img)}`}
+                              title={`复制${pane.label} AI 引用：${formatReferenceImageRef(activeSet, pane.img, pane.versionRef)}`}
                               className={`h-6 px-2 rounded border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
                                 copiedKey ===
                                 `img:${pane.img.fileId}:${pane.isSecondary ? 'dual-b' : 'dual-a'}`
@@ -1592,14 +2020,14 @@ export function ReferenceGalleryView({
                                 </>
                               )}
                             </button>
-                            {pane.isSecondary && activeSet.images.length > 2 && (
+                            {pane.isSecondary && !historicalCompareMode && displayedImages.length > 2 && (
                               <select
                                 value={compareImageIdx}
                                 onChange={(e) => setCompareImageIdx(Number(e.target.value))}
                                 aria-label="选择对照参考图"
                                 className="bg-[#151B27] border border-[#2B3549] rounded px-1.5 py-0.5 text-[11px] text-white"
                               >
-                                {activeSet.images.map((im, i) => (
+                                {displayedImages.map((im, i) => (
                                   <option key={im.fileId} value={i}>
                                     图 {i + 1}: {im.fileName}
                                   </option>
@@ -1640,12 +2068,12 @@ export function ReferenceGalleryView({
                     imageTestId="reference-lightbox-image"
                     showHint={true}
                   >
-                    {activeSet.images.length > 1 && (
+                    {displayedImages.length > 1 && (
                       <button
                         type="button"
                         onClick={() =>
                           setActiveImageIdx(
-                            (i) => (i - 1 + activeSet.images.length) % activeSet.images.length,
+                            (i) => (i - 1 + displayedImages.length) % displayedImages.length,
                           )
                         }
                         aria-label="上一张参考图"
@@ -1655,10 +2083,10 @@ export function ReferenceGalleryView({
                       </button>
                     )}
 
-                    {activeSet.images.length > 1 && (
+                    {displayedImages.length > 1 && (
                       <button
                         type="button"
-                        onClick={() => setActiveImageIdx((i) => (i + 1) % activeSet.images.length)}
+                        onClick={() => setActiveImageIdx((i) => (i + 1) % displayedImages.length)}
                         aria-label="下一张参考图"
                         className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-[#141924]/85 hover:bg-[#232D42] border border-[#303B52] text-white flex items-center justify-center cursor-pointer transition"
                       >
@@ -1669,23 +2097,23 @@ export function ReferenceGalleryView({
                 ) : null}
               </div>
 
-              {/* Bottom Filmstrip Thumbnails */}
+              {/* Bottom Filmstrip Thumbnails + Replace-as-New-Version Upload Controls */}
               <div className="h-20 shrink-0 bg-[#10141C] border-t border-[#222937] px-3 py-2 flex items-center gap-2 overflow-x-auto select-none">
-                {activeSet.images.map((img, idx) => {
+                {displayedImages.map((img, idx) => {
                   const isPrimary = idx === activeImageIdx;
-                  const isSecondary = dualCompare && idx === compareImageIdx;
+                  const isSecondary = dualCompare && !historicalCompareMode && idx === compareImageIdx;
                   return (
                     <button
                       key={img.fileId}
                       type="button"
                       onClick={() => setActiveImageIdx(idx)}
                       onContextMenu={(e) => {
-                        if (dualCompare) {
+                        if (dualCompare && !historicalCompareMode) {
                           e.preventDefault();
                           setCompareImageIdx(idx);
                         }
                       }}
-                      title={`${img.fileName}${dualCompare ? '（左键设主图，右键设对照图）' : ''}`}
+                      title={`${img.fileName}${dualCompare && !historicalCompareMode ? '（左键设主图，右键设对照图）' : ''}`}
                       className={`relative h-14 w-20 shrink-0 rounded-lg overflow-hidden bg-[#0A0D13] border-2 transition cursor-pointer ${
                         isPrimary
                           ? 'border-[#4F8CFF] shadow-[0_0_12px_rgba(79,140,255,0.35)]'
@@ -1716,21 +2144,282 @@ export function ReferenceGalleryView({
                   );
                 })}
 
-                <button
-                  type="button"
-                  disabled={appendingAssetId === activeSet.assetId}
-                  onClick={() => lightboxAppendInputRef.current?.click()}
-                  className="h-14 px-3 shrink-0 rounded-lg border border-dashed border-[#344058] hover:border-[#4F8CFF] bg-[#141924] hover:bg-[#1A2233] text-[11.5px] text-[#A8B6CE] hover:text-white flex items-center gap-1.5 transition cursor-pointer"
-                >
-                  {appendingAssetId === activeSet.assetId ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <ImagePlus className="w-3.5 h-3.5 text-[#5E9BFF]" />
-                  )}
-                  <span>追加图片</span>
-                </button>
+                {!isViewingHistorical && (
+                  <div className="ml-auto pl-2 flex items-center gap-2 shrink-0 border-l border-[#1E2534]">
+                    <div className="hidden sm:flex flex-col gap-1">
+                      <label className="flex items-center gap-1.5 text-[11px] text-[#B8C4DA] cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={replaceExistingUpload}
+                          onChange={(e) => setReplaceExistingUpload(e.target.checked)}
+                          aria-label="同名覆盖为新版本"
+                          className="accent-[#4F8CFF] cursor-pointer"
+                        />
+                        <span>同名覆盖为新版本</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={uploadVersionNote}
+                        onChange={(e) => setUploadVersionNote(e.target.value)}
+                        placeholder="本次上传版本备注（可选）"
+                        aria-label="上传版本备注"
+                        className="h-6 w-40 px-2 rounded bg-[#0D1016] border border-[#262E3F] text-[10.5px] text-white placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={appendingAssetId === activeSet.assetId}
+                      onClick={() => lightboxAppendInputRef.current?.click()}
+                      className="h-14 px-3 shrink-0 rounded-lg border border-dashed border-[#344058] hover:border-[#4F8CFF] bg-[#141924] hover:bg-[#1A2233] text-[11.5px] text-[#A8B6CE] hover:text-white flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      {appendingAssetId === activeSet.assetId ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ImagePlus className="w-3.5 h-3.5 text-[#5E9BFF]" />
+                      )}
+                      <span>{replaceExistingUpload ? '更新/覆盖图片' : '追加图片'}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
+
+            {/* Collapsible Version History Drawer (#234) */}
+            {showVersions && (
+              <aside
+                data-testid="reference-version-drawer"
+                className="w-80 shrink-0 bg-[#121620] border-l border-[#232A38] flex flex-col overflow-hidden"
+              >
+                <div className="px-4 py-3 border-b border-[#212736] flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[#EDF2FA]">
+                    <History className="w-3.5 h-3.5 text-amber-300" />
+                    <span>版本历史</span>
+                    <span className="font-mono-num text-[11px] text-[#8E9BB4]">
+                      ({versionList?.versions.length ?? activeSet.versionCount})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {onCreateVersion && (
+                      <button
+                        type="button"
+                        onClick={() => setSnapshotFormOpen((v) => !v)}
+                        className="h-6.5 px-2 rounded-md bg-[#20304D] hover:bg-[#293E63] border border-[#3B598A] text-[11px] font-medium text-[#A8CAFF] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>新建版本快照</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void refreshVersionHistory(activeSet.assetId)}
+                      disabled={versionsLoading}
+                      aria-label="刷新参考图版本历史"
+                      className="p-1 rounded hover:bg-[#1E2534] text-[#8D99B0] hover:text-white cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${versionsLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Inline New Snapshot Form */}
+                {snapshotFormOpen && onCreateVersion && (
+                  <form
+                    data-testid="reference-snapshot-form"
+                    onSubmit={handleCreateSnapshot}
+                    className="p-3 bg-[#0E121A] border-b border-[#242D3E] space-y-2 shrink-0"
+                  >
+                    <input
+                      type="text"
+                      value={snapLabel}
+                      onChange={(e) => setSnapLabel(e.target.value)}
+                      placeholder="版本号（可选，如 v2.0）"
+                      aria-label="新快照版本号"
+                      className="w-full h-7.5 px-2.5 rounded-md bg-[#141924] border border-[#2A3346] text-[11.5px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                    <input
+                      type="text"
+                      value={snapMessage}
+                      onChange={(e) => setSnapMessage(e.target.value)}
+                      placeholder="版本备注（如 定稿三视图基准）"
+                      aria-label="新快照版本备注"
+                      className="w-full h-7.5 px-2.5 rounded-md bg-[#141924] border border-[#2A3346] text-[11.5px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-[11px] text-[#C8D4EA] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={snapRelease}
+                          onChange={(e) => setSnapRelease(e.target.checked)}
+                          className="accent-[#F5B942] cursor-pointer"
+                        />
+                        <span>标记为正式版 (★)</span>
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={creatingSnapshot}
+                        className="h-7 px-2.5 rounded-md bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        {creatingSnapshot ? '保存中...' : '创建快照'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* Version Timeline List */}
+                <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                  {versionsLoading && !versionList ? (
+                    <div className="py-10 flex flex-col items-center gap-2 text-[#8894AA] text-[12px]">
+                      <Loader2 className="w-5 h-5 animate-spin text-[#4F8CFF]" />
+                      <span>正在加载版本历史...</span>
+                    </div>
+                  ) : !versionList || versionList.versions.length === 0 ? (
+                    <div className="py-8 text-center text-[12px] text-[#7D89A0]">
+                      暂无版本记录
+                    </div>
+                  ) : (
+                    versionList.versions.map((ver) => {
+                      const isActiveViewed =
+                        (isViewingHistorical && viewedVersion?.versionId === ver.versionId) ||
+                        (!isViewingHistorical && ver.isCurrent);
+                      const isBusy =
+                        loadingVersionId === ver.versionId ||
+                        restoringVersionId === ver.versionId ||
+                        updatingVersionId === ver.versionId;
+
+                      return (
+                        <div
+                          key={ver.versionId}
+                          data-testid={`ref-version-item-${ver.versionId}`}
+                          className={`rounded-xl p-2.5 border transition space-y-1.5 ${
+                            isActiveViewed
+                              ? 'bg-[#1B263B] border-[#4F8CFF]/60'
+                              : 'bg-[#0F131B] border-[#222938] hover:border-[#344058]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-mono-num text-[12.5px] font-semibold text-[#F1F4FA]">
+                                {ver.versionLabel}
+                              </span>
+                              {ver.isCurrent && (
+                                <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[9.5px] font-semibold">
+                                  当前
+                                </span>
+                              )}
+                              {ver.isRelease && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#F5B942]/18 border border-[#F5B942]/45 text-[#FFD57A] text-[9.5px] font-semibold">
+                                  <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+                                  正式版
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] text-[#7D89A0] shrink-0">
+                              {formatRelativeTime(ver.createdAt)}
+                            </span>
+                          </div>
+
+                          {editingNoteVersionId === ver.versionId ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                value={editingNoteText}
+                                onChange={(e) => setEditingNoteText(e.target.value)}
+                                aria-label="编辑版本备注"
+                                className="flex-1 h-6.5 px-2 rounded bg-[#141924] border border-[#344A75] text-[11px] text-white"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSaveVersionNote(activeSet.assetId, ver.versionId)
+                                }
+                                className="px-2 h-6.5 rounded bg-[#4F8CFF] text-white text-[10.5px] cursor-pointer"
+                              >
+                                保存
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="text-[11.5px] text-[#C5CFE3] leading-snug line-clamp-2">
+                              {ver.message || '（无版本备注）'}
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between text-[10.5px] font-mono-num text-[#7E899E]">
+                            <span>
+                              {ver.imageCount} 张 · {formatBytes(ver.totalBytes)}
+                            </span>
+                            <div className="flex items-center gap-1 font-sans">
+                              {onUpdateVersion && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void handleToggleVersionRelease(
+                                      activeSet.assetId,
+                                      ver.versionId,
+                                      !ver.isRelease,
+                                    )
+                                  }
+                                  title={ver.isRelease ? '取消正式版标记' : '设为正式版'}
+                                  aria-label={`切换 ${ver.versionLabel} 正式版标记`}
+                                  className="p-1 rounded hover:bg-[#232D42] text-[#98A6BE] hover:text-[#FFD57A] cursor-pointer"
+                                >
+                                  <Star
+                                    className={`w-3 h-3 ${ver.isRelease ? 'fill-[#F5B942] text-[#F5B942]' : ''}`}
+                                  />
+                                </button>
+                              )}
+                              {onUpdateVersion && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setEditingNoteVersionId(ver.versionId);
+                                    setEditingNoteText(ver.message || '');
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-[#171E2C] hover:bg-[#222D42] text-[#A8B6CE] text-[10px] cursor-pointer"
+                                >
+                                  备注
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleInspectVersion(
+                                    activeSet.assetId,
+                                    ver.versionId,
+                                    ver.isCurrent,
+                                  )
+                                }
+                                className="px-2 py-0.5 rounded bg-[#20304D] hover:bg-[#2A3F66] text-[#A8CAFF] text-[10.5px] font-medium cursor-pointer"
+                              >
+                                {ver.isCurrent ? '当前' : '回看'}
+                              </button>
+                              {!ver.isCurrent && onRestoreVersion && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void handleRestoreVersion(
+                                      activeSet.assetId,
+                                      ver.versionId,
+                                      ver.versionLabel,
+                                    )
+                                  }
+                                  className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-[10.5px] font-medium cursor-pointer"
+                                >
+                                  恢复
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </aside>
+            )}
 
             {/* Right Collapsible Metadata & Inline Edit Panel */}
             {showInspector && (
@@ -1766,6 +2455,19 @@ export function ReferenceGalleryView({
                       onChange={(e) => setEditCharacter(e.target.value)}
                       placeholder="例如：安克雷奇"
                       aria-label="编辑关联角色"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#0D1016] border border-[#262E3F] text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[#8E98AC]">关联皮肤</span>
+                    <input
+                      type="text"
+                      list="ref-skin-suggestions"
+                      value={editSkin}
+                      onChange={(e) => setEditSkin(e.target.value)}
+                      placeholder="可选（如 睡衣 / 赛车服）"
+                      aria-label="编辑关联皮肤"
                       className="w-full h-8 px-2.5 rounded-lg bg-[#0D1016] border border-[#262E3F] text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
                     />
                   </label>

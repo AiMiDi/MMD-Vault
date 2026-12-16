@@ -1299,6 +1299,10 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional character name filter (e.g. '安克雷奇').",
                 },
+                "skin": {
+                    "type": "string",
+                    "description": "Optional skin sub-classification filter (e.g. '睡衣', or '__none__' for unassigned skin).",
+                },
                 "refType": {
                     "type": "string",
                     "enum": ["turnaround", "concept", "outfit", "hair", "face", "prop", "other"],
@@ -1333,6 +1337,10 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "characterName": {
                     "type": "string",
                     "description": "Optional associated character name.",
+                },
+                "skinName": {
+                    "type": "string",
+                    "description": "Optional associated skin sub-classification (e.g. '睡衣', '赛车服').",
                 },
                 "refType": {
                     "type": "string",
@@ -1406,6 +1414,19 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional commit message for this image addition.",
                 },
+                "versionLabel": {
+                    "type": "string",
+                    "description": "Optional explicit version label for the new reference commit (e.g. 'v2').",
+                },
+                "replaceExisting": {
+                    "type": "boolean",
+                    "description": (
+                        "When true and an image with the same filename (case-insensitive) exists in the "
+                        "current version, replace it in the new commit instead of disambiguating to name_2.ext "
+                        "(prior version retains the original blob untouched; default: false)."
+                    ),
+                    "default": False,
+                },
             },
             "required": ["assetId", "imagePath"],
             "additionalProperties": False,
@@ -1431,6 +1452,10 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "characterName": {
                     "type": "string",
                     "description": "Optional updated character name.",
+                },
+                "skinName": {
+                    "type": "string",
+                    "description": "Optional updated skin sub-classification (pass '' to clear).",
                 },
                 "refType": {
                     "type": "string",
@@ -1500,10 +1525,11 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "get_reference_image",
         "description": (
-            "Fetch a single image from a Reference Image set on demand and return it as a "
-            "standard MCP multimodal image content block (`type: 'image'`, deterministic "
-            "EXIF-stripped encoding for KV/prompt cache stability) plus compact metadata. "
-            "Use after lightweight `list_references` so listings never bloat context with base64."
+            "Fetch a single image from a Reference Image set (current or any historical `versionId`) "
+            "on demand and return it as a standard MCP multimodal image content block (`type: 'image'`, "
+            "deterministic EXIF-stripped encoding for KV/prompt cache stability) plus compact metadata. "
+            "Use after lightweight `list_references` / `list_reference_versions` / `get_reference_version` "
+            "so listings never bloat context with base64."
         ),
         "inputSchema": {
             "type": "object",
@@ -1512,9 +1538,16 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Target reference set assetId returned by list_references.",
                 },
+                "versionId": {
+                    "type": "string",
+                    "description": (
+                        "Optional historical versionId (from list_reference_versions or mmd-vault://reference/... URI); "
+                        "when provided, fetches that exact historical snapshot via GET /api/v2/references/:id/versions/:versionId."
+                    ),
+                },
                 "fileId": {
                     "type": "string",
-                    "description": "Optional specific image fileId within the reference set.",
+                    "description": "Optional specific image fileId within the reference set/version.",
                 },
                 "fileName": {
                     "type": "string",
@@ -1553,6 +1586,145 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_reference_versions",
+        "description": (
+            "List all historical versions of a Reference Image set as lightweight text metadata "
+            "(versionId, versionLabel, message, isCurrent, isRelease, imageCount, totalBytes, "
+            "createdAt, fileNames; ZERO base64) (GET /api/v2/references/:id/versions)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_reference_version",
+        "description": (
+            "Inspect full metadata and image list (fileId, fileName, blake3Hash, width, height, "
+            "format, url; ZERO base64) for any specific historical version of a Reference Image set "
+            "(GET /api/v2/references/:id/versions/:versionId)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+                "versionId": {
+                    "type": "string",
+                    "description": "Historical versionId from list_reference_versions.",
+                },
+            },
+            "required": ["assetId", "versionId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_reference_version",
+        "description": (
+            "Create a named immutable snapshot version cloning the current images of a Reference "
+            "Image set (POST /api/v2/references/:id/versions)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+                "versionLabel": {
+                    "type": "string",
+                    "description": "Optional explicit version label (e.g. 'v2.0-定稿'); auto-increments if omitted.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional snapshot changelog or review note.",
+                },
+                "isRelease": {
+                    "type": "boolean",
+                    "description": "Mark this snapshot as a formal release/approved sheet (default: false).",
+                    "default": False,
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_reference_version",
+        "description": (
+            "Update annotation metadata (versionLabel, message, isRelease) on an existing "
+            "Reference Image version without altering its immutable image files "
+            "(PATCH /api/v2/references/:id/versions/:versionId)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+                "versionId": {
+                    "type": "string",
+                    "description": "Target versionId to annotate.",
+                },
+                "versionLabel": {
+                    "type": "string",
+                    "description": "Optional updated version label.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional updated version message/note.",
+                },
+                "isRelease": {
+                    "type": "boolean",
+                    "description": "Optional updated formal release flag.",
+                },
+            },
+            "required": ["assetId", "versionId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "restore_reference_version",
+        "description": (
+            "Non-destructively roll back a Reference Image set to a historical version by creating "
+            "a new current commit copying all images from versionId (preserves all prior history) "
+            "(POST /api/v2/references/:id/versions/:versionId/restore)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "description": "Target reference set assetId.",
+                },
+                "versionId": {
+                    "type": "string",
+                    "description": "Historical versionId to restore from.",
+                },
+                "versionLabel": {
+                    "type": "string",
+                    "description": "Optional explicit version label for the new restored commit.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional changelog message (defaults server-side to '恢复自版本 <oldLabel>').",
+                },
+            },
+            "required": ["assetId", "versionId"],
             "additionalProperties": False,
         },
     },
@@ -2189,7 +2361,7 @@ class ModelVaultMcpServer:
             q_val = args.get("q") if args.get("q") is not None else args.get("query")
             if q_val is not None and str(q_val).strip():
                 params["q"] = str(q_val).strip()
-            for field in ("character", "refType", "tag", "categoryId"):
+            for field in ("character", "skin", "refType", "tag", "categoryId"):
                 val = args.get(field)
                 if val is not None and str(val).strip():
                     params[field] = str(val).strip()
@@ -2219,6 +2391,8 @@ class ModelVaultMcpServer:
             body: Dict[str, Any] = {"title": str(title).strip()}
             if args.get("characterName") is not None:
                 body["characterName"] = str(args["characterName"]).strip()
+            if args.get("skinName") is not None:
+                body["skinName"] = str(args["skinName"]).strip()
             if args.get("refType") is not None and str(args["refType"]).strip():
                 rt = str(args["refType"]).strip().lower()
                 if rt not in VALID_REFERENCE_TYPES:
@@ -2286,6 +2460,10 @@ class ModelVaultMcpServer:
             q_params = {"fileName": file_name}
             if args.get("message") is not None and str(args["message"]).strip():
                 q_params["message"] = str(args["message"]).strip()
+            if args.get("versionLabel") is not None and str(args["versionLabel"]).strip():
+                q_params["versionLabel"] = str(args["versionLabel"]).strip()
+            if args.get("replaceExisting") is True:
+                q_params["replaceExisting"] = "true"
             encoded_aid = urllib.parse.quote(str(asset_id).strip(), safe="")
             qs = urllib.parse.urlencode(q_params)
             return self.api.request_raw(
@@ -2307,6 +2485,8 @@ class ModelVaultMcpServer:
                 body["title"] = t
             if args.get("characterName") is not None:
                 body["characterName"] = str(args["characterName"]).strip()
+            if args.get("skinName") is not None:
+                body["skinName"] = str(args["skinName"]).strip()
             if args.get("refType") is not None:
                 rt = str(args["refType"]).strip().lower()
                 if rt not in VALID_REFERENCE_TYPES:
@@ -2326,7 +2506,7 @@ class ModelVaultMcpServer:
                 body["categoryIds"] = [str(c).strip() for c in args["categoryIds"] if str(c).strip()]
             if not body:
                 raise ValueError(
-                    "Provide at least one field to update (title, characterName, refType, tags, notes, categoryIds)"
+                    "Provide at least one field to update (title, characterName, skinName, refType, tags, notes, categoryIds)"
                 )
             encoded_aid = urllib.parse.quote(str(asset_id).strip(), safe="")
             return self.api.request_json("PATCH", f"/api/v2/references/{encoded_aid}", payload=body)
@@ -2359,9 +2539,84 @@ class ModelVaultMcpServer:
                 raise
             return result
 
+        if name == "list_reference_versions":
+            asset_id = args.get("assetId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            return self.api.request_json("GET", f"/api/v2/references/{encoded_aid}/versions")
+
+        if name == "get_reference_version":
+            asset_id = args.get("assetId")
+            version_id = args.get("versionId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            if not isinstance(version_id, str) or version_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: versionId")
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            encoded_vid = urllib.parse.quote(version_id.strip(), safe="")
+            return self.api.request_json("GET", f"/api/v2/references/{encoded_aid}/versions/{encoded_vid}")
+
+        if name == "create_reference_version":
+            asset_id = args.get("assetId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            body = {}
+            if args.get("versionLabel") is not None and str(args["versionLabel"]).strip():
+                body["versionLabel"] = str(args["versionLabel"]).strip()
+            if args.get("message") is not None:
+                body["message"] = str(args["message"])
+            if args.get("isRelease") is not None:
+                body["isRelease"] = bool(args["isRelease"])
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            return self.api.request_json("POST", f"/api/v2/references/{encoded_aid}/versions", payload=body)
+
+        if name == "update_reference_version":
+            asset_id = args.get("assetId")
+            version_id = args.get("versionId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            if not isinstance(version_id, str) or version_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: versionId")
+            body = {}
+            if args.get("versionLabel") is not None:
+                lbl = str(args["versionLabel"]).strip()
+                if not lbl:
+                    raise ValueError("'versionLabel' cannot be empty")
+                body["versionLabel"] = lbl
+            if args.get("message") is not None:
+                body["message"] = str(args["message"])
+            if args.get("isRelease") is not None:
+                body["isRelease"] = bool(args["isRelease"])
+            if not body:
+                raise ValueError("Provide at least one field to update (versionLabel, message, isRelease)")
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            encoded_vid = urllib.parse.quote(version_id.strip(), safe="")
+            return self.api.request_json(
+                "PATCH", f"/api/v2/references/{encoded_aid}/versions/{encoded_vid}", payload=body
+            )
+
+        if name == "restore_reference_version":
+            asset_id = args.get("assetId")
+            version_id = args.get("versionId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            if not isinstance(version_id, str) or version_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: versionId")
+            body = {}
+            if args.get("versionLabel") is not None and str(args["versionLabel"]).strip():
+                body["versionLabel"] = str(args["versionLabel"]).strip()
+            if args.get("message") is not None and str(args["message"]).strip():
+                body["message"] = str(args["message"]).strip()
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            encoded_vid = urllib.parse.quote(version_id.strip(), safe="")
+            return self.api.request_json(
+                "POST", f"/api/v2/references/{encoded_aid}/versions/{encoded_vid}/restore", payload=body
+            )
+
         if name == "get_reference_image":
             asset_id = args.get("assetId")
-            if asset_id is None or str(asset_id).strip() == "":
+            if asset_id is None or str(asset_id).strip() in ("", ".", ".."):
                 raise ValueError("Missing required argument: assetId")
             aid_str = str(asset_id).strip()
 
@@ -2378,23 +2633,49 @@ class ModelVaultMcpServer:
                 raise ValueError("Argument 'imageIndex' must be >= 0")
             want_original = bool(args.get("original", False))
 
-            ref_listing = self.api.request_json("GET", "/api/v2/references")
-            refs = ref_listing.get("references") or [] if isinstance(ref_listing, dict) else []
-            target_ref = next(
-                (
-                    r
-                    for r in refs
-                    if isinstance(r, dict)
-                    and (str(r.get("assetId", "")) == aid_str or str(r.get("variantId", "")) == aid_str)
-                ),
-                None,
+            raw_version_id = args.get("versionId")
+            version_id_str = (
+                str(raw_version_id).strip()
+                if raw_version_id is not None and str(raw_version_id).strip()
+                else None
             )
-            if target_ref is None:
-                raise ApiError(
-                    f"Reference set not found: {aid_str}",
-                    status_code=404,
-                    error_code="NOT_FOUND",
+            if version_id_str in (".", ".."):
+                raise ValueError("Invalid argument: versionId")
+
+            if version_id_str is not None:
+                encoded_aid = urllib.parse.quote(aid_str, safe="")
+                encoded_vid = urllib.parse.quote(version_id_str, safe="")
+                target_ref = self.api.request_json(
+                    "GET", f"/api/v2/references/{encoded_aid}/versions/{encoded_vid}"
                 )
+                if not isinstance(target_ref, dict):
+                    raise ApiError(
+                        f"Reference version not found: {aid_str}@{version_id_str}",
+                        status_code=404,
+                        error_code="NOT_FOUND",
+                    )
+                resolved_version_id = target_ref.get("versionId", version_id_str)
+                resolved_version_label = target_ref.get("versionLabel")
+            else:
+                ref_listing = self.api.request_json("GET", "/api/v2/references")
+                refs = ref_listing.get("references") or [] if isinstance(ref_listing, dict) else []
+                target_ref = next(
+                    (
+                        r
+                        for r in refs
+                        if isinstance(r, dict)
+                        and (str(r.get("assetId", "")) == aid_str or str(r.get("variantId", "")) == aid_str)
+                    ),
+                    None,
+                )
+                if target_ref is None:
+                    raise ApiError(
+                        f"Reference set not found: {aid_str}",
+                        status_code=404,
+                        error_code="NOT_FOUND",
+                    )
+                resolved_version_id = target_ref.get("activeVersionId")
+                resolved_version_label = target_ref.get("activeVersionLabel")
 
             images = target_ref.get("images") or []
             if not images:
@@ -2460,7 +2741,10 @@ class ModelVaultMcpServer:
                 "assetId": target_ref.get("assetId", aid_str),
                 "title": target_ref.get("title"),
                 "characterName": target_ref.get("characterName"),
+                "skinName": target_ref.get("skinName") or "",
                 "refType": target_ref.get("refType"),
+                "versionId": resolved_version_id,
+                "versionLabel": resolved_version_label,
                 "fileId": target_img.get("fileId"),
                 "fileName": target_img.get("fileName"),
                 "blake3Hash": target_img.get("blake3Hash"),

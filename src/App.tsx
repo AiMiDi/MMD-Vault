@@ -68,6 +68,7 @@ import type {
   CreateCategoryRequest,
   CreateRefRequest,
   CreateReferenceRequest,
+  CreateReferenceVersionRequest,
   CreateShelfRequest,
   CreateVersionRequest,
   DownloadPlanRequest,
@@ -87,9 +88,12 @@ import type {
   QuickFilterKey,
   RefKind,
   ReferenceSetDto,
+  ReferenceVersionDetailDto,
+  ReferenceVersionListResponse,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
   RestorePlanRequest,
+  RestoreReferenceVersionRequest,
   SaveAssemblyRequest,
   SaveMediaTracksRequest,
   SortKey,
@@ -98,6 +102,8 @@ import type {
   UpdateCategoryRequest,
   UpdatePartBindingRequest,
   UpdateReferenceRequest,
+  UpdateReferenceVersionRequest,
+  UploadReferenceImageOptions,
   VariantDetailResponse,
   VariantSummary,
   VaultVerifyResponse,
@@ -3096,6 +3102,7 @@ export function App() {
           variantId: null,
           title: req.title,
           characterName: req.characterName ?? '',
+          skinName: req.skinName ?? '',
           refType: req.refType ?? 'concept',
           tags: req.tags ?? [],
           notes: req.notes ?? '',
@@ -3143,7 +3150,11 @@ export function App() {
   );
 
   const handleUploadReferenceImage = useCallback(
-    async (assetId: string, file: File): Promise<ReferenceSetDto | null> => {
+    async (
+      assetId: string,
+      file: File,
+      options?: UploadReferenceImageOptions,
+    ): Promise<ReferenceSetDto | null> => {
       if (offlineDemo) {
         const url =
           typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
@@ -3164,12 +3175,21 @@ export function App() {
               format: (file.name.split('.').pop() || 'png').toLowerCase(),
               url,
             };
-            const nextImages = [...r.images, newImg];
+            const nextImages = options?.replaceExisting
+              ? r.images.some((im) => im.fileName.toLowerCase() === file.name.toLowerCase())
+                ? r.images.map((im) =>
+                    im.fileName.toLowerCase() === file.name.toLowerCase() ? newImg : im,
+                  )
+                : [...r.images, newImg]
+              : [...r.images, newImg];
+            const nextVerCount = Math.max(1, r.versionCount) + 1;
             updatedSet = {
               ...r,
+              versionCount: nextVerCount,
+              activeVersionLabel: options?.versionLabel || `v1.${nextVerCount - 1}`,
               imageCount: nextImages.length,
-              totalBytes: r.totalBytes + file.size,
-              coverUrl: r.coverUrl || url,
+              totalBytes: nextImages.reduce((s, i) => s + i.rawSize, 0),
+              coverUrl: nextImages[0]?.url ?? url,
               previewImages: nextImages.slice(0, 2).map((i) => i.url),
               images: nextImages,
               updatedAt: new Date().toISOString(),
@@ -3177,16 +3197,29 @@ export function App() {
             return updatedSet;
           }),
         );
-        pushToast('success', `离线演示：已追加参考图「${file.name}」`);
+        pushToast(
+          'success',
+          options?.replaceExisting
+            ? `离线演示：已覆盖更新参考图「${file.name}」为新版本`
+            : `离线演示：已追加参考图「${file.name}」`,
+        );
         return updatedSet;
       }
 
       try {
-        const updated = await vaultApi.uploadReferenceImage(assetId, file, file.name);
+        const updated = await vaultApi.uploadReferenceImage(assetId, file, {
+          ...options,
+          fileName: options?.fileName || file.name,
+        });
         setReferences((prev) =>
           prev.map((r) => (r.assetId === assetId ? updated : r)),
         );
-        pushToast('success', `已上传参考图「${file.name}」`);
+        pushToast(
+          'success',
+          options?.replaceExisting
+            ? `已覆盖更新「${file.name}」为 ${updated.activeVersionLabel || '新版本'}`
+            : `已上传参考图「${file.name}」`,
+        );
         return updated;
       } catch (err) {
         pushToast(
@@ -3290,6 +3323,180 @@ export function App() {
     },
     [dataSource, offlineDemo, pushToast],
   );
+
+  const handleListReferenceVersions = useCallback(
+    async (assetId: string): Promise<ReferenceVersionListResponse | null> => {
+      if (offlineDemo) {
+        const found = references.find((r) => r.assetId === assetId);
+        return found ? vaultApi.demo.referenceVersions(found) : null;
+      }
+      try {
+        return await vaultApi.listReferenceVersions(assetId);
+      } catch (err) {
+        pushToast(
+          'error',
+          '加载参考图版本历史失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, references, pushToast],
+  );
+
+  const handleGetReferenceVersion = useCallback(
+    async (assetId: string, versionId: string): Promise<ReferenceVersionDetailDto | null> => {
+      if (offlineDemo) {
+        const found = references.find((r) => r.assetId === assetId);
+        return found ? vaultApi.demo.referenceVersionDetail(found, versionId) : null;
+      }
+      try {
+        return await vaultApi.getReferenceVersion(assetId, versionId);
+      } catch (err) {
+        pushToast(
+          'error',
+          '加载参考图历史版本详情失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, references, pushToast],
+  );
+
+  const handleCreateReferenceVersion = useCallback(
+    async (
+      assetId: string,
+      req: CreateReferenceVersionRequest,
+    ): Promise<ReferenceSetDto | null> => {
+      if (offlineDemo) {
+        let updatedSet: ReferenceSetDto | null = null;
+        setReferences((prev) =>
+          prev.map((r) => {
+            if (r.assetId !== assetId) return r;
+            const nextCount = Math.max(1, r.versionCount) + 1;
+            updatedSet = {
+              ...r,
+              versionCount: nextCount,
+              activeVersionId: `ver-ref-demo-${Date.now()}`,
+              activeVersionLabel: req.versionLabel || `v1.${nextCount - 1}`,
+              updatedAt: new Date().toISOString(),
+            };
+            return updatedSet;
+          }),
+        );
+        pushToast('success', '离线演示：已创建参考图版本快照');
+        return updatedSet;
+      }
+      try {
+        const updated = await vaultApi.createReferenceVersion(assetId, req);
+        setReferences((prev) => prev.map((r) => (r.assetId === assetId ? updated : r)));
+        pushToast('success', `已创建参考图快照 ${updated.activeVersionLabel || ''}`);
+        return updated;
+      } catch (err) {
+        pushToast(
+          'error',
+          '创建参考图版本快照失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleUpdateReferenceVersion = useCallback(
+    async (
+      assetId: string,
+      versionId: string,
+      req: UpdateReferenceVersionRequest,
+    ): Promise<ReferenceVersionDetailDto | null> => {
+      if (offlineDemo) {
+        const found = references.find((r) => r.assetId === assetId);
+        if (!found) return null;
+        const baseDetail = vaultApi.demo.referenceVersionDetail(found, versionId);
+        pushToast('success', '离线演示：已更新参考图版本信息');
+        return {
+          ...baseDetail,
+          versionLabel: req.versionLabel ?? baseDetail.versionLabel,
+          message: req.message ?? baseDetail.message,
+          isRelease: req.isRelease ?? baseDetail.isRelease,
+        };
+      }
+      try {
+        const updated = await vaultApi.updateReferenceVersion(assetId, versionId, req);
+        pushToast('success', `已更新版本 ${updated.versionLabel} 信息`);
+        return updated;
+      } catch (err) {
+        pushToast(
+          'error',
+          '更新参考图版本失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, references, pushToast],
+  );
+
+  const handleRestoreReferenceVersion = useCallback(
+    async (
+      assetId: string,
+      versionId: string,
+      req?: RestoreReferenceVersionRequest,
+    ): Promise<ReferenceSetDto | null> => {
+      if (offlineDemo) {
+        const found = references.find((r) => r.assetId === assetId);
+        if (!found) return null;
+        const hist = vaultApi.demo.referenceVersionDetail(found, versionId);
+        const nextCount = Math.max(1, found.versionCount) + 1;
+        const restored: ReferenceSetDto = {
+          ...found,
+          versionCount: nextCount,
+          activeVersionId: `ver-ref-restore-${Date.now()}`,
+          activeVersionLabel: req?.versionLabel || `v1.${nextCount - 1}`,
+          images: hist.images,
+          imageCount: hist.images.length,
+          totalBytes: hist.totalBytes,
+          coverUrl: hist.coverUrl,
+          previewImages: hist.images.slice(0, 2).map((i) => i.url),
+          updatedAt: new Date().toISOString(),
+        };
+        setReferences((prev) => prev.map((r) => (r.assetId === assetId ? restored : r)));
+        pushToast('success', `离线演示：已恢复为新版本 ${restored.activeVersionLabel}`);
+        return restored;
+      }
+      try {
+        const restored = await vaultApi.restoreReferenceVersion(assetId, versionId, req);
+        setReferences((prev) => prev.map((r) => (r.assetId === assetId ? restored : r)));
+        pushToast(
+          'success',
+          `已无损恢复为当前版本 ${restored.activeVersionLabel || ''}`,
+          '所有历史版本均完整保留',
+        );
+        return restored;
+      } catch (err) {
+        pushToast(
+          'error',
+          '恢复参考图历史版本失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
+    [offlineDemo, references, pushToast],
+  );
+
+  const knownSkinsByCharacter = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const ch of library.characters) {
+      const names = ch.skins.map((s) => s.name.trim()).filter(Boolean);
+      if (ch.name.trim() && names.length > 0) {
+        map[ch.name.trim()] = Array.from(new Set([...(map[ch.name.trim()] ?? []), ...names]));
+      }
+    }
+    return map;
+  }, [library.characters]);
 
   // Lazy load Wave 3 tabs when activated
   useEffect(() => {
@@ -3461,6 +3668,7 @@ export function App() {
             references={references}
             loading={referencesLoading}
             knownCharacters={library.characters.map((c) => c.name)}
+            knownSkinsByCharacter={knownSkinsByCharacter}
             categories={categories}
             onRefresh={() => { void loadReferences(false); void reloadCategories(); }}
             onCreateGroup={v2Enabled ? handleCreateCategory : undefined}
@@ -3469,6 +3677,11 @@ export function App() {
             onUpdateReference={handleUpdateReference}
             onDeleteImage={handleDeleteReferenceImage}
             onDeleteReference={handleDeleteReference}
+            onListVersions={handleListReferenceVersions}
+            onGetVersion={handleGetReferenceVersion}
+            onCreateVersion={handleCreateReferenceVersion}
+            onUpdateVersion={handleUpdateReferenceVersion}
+            onRestoreVersion={handleRestoreReferenceVersion}
             onCopiedAiRef={handleCopiedAiRef}
           />
         ) : activeView === 'parts' ? (

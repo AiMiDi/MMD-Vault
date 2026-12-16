@@ -1,12 +1,13 @@
 use crate::image_meta::probe_image_bytes;
 use crate::service::ApiError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use vault_core::{
-    normalize_rel_path, stage_version_files, ArchivedFileHandle, CasStore, CommitEntrySource,
-    CreateVersionInput, FileRole, SnapshotFileInput, SourceType, StagedVersionFile,
-    SynthesizedCommitEntry, VaultDb, VaultEngine, VersionFile, DEFAULT_BRANCH,
+    normalize_rel_path, stage_version_files, ArchivedFileHandle, AssetRecord, CasStore,
+    CommitEntrySource, CreateVersionInput, FileRole, SnapshotFileInput, SourceType,
+    StagedVersionFile, SynthesizedCommitEntry, VaultDb, VaultEngine, Version, VersionFile,
+    DEFAULT_BRANCH,
 };
 use walkdir::WalkDir;
 
@@ -17,6 +18,7 @@ const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 pub struct ListReferencesQuery {
     pub q: Option<String>,
     pub character: Option<String>,
+    pub skin: Option<String>,
     pub ref_type: Option<String>,
     pub tag: Option<String>,
     pub category_id: Option<String>,
@@ -27,6 +29,8 @@ pub struct ListReferencesQuery {
 pub struct UploadReferenceImageQuery {
     pub file_name: Option<String>,
     pub message: Option<String>,
+    pub version_label: Option<String>,
+    pub replace_existing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -35,6 +39,8 @@ pub struct CreateReferenceRequest {
     pub title: String,
     #[serde(default)]
     pub character_name: Option<String>,
+    #[serde(default)]
+    pub skin_name: Option<String>,
     #[serde(default)]
     pub ref_type: Option<String>,
     #[serde(default)]
@@ -56,10 +62,42 @@ pub struct CreateReferenceRequest {
 pub struct UpdateReferenceRequest {
     pub title: Option<String>,
     pub character_name: Option<String>,
+    pub skin_name: Option<String>,
     pub ref_type: Option<String>,
     pub tags: Option<Vec<String>>,
     pub notes: Option<String>,
     pub category_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateReferenceVersionRequest {
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub is_release: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReferenceVersionRequest {
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub is_release: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreReferenceVersionRequest {
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +121,7 @@ pub struct ReferenceSetDto {
     pub variant_id: String,
     pub title: String,
     pub character_name: String,
+    pub skin_name: String,
     pub ref_type: String,
     pub tags: Vec<String>,
     pub notes: String,
@@ -105,8 +144,58 @@ pub struct ReferenceListResponse {
     pub references: Vec<ReferenceSetDto>,
     pub total: usize,
     pub characters: Vec<String>,
+    pub skins: Vec<String>,
+    pub skins_by_character: BTreeMap<String, Vec<String>>,
     pub ref_types: Vec<String>,
     pub all_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceVersionSummaryDto {
+    pub version_id: String,
+    pub version_label: String,
+    pub message: String,
+    pub is_current: bool,
+    pub is_release: bool,
+    pub image_count: u64,
+    pub total_bytes: u64,
+    pub created_at: String,
+    pub cover_url: Option<String>,
+    pub file_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceVersionListResponse {
+    pub asset_id: String,
+    pub variant_id: String,
+    pub title: String,
+    pub character_name: String,
+    pub skin_name: String,
+    pub active_version_id: Option<String>,
+    pub active_version_label: Option<String>,
+    pub versions: Vec<ReferenceVersionSummaryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceVersionDetailDto {
+    pub asset_id: String,
+    pub variant_id: String,
+    pub title: String,
+    pub character_name: String,
+    pub skin_name: String,
+    pub version_id: String,
+    pub version_label: String,
+    pub message: String,
+    pub is_current: bool,
+    pub is_release: bool,
+    pub image_count: u64,
+    pub total_bytes: u64,
+    pub created_at: String,
+    pub cover_url: Option<String>,
+    pub images: Vec<ReferenceImageDto>,
 }
 
 /// Raw snapshot collected under a brief SQLite lock before probing image headers lock-free!
@@ -115,6 +204,7 @@ pub struct RawReferenceSnapshot {
     pub variant_id: String,
     pub title: String,
     pub character_name: String,
+    pub skin_name: String,
     pub ref_type: String,
     pub tags: Vec<String>,
     pub notes: String,
@@ -126,6 +216,18 @@ pub struct RawReferenceSnapshot {
     pub files: Vec<(VersionFile, Option<ArchivedFileHandle>)>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Raw historical version snapshot collected under a brief SQLite lock before lock-free header probing.
+pub struct RawReferenceVersionDetailSnapshot {
+    pub asset_id: String,
+    pub variant_id: String,
+    pub title: String,
+    pub character_name: String,
+    pub skin_name: String,
+    pub version: Version,
+    pub is_current: bool,
+    pub files: Vec<(VersionFile, Option<ArchivedFileHandle>)>,
 }
 
 fn is_supported_image_path(path: &Path) -> bool {
@@ -362,12 +464,10 @@ pub fn sync_reference_cover_slots(
     Ok(())
 }
 
-/// Snapshots a single reference set under a brief SQLite lock (0 full-image reads).
-pub fn snapshot_single_reference(
-    engine: &VaultEngine,
+fn resolve_reference_asset(
+    db: &VaultDb,
     asset_id_or_variant: &str,
-) -> Result<RawReferenceSnapshot, ApiError> {
-    let db = engine.db();
+) -> Result<(AssetRecord, String), ApiError> {
     let asset = db.get_asset_record(asset_id_or_variant)?;
     if asset.kind != "reference" {
         return Err(ApiError::bad_request(format!(
@@ -378,6 +478,24 @@ pub fn snapshot_single_reference(
     let variant_id = asset.legacy_variant_id.clone().ok_or_else(|| {
         ApiError::internal(format!("Reference asset {} has no backing variant", asset.id))
     })?;
+    Ok((asset, variant_id))
+}
+
+fn rel_path_file_name(rel_path: &str) -> String {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path)
+        .to_string()
+}
+
+/// Snapshots a single reference set under a brief SQLite lock (0 full-image reads).
+pub fn snapshot_single_reference(
+    engine: &VaultEngine,
+    asset_id_or_variant: &str,
+) -> Result<RawReferenceSnapshot, ApiError> {
+    let db = engine.db();
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
     let summary = db.get_variant_summary(&variant_id)?;
     let meta = db.get_reference_meta(&asset.id)?;
     let versions = db.list_versions(&variant_id)?;
@@ -406,6 +524,10 @@ pub fn snapshot_single_reference(
         .as_ref()
         .map(|m| m.character_name.clone())
         .unwrap_or_default();
+    let skin_name = meta
+        .as_ref()
+        .map(|m| m.skin_name.clone())
+        .unwrap_or_default();
     let notes = meta.as_ref().map(|m| m.notes.clone()).unwrap_or_default();
 
     Ok(RawReferenceSnapshot {
@@ -413,6 +535,7 @@ pub fn snapshot_single_reference(
         variant_id,
         title: asset.name,
         character_name,
+        skin_name,
         ref_type,
         tags: summary.tags,
         notes,
@@ -472,6 +595,7 @@ pub fn snapshot_all_references(
             variant_id,
             title: asset.name,
             character_name: meta.map(|m| m.character_name.clone()).unwrap_or_default(),
+            skin_name: meta.map(|m| m.skin_name.clone()).unwrap_or_default(),
             ref_type: meta
                 .map(|m| m.ref_type.clone())
                 .unwrap_or_else(|| "concept".to_string()),
@@ -491,18 +615,16 @@ pub fn snapshot_all_references(
     Ok((out, known_chars))
 }
 
-/// Lock-free hydration of a `RawReferenceSnapshot` into `ReferenceSetDto` (reads at most 64 KiB header per image!).
-pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
-    let mut images = Vec::with_capacity(raw.files.len());
+/// Lock-free hydration of reference image files (reads at most 64 KiB header per image!).
+fn hydrate_reference_images(
+    files: Vec<(VersionFile, Option<ArchivedFileHandle>)>,
+) -> (Vec<ReferenceImageDto>, u64) {
+    let mut images = Vec::with_capacity(files.len());
     let mut total_bytes: u64 = 0;
 
-    for (vf, handle_opt) in raw.files {
+    for (vf, handle_opt) in files {
         total_bytes += vf.raw_size;
-        let file_name = Path::new(&vf.rel_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&vf.rel_path)
-            .to_string();
+        let file_name = rel_path_file_name(&vf.rel_path);
 
         // Read at most the first 64 KiB via `read_range` so 8K reference sheets probe dimensions in <0.1ms!
         let meta = handle_opt.and_then(|h| {
@@ -535,6 +657,13 @@ pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
         });
     }
 
+    (images, total_bytes)
+}
+
+/// Lock-free hydration of a `RawReferenceSnapshot` into `ReferenceSetDto` (reads at most 64 KiB header per image!).
+pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
+    let (images, total_bytes) = hydrate_reference_images(raw.files);
+
     let mut preview_images = Vec::with_capacity(2);
     for p in raw.preview_images {
         if !p.trim().is_empty() && !preview_images.iter().any(|x| x == &p) {
@@ -564,6 +693,7 @@ pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
         variant_id: raw.variant_id,
         title: raw.title,
         character_name: raw.character_name,
+        skin_name: raw.skin_name,
         ref_type: raw.ref_type,
         tags: raw.tags,
         notes: raw.notes,
@@ -581,7 +711,32 @@ pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
     }
 }
 
-/// Applies query filters & builds facet arrays (`characters`, `refTypes`, `allTags`) lock-free.
+/// Lock-free hydration of a historical `RawReferenceVersionDetailSnapshot` into `ReferenceVersionDetailDto`.
+pub fn hydrate_reference_version_detail(
+    raw: RawReferenceVersionDetailSnapshot,
+) -> ReferenceVersionDetailDto {
+    let (images, total_bytes) = hydrate_reference_images(raw.files);
+    let cover_url = images.first().map(|i| i.url.clone());
+    ReferenceVersionDetailDto {
+        asset_id: raw.asset_id,
+        variant_id: raw.variant_id,
+        title: raw.title,
+        character_name: raw.character_name,
+        skin_name: raw.skin_name,
+        version_id: raw.version.id,
+        version_label: raw.version.version_label,
+        message: raw.version.message,
+        is_current: raw.is_current,
+        is_release: raw.version.is_release,
+        image_count: images.len() as u64,
+        total_bytes,
+        created_at: raw.version.created_at,
+        cover_url,
+        images,
+    }
+}
+
+/// Applies query filters & builds facet arrays (`characters`, `skins`, `skinsByCharacter`, `refTypes`, `allTags`) lock-free.
 pub fn filter_and_build_reference_list(
     raw_sets: Vec<RawReferenceSnapshot>,
     known_characters: Vec<String>,
@@ -601,13 +756,25 @@ pub fn filter_and_build_reference_list(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut skin_set: BTreeSet<String> = BTreeSet::new();
+    let mut skins_by_char_set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut type_set: HashSet<String> = HashSet::new();
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
 
     for r in &all_hydrated {
         let cn = r.character_name.trim();
+        let sn = r.skin_name.trim();
         if !cn.is_empty() {
             char_set.insert(cn.to_string());
+        }
+        if !sn.is_empty() {
+            skin_set.insert(sn.to_string());
+            if !cn.is_empty() {
+                skins_by_char_set
+                    .entry(cn.to_string())
+                    .or_default()
+                    .insert(sn.to_string());
+            }
         }
         if !r.ref_type.trim().is_empty() {
             type_set.insert(r.ref_type.clone());
@@ -619,6 +786,11 @@ pub fn filter_and_build_reference_list(
             }
         }
     }
+
+    let skins_by_character: BTreeMap<String, Vec<String>> = skins_by_char_set
+        .into_iter()
+        .map(|(ch, skins)| (ch, skins.into_iter().collect()))
+        .collect();
 
     const CANONICAL_ORDER: &[&str] = &[
         "turnaround",
@@ -652,6 +824,12 @@ pub fn filter_and_build_reference_list(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
+    let skin_lower = query
+        .skin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
     let type_lower = query
         .ref_type
         .as_deref()
@@ -674,7 +852,16 @@ pub fn filter_and_build_reference_list(
         .into_iter()
         .filter(|r| {
             if let Some(ref ch) = char_lower {
-                if r.character_name.to_ascii_lowercase() != *ch {
+                if r.character_name.trim().to_ascii_lowercase() != *ch {
+                    return false;
+                }
+            }
+            if let Some(ref sk) = skin_lower {
+                if sk == "__none__" || sk == "__unassigned__" {
+                    if !r.skin_name.trim().is_empty() {
+                        return false;
+                    }
+                } else if r.skin_name.trim().to_ascii_lowercase() != *sk {
                     return false;
                 }
             }
@@ -696,6 +883,7 @@ pub fn filter_and_build_reference_list(
             if let Some(ref q) = q_lower {
                 let hit = r.title.to_ascii_lowercase().contains(q)
                     || r.character_name.to_ascii_lowercase().contains(q)
+                    || r.skin_name.to_ascii_lowercase().contains(q)
                     || r.notes.to_ascii_lowercase().contains(q)
                     || r.ref_type.to_ascii_lowercase().contains(q)
                     || r.tags.iter().any(|t| t.to_ascii_lowercase().contains(q))
@@ -715,6 +903,8 @@ pub fn filter_and_build_reference_list(
         references: filtered,
         total,
         characters: char_set.into_iter().collect(),
+        skins: skin_set.into_iter().collect(),
+        skins_by_character,
         ref_types,
         all_tags: tag_set.into_iter().collect(),
     }
@@ -752,6 +942,7 @@ pub fn commit_new_reference_set(
         &clean_tags,
         req.ref_type.as_deref(),
         req.character_name.as_deref().unwrap_or(""),
+        req.skin_name.as_deref().unwrap_or(""),
         req.notes.as_deref().unwrap_or(""),
     )?;
 
@@ -799,25 +990,19 @@ pub fn commit_new_reference_set(
     snapshot_single_reference(engine, &asset_id)
 }
 
-/// Appends one pre-staged CAS image blob to a reference set under a brief SQLite lock.
+/// Appends or replaces one pre-staged CAS image blob in a reference set under a brief SQLite lock.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_uploaded_reference_image(
     engine: &VaultEngine,
     asset_id_or_variant: &str,
     stored: &vault_core::StoredBlobInfo,
     file_name: &str,
     message: Option<&str>,
+    version_label: Option<&str>,
+    replace_existing: bool,
 ) -> Result<RawReferenceSnapshot, ApiError> {
     let db = engine.db();
-    let asset = db.get_asset_record(asset_id_or_variant)?;
-    if asset.kind != "reference" {
-        return Err(ApiError::bad_request(format!(
-            "Asset {} is kind '{}', expected 'reference'",
-            asset.id, asset.kind
-        )));
-    }
-    let variant_id = asset.legacy_variant_id.clone().ok_or_else(|| {
-        ApiError::internal(format!("Reference asset {} has no backing variant", asset.id))
-    })?;
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
 
     db.ensure_blob_present(
         &stored.blake3_hash,
@@ -838,56 +1023,112 @@ pub fn commit_uploaded_reference_image(
         None => Vec::new(),
     };
 
-    // Exact content deduplication: if this hash is already in the reference set, avoid duplicate image!
-    if existing_files
-        .iter()
-        .any(|f| f.blake3_hash.eq_ignore_ascii_case(&stored.blake3_hash))
-    {
-        sync_reference_cover_slots(db, &variant_id, &existing_files)?;
-        return snapshot_single_reference(engine, &asset.id);
-    }
+    let clean_label = version_label.map(str::trim).filter(|s| !s.is_empty());
+    let clean_msg = message.map(str::trim).filter(|s| !s.is_empty());
 
-    let existing_rels: Vec<String> = existing_files.iter().map(|f| f.rel_path.clone()).collect();
-    let unique_rel = disambiguate_rel_path(file_name, &existing_rels);
+    let replace_idx = if replace_existing {
+        existing_files.iter().position(|f| {
+            f.rel_path.eq_ignore_ascii_case(file_name)
+                || rel_path_file_name(&f.rel_path).eq_ignore_ascii_case(file_name)
+        })
+    } else {
+        None
+    };
 
-    let mut entries: Vec<SynthesizedCommitEntry> = Vec::with_capacity(existing_files.len() + 1);
-    for ef in &existing_files {
+    let (entries, default_msg, source_ref) = if let Some(idx) = replace_idx {
+        let target = &existing_files[idx];
+        if target.blake3_hash.eq_ignore_ascii_case(&stored.blake3_hash)
+            && clean_label.is_none()
+            && clean_msg.is_none()
+        {
+            sync_reference_cover_slots(db, &variant_id, &existing_files)?;
+            return snapshot_single_reference(engine, &asset.id);
+        }
+
+        let target_rel = target.rel_path.clone();
+        let mut entries: Vec<SynthesizedCommitEntry> = Vec::with_capacity(existing_files.len());
+        for (i, ef) in existing_files.iter().enumerate() {
+            if i == idx {
+                entries.push(SynthesizedCommitEntry {
+                    rel_path: ef.rel_path.clone(),
+                    role: ef.role,
+                    source: CommitEntrySource::ExistingHash {
+                        blake3_hash: stored.blake3_hash.clone(),
+                        raw_size: stored.raw_size,
+                    },
+                });
+            } else {
+                entries.push(SynthesizedCommitEntry {
+                    rel_path: ef.rel_path.clone(),
+                    role: ef.role,
+                    source: CommitEntrySource::ExistingHash {
+                        blake3_hash: ef.blake3_hash.clone(),
+                        raw_size: ef.raw_size,
+                    },
+                });
+            }
+        }
+        (
+            entries,
+            format!("更新参考图 {target_rel}"),
+            "reference_replace_image",
+        )
+    } else {
+        // Exact content deduplication when not explicitly replacing a filename or tagging a new label
+        if existing_files
+            .iter()
+            .any(|f| f.blake3_hash.eq_ignore_ascii_case(&stored.blake3_hash))
+            && clean_label.is_none()
+        {
+            sync_reference_cover_slots(db, &variant_id, &existing_files)?;
+            return snapshot_single_reference(engine, &asset.id);
+        }
+
+        let existing_rels: Vec<String> =
+            existing_files.iter().map(|f| f.rel_path.clone()).collect();
+        let unique_rel = disambiguate_rel_path(file_name, &existing_rels);
+
+        let mut entries: Vec<SynthesizedCommitEntry> = Vec::with_capacity(existing_files.len() + 1);
+        for ef in &existing_files {
+            entries.push(SynthesizedCommitEntry {
+                rel_path: ef.rel_path.clone(),
+                role: ef.role,
+                source: CommitEntrySource::ExistingHash {
+                    blake3_hash: ef.blake3_hash.clone(),
+                    raw_size: ef.raw_size,
+                },
+            });
+        }
         entries.push(SynthesizedCommitEntry {
-            rel_path: ef.rel_path.clone(),
-            role: ef.role,
+            rel_path: unique_rel.clone(),
+            role: FileRole::Thumbnail,
             source: CommitEntrySource::ExistingHash {
-                blake3_hash: ef.blake3_hash.clone(),
-                raw_size: ef.raw_size,
+                blake3_hash: stored.blake3_hash.clone(),
+                raw_size: stored.raw_size,
             },
         });
-    }
-    entries.push(SynthesizedCommitEntry {
-        rel_path: unique_rel.clone(),
-        role: FileRole::Thumbnail,
-        source: CommitEntrySource::ExistingHash {
-            blake3_hash: stored.blake3_hash.clone(),
-            raw_size: stored.raw_size,
-        },
-    });
+        (
+            entries,
+            format!("添加参考图 {unique_rel}"),
+            "reference_upload",
+        )
+    };
 
     let parent_ids: Vec<String> = active_ver_id.into_iter().collect();
-    let commit_msg = message
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("添加参考图 {unique_rel}"));
+    let commit_msg = clean_msg.map(ToOwned::to_owned).unwrap_or(default_msg);
 
     let created = engine.create_commit_from_entries(
         &asset.id,
         DEFAULT_BRANCH,
         &parent_ids,
-        None,
+        clean_label,
         &commit_msg,
         false,
-        Some("reference_upload"),
+        Some(source_ref),
         entries,
     )?;
 
+    db.touch_asset_updated_at(&asset.id)?;
     let new_files = db.list_version_files(&created.commit.id)?;
     sync_reference_cover_slots(db, &variant_id, &new_files)?;
     snapshot_single_reference(engine, &asset.id)
@@ -900,16 +1141,7 @@ pub fn commit_delete_reference_image(
     file_id: &str,
 ) -> Result<RawReferenceSnapshot, ApiError> {
     let db = engine.db();
-    let asset = db.get_asset_record(asset_id_or_variant)?;
-    if asset.kind != "reference" {
-        return Err(ApiError::bad_request(format!(
-            "Asset {} is kind '{}', expected 'reference'",
-            asset.id, asset.kind
-        )));
-    }
-    let variant_id = asset.legacy_variant_id.clone().ok_or_else(|| {
-        ApiError::internal(format!("Reference asset {} has no backing variant", asset.id))
-    })?;
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
     let summary = db.get_variant_summary(&variant_id)?;
     let versions = db.list_versions(&variant_id)?;
     let active_ver_id = summary
@@ -956,6 +1188,265 @@ pub fn commit_delete_reference_image(
         entries,
     )?;
 
+    db.touch_asset_updated_at(&asset.id)?;
+    let new_files = db.list_version_files(&created.commit.id)?;
+    sync_reference_cover_slots(db, &variant_id, &new_files)?;
+    snapshot_single_reference(engine, &asset.id)
+}
+
+/// Lists all historical versions of a reference set (newest-first, lightweight metadata only, 0 CAS reads).
+pub fn list_reference_versions(
+    engine: &VaultEngine,
+    asset_id_or_variant: &str,
+) -> Result<ReferenceVersionListResponse, ApiError> {
+    let db = engine.db();
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
+    let summary = db.get_variant_summary(&variant_id)?;
+    let meta = db.get_reference_meta(&asset.id)?;
+    let versions = db.list_versions(&variant_id)?;
+    let active_ver_id = summary
+        .active_version_id
+        .clone()
+        .or_else(|| versions.first().map(|v| v.id.clone()));
+    let active_ver_label = active_ver_id
+        .as_deref()
+        .and_then(|aid| versions.iter().find(|v| v.id == aid))
+        .map(|v| v.version_label.clone())
+        .or(summary.current_version_label);
+
+    let mut out = Vec::with_capacity(versions.len());
+    for v in versions {
+        let files = db.list_version_files(&v.id)?;
+        let image_count = files.len() as u64;
+        let total_bytes: u64 = files.iter().map(|f| f.raw_size).sum();
+        let cover_url = files
+            .first()
+            .map(|f| format!("/api/blobs/{}", f.blake3_hash));
+        let file_names: Vec<String> = files
+            .iter()
+            .map(|f| rel_path_file_name(&f.rel_path))
+            .collect();
+        let is_current = active_ver_id.as_deref() == Some(v.id.as_str());
+        out.push(ReferenceVersionSummaryDto {
+            version_id: v.id,
+            version_label: v.version_label,
+            message: v.message,
+            is_current,
+            is_release: v.is_release,
+            image_count,
+            total_bytes,
+            created_at: v.created_at,
+            cover_url,
+            file_names,
+        });
+    }
+
+    Ok(ReferenceVersionListResponse {
+        asset_id: asset.id,
+        variant_id,
+        title: asset.name,
+        character_name: meta.as_ref().map(|m| m.character_name.clone()).unwrap_or_default(),
+        skin_name: meta.as_ref().map(|m| m.skin_name.clone()).unwrap_or_default(),
+        active_version_id: active_ver_id,
+        active_version_label: active_ver_label,
+        versions: out,
+    })
+}
+
+/// Snapshots a specific historical version of a reference set under a brief SQLite lock (0 image reads).
+pub fn snapshot_reference_version_detail(
+    engine: &VaultEngine,
+    asset_id_or_variant: &str,
+    version_id: &str,
+) -> Result<RawReferenceVersionDetailSnapshot, ApiError> {
+    let db = engine.db();
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
+    let version = db.get_version(version_id)?;
+    if version.variant_id != variant_id {
+        return Err(ApiError::not_found(format!(
+            "Version {version_id} does not belong to reference asset {}",
+            asset.id
+        )));
+    }
+    let summary = db.get_variant_summary(&variant_id)?;
+    let versions = db.list_versions(&variant_id)?;
+    let active_ver_id = summary
+        .active_version_id
+        .clone()
+        .or_else(|| versions.first().map(|v| v.id.clone()));
+    let is_current = active_ver_id.as_deref() == Some(version.id.as_str());
+    let meta = db.get_reference_meta(&asset.id)?;
+    let files = db
+        .list_version_files(&version.id)?
+        .into_iter()
+        .map(|vf| {
+            let handle = engine.open_archived_file(&vf.blake3_hash).ok();
+            (vf, handle)
+        })
+        .collect();
+
+    Ok(RawReferenceVersionDetailSnapshot {
+        asset_id: asset.id,
+        variant_id,
+        title: asset.name,
+        character_name: meta.as_ref().map(|m| m.character_name.clone()).unwrap_or_default(),
+        skin_name: meta.as_ref().map(|m| m.skin_name.clone()).unwrap_or_default(),
+        version,
+        is_current,
+        files,
+    })
+}
+
+/// Creates a new immutable snapshot commit cloning the current version's images.
+pub fn commit_create_reference_version(
+    engine: &VaultEngine,
+    asset_id_or_variant: &str,
+    req: &CreateReferenceVersionRequest,
+) -> Result<RawReferenceSnapshot, ApiError> {
+    let db = engine.db();
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
+    let summary = db.get_variant_summary(&variant_id)?;
+    let versions = db.list_versions(&variant_id)?;
+    let active_ver_id = summary
+        .active_version_id
+        .clone()
+        .or_else(|| versions.first().map(|v| v.id.clone()));
+
+    let existing_files: Vec<VersionFile> = match active_ver_id {
+        Some(ref vid) => db.list_version_files(vid)?,
+        None => Vec::new(),
+    };
+    let entries: Vec<SynthesizedCommitEntry> = existing_files
+        .into_iter()
+        .map(|ef| SynthesizedCommitEntry {
+            rel_path: ef.rel_path,
+            role: ef.role,
+            source: CommitEntrySource::ExistingHash {
+                blake3_hash: ef.blake3_hash,
+                raw_size: ef.raw_size,
+            },
+        })
+        .collect();
+
+    let clean_label = req
+        .version_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let commit_msg = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "创建参考图版本快照".to_string());
+    let parent_ids: Vec<String> = active_ver_id.into_iter().collect();
+
+    let created = engine.create_commit_from_entries(
+        &asset.id,
+        DEFAULT_BRANCH,
+        &parent_ids,
+        clean_label,
+        &commit_msg,
+        req.is_release.unwrap_or(false),
+        Some("reference_snapshot"),
+        entries,
+    )?;
+
+    db.touch_asset_updated_at(&asset.id)?;
+    let new_files = db.list_version_files(&created.commit.id)?;
+    sync_reference_cover_slots(db, &variant_id, &new_files)?;
+    snapshot_single_reference(engine, &asset.id)
+}
+
+/// Updates label, message, or release flag on an existing reference version.
+pub fn commit_update_reference_version(
+    engine: &VaultEngine,
+    asset_id_or_variant: &str,
+    version_id: &str,
+    req: &UpdateReferenceVersionRequest,
+) -> Result<RawReferenceVersionDetailSnapshot, ApiError> {
+    let db = engine.db();
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
+    let existing = db.get_version(version_id)?;
+    if existing.variant_id != variant_id {
+        return Err(ApiError::not_found(format!(
+            "Version {version_id} does not belong to reference asset {}",
+            asset.id
+        )));
+    }
+    db.update_version_metadata(
+        version_id,
+        req.version_label.as_deref(),
+        req.message.as_deref(),
+        req.is_release,
+    )?;
+    db.touch_asset_updated_at(&asset.id)?;
+    snapshot_reference_version_detail(engine, &asset.id, version_id)
+}
+
+/// Non-destructively restores a reference set to `version_id` by creating a new head commit copying its files.
+pub fn commit_restore_reference_version(
+    engine: &VaultEngine,
+    asset_id_or_variant: &str,
+    version_id: &str,
+    req: &RestoreReferenceVersionRequest,
+) -> Result<RawReferenceSnapshot, ApiError> {
+    let db = engine.db();
+    let (asset, variant_id) = resolve_reference_asset(db, asset_id_or_variant)?;
+    let target_ver = db.get_version(version_id)?;
+    if target_ver.variant_id != variant_id {
+        return Err(ApiError::not_found(format!(
+            "Version {version_id} does not belong to reference asset {}",
+            asset.id
+        )));
+    }
+    let summary = db.get_variant_summary(&variant_id)?;
+    let versions = db.list_versions(&variant_id)?;
+    let active_ver_id = summary
+        .active_version_id
+        .clone()
+        .or_else(|| versions.first().map(|v| v.id.clone()));
+
+    let target_files = db.list_version_files(&target_ver.id)?;
+    let entries: Vec<SynthesizedCommitEntry> = target_files
+        .into_iter()
+        .map(|ef| SynthesizedCommitEntry {
+            rel_path: ef.rel_path,
+            role: ef.role,
+            source: CommitEntrySource::ExistingHash {
+                blake3_hash: ef.blake3_hash,
+                raw_size: ef.raw_size,
+            },
+        })
+        .collect();
+
+    let clean_label = req
+        .version_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let commit_msg = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("恢复自版本 {}", target_ver.version_label));
+    let parent_ids: Vec<String> = active_ver_id.into_iter().collect();
+
+    let created = engine.create_commit_from_entries(
+        &asset.id,
+        DEFAULT_BRANCH,
+        &parent_ids,
+        clean_label,
+        &commit_msg,
+        false,
+        Some("reference_restore"),
+        entries,
+    )?;
+
+    db.touch_asset_updated_at(&asset.id)?;
     let new_files = db.list_version_files(&created.commit.id)?;
     sync_reference_cover_slots(db, &variant_id, &new_files)?;
     snapshot_single_reference(engine, &asset.id)

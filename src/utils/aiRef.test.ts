@@ -60,17 +60,27 @@ describe('aiRef formatters & HTTP-LAN-safe clipboard helper (#221)', () => {
     expect(verRefNoDir).toContain(`variantId=${variant.id}, versionId=${version.id}`);
   });
 
-  it('formats reference set, reference image (with assetId/fileId/blake3), media, and part refs deterministically', () => {
+  it('formats reference set, reference image (with skin, versionId, assetId, fileId, blake3), media, and part refs deterministically', () => {
     const demoRefs = buildDemoReferences();
     const refSet = demoRefs.references[0];
     const refImg = refSet.images[0];
 
     expect(formatReferenceSetRef(refSet)).toBe(
+      `mmd-vault://reference/${refSet.assetId} | ${refSet.title} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, images=${refSet.imageCount}]`,
+    );
+
+    expect(formatReferenceSetRef({ ...refSet, skinName: '' })).toBe(
       `mmd-vault://reference/${refSet.assetId} | ${refSet.title} [character=${refSet.characterName}, refType=${refSet.refType}, images=${refSet.imageCount}]`,
     );
 
     expect(formatReferenceImageRef(refSet, refImg)).toBe(
-      `mmd-vault://reference/${refSet.assetId}/${refImg.fileId} | ${refSet.title}/${refImg.fileName} [character=${refSet.characterName}, refType=${refSet.refType}, assetId=${refSet.assetId}, fileId=${refImg.fileId}, blake3=${refImg.blake3Hash}]`,
+      `mmd-vault://reference/${refSet.assetId}/${refImg.fileId} | ${refSet.title}/${refImg.fileName} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, assetId=${refSet.assetId}, fileId=${refImg.fileId}, blake3=${refImg.blake3Hash}]`,
+    );
+
+    expect(
+      formatReferenceImageRef(refSet, refImg, { versionId: 'ver-hist-1', versionLabel: 'v1.0' }),
+    ).toBe(
+      `mmd-vault://reference/${refSet.assetId}@v1.0/${refImg.fileId} | ${refSet.title}/${refImg.fileName} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, assetId=${refSet.assetId}, versionId=ver-hist-1, fileId=${refImg.fileId}, blake3=${refImg.blake3Hash}]`,
     );
 
     const mediaWithVer = formatMediaRef(
