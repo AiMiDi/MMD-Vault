@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { downloadBytes } from '../preview/load';
+import { wavInfo } from '../preview/media';
+import type { AudioInfoResponse } from '../types/models';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -26,6 +29,10 @@ import type {
 } from '../types/models';
 import { assetKindLabel, formatNumber, shortHash } from '../utils/format';
 
+const MotionPlayer = lazy(() =>
+  import('./MotionPlayer').then(module => ({ default: module.MotionPlayer })),
+);
+
 export type MediaDownloadCategory =
   | 'single_vmd'
   | 'single_wav'
@@ -40,6 +47,8 @@ export interface MediaAssetOption extends AssetRecord {
 }
 
 interface MediaStudioViewProps {
+  localPlayback?: boolean;
+  puppetEnabled?: boolean;
   data: MediaTracksResponse | null;
   loading: boolean;
   mediaAssets?: MediaAssetOption[];
@@ -67,6 +76,8 @@ function formatUs(us: number): string {
 }
 
 export function MediaStudioView({
+  localPlayback = false,
+  puppetEnabled = localPlayback,
   data,
   loading,
   mediaAssets = [],
@@ -78,6 +89,12 @@ export function MediaStudioView({
 }: MediaStudioViewProps) {
   const [tracks, setTracks] = useState<MediaTrackItem[]>([]);
   const [selectedAudioId, setSelectedAudioId] = useState<string>('');
+  const [localAudio, setLocalAudio] = useState<{info:AudioInfoResponse;url:string}|null>(null);
+  const [audioError,setAudioError] = useState('');
+  const [mix,setMix] = useState(false);
+  const [showPacks,setShowPacks] = useState(false);
+  const audioTracks = useMemo(() => data?.tracks.filter(t=>t.trackKind==='audio' && t.fileId) ?? [],[data]);
+  const hasMotion = Boolean(puppetEnabled && data?.tracks.some(t=>t.fileId && t.trackKind!=='audio'));
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -94,11 +111,29 @@ export function MediaStudioView({
   useEffect(() => {
     if (!data) return;
     setTracks(data.tracks);
+    setMix(false);
     setSelectedAudioId(data.audioInfos[0]?.fileId ?? '');
     setMessage('');
     setPlayheadRatio(0);
     setPlaying(false);
-  }, [data?.commitId, data?.assetId]);
+  }, [data]);
+
+  useEffect(() => {
+    setLocalAudio(null); setAudioError(''); setPlaying(false); setPlayheadRatio(0);
+    const track = audioTracks.find(t=>t.fileId===selectedAudioId);
+    if (!localPlayback || !data || !track?.fileId || (hasMotion&&!mix)) return;
+    const controller = new AbortController();
+    const commit = track.targetCommitId || data.commitId;
+    let url = '';
+    void downloadBytes(buildCommitFileDownloadUrl(commit,track.fileId),256*1024*1024,controller.signal)
+      .then(bytes=>{
+        if (controller.signal.aborted) return;
+        const info = wavInfo(bytes,track,commit);
+        url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}));
+        setLocalAudio({info,url});
+      }).catch(e=>{if(!controller.signal.aborted)setAudioError(String(e));});
+    return ()=>{controller.abort();if(url)URL.revokeObjectURL(url);};
+  },[data,localPlayback,selectedAudioId,audioTracks,mix,hasMotion]);
 
   const subgroups = useMemo(() => {
     const counts = new Map<string, number>();
@@ -132,7 +167,7 @@ export function MediaStudioView({
     });
   }, [mediaAssets, kindFilter, effectiveSubgroup, searchQuery]);
 
-  const activeAudio = useMemo(
+  const storedAudio = useMemo(
     () =>
       data?.audioInfos.find((a) => a.fileId === selectedAudioId) ??
       data?.audioInfos[0] ??
@@ -140,7 +175,8 @@ export function MediaStudioView({
     [data?.audioInfos, selectedAudioId],
   );
 
-  const audioUrl =
+  const activeAudio = localPlayback ? localAudio?.info : storedAudio;
+  const audioUrl = localPlayback ? localAudio?.url :
     data && activeAudio
       ? buildCommitFileDownloadUrl(data.commitId, activeAudio.fileId)
       : null;
@@ -194,10 +230,12 @@ export function MediaStudioView({
     setTracks((prev) => {
       const hasAudio = prev.some((t) => t.trackKind === 'audio');
       if (hasAudio) {
+        const source = prev.find(t => t.trackKind === 'audio' && t.fileId === cand.wavFileId);
         return prev.map((t) =>
-          t.trackKind === 'audio'
+          t.trackKind === 'audio' && (!localPlayback || t === source)
             ? {
                 ...t,
+                targetCommitId: source?.targetCommitId ?? data?.commitId,
                 fileId: cand.wavFileId,
                 relPath: cand.wavRelPath,
                 blake3Hash: cand.wavBlake3Hash,
@@ -235,7 +273,7 @@ export function MediaStudioView({
         branchName: 'main',
         message: message.trim() || '更新动作/镜头轨道同步偏移与音频配对',
         tracks,
-        audioCommitId: data.commitId,
+        audioCommitId: activeAudio?.commitId ?? data.commitId,
         audioFileId: activeAudio?.fileId ?? null,
       });
       setMessage('');
@@ -249,9 +287,12 @@ export function MediaStudioView({
       data-testid="media-studio-view"
       className="flex-1 min-h-0 flex bg-[#0F1115] overflow-hidden"
     >
+      <button type="button" className="mv-pack-switch" aria-expanded={showPacks}
+        onClick={() => setShowPacks(!showPacks)}>{showPacks ? '收起动作包' : '选择动作包'}</button>
       {/* Left Searchable Scrollable Sidebar (2-Pane Eagle Studio Layout #196) */}
       <aside
         data-testid="media-asset-selector"
+        data-open={showPacks}
         className="w-72 shrink-0 bg-[#12161E] border-r border-[#232936] flex flex-col overflow-hidden select-none"
       >
         <div className="p-3 border-b border-[#1F2532] space-y-2.5 shrink-0">
@@ -369,7 +410,7 @@ export function MediaStudioView({
                 <button
                   key={asset.id}
                   type="button"
-                  onClick={() => onSelectMediaAsset?.(asset.id)}
+                  onClick={() => { onSelectMediaAsset?.(asset.id); setShowPacks(false); }}
                   title={asset.workDir ? `${asset.name} (${asset.workDir})` : asset.name}
                   className={`w-full text-left px-2.5 py-2 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
                     active
@@ -403,7 +444,7 @@ export function MediaStudioView({
                       )}
                       {asset.vmdCount != null && asset.vmdCount > 0 && (
                         <span className="text-[10px] font-mono-num text-[#7E899E] ml-auto shrink-0">
-                          {asset.vmdCount} VMD
+                          {asset.vmdCount} 项
                         </span>
                       )}
                     </div>
@@ -420,7 +461,7 @@ export function MediaStudioView({
         {loading && !data ? (
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-2 text-[#8892A6]">
             <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
-            <span className="text-[13px]">正在解析 VMD 动作轨道与 WAV 音频波形...</span>
+            <span className="text-[13px]">正在读取轨道清单…</span>
           </div>
         ) : (
           <>
@@ -429,20 +470,21 @@ export function MediaStudioView({
               <div className="space-y-0.5 min-w-0">
                 <h2 className="text-[16px] font-semibold text-[#F2F5FA] flex items-center gap-2 flex-wrap">
                   <Film className="w-4.5 h-4.5 text-pink-400 shrink-0" />
-                  <span>动作、镜头与音频工作台 (M5)</span>
+                  <span>{puppetEnabled ? '动作工作台' : '动作、镜头与音频工作台 (M5)'}</span>
                   {data?.versionLabel && (
                     <span className="font-mono-num text-[11.5px] px-2 py-0.5 rounded bg-[#1A2233] text-[#9AC0FF] truncate max-w-[260px]">
                       {data.assetName} · {data.versionLabel}
                     </span>
                   )}
                 </h2>
-                <p className="text-[12px] text-[#8892A6]">
+                <p hidden={puppetEnabled} className="text-[12px] text-[#8892A6]">
                   纯净动作/音频视图（3D 舞台场景已归入「资产库 → 场景库」）；支持整数微秒多轨对齐与 BLAKE3 防错配
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {DOWNLOAD_CATEGORIES.map((cat) => (
+                {hasMotion && <button type="button" className="h-8 px-3 rounded-lg text-xs bg-[#253956] text-[#bad5ff] cursor-pointer" onClick={()=>setMix(!mix)}>{mix?'返回木偶预览':'音频与轨道'}</button>}
+                {(!hasMotion || mix) && DOWNLOAD_CATEGORIES.map((cat) => (
                   <button
                     key={cat.key}
                     type="button"
@@ -464,7 +506,19 @@ export function MediaStudioView({
               </div>
             </div>
 
-            {/* Audio Waveform & Synchronized Scrubber */}
+            {hasMotion && !mix && data ?
+              <Suspense fallback={<span className="text-slate-400">正在加载本机渲染器…</span>}>
+                <MotionPlayer key={data.commitId} data={data}/>
+              </Suspense> : <>
+            {localPlayback && audioTracks.length>0 && <div className="space-y-2">
+              <select className="rounded-lg text-xs text-slate-200 bg-[#1a2330] p-2 w-full" aria-label="选择音频" value={selectedAudioId} onChange={e=>setSelectedAudioId(e.target.value)}>
+                <option value="">选择 WAV，在本机读取波形</option>
+                {audioTracks.map(t=><option key={t.id} value={t.fileId!}>{t.relPath || t.trackName}</option>)}
+              </select>
+              {audioError && <p role="alert" className="text-amber-300 text-xs">{audioError}</p>}
+            </div>}
+            {(!localPlayback || activeAudio) &&
+            /* Audio Waveform & Synchronized Scrubber */
             <div className="rounded-2xl bg-[#141820] border border-[#242B3A] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
@@ -570,6 +624,7 @@ export function MediaStudioView({
               />
             </div>
 
+            }
             {/* Multi-Track Timeline with Integer Microsecond Offsets */}
             <form
               onSubmit={handleSave}
@@ -718,8 +773,7 @@ export function MediaStudioView({
                             {cand.wavRelPath}
                           </div>
                           <div className="text-[11px] font-mono-num text-[#8792A7]">
-                            BLAKE3 {shortHash(cand.wavBlake3Hash, 12)} · 置信度{' '}
-                            {Math.round(cand.confidence * 100)}%
+                          BLAKE3 {shortHash(cand.wavBlake3Hash, 12)} · {localPlayback ? '同名候选' : '置信度 ' + Math.round(cand.confidence * 100) + '%'}
                           </div>
                         </div>
                         {cand.sameNameConflict ? (
@@ -755,6 +809,7 @@ export function MediaStudioView({
                 })}
               </div>
             </div>
+            </>}
           </>
         )}
       </div>

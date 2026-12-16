@@ -2,7 +2,16 @@
 
 本指南说明如何在 **ARM64（`linux/arm64`）NAS**（同时兼容 `linux/amd64`）上以 **纯 Docker 容器** 运行 **3D 角色模型版本管理器（`mmd-vault`）**，并推荐搭配 **「本地 `F:\blender` 高速编辑 + ARM64 NAS 历史仓库」** 工作流。
 
-> **镜像特性**：多阶段构建 + Cargo 依赖预编译缓存层，零 GTK / WebKit2GTK / OpenSSL / Blender 桌面依赖；支持 **GitHub Actions 云端原生 ARM64 零编译自动发版**（最省事，极空间 10 秒 pull 更新），也支持国内网络直接在 4 GB 内存 ARM64 NAS 本地编译；容器内集成 Rust 无头后端 `vault-server`、React Web UI、BLAKE3 + Zstd 去重内容寻址存储（CAS）、纯 Python `.blend`（支持 Blender 4.x / 5.x Zstd 压缩格式）内嵌缩略图提取引擎，以及可供 AI Agent 调用的 REST/MCP 接口。
+> **镜像特性**：多阶段构建 + Cargo 依赖预编译缓存层，零 GTK / WebKit2GTK / OpenSSL / Blender 桌面依赖；支持 **GitHub Actions 云端原生 ARM64 零编译自动发版**（最省事，极空间 10 秒 pull 更新），也支持国内网络直接在 4 GB 内存 ARM64 NAS 本地编译；容器内集成 Rust 无头后端 `vault-server`、React Web UI、BLAKE3 + Zstd 去重内容寻址存储（CAS）、网页客户端预览，以及可供 AI Agent 调用的 REST/MCP 接口。
+
+### 网页预览在哪里运行
+
+- **模型**　点开卡片的「3D 预览」，浏览器按版本清单取回 PMX 和用到的贴图。Web Worker 解析几何与材质、对比顶点及权重，WebGL 2 负责绘制。单个 PMX 上限 256 MiB，比较两个版本会分别下载文件。Blend 工程请在本机桌面端打开。
+- **动作**　在「动作音频」中选包，浏览器只读取当前片段。木偶按 30 fps 预览 VMD，VPD 显示静态姿势。木偶按标准比例近似主骨骼和足部 IK，不模拟服装、头发、表情、镜头或 MME。单个动作文件上限 64 MiB。
+- **音频**　在「音频与轨道」中选择 WAV 才读取波形，单文件上限 256 MiB。网页按文件名推荐配对，采纳前请试听确认。
+- **封面**　「设为封面」和「标为待补」只保存在当前浏览器。重置可恢复默认图。上传或清除图片才会修改仓库中的封面。
+
+NAS 仍负责查询索引、权限校验、读取和解压文件。新服务的 `/api/v2/capabilities` 返回 `clientPreviewOnly: true`，轨道列表仅读元数据。无头模式下，旧的 3D 预览、批量缩略图、WAV 分析和音频配对预览接口均返回 HTTP 403。浏览器不支持本地计算时会提示错误，不会交给 NAS 代算。升级时应同步更新前端和后端，刷新已打开的旧网页。旧服务未声明此能力时，新网页改读版本清单，旧服务本身仍可接受其他客户端的旧请求。
 
 ---
 
@@ -31,7 +40,7 @@
 | 用法 | 适用场景 | 是否需要挂载 `/data/models` |
 | --- | --- | --- |
 | **首选：本地编辑 + NAS 历史仓库** | 平时在 Windows PC `F:\blender` 改模型，把所有历史快照增量去重推送到 NAS 永久归档；随时用浏览器打开 `http://<NAS-IP>:17420` 查阅版本、对比 PMX 骨骼/刚体变化、下载历史贴图和导出发布包。 | 可选（保留空目录或注释掉即可） |
-| **纯 NAS 网页管理模式** | 模型文件本身就存放在 NAS 共享目录中，希望容器直接只读扫描 NAS 目录并生成去重版本与 `.blend` 缩略图。 | 需要，以 `:ro` 只读方式挂载 NAS 模型目录到 `/data/models` |
+| **纯 NAS 网页管理模式** | 模型文件本身就存放在 NAS 共享目录中，希望容器只读扫描 NAS 目录并生成去重版本。封面可在桌面端制作后上传。 | 需要，以 `:ro` 只读方式挂载 NAS 模型目录到 `/data/models` |
 
 > **纯 NAS 网页模式说明**：在 Linux Docker 环境下打开 `http://<NAS-IP>:17420` 时，底部工具栏会自动识别为 **`NAS 网页模式`**——无法在容器里启动桌面版 Blender/PmxEditor/MD 的按钮会自动置灰并给出提示，「打开目录」按钮会优雅切换为「复制路径」，避免出现无意义的报错。
 
@@ -279,7 +288,7 @@ cd F:\blender\model-manager
 | `MODEL_VAULT_VAULT_ROOT` | `/data/vault` | SQLite 数据库 + BLAKE3/Zstd CAS 对象仓 + 缓存目录（兼容别名 `MODEL_VAULT_ROOT`） |
 | `MODEL_VAULT_WORKSPACE_ROOT` | `/data/models` | 可选工作区根目录（兼容别名 `MODEL_VAULT_WORKSPACE`） |
 | `MODEL_VAULT_STATIC_DIR` | `/app/dist` | 内置 React Web UI 静态目录 |
-| `MODEL_VAULT_PYTHON_PATH` | `/usr/bin/python3` | Python 解释器路径（用于 `.blend` 缩略图提取） |
+| `MODEL_VAULT_PYTHON_PATH` | `/usr/bin/python3` | Python 解释器路径。NAS 模式禁用批量缩略图生成。 |
 | `MODEL_VAULT_PYTHON_DIR` | `/app/python` | `model_vault_worker` 模块根目录 |
 | `MODEL_VAULT_SQLITE_JOURNAL` | `WAL` | SQLite 日志模式：`WAL`（NAS 本地磁盘挂载推荐，高性能）或 `DELETE`（仅跨 SMB/NFS 网络盘直接挂载 SQLite 时使用） |
 | `MODEL_VAULT_API_TOKEN` | *(空)* | 可选接口访问令牌；非空时除 `/api/health` 外的所有 `/api/*` 请求均需鉴权 |

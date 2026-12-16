@@ -2879,6 +2879,7 @@ impl AppState {
         &self,
         req: PreviewAudioPairingsRequest,
     ) -> Result<Vec<AudioPairingCandidateDto>, ApiError> {
+        self.require_preview_client()?;
         let engine = self.lock_engine()?;
         preview_audio_pairings_v2(&engine, req)
     }
@@ -2897,6 +2898,7 @@ impl AppState {
         commit_id: &str,
         file_id: &str,
     ) -> Result<AudioInfoResponse, ApiError> {
+        self.require_preview_client()?;
         let engine = self.lock_engine()?;
         get_audio_info_v2(&engine, commit_id, file_id)
     }

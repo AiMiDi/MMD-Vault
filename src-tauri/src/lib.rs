@@ -324,6 +324,15 @@ mod tests {
             assert_eq!(s, StatusCode::FORBIDDEN);
             let (s, _) = json_request(&app, "POST", "/api/thumbnails/generate", Some(json!({"force":true}))).await;
             assert_eq!(s, StatusCode::FORBIDDEN);
+            let (s, _) = json_request(
+                &app, "GET", "/api/v2/commits/missing/files/missing/audio-info", None,
+            ).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+            let (s, _) = json_request(
+                &app, "POST", "/api/v2/media/pairings/preview",
+                Some(json!({"commitId": "missing", "extraAudioCommitIds": []})),
+            ).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
             assert!(!root.join("cache/previews").exists());
         }
     }
@@ -2373,6 +2382,25 @@ mod tests {
             .find(|f| f["relPath"] == "bgm.wav")
             .unwrap();
         let wav_a_id = wav_a["fileId"].as_str().unwrap().to_string();
+
+        // A NAS serves a usable index without decoding media or computing waveform peaks.
+        {
+            let server = AppState::initialize_with_options(
+                Some(&vault_root), Some(&workspace), None, "docker",
+            ).unwrap();
+            let index = server.get_media_tracks_v2(&c1_id).unwrap();
+            let index = serde_json::to_value(index).unwrap();
+            assert_eq!(index["audioInfos"], json!([]));
+            assert_eq!(index["pairings"], json!([]));
+            let tracks = index["tracks"].as_array().unwrap();
+            assert!(tracks.iter().any(|t| t["trackKind"] == "audio"));
+            assert!(tracks.iter().any(|t| t["trackKind"] == "motion"));
+            for track in tracks {
+                assert!(track["fileId"].is_string());
+                assert!(track["frameMax"].is_null());
+                assert!(track["keyframeCount"].is_null());
+            }
+        }
 
         // 2. WAV Audio Info endpoint
         let (st, ainfo) = json_request(

@@ -26,6 +26,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import type { CoverChoice } from '../utils/gallery';
 import { buildRawFileUrl } from '../api/vaultApi';
 import type {
   AssetAvailability,
@@ -50,6 +51,9 @@ import {
 import { BranchGraph } from './BranchGraph';
 
 interface VersionInspectorProps {
+  onClose?: () => void;
+  coverChoice?: CoverChoice;
+  onChooseCover?: (choice?: CoverChoice) => void;
   variant: VariantSummary | null;
   detail: VariantDetailResponse | null;
   graph: AssetGraphResponse | null;
@@ -115,6 +119,9 @@ function InspectorAvailabilityBadge({ availability }: { availability: AssetAvail
 }
 
 export function VersionInspector({
+  onClose,
+  coverChoice,
+  onChooseCover,
   variant,
   detail,
   graph,
@@ -158,15 +165,17 @@ export function VersionInspector({
   const [draftCategoryIds, setDraftCategoryIds] = useState<string[]>([]);
   const [draftAssetKind, setDraftAssetKind] = useState<string>('model');
   const [savingCategories, setSavingCategories] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [previewSlot, setPreviewSlot] = useState<0 | 1>(0);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const fileInputSlot0Ref = useRef<HTMLInputElement | null>(null);
   const fileInputSlot1Ref = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setPreviewSlot(0);
+    setFailedUrl(null);
+    setPreviewSlot(coverChoice === 1 ? 1 : 0);
     setLightboxUrl(null);
-  }, [variant?.id]);
+  }, [variant?.id, coverChoice]);
 
   const slot0Raw = variant?.thumbnailPath ?? variant?.previewImages?.[0] ?? null;
   const slot1Raw =
@@ -342,7 +351,7 @@ export function VersionInspector({
     (graphCommits.length > 0 ? 'archived' : 'scanned_only');
 
   return (
-    <aside className="w-[368px] shrink-0 bg-[#14171D] border-l border-[#242934] flex flex-col overflow-hidden">
+    <aside className="vault-inspector w-[368px] shrink-0 bg-[#14171D] border-l border-[#242934] flex flex-col overflow-hidden">
       {/* Selected Variant Header */}
       <div className="p-3.5 border-b border-[#222733] space-y-2.5 bg-[#161A22]">
         <div className="flex items-start justify-between gap-2">
@@ -366,6 +375,12 @@ export function VersionInspector({
               </span>
             )}
           </div>
+          {onClose && (
+            <button type="button" onClick={onClose} aria-label="收起详情"
+              className="rounded-md p-2 hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer">
+              <X size={16} />
+            </button>
+          )}
         </div>
 
         {/* Dual Preview Card (#158): 图 1 / 图 2 switcher + Lightbox + Slot Upload */}
@@ -374,13 +389,14 @@ export function VersionInspector({
           className="rounded-xl bg-[#0F1218] border border-[#242B39] overflow-hidden"
         >
           <div className="relative aspect-[16/9] bg-[#0B0E14] flex items-center justify-center overflow-hidden">
-            {activePreviewUrl ? (
+            {activePreviewUrl && activePreviewUrl !== failedUrl ? (
               <>
                 <img
                   src={activePreviewUrl}
+                  onError={() => setFailedUrl(activePreviewUrl)}
                   alt={`${variant.name} 预览图 ${previewSlot + 1}`}
                   onClick={() => setLightboxUrl(activePreviewUrl)}
-                  className="w-full h-full object-cover object-top cursor-zoom-in hover:scale-[1.02] transition-transform duration-200"
+                  className="w-full h-full object-contain cursor-zoom-in hover:scale-[1.02] transition-transform duration-200"
                 />
                 <button
                   type="button"
@@ -395,7 +411,7 @@ export function VersionInspector({
             ) : (
               <div className="flex flex-col items-center gap-1 text-[#687389] text-[11px]">
                 <ImageIcon className="w-5 h-5 opacity-70" />
-                <span>图 {previewSlot + 1} 尚未上传</span>
+                <span>{activePreviewUrl ? '封面无法读取，可重新上传' : `图 ${previewSlot + 1} 尚未上传`}</span>
               </div>
             )}
 
@@ -427,6 +443,18 @@ export function VersionInspector({
               </button>
             </div>
           </div>
+
+          {onChooseCover && (slot0Url || slot1Url) && (
+            <div className="mv-cover-actions">
+              <span>本机封面</span>
+              <button type="button" disabled={!activePreviewUrl || activePreviewUrl === failedUrl}
+                aria-pressed={coverChoice === previewSlot}
+                onClick={() => onChooseCover(previewSlot)}>设为封面</button>
+              <button type="button" aria-pressed={coverChoice === 'missing'}
+                onClick={() => onChooseCover('missing')}>标为待补</button>
+              {coverChoice != null && <button type="button" onClick={() => onChooseCover()}>重置</button>}
+            </div>
+          )}
 
           {onUploadThumbnail && (
             <div className="px-2 py-1.5 border-t border-[#1E2430] bg-[#12161E] flex items-center justify-between gap-1.5">

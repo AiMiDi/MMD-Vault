@@ -1,0 +1,411 @@
+.mv-header {
+  padding: 0 20px;
+  gap: 14px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.mv-header nav {
+  background: transparent;
+  border: none;
+  gap: 3px;
+}
+.mv-header nav button {
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.mv-header nav button:not(:hover):not([class*='bg-[#253046]']) {
+  color: #a7b1c2;
+}
+.mv-header .mv-filter-chips {
+  display: none;
+}
+.mv-filter,
+.mv-mode {
+  background: #191f2a;
+  border: 1px solid #2b3240;
+  border-radius: 8px;
+  color: #c7d3e6;
+  font-size: 12px;
+  height: 32px;
+  padding: 0 10px;
+  cursor: pointer;
+}
+.mv-filter:focus-visible,
+.mv-mode:focus-visible,
+.mv-covers article:focus-visible {
+  outline: 2px solid #8bb6ff;
+  outline-offset: 2px;
+}
+.mv-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mv-mode[aria-pressed='true'],
+.mv-mode:hover {
+  background: #253650;
+  color: #b9d6ff;
+}
+.mv-gallery {
+  container-type: inline-size;
+}
+.mv-tools {
+  padding: 0 22px;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 64px;
+  padding-block: 10px;
+}
+.mv-tools [data-testid='library-scope-switcher'] {
+  background: transparent;
+  border: 0;
+  gap: 3px;
+}
+.mv-tools [data-testid='library-scope-switcher'] button {
+  padding: 7px 11px;
+  font-size: 13px;
+  gap: 6px;
+}
+.mv-tools [data-testid='library-scope-switcher'] button span + span {
+  font-size: 11px;
+  color: #96a5bb;
+}
+.mv-tools label,
+.mv-tools [title^='调整卡片'] {
+  height: 32px;
+}
+.mv-tools select {
+  font-size: 12px;
+}
+.mv-scroll {
+  padding: 20px 24px 28px;
+  scrollbar-gutter: stable;
+}
+.mv-covers {
+  --size: 226px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--size)), 1fr));
+  gap: 22px 18px;
+}
+.mv-covers.compact {
+  --size: 166px;
+}
+.mv-covers.large {
+  --size: 308px;
+}
+.mv-covers.scenes {
+  --size: 310px;
+}
+.mv-covers.scenes.compact {
+  --size: 220px;
+}
+.mv-covers.scenes.large {
+  --size: 408px;
+}
+.mv-covers article {
+  position: relative;
+  border: 0;
+  box-shadow: 0 0 0 1px #252a35;
+  border-radius: 14px;
+  min-width: 0;
+  background: #171b23;
+}
+.mv-covers article:hover {
+  box-shadow: 0 0 0 1px #536784;
+  background: #1e2530;
+}
+.mv-covers article[class*='ring-2'] {
+  box-shadow: 0 0 0 2px #80afff;
+  background: #202c40;
+}
+.mv-covers article > div:first-child {
+  aspect-ratio: 4/5;
+}
+.mv-covers.scenes article > div:first-child {
+  aspect-ratio: 16/9;
+}
+.mv-covers article img {
+  object-position: center 22%;
+}
+.mv-covers.scenes article img {
+  object-position: center;
+}
+.mv-covers.scenes article img[data-spread] {
+  object-position: center top;
+  transform-origin: center top;
+  transform: scale(1.13);
+}
+.mv-cover-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 11px;
+  color: #95a6bf;
+  border-top: 1px solid #212937;
+}
+.mv-cover-actions span {
+  margin-right: auto;
+}
+.mv-cover-actions button {
+  cursor: pointer;
+  color: #c8d4e5;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #1c2534;
+}
+.mv-cover-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.mv-cover-actions button[aria-pressed='true'],
+.mv-cover-actions button:hover:enabled {
+  color: #bfdaff;
+  background: #253e63;
+}
+.mv-covers [data-testid^='card-preview-switcher-'] + button {
+  bottom: 10px;
+  right: 10px;
+  border: 0;
+  padding: 3px 7px;
+  background: #0d111bb3;
+}
+@media (hover: hover) {
+  .mv-covers article:not(:hover):not(:focus-within) [data-testid^='card-preview-switcher-'],
+  .mv-covers
+    article:not(:hover):not(:focus-within)
+    [data-testid^='card-preview-switcher-']
+    + button {
+    opacity: 0;
+  }
+}
+.mv-caption {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 8px;
+  align-items: baseline;
+  padding: 14px 16px 16px;
+}
+.mv-caption h3,
+.mv-caption span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mv-caption h3 {
+  grid-column: 1/-1;
+  font-weight: 600;
+  font-size: 16px;
+  color: #eef2f9;
+  line-height: 1.4;
+}
+.mv-caption span,
+.mv-caption small {
+  color: #9aa9bf;
+  font-size: 12px;
+}
+.mv-caption small {
+  color: #8d9db3;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+.mv-covers.compact .mv-caption {
+  padding: 10px;
+}
+.mv-covers.compact h3 {
+  font-size: 14px;
+}
+@container (max-width: 890px) {
+  .mv-tools > div:first-child > div:nth-child(2) {
+    display: none;
+  }
+  .mv-tools {
+    padding-inline: 12px;
+  }
+  .mv-scroll {
+    padding: 14px;
+  }
+  .mv-tools [data-testid='library-scope-switcher'] button {
+    padding: 6px;
+  }
+}
+@media (max-width: 1180px) {
+  .mv-header {
+    padding-inline: 10px;
+    gap: 7px;
+  }
+  .mv-header nav button {
+    padding: 7px;
+  }
+  .mv-header nav button svg {
+    display: none;
+  }
+  .vault-inspector {
+    position: absolute;
+    right: 0;
+    top: 60px;
+    bottom: 48px;
+    z-index: 35;
+    box-shadow: -15px 0 50px #05080f88;
+  }
+}
+@media (min-width: 1720px) {
+  .mv-header .mv-filter-chips {
+    display: flex;
+  }
+  .mv-header select.mv-filter {
+    display: none;
+  }
+}
+
+.mv-pack-switch,
+.mv-tree-switch {
+  display: none;
+}
+.mv-tree > div:nth-child(2) {
+  padding-top: 17px;
+}
+.mv-tree > div:nth-child(2) > div:first-child > div:first-child {
+  color: #95a3b8;
+  font-size: 11px;
+  padding-bottom: 9px;
+}
+.mv-tree > div:nth-child(2) button {
+  min-height: 30px;
+}
+.mv-tree > div:nth-child(2) > div:first-child button span.truncate {
+  font-size: 13px;
+}
+.mv-tree > div:nth-child(2) > div:first-child button span.font-mono-num {
+  color: #92a2b8;
+}
+@media (max-width: 840px) {
+  .mv-header > div:first-child {
+    display: none;
+  }
+  .mv-header nav {
+    position: sticky;
+    left: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    background: #14171d;
+    z-index: 1;
+    scrollbar-width: none;
+  }
+  .mv-header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-height: 44px;
+    height: auto;
+    padding-block: 4px;
+  }
+  .mv-header nav button {
+    padding: 7px 9px;
+    font-size: 12px;
+  }
+  .mv-header nav button span {
+    white-space: nowrap;
+  }
+  .mv-header nav {
+    width: 100%;
+  }
+  .mv-header > div.relative {
+    max-width: none;
+  }
+  .mv-header > .grow {
+    display: none;
+  }
+  .mv-header > button {
+    padding: 0 8px;
+  }
+  [data-testid='media-studio-view'],
+  main:has(> .mv-tree) {
+    position: relative;
+    flex-direction: column;
+  }
+  .mv-tree-switch,
+  .mv-pack-switch {
+    display: block;
+    flex: none;
+    text-align: left;
+    background: #17202c;
+    color: #a6caff;
+    height: 36px;
+    padding: 0 16px;
+    font-size: 13px;
+  }
+  .mv-tree-switch::before,
+  .mv-pack-switch::before {
+    content: '☰';
+    margin-right: 9px;
+  }
+  .mv-tree,
+  [data-testid='media-asset-selector'] {
+    position: absolute;
+    top: 36px;
+    bottom: 0;
+    left: 0;
+    width: min(360px, 95vw);
+    z-index: 32;
+    box-shadow: 8px 0 38px #0007;
+  }
+  .mv-tree[data-open='false'],
+  [data-testid='media-asset-selector'][data-open='false'] {
+    display: none;
+  }
+  [data-testid='media-studio-view'] > div:last-child {
+    padding: 10px;
+  }
+  .vault-inspector {
+    top: 0;
+    bottom: 0;
+    width: min(100%, 390px);
+  }
+  .mv-tools {
+    gap: 6px;
+  }
+  .mv-tools [data-testid='library-scope-switcher'] button span + span {
+    display: none;
+  }
+  .mv-covers.medium {
+    --size: 150px;
+    gap: 14px;
+  }
+  .mv-covers.medium .mv-caption {
+    padding: 10px;
+  }
+}
+@media (max-width: 460px) {
+  .mv-header > .mv-filter {
+    width: 96px;
+  }
+  .mv-header > button {
+    font-size: 11px;
+  }
+  .mv-header > button svg {
+    display: none;
+  }
+  .mv-header > div.relative {
+    min-width: 100px;
+  }
+  .mv-header > div.relative input {
+    padding-right: 6px;
+  }
+  .mv-header > div.relative kbd {
+    display: none;
+  }
+  .mv-gallery .mv-tools [data-testid='library-scope-switcher'] button {
+    font-size: 12px;
+  }
+  .mv-header nav {
+    padding: 0;
+  }
+  .mv-header nav button {
+    font-size: 12px;
+    padding-inline: 7px;
+  }
+  .mv-covers.medium {
+    --size: 132px;
+  }
+}

@@ -73,6 +73,7 @@ export function Sidebar({
   onUpdateCategory,
   onDeleteCategory,
 }: SidebarProps) {
+  const [showTree, setShowTree] = useState(false);
   const [collapsedChars, setCollapsedChars] = useState<Record<string, boolean>>({});
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
 
@@ -165,8 +166,8 @@ export function Sidebar({
     return map;
   }, [categories]);
 
-  const toggleCharacter = (id: string) => {
-    setCollapsedChars((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggleCharacter = (id: string, collapsed: boolean) => {
+    setCollapsedChars((prev) => ({ ...prev, [id]: !collapsed }));
   };
 
   const toggleCategory = (id: string) => {
@@ -404,7 +405,10 @@ export function Sidebar({
       : 0;
 
   return (
-    <aside className="w-[244px] shrink-0 bg-[#14171D] border-r border-[#242934] flex flex-col select-none">
+    <>
+    <button type="button" className="mv-tree-switch" aria-expanded={showTree}
+      onClick={() => setShowTree(!showTree)}>{showTree ? '收起目录' : '浏览目录'}</button>
+    <aside data-open={showTree} className="mv-tree w-[244px] shrink-0 bg-[#14171D] border-r border-[#242934] flex flex-col select-none">
       {/* Top All Models Node */}
       <div className="p-2.5 border-b border-[#1E232D]">
         <button
@@ -441,7 +445,7 @@ export function Sidebar({
             </div>
           ) : (
             characters.map((ch) => {
-              const isCollapsed = Boolean(collapsedChars[ch.id]);
+              const isCollapsed = collapsedChars[ch.id] ?? ch.skins.length > 3;
               const charCount = ch.skins.reduce((acc, sk) => acc + sk.variants.length, 0);
               const isCharActive =
                 selection.type === 'character' && selection.characterId === ch.id;
@@ -457,7 +461,7 @@ export function Sidebar({
                   >
                     <button
                       type="button"
-                      onClick={() => toggleCharacter(ch.id)}
+                      onClick={() => toggleCharacter(ch.id, isCollapsed)}
                       aria-label={isCollapsed ? `展开 ${ch.name}` : `折叠 ${ch.name}`}
                       className="p-1.5 text-[#788296] hover:text-white transition cursor-pointer"
                     >
@@ -665,8 +669,8 @@ export function Sidebar({
 
       {/* Bottom Vault Stats & Settings */}
       <div className="p-3 border-t border-[#222733] bg-[#11141A] space-y-2.5">
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-[#8A94A6]">
+        <details className="space-y-1.5">
+          <summary className="flex items-center justify-between text-[11px] text-[#8A94A6] cursor-pointer">
             <span className="flex items-center gap-1.5">
               <HardDrive className="w-3.5 h-3.5 text-[#5E9BFF]" />
               <span>去重仓库占用</span>
@@ -674,7 +678,7 @@ export function Sidebar({
             <span className="font-mono-num text-emerald-400">
               省 {formatDedupPercent(stats.dedupRatio)}
             </span>
-          </div>
+          </summary>
           <div className="h-1.5 rounded-full bg-[#1F2430] overflow-hidden">
             <div
               className="h-full rounded-full bg-gradient-to-r from-[#4F8CFF] to-emerald-400 transition-all duration-300"
@@ -705,7 +709,7 @@ export function Sidebar({
               <div className="text-[10px] text-[#6E7789]">对象块</div>
             </div>
           </div>
-        </div>
+        </details>
 
         <button
           type="button"
@@ -717,5 +721,6 @@ export function Sidebar({
         </button>
       </div>
     </aside>
+    </>
   );
 }

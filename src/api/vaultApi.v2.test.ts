@@ -39,6 +39,20 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     delete window.__TAURI_INTERNALS__;
   });
 
+  it.each(['web', 'nas'])('does not fall back to server previews on %s', async (mode) => {
+    if (mode === 'nas') {
+      window.__TAURI_INTERNALS__ = { invoke: vi.fn() };
+      setRemoteSourceConfig('https://vault.example', '');
+      setActiveDataSource('nas');
+    }
+    vi.stubGlobal('Worker', undefined);
+    await expect(vaultApi.getPreview3d('commit')).rejects.toThrow(/本机/);
+    await expect(vaultApi.generateThumbnails()).rejects.toThrow(/本机/);
+    await expect(vaultApi.previewAudioPairings('commit')).rejects.toThrow(/本机/);
+    await expect(vaultApi.getAudioInfo('commit','wav')).rejects.toThrow(/本机/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('gracefully degrades to v1 capabilities when /api/v2/capabilities returns 404', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } }),
@@ -156,7 +170,8 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
   });
 
   it('normalizes scanner-pmx shared-buffer preview-3d payload & vertexDiff.mask cleanly', async () => {
-    fetchMock.mockResolvedValueOnce(
+    // Native desktop still supports the Rust payload. Browsers never request it.
+    const invoke = vi.fn().mockResolvedValueOnce(
       mockJsonResponse({
         primary: {
           modelName: 'Anchorage_Body_v1.pmx',
@@ -186,7 +201,9 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
       }),
     );
 
+    window.__TAURI_INTERNALS__ = { invoke: async (...args) => (await invoke(...args)).json() };
     const preview = await vaultApi.getPreview3d('c-100', { compareCommitId: 'c-099' });
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(preview.primary.fileName).toBe('Anchorage_Body_v1.pmx');
     expect(preview.primary.submeshes[0].materialName).toBe('Body_Skin');
     expect(preview.primary.submeshes[0].positions).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);

@@ -249,8 +249,8 @@ export function BottomDock({
       </div>
 
       {/* Action Buttons */}
-      <div className="flex-1 lg:flex-initial flex items-center justify-center lg:justify-end gap-1.5 overflow-x-auto">
-        {actions.map((act) => {
+      <div className="flex-1 lg:flex-initial flex items-center justify-start gap-1.5 overflow-x-auto">
+        {actions.filter(act => canLaunchDesktop || !['blender','pmxeditor','md'].includes(act.key)).map((act) => {
           const Icon = act.icon;
           return (
             <button

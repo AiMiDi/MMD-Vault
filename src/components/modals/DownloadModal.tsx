@@ -21,10 +21,12 @@ import type {
   GraphCommitNode,
 } from '../../types/models';
 import { FILE_ROLE_META, formatBytes, shortHash } from '../../utils/format';
+import type { MediaDownloadCategory } from '../MediaStudioView';
 import { ModalShell } from './ModalShell';
 
 interface DownloadModalProps {
   open: boolean;
+  mediaCategory?: MediaDownloadCategory;
   onClose: () => void;
   assetId: string;
   assetName: string;
@@ -87,6 +89,7 @@ function triggerAnchorDownload(url: string, fileName?: string) {
 
 export function DownloadModal({
   open,
+  mediaCategory,
   onClose,
   assetId,
   assetName,
@@ -118,13 +121,14 @@ export function DownloadModal({
   // Initialize defaults when opening
   useEffect(() => {
     if (!open || !commit) return;
-    setScope('with_dependencies');
+    setScope(mediaCategory ? (mediaCategory.startsWith('single_') ? 'single' : 'full_project') : 'with_dependencies');
+    setSelectedFileIds([]);
     setIncludeManifest(true);
     setPlan(null);
     setPlanError(null);
     setDownloadResult(null);
     setCompareWithId(otherCommits[0]?.id ?? '');
-  }, [open, commit?.id]);
+  }, [open, commit?.id, mediaCategory]);
 
   // Select primary file automatically when manifest loads
   useEffect(() => {
@@ -133,10 +137,15 @@ export function DownloadModal({
       if (prev.length > 0 && prev.every((id) => manifestFiles.some((f) => f.fileId === id))) {
         return prev;
       }
+      if (mediaCategory === 'single_vmd' || mediaCategory === 'single_wav') {
+        const extension = mediaCategory === 'single_vmd' ? /\.vmd$/i : /\.wav$/i;
+        const first = manifestFiles.find(f => extension.test(f.relPath));
+        return first ? [first.fileId] : [];
+      }
       const primary = manifestFiles.find((f) => f.isPrimary) ?? manifestFiles[0];
       return primary ? [primary.fileId] : [];
     });
-  }, [open, manifestFiles]);
+  }, [open, manifestFiles, mediaCategory]);
 
   const refreshPlan = useCallback(async () => {
     if (!open || !commit) return;

@@ -1309,6 +1309,7 @@ export const vaultApi = {
   },
 
   async generateThumbnails(variantId?: string): Promise<GenerateThumbnailsResponse> {
+    if (!isTauriRuntime() || isUsingRemoteNasSource()) throw new Error('请在本机桌面端生成缩略图');
     const data = await callBackend<Record<string, unknown>>(
       'generate_thumbnails',
       { variantId: variantId ?? null },
@@ -2219,6 +2220,7 @@ export const vaultApi = {
   },
 
   async previewAudioPairings(commitId: string): Promise<AudioPairingCandidate[]> {
+    if (!isTauriRuntime() || isUsingRemoteNasSource()) throw new Error('请在动作工作台本机匹配音频');
     const data = await callBackend<unknown>(
       'preview_audio_pairings_v2',
       { commitId },
@@ -2255,6 +2257,7 @@ export const vaultApi = {
   },
 
   async getAudioInfo(commitId: string, fileId: string): Promise<AudioInfoResponse> {
+    if (!isTauriRuntime() || isUsingRemoteNasSource()) throw new Error('请在动作工作台本机读取波形');
     const data = await callBackend<Record<string, unknown>>(
       'get_audio_info_v2',
       { commitId, fileId },
@@ -2270,8 +2273,12 @@ export const vaultApi = {
 
   async getPreview3d(
     commitId: string,
-    opts?: { fileId?: string; compareCommitId?: string; compareFileId?: string },
+    opts?: import('../preview/load').PreviewOptions,
   ): Promise<Preview3dResponse> {
+    if (!isTauriRuntime() || isUsingRemoteNasSource()) {
+      const { loadModel } = await import('../preview/load');
+      return loadModel(id => vaultApi.getCommitManifest(id), buildCommitFileDownloadUrl, buildRawFileUrl, commitId, opts ?? {});
+    }
     const params = new URLSearchParams();
     if (opts?.fileId) params.set('fileId', opts.fileId);
     if (opts?.compareCommitId) params.set('compareCommitId', opts.compareCommitId);

@@ -12,7 +12,6 @@ import {
   Search,
   Server,
   Shirt,
-  Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
@@ -55,6 +54,7 @@ const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
   { key: 'all', label: '全部' },
   { key: 'hasPmx', label: '含 PMX' },
   { key: 'hasBlend', label: '含 Blend' },
+  { key: 'missingCover', label: '待补图' },
   { key: 'releaseOnly', label: '仅正式版' },
   { key: 'hasSavePoints', label: '含 SavePoints' },
 ];
@@ -105,7 +105,7 @@ export function TopHeader({
   const savedLabel = formatBytes(stats.savedBytes);
 
   return (
-    <header className="h-[54px] shrink-0 bg-[#14171D] border-b border-[#242934] px-3 flex items-center gap-2 select-none">
+    <header className="mv-header h-[60px] shrink-0 bg-[#14171D] border-b border-[#242934] px-3 flex items-center gap-2 select-none">
       {/* App Brand */}
       <div className="flex items-center gap-2.5 pr-2 shrink-0">
         <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#23324D] to-[#151A24] border border-[#3B82F6]/35 flex items-center justify-center shadow-[0_0_16px_rgba(79,140,255,0.16)]">
@@ -132,12 +132,12 @@ export function TopHeader({
         </div>
         <div className="leading-tight">
           <div className="text-[14px] font-semibold tracking-tight text-[#F3F5F9]">
-            模型管理器
+            MMD 资产库
           </div>
           <div className="text-[10px] text-[#7D8596] tracking-wide">
             {showDataSourceSwitcher && dataSource === 'nas'
               ? 'NAS 远端库'
-              : 'BLENDER · PMX VAULT'}
+              : 'MODEL VAULT'}
           </div>
         </div>
       </div>
@@ -302,14 +302,14 @@ export function TopHeader({
 
       {/* Instant Search (only on Library view to keep header uncluttered) */}
       {activeView === 'library' && (
-        <div className="relative flex-1 max-w-[210px] min-w-[130px]">
+        <div className="relative flex-1 max-w-[310px] min-w-[130px]">
         <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           ref={searchInputRef}
           type="text"
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
-          placeholder="搜索模型、角色、皮肤、标签、版本备注..."
+          placeholder="搜索模型、角色、标签…"
           className="w-full h-8 pl-8.5 pr-16 rounded-lg bg-[#0F1115] border border-[#282E3B] text-[12.5px] text-[#ECEEF2] placeholder:text-[#666E80] focus:outline-none focus:border-[#4F8CFF] focus:ring-2 focus:ring-[#4F8CFF]/20 transition"
         />
         {searchQuery ? (
@@ -331,7 +331,13 @@ export function TopHeader({
 
       {/* Quick Filter Chips */}
       {activeView === 'library' && (
-        <div className="hidden 2xl:flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833]">
+        <select className="mv-filter" aria-label="快速筛选" value={quickFilter}
+          onChange={e => onQuickFilterChange(e.target.value as QuickFilterKey)}>
+          {FILTER_CHIPS.map(chip => <option key={chip.key} value={chip.key}>{chip.key === 'all' ? '全部类型' : chip.label}</option>)}
+        </select>
+      )}
+      {activeView === 'library' && (
+        <div className="mv-filter-chips hidden 2xl:flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833]">
           {FILTER_CHIPS.map((chip) => {
             const active = quickFilter === chip.key;
             return (
@@ -352,14 +358,14 @@ export function TopHeader({
         </div>
       )}
 
-      <div className="flex-1" />
+      <div className="grow" />
 
       {/* Vault Deduplication Pill */}
       <button
         type="button"
         onClick={onOpenSettings}
         title="点击查看仓库去重健康状态与路径设置"
-        className="hidden 2xl:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0"
+        className="hidden min-[1900px]:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0"
       >
         <Database className="w-3.5 h-3.5 text-emerald-400" />
         <span className="font-mono-num">
@@ -370,7 +376,7 @@ export function TopHeader({
       </button>
 
       {/* Scan Workspace */}
-      <button
+      {activeView === 'library' && <button
         type="button"
         onClick={onScanWorkspace}
         disabled={scanning}
@@ -378,10 +384,10 @@ export function TopHeader({
       >
         <RefreshCw className={`w-3.5 h-3.5 text-[#8AB4FF] ${scanning ? 'animate-spin' : ''}`} />
         <span>{scanning ? '扫描中...' : '扫描工作区'}</span>
-      </button>
+      </button>}
 
       {/* Primary Action: New Snapshot */}
-      <button
+      {canCreateSnapshot && <button
         type="button"
         onClick={onOpenSnapshot}
         disabled={!canCreateSnapshot}
@@ -390,21 +396,7 @@ export function TopHeader({
       >
         <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
         <span>新建版本</span>
-      </button>
-
-      {/* Compact mobile/narrow filter indicator */}
-      {quickFilter !== 'all' && (
-        <button
-          type="button"
-          onClick={() => onQuickFilterChange('all')}
-          className="xl:hidden flex items-center gap-1 px-2 py-1 rounded bg-[#253046] text-[#8AB4FF] text-[11px]"
-          title="清除筛选"
-        >
-          <Sparkles className="w-3 h-3" />
-          <span>{FILTER_CHIPS.find((c) => c.key === quickFilter)?.label}</span>
-          <X className="w-3 h-3" />
-        </button>
-      )}
+      </button>}
     </header>
   );
 }

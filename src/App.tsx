@@ -13,6 +13,8 @@ import {
   vaultApi,
   type DataSourceMode,
 } from './api/vaultApi';
+import { compareCovers, coverKey, coverPaths, groupCharacters, loadCoverChoices } from './utils/gallery';
+import { legacyTrackIndex, localPairings } from './preview/media';
 import { BottomDock } from './components/BottomDock';
 import {
   MediaStudioView,
@@ -189,7 +191,11 @@ function buildMediaAssetOptions(
       }
     }
   }
-  return result;
+  // Start with a movement sequence when available, then list the other packs in library order.
+  const movement = (a: MediaAssetOption) =>
+    a.kind === 'motion' && /走路|步行|移动|移動|歩行|walk/i.test((a.skinName ?? '') + a.name);
+  return result.sort((a,b) => Number(movement(b)) - Number(movement(a)) ||
+    (movement(a) ? (b.vmdCount ?? 0) - (a.vmdCount ?? 0) : 0));
 }
 
 export function App() {
@@ -244,6 +250,12 @@ export function App() {
   const [mediaAssets, setMediaAssets] = useState<MediaAssetOption[]>([]);
   const [selectedMediaAssetId, setSelectedMediaAssetId] = useState<string | null>(null);
   const lastLoadedMediaKeyRef = useRef<string | null>(null);
+  const mediaRequest = useRef<AbortController | null>(null);
+  const previewRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    mediaRequest.current?.abort();
+    previewRequest.current?.abort();
+  }, [dataSource]);
 
   const [preview3dOpen, setPreview3dOpen] = useState(false);
   const [preview3dSubtitle, setPreview3dSubtitle] = useState('');
@@ -266,7 +278,10 @@ export function App() {
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
   const [searchQuery, setSearchQuery] = useState('');
   const [quickFilter, setQuickFilter] = useState<QuickFilterKey>('all');
-  const [sortKey, setSortKey] = useState<SortKey>('updatedAt');
+  const [sortKey, setSortKey] = useState<SortKey>('gallery');
+  const [coverChoices, setCoverChoices] = useState(loadCoverChoices);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const detailRequest = useRef(0);
   const [cardSize, setCardSize] = useState<CardSizeKey>('medium');
 
   // Selected variant, detail & v2 DAG graph
@@ -294,6 +309,9 @@ export function App() {
   const [branchModalCommit, setBranchModalCommit] = useState<GraphCommitNode | null>(null);
   const [branchSubmitting, setBranchSubmitting] = useState(false);
 
+  const [downloadGraph, setDownloadGraph] = useState<AssetGraphResponse | null>(null);
+  const [downloadCategory, setDownloadCategory] = useState<MediaDownloadCategory>();
+  const downloadRequest = useRef(0);
   const [downloadModalCommit, setDownloadModalCommit] = useState<GraphCommitNode | null>(null);
   const [manifestFiles, setManifestFiles] = useState<CommitManifestFile[]>([]);
   const [manifestLoading, setManifestLoading] = useState(false);
@@ -538,7 +556,7 @@ export function App() {
         }
 
         // Preserve selection if still present, else prefer first model variant
-        const firstModel = flatVariants.find((v) =>
+        const firstModel = [...flatVariants].sort(compareCovers).find((v) =>
           matchesLibraryScope(
             mergedKinds[v.assetId ?? v.id] ?? mergedKinds[v.id] ?? v.assetKind ?? 'model',
             'models',
@@ -627,6 +645,8 @@ export function App() {
   // Fetch variant detail + v2 DAG graph whenever selectedVariantId changes
   const loadVariantDetail = useCallback(
     async (variant: VariantSummary | null) => {
+      const request = ++detailRequest.current;
+      setDetailLoading(false);
       if (!variant) {
         setVariantDetail(null);
         setAssetGraph(null);
@@ -651,6 +671,7 @@ export function App() {
             ? vaultApi.getAssetGraph(variant.assetId ?? variant.id).catch(() => null)
             : Promise.resolve(null),
         ]);
+        if (request !== detailRequest.current) return;
         setVariantDetail(detail);
         setAssetGraph(graph);
         setSelectedVersionId((prev) => {
@@ -667,13 +688,14 @@ export function App() {
           );
         });
       } catch (err) {
+        if (request !== detailRequest.current) return;
         pushToast(
           'error',
           '加载变体详情失败',
           err instanceof Error ? err.message : String(err),
         );
       } finally {
-        setDetailLoading(false);
+        if (request === detailRequest.current) setDetailLoading(false);
       }
     },
     [offlineDemo, capabilities.apiVersion, capabilities.supportsBranchGraph, pushToast],
@@ -681,6 +703,9 @@ export function App() {
 
   useEffect(() => {
     setCompareSelection([]);
+    setAssetGraph(null);
+    setVariantDetail(null);
+    setSelectedVersionId(null);
     void loadVariantDetail(selectedVariant);
   }, [selectedVariant?.id, offlineDemo, capabilities.apiVersion]);
 
@@ -704,8 +729,8 @@ export function App() {
   }, [allVariants, references, getEffectiveVariantKind]);
 
   const scopedCharacters = useMemo(() => {
-    if (libraryScope === 'all') return library.characters;
-    return library.characters
+    if (libraryScope === 'all') return groupCharacters(library.characters);
+    return groupCharacters(library.characters
       .map((ch) => ({
         ...ch,
         skins: ch.skins
@@ -717,7 +742,7 @@ export function App() {
           }))
           .filter((sk) => sk.variants.length > 0),
       }))
-      .filter((ch) => ch.skins.length > 0);
+      .filter((ch) => ch.skins.length > 0));
   }, [library.characters, libraryScope, getEffectiveVariantKind]);
 
   const handleLibraryScopeChange = useCallback(
@@ -728,19 +753,9 @@ export function App() {
       }
       setLibraryScope(nextScope);
       setNavSelection({ type: 'all' });
-      const currentMatches =
-        selectedVariant != null &&
-        matchesLibraryScope(getEffectiveVariantKind(selectedVariant), nextScope);
-      if (!currentMatches) {
-        const firstInScope = allVariants.find((v) =>
-          matchesLibraryScope(getEffectiveVariantKind(v), nextScope),
-        );
-        if (firstInScope) {
-          setSelectedVariantId(firstInScope.id);
-        }
-      }
+      setInspectorOpen(false);
     },
-    [allVariants, selectedVariant, getEffectiveVariantKind],
+    [],
   );
 
   // Filtered & sorted variants for Center Grid
@@ -809,6 +824,7 @@ export function App() {
 
     // Apply quick filter
     pool = pool.filter((v) => {
+      if (quickFilter === 'missingCover') return coverPaths(v, coverChoices[v.id]).length === 0;
       if (quickFilter === 'hasPmx') return v.fileCounts.pmx > 0 || v.pmxStats != null;
       if (quickFilter === 'hasBlend') return v.fileCounts.blend > 0;
       if (quickFilter === 'releaseOnly') return v.isRelease;
@@ -837,6 +853,7 @@ export function App() {
 
     // Apply sort
     const sorted = [...pool].sort((a, b) => {
+      if (sortKey === 'gallery') return compareCovers(a, b, coverChoices);
       if (sortKey === 'name') return a.name.localeCompare(b.name, 'zh-CN');
       if (sortKey === 'versionCount') return b.versionCount - a.versionCount;
       return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
@@ -854,9 +871,18 @@ export function App() {
     assetKinds,
     navSelection,
     quickFilter,
+    coverChoices,
     searchQuery,
     sortKey,
   ]);
+
+  useEffect(() => {
+    if (activeView !== 'library') return;
+    if (!visibleVariants.some(v => v.id === selectedVariantId)) {
+      setSelectedVariantId(visibleVariants[0]?.id ?? null);
+      setInspectorOpen(false);
+    }
+  }, [activeView, visibleVariants, selectedVariantId]);
 
   // ---------- Handlers ----------
 
@@ -1483,18 +1509,24 @@ export function App() {
     }
   };
 
-  const handleOpenDownloadModal = async (commit: GraphCommitNode) => {
+  const handleOpenDownloadModal = async (
+    commit: GraphCommitNode, mediaGraph?: AssetGraphResponse, category?: MediaDownloadCategory,
+  ) => {
+    const request = ++downloadRequest.current;
+    setDownloadGraph(mediaGraph ?? null);
+    setDownloadCategory(category);
+    setManifestFiles([]);
     setDownloadModalCommit(commit);
-    if (!selectedVariant) return;
-    if (offlineDemo) {
+    if (offlineDemo && selectedVariant) {
       setManifestFiles(vaultApi.demo.manifest(selectedVariant.id, commit.id).files);
       return;
     }
     setManifestLoading(true);
     try {
       const m = await vaultApi.getCommitManifest(commit.id);
-      setManifestFiles(m.files);
+      if (request === downloadRequest.current) setManifestFiles(m.files);
     } catch (err) {
+      if (request !== downloadRequest.current) return;
       setManifestFiles([]);
       pushToast(
         'error',
@@ -1502,7 +1534,7 @@ export function App() {
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      setManifestLoading(false);
+      if (request === downloadRequest.current) setManifestLoading(false);
     }
   };
 
@@ -2537,6 +2569,9 @@ export function App() {
 
   const loadMediaTracks = useCallback(
     async (overrideAssetId?: string, refreshAssetList = false) => {
+      mediaRequest.current?.abort();
+      const request = new AbortController();
+      mediaRequest.current = request;
       if (offlineDemo) {
         setMediaData(vaultApi.demo.mediaTracks());
         return;
@@ -2544,6 +2579,7 @@ export function App() {
       let currentMediaAssets = mediaAssets;
       if (refreshAssetList || currentMediaAssets.length === 0) {
         const fetchedAssets = await vaultApi.listAssetsV2().catch(() => []);
+        if (request.signal.aborted) return;
         const standalone = buildMediaAssetOptions(fetchedAssets, allVariants);
         if (standalone.length > 0 || refreshAssetList) {
           currentMediaAssets = standalone;
@@ -2560,30 +2596,42 @@ export function App() {
           : undefined);
 
       if (!targetId) {
+        setMediaLoading(false);
         setMediaData(null);
         return;
       }
-      if (!selectedMediaAssetId && targetId !== selectedMediaAssetId) {
+      lastLoadedMediaKeyRef.current = targetId;
+      if (targetId !== selectedMediaAssetId) {
         setSelectedMediaAssetId(targetId);
       }
 
       setMediaLoading(true);
+      setMediaData(null);
       try {
-        const res = await vaultApi.getMediaTracks(targetId);
+        const desktop = isDesktopTauri && dataSource === 'local';
+        const res = desktop || capabilities.clientPreviewOnly
+          ? await vaultApi.getMediaTracks(targetId)
+          : await legacyTrackIndex(targetId, request.signal);
+        if (request.signal.aborted) return;
+        if (!desktop) res.pairings = localPairings(res.tracks);
         setMediaData(res);
       } catch (err) {
+        if (request.signal.aborted) return;
         pushToast(
           'error',
           '加载动作与音频轨道失败',
           err instanceof Error ? err.message : String(err),
         );
       } finally {
-        setMediaLoading(false);
+        if (!request.signal.aborted) setMediaLoading(false);
       }
     },
     [
       offlineDemo,
       mediaAssets,
+      isDesktopTauri,
+      dataSource,
+      capabilities.clientPreviewOnly,
       allVariants,
       selectedMediaAssetId,
       activeAssetId,
@@ -2638,24 +2686,24 @@ export function App() {
     ],
   );
 
-  const handleDownloadMediaCategory = useCallback(
-    (category: MediaDownloadCategory) => {
-      const labels: Record<MediaDownloadCategory, string> = {
-        single_vmd: '单 VMD',
-        single_wav: '单 WAV',
-        motion_with_audio: '动作+音频',
-        full_motion_pack: '完整动作包',
-        full_performance: '完整演出工程',
-      };
-      if (selectedCommit) {
-        void handleOpenDownloadModal(selectedCommit);
-        pushToast('info', `已打开「${labels[category]}」下载规划`, '可按需微调文件清单后一键导出');
-      } else {
-        pushToast('info', `准备导出「${labels[category]}」`, '请先在资产库选择一个已归档版本');
-      }
-    },
-    [selectedCommit, pushToast],
-  );
+  const handleDownloadMediaCategory = async (category: MediaDownloadCategory) => {
+    if (offlineDemo && selectedCommit) {
+      await handleOpenDownloadModal(selectedCommit);
+      return;
+    }
+    if (!mediaData) return;
+    const request = ++downloadRequest.current;
+    const current = mediaRequest.current;
+    try {
+      const graph = await vaultApi.getAssetGraph(mediaData.assetId);
+      if (request !== downloadRequest.current || current !== mediaRequest.current) return;
+      const commit = graph.commits.find(c => c.id === mediaData.commitId);
+      if (!commit) throw new Error('该动作版本已不可用，请刷新列表');
+      await handleOpenDownloadModal(commit, graph, category);
+    } catch (err) {
+      pushToast('error', '无法读取动作包', err instanceof Error ? err.message : String(err));
+    }
+  };
 
   // ---------- Wave 3: M6 Interactive 3D Preview Handlers ----------
 
@@ -2668,15 +2716,21 @@ export function App() {
         setPreview3dData(vaultApi.demo.preview3d(commit.id));
         return;
       }
+      previewRequest.current?.abort();
+      const request = new AbortController();
+      previewRequest.current = request;
       setPreview3dLoading(true);
       try {
-        const res = await vaultApi.getPreview3d(commit.id);
+        const res = await vaultApi.getPreview3d(commit.id, { signal: request.signal });
+        if (request.signal.aborted) return;
+        res.primary.versionLabel = commit.versionLabel;
         setPreview3dData(res);
       } catch (err) {
+        if (request.signal.aborted) return;
         setPreview3dData(null);
         setPreview3dError(err instanceof Error ? err.message : String(err));
       } finally {
-        setPreview3dLoading(false);
+        if (!request.signal.aborted) setPreview3dLoading(false);
       }
     },
     [offlineDemo, selectedVariant?.name],
@@ -2696,15 +2750,22 @@ export function App() {
         setPreview3dData(vaultApi.demo.preview3d(toId, fromId));
         return;
       }
+      previewRequest.current?.abort();
+      const request = new AbortController();
+      previewRequest.current = request;
       setPreview3dLoading(true);
       try {
-        const res = await vaultApi.getPreview3d(toId, { compareCommitId: fromId });
+        const res = await vaultApi.getPreview3d(toId, { compareCommitId: fromId, signal: request.signal });
+        if (request.signal.aborted) return;
+        res.primary.versionLabel = toVer?.versionLabel;
+        if (res.compare) res.compare.versionLabel = fromVer?.versionLabel;
         setPreview3dData(res);
       } catch (err) {
+        if (request.signal.aborted) return;
         setPreview3dData(null);
         setPreview3dError(err instanceof Error ? err.message : String(err));
       } finally {
-        setPreview3dLoading(false);
+        if (!request.signal.aborted) setPreview3dLoading(false);
       }
     },
     [offlineDemo, selectedVariant?.name, variantDetail?.versions],
@@ -3345,7 +3406,12 @@ export function App() {
       {/* 1. Top Header Bar */}
       <TopHeader
         activeView={activeView}
-        onChangeView={setActiveView}
+        onChangeView={view => {
+          if (view === 'media' && activeView === 'library' && inspectorOpen && selectedVariant?.fileCounts.vmd) {
+            setSelectedMediaAssetId(activeAssetId || selectedVariant.id);
+          }
+          setActiveView(view);
+        }}
         workspacePendingCount={workspacePendingCount}
         referenceCount={references.length}
         v2Enabled={v2Enabled}
@@ -3362,7 +3428,7 @@ export function App() {
         onScanWorkspace={handleScanWorkspace}
         onOpenSettings={() => void handleOpenSettings()}
         onOpenSnapshot={() => setSnapshotOpen(true)}
-        canCreateSnapshot={Boolean(selectedVariant)}
+        canCreateSnapshot={Boolean(selectedVariant) && inspectorOpen && activeView === 'library'}
       />
 
       {/* 2+3+4. Main Studio Workspace (资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
@@ -3399,6 +3465,8 @@ export function App() {
         ) : activeView === 'media' ? (
           <MediaStudioView
             data={mediaData}
+            localPlayback={!offlineDemo && (!isDesktopTauri || dataSource === 'nas')}
+            puppetEnabled={!offlineDemo}
             loading={mediaLoading}
             mediaAssets={mediaSelectorAssets}
             selectedMediaAssetId={selectedMediaAssetId ?? mediaData?.assetId ?? null}
@@ -3494,8 +3562,12 @@ export function App() {
             <ModelGrid
               breadcrumb={breadcrumb}
               variants={visibleVariants}
-              selectedVariantId={selectedVariantId}
-              onSelectVariant={(v) => setSelectedVariantId(v.id)}
+              coverChoices={coverChoices}
+              selectedVariantId={inspectorOpen ? selectedVariantId : null}
+              onSelectVariant={(v) => {
+                setSelectedVariantId(v.id);
+                setInspectorOpen(true);
+              }}
               sortKey={sortKey}
               onSortChange={setSortKey}
               cardSize={cardSize}
@@ -3526,7 +3598,20 @@ export function App() {
               scopeCounts={scopeCounts}
             />
 
-            <VersionInspector
+            {inspectorOpen && selectedVariant && <VersionInspector
+              onClose={() => setInspectorOpen(false)}
+              coverChoice={coverChoices[selectedVariant.id]}
+              onChooseCover={(choice) => {
+                const next = { ...coverChoices };
+                if (choice == null) delete next[selectedVariant.id];
+                else next[selectedVariant.id] = choice;
+                setCoverChoices(next);
+                try {
+                  localStorage.setItem(coverKey, JSON.stringify(next));
+                } catch {
+                  pushToast('error', '本机存储不可用，封面选择仅本次有效');
+                }
+              }}
               variant={selectedVariant}
               detail={variantDetail}
               graph={assetGraph}
@@ -3565,13 +3650,13 @@ export function App() {
               assignedCategoryIds={selectedAssignedCategoryIds}
               assetKind={selectedAssetKind}
               onSaveAssetCategories={v2Enabled ? handleSaveAssetCategories : undefined}
-            />
+            />}
           </>
         )}
       </main>
 
       {/* 5. Bottom Software & Action Dock */}
-      <BottomDock
+      {activeView === 'library' && inspectorOpen && selectedVariant && <BottomDock
         variant={selectedVariant}
         selectedVersion={selectedVersion}
         files={activeFiles}
@@ -3588,7 +3673,7 @@ export function App() {
         onOpenCreateBranch={() => selectedCommit && setBranchModalCommit(selectedCommit)}
         onOpenPreview3d={() => selectedCommit && void handleOpenPreview3d(selectedCommit)}
         onOpenCompatibility={() => void handleOpenCompatibilityModal()}
-      />
+      />}
 
       {/* 6. Rich Modals */}
       <SnapshotModal
@@ -3632,11 +3717,12 @@ export function App() {
 
       <DownloadModal
         open={Boolean(downloadModalCommit)}
-        onClose={() => setDownloadModalCommit(null)}
-        assetId={activeAssetId}
-        assetName={selectedVariant?.name ?? ''}
+        onClose={() => { downloadRequest.current++; setDownloadModalCommit(null); }}
+        assetId={downloadGraph?.asset.id ?? activeAssetId}
+        assetName={downloadGraph?.asset.name ?? selectedVariant?.name ?? ''}
+        mediaCategory={downloadCategory}
         commit={downloadModalCommit}
-        allCommits={assetGraph?.commits ?? []}
+        allCommits={downloadGraph?.commits ?? assetGraph?.commits ?? []}
         manifestFiles={manifestFiles}
         manifestLoading={manifestLoading}
         onRequestPlan={handleRequestDownloadPlan}
@@ -3676,7 +3762,12 @@ export function App() {
 
       <Preview3DModal
         open={preview3dOpen}
-        onClose={() => setPreview3dOpen(false)}
+        onClose={() => {
+          previewRequest.current?.abort();
+          setPreview3dLoading(false);
+          setPreview3dData(null);
+          setPreview3dOpen(false);
+        }}
         titleSubtitle={preview3dSubtitle}
         data={preview3dData}
         loading={preview3dLoading}

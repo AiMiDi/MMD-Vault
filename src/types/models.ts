@@ -1503,6 +1503,6 @@ export interface GenerateThumbnailsResponse {
   failed: number;
 }
 
-export type QuickFilterKey = 'all' | 'hasPmx' | 'hasBlend' | 'releaseOnly' | 'hasSavePoints';
-export type SortKey = 'updatedAt' | 'name' | 'versionCount';
+export type QuickFilterKey = 'all' | 'missingCover' | 'hasPmx' | 'hasBlend' | 'releaseOnly' | 'hasSavePoints';
+export type SortKey = 'gallery' | 'updatedAt' | 'name' | 'versionCount';
 export type CardSizeKey = 'compact' | 'medium' | 'large';

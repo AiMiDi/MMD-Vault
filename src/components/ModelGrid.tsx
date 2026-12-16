@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
-  Box,
+  Footprints,
+  Mountain,
+  UserRound,
+  List,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -14,6 +17,8 @@ import {
   Sparkles,
   Star,
 } from 'lucide-react';
+import './gallery.css';
+import { coverPaths, type CoverChoice, type CoverChoices } from '../utils/gallery';
 import { buildRawFileUrl } from '../api/vaultApi';
 import type {
   AssetAvailability,
@@ -34,6 +39,7 @@ export type LibraryScopeKey = 'models' | 'scenes' | 'references' | 'all';
 
 interface ModelGridProps {
   breadcrumb: string[];
+  coverChoices?: CoverChoices;
   variants: VariantSummary[];
   selectedVariantId: string | null;
   onSelectVariant: (variant: VariantSummary) => void;
@@ -63,6 +69,15 @@ const GRID_CLASS_BY_SIZE: Record<CardSizeKey, string> = {
   medium: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3.5',
   large: 'grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4',
 };
+
+function activeFormat(variant: VariantSummary) {
+  const files = variant.fileCounts;
+  if (files.pmx) return 'PMX';
+  if (files.blend) return 'BLEND';
+  if (files.vmd) return files.vmd + ' 项';
+  if (files.md) return 'MD';
+  return '';
+}
 
 function AvailabilityBadge({ availability }: { availability: AssetAvailability }) {
   if (availability === 'source_offline') {
@@ -98,22 +113,43 @@ function AvailabilityBadge({ availability }: { availability: AssetAvailability }
   );
 }
 
-function VariantThumbnail({ variant }: { variant: VariantSummary }) {
+// Some scene thumbnails are two landscape shots stacked on a square, with black side bars.
+// A tiny local sample detects the sheet without downloading the original image.
+function fitScene(image: HTMLImageElement) {
+  if (image.naturalWidth !== image.naturalHeight) return;
+  try {
+    const sample = document.createElement('canvas');
+    sample.width = sample.height = 32;
+    const ctx = sample.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(image, 0, 0, 32, 32);
+    const pixels = ctx.getImageData(0, 0, 32, 32).data;
+    const bright = (x: number, y: number) => {
+      const i = 4 * (x + y * 32);
+      return pixels[i] + pixels[i+1] + pixels[i+2] > 54;
+    };
+    let lit = 0;
+    for (let y = 1; y <= 30; y++) {
+      if (bright(0, y) || bright(31, y)) return;
+      if (bright(4, y) || bright(27, y)) lit++;
+    }
+    if (lit > 24) image.dataset.spread = 'true';
+  } catch {
+    // Remote desktop images may be cross-origin. Keep the default centered crop.
+  }
+}
+
+function VariantThumbnail({ variant, kind, choice }: { variant: VariantSummary; kind?: string; choice?: CoverChoice }) {
+  const Icon = kind === 'scene' ? Mountain : variant.fileCounts.vmd ? Footprints : UserRound;
   const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
   const [activeIndex, setActiveIndex] = useState(0);
 
   const previewUrls = useMemo(() => {
-    const rawList =
-      variant.previewImages && variant.previewImages.length > 0
-        ? variant.previewImages
-        : [variant.thumbnailPath, variant.secondaryThumbnailPath].filter(
-            (p): p is string => Boolean(p),
-          );
-    const resolved = rawList
+    const resolved = coverPaths(variant, choice)
       .map((p) => buildRawFileUrl(p))
       .filter((u): u is string => Boolean(u));
     return Array.from(new Set(resolved)).slice(0, 2);
-  }, [variant.previewImages, variant.thumbnailPath, variant.secondaryThumbnailPath]);
+  }, [choice, variant.previewImages, variant.thumbnailPath, variant.secondaryThumbnailPath]);
 
   const validUrls = useMemo(
     () => previewUrls.filter((u) => !failedUrls[u]),
@@ -122,7 +158,7 @@ function VariantThumbnail({ variant }: { variant: VariantSummary }) {
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [variant.id, validUrls.length]);
+  }, [variant.id, choice, validUrls.length]);
 
   const safeIndex = validUrls.length > 0 ? activeIndex % validUrls.length : 0;
 
@@ -142,12 +178,13 @@ function VariantThumbnail({ variant }: { variant: VariantSummary }) {
   if (validUrls.length > 0) {
     return (
       <div className="relative w-full h-full">
-        {validUrls.map((url, idx) => (
+        {validUrls.map((url, idx) => idx === safeIndex && (
           <img
             key={url}
             src={url}
             alt={`${variant.name} 预览图 ${idx + 1}`}
             loading="lazy"
+            onLoad={kind === 'scene' ? e => fitScene(e.currentTarget) : undefined}
             onError={() => setFailedUrls((prev) => ({ ...prev, [url]: true }))}
             className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-200 ${
               idx === safeIndex ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -223,10 +260,10 @@ function VariantThumbnail({ variant }: { variant: VariantSummary }) {
       />
       <div className="relative z-10 flex flex-col items-center gap-2">
         <div className="w-11 h-11 rounded-xl bg-[#0F131C]/75 border border-white/10 flex items-center justify-center shadow-lg">
-          <Box className="w-5 h-5 text-[#7CA8FF]" />
+          <Icon className="w-5 h-5 text-[#7CA8FF]" />
         </div>
         <div className="text-[11px] font-medium text-[#A5B1C7] tracking-wide px-2.5 py-0.5 rounded-full bg-black/30 border border-white/5">
-          {variant.characterName || '3D 资产'} · {variant.skinName || '默认'}
+          {previewUrls.length ? '封面不可用' : '待补图'}
         </div>
       </div>
     </div>
@@ -235,6 +272,7 @@ function VariantThumbnail({ variant }: { variant: VariantSummary }) {
 
 export function ModelGrid({
   breadcrumb,
+  coverChoices = {},
   variants,
   selectedVariantId,
   onSelectVariant,
@@ -256,13 +294,14 @@ export function ModelGrid({
   onLibraryScopeChange,
   scopeCounts,
 }: ModelGridProps) {
+  const [details, setDetails] = useState(false);
   const categoryById = new Map(categories.map((c) => [c.id, c]));
   const sizeValue = cardSize === 'compact' ? 0 : cardSize === 'medium' ? 1 : 2;
 
   return (
-    <section className="flex-1 min-w-0 bg-[#0F1115] flex flex-col overflow-hidden">
+    <section className="mv-gallery flex-1 min-w-0 bg-[#0F1115] flex flex-col overflow-hidden">
       {/* Grid Toolbar */}
-      <div className="h-[46px] shrink-0 px-4 border-b border-[#1E232D] bg-[#12151B]/90 flex items-center justify-between gap-3 select-none">
+      <div className="mv-tools h-[56px] shrink-0 px-4 border-b border-[#1E232D] bg-[#12151B]/90 flex items-center justify-between gap-3 select-none">
         {/* Library Scope Switcher + Breadcrumb (#196) */}
         <div className="flex items-center gap-2.5 min-w-0">
           {onLibraryScopeChange && (
@@ -301,6 +340,7 @@ export function ModelGrid({
           )}
 
           <div className="flex items-center gap-1.5 min-w-0">
+            {(!scopeCounts || variants.length !== scopeCounts[libraryScope]) && <>
             {breadcrumb.map((part, idx) => (
               <span key={`${part}-${idx}`} className="flex items-center gap-1.5 min-w-0">
                 {idx > 0 && <span className="text-[#566074]">/</span>}
@@ -318,6 +358,7 @@ export function ModelGrid({
             <span className="ml-1 px-1.5 py-0.5 rounded bg-[#1A1F29] text-[11px] font-mono-num text-[#8C96A8] shrink-0">
               {variants.length} 项
             </span>
+            </>}
           </div>
         </div>
 
@@ -327,10 +368,12 @@ export function ModelGrid({
           <label className="flex items-center gap-1.5 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7 text-[11.5px] text-[#B8C2D4]">
             <ArrowUpDown className="w-3 h-3 text-[#7D879A]" />
             <select
+              aria-label="资产排序"
               value={sortKey}
               onChange={(e) => onSortChange(e.target.value as SortKey)}
               className="bg-transparent text-[#DCE2EE] focus:outline-none cursor-pointer"
             >
+              <option value="gallery" className="bg-[#171B23]">封面优先</option>
               <option value="updatedAt" className="bg-[#171B23]">
                 最近修改
               </option>
@@ -350,6 +393,7 @@ export function ModelGrid({
           >
             <LayoutGrid className="w-3.5 h-3.5 text-[#7D879A]" />
             <input
+              aria-label="卡片尺寸"
               type="range"
               min={0}
               max={2}
@@ -366,12 +410,16 @@ export function ModelGrid({
             </span>
           </div>
 
-          {/* Refresh Thumbnails */}
-          <button
+          <button type="button" className="mv-mode" onClick={() => setDetails(!details)}
+            aria-pressed={details} title={details ? '切换到画廊' : '显示版本、文件和模型参数'}>
+            {details ? <LayoutGrid size={15} /> : <List size={15} />}
+            {details ? '画廊' : '详细'}
+          </button>
+          {onRefreshThumbnails && <button
             type="button"
             onClick={onRefreshThumbnails}
-            disabled={!onRefreshThumbnails || generatingThumbs || variants.length === 0}
-            title={onRefreshThumbnails ? '提取或渲染缺失的模型预览缩略图' : '批量渲染请使用本机桌面端，网页可手动上传封面'}
+            disabled={generatingThumbs || variants.length === 0}
+            title="提取或渲染缺失的模型预览缩略图"
             className="h-7 px-2.5 rounded-lg bg-[#171B23] hover:bg-[#202634] disabled:opacity-45 border border-[#272D3A] text-[11.5px] text-[#C8D0DF] flex items-center gap-1.5 transition cursor-pointer"
           >
             <ImageIcon
@@ -380,12 +428,12 @@ export function ModelGrid({
             <span className="hidden md:inline">
               {generatingThumbs ? '生成中...' : '刷新缩略图'}
             </span>
-          </button>
+          </button>}
         </div>
       </div>
 
       {/* Grid Content or Empty State */}
-      <div className="flex-1 overflow-y-auto p-4">
+      <div className="mv-scroll flex-1 overflow-y-auto p-4" key={breadcrumb.join('/') + sortKey}>
         {variants.length === 0 ? (
           <div className="h-full min-h-[340px] flex items-center justify-center">
             <div className="max-w-md w-full rounded-2xl bg-[#14171D] border border-[#242A36] p-7 text-center space-y-4 shadow-xl">
@@ -437,9 +485,17 @@ export function ModelGrid({
             </div>
           </div>
         ) : (
-          <div className={`grid ${GRID_CLASS_BY_SIZE[cardSize]}`}>
+          <div className={details ? `grid ${GRID_CLASS_BY_SIZE[cardSize]}` : `mv-covers ${cardSize} ${libraryScope}`}>
             {variants.map((variant) => {
               const selected = variant.id === selectedVariantId;
+              const kind = assetKinds[variant.assetId ?? variant.id] ?? assetKinds[variant.id] ?? variant.assetKind;
+              const isOutfit = variant.name.startsWith(variant.characterName + '_');
+              const title = isOutfit ? variant.characterName : variant.name;
+              const caption = isOutfit
+                ? variant.name.slice(title.length + 1).replaceAll('_', ' · ')
+                : [variant.characterName.replace(/^外部收集[.·]*/, ''), variant.skinName]
+                    .filter(part => part && part !== title).join(' · ');
+              const format = activeFormat(variant);
               const activeBadges = BADGE_ROLES.filter(
                 (role) => (variant.fileCounts[role] ?? 0) > 0,
               );
@@ -447,6 +503,14 @@ export function ModelGrid({
               return (
                 <article
                   key={variant.id}
+                  tabIndex={0}
+                  aria-label={variant.name}
+                  onKeyDown={e => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      onSelectVariant(variant);
+                    }
+                  }}
                   onClick={() => onSelectVariant(variant)}
                   className={`group rounded-xl overflow-hidden bg-[#171B22] border transition-all duration-150 cursor-pointer flex flex-col ${
                     selected
@@ -460,7 +524,8 @@ export function ModelGrid({
                       cardSize === 'compact' ? 'aspect-[4/3]' : 'aspect-[16/11]'
                     }`}
                   >
-                    <VariantThumbnail variant={variant} />
+                    <VariantThumbnail variant={variant} kind={kind} choice={coverChoices[variant.id]} />
+                    {details && <>
 
                     {/* Top-left Version Pill */}
                     <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5">
@@ -499,10 +564,16 @@ export function ModelGrid({
                         {formatRelativeTime(variant.updatedAt)}
                       </span>
                     </div>
+                    </>}
                   </div>
 
-                  {/* Card Body */}
-                  <div className="p-3 flex-1 flex flex-col gap-2">
+                  {!details ? (
+                    <div className="mv-caption" title={variant.name}>
+                      <h3>{title}</h3>
+                      <span>{caption || assetKindLabel(kind || 'model')}</span>
+                      <small>{variant.versionCount > 1 ? variant.versionCount + ' 版' : format}</small>
+                    </div>
+                  ) : <div className="p-3 flex-1 flex flex-col gap-2">
                     <div className="min-w-0">
                       <h3
                         className="text-[13.5px] font-semibold text-[#F0F3F8] truncate leading-snug"
@@ -601,7 +672,7 @@ export function ModelGrid({
                         </span>
                       </div>
                     )}
-                  </div>
+                  </div>}
                 </article>
               );
             })}

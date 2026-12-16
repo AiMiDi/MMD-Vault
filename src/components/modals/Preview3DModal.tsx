@@ -119,7 +119,7 @@ export function Preview3DModal({
     <ModalShell
       open={open}
       onClose={onClose}
-      title="3D 模型交互预览与同步对比 (M6)"
+      title="3D 模型预览"
       subtitle={titleSubtitle}
       icon={
         <div className="w-8 h-8 rounded-lg bg-[#4F8CFF]/15 border border-[#4F8CFF]/35 flex items-center justify-center">
@@ -391,7 +391,7 @@ export function Preview3DModal({
         {loading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[#8892A6]">
             <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
-            <span className="text-[12.5px]">正在提取 PMX 几何、材质贴图、骨架与刚体 3D 预览数据...</span>
+            <span className="text-[12.5px]">正在读取模型并在本机解析几何、材质和骨架…</span>
           </div>
         ) : data ? (
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 overflow-hidden">
