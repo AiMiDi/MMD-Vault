@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  Plus,
+  Minus,
+  RotateCcw,
+  Maximize2,
+  Minimize2,
   Bone,
   Play,
   Pause,
@@ -12,6 +17,9 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import './motion-player.css';
+import { ActorPicker, type ActorSelection } from './ActorPicker';
+import type { Actor, Binding } from '../preview/actor';
+import type { Clip } from '../preview/rig';
 import { buildCommitFileDownloadUrl } from '../api/vaultApi';
 import type { MediaTracksResponse } from '../types/models';
 import { downloadBytes } from '../preview/load';
@@ -20,83 +28,172 @@ import { createPuppet } from '../preview/puppet';
 
 const btn =
   'rounded-lg px-3 py-1.5 bg-[#222c40] text-slate-200 aria-pressed:bg-[#335f9d] hover:bg-[#354865] cursor-pointer disabled:opacity-40';
-function usePlaybackOptions() {
-  const [angle, setAngle] = useState(55);
-  const [speed, setSpeed] = useState(1);
-  const [bones, setBones] = useState(false);
-  return { angle, setAngle, speed, setSpeed, bones, setBones };
-}
+type Selection = ActorSelection & { physics: boolean; setPhysics: (v: boolean) => void };
+type Playback = {
+  id: string;
+  frame: number;
+  playing: boolean;
+  angle: number;
+  speed: number;
+  zoom: number;
+  pan: number;
+  pmx: boolean;
+};
+type Loaded = { id: string; motion?: Motion; clip: Clip; error?: string };
 
 function Viewer({
-  motion,
+  bookmark,
+  loaded,
   cycle,
-  options,
+  source,
+  physics,
+  setPhysics,
+  loadError,
 }: {
-  motion: Motion;
+  bookmark: { current: Playback | null };
+  loaded: Loaded | null;
   cycle: boolean;
-  options: ReturnType<typeof usePlaybackOptions>;
-}) {
+  loadError: string;
+} & Pick<Selection, 'source' | 'physics' | 'setPhysics'>) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [failed, setFailed] = useState(false);
+  const [previous] = useState(() => bookmark.current);
+  const [angle, setAngle] = useState(previous?.pmx && source ? previous.angle : source ? 0 : 55);
+  const [speed, setSpeed] = useState(previous?.speed ?? 1);
+  const [bones, setBones] = useState(false);
+  const [pan, setPan] = useState(previous?.pan ?? 0);
+  const [zoom, setZoom] = useState(previous?.zoom ?? 1);
+  const [failed, setFailed] = useState('');
+  const [progress, setProgress] = useState('正在本机加载 PMX…');
+  const [actor, setActor] = useState<Actor | null>(null);
+  const [bound, setBound] = useState<{ loaded: Loaded; binding?: Binding } | null>(null);
   const [frame, setFrame] = useState(0);
-  const [playing, setPlaying] = useState(
-    motion.end > 0 && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
-  );
-  const { angle, setAngle, speed, setSpeed, bones, setBones } = options;
+  const [playing, setPlaying] = useState(false);
   const frameRef = useRef(0);
-  const active = useRef<{ draw: () => void } | null>(null);
-  const drag = useRef<{ x: number; angle: number } | null>(null);
-  const display = useRef({ angle, bones });
+  const active = useRef<(() => void) | null>(null);
+  const drag = useRef<{ x: number; y: number; angle: number; pan: number } | null>(null);
+  const display = useRef({ angle, bones, physics, zoom, pan });
+  const motion = loaded?.motion;
+  const error = loadError || failed || (!source && loaded?.error);
+  const binding = bound?.binding;
+  const end = source ? binding?.end : motion?.end;
+  const ready = !!loaded && bound?.loaded === loaded && end != null && !error;
+  const physical = !!actor?.dynamic && physics;
+
+  useEffect(() => {
+    if (ready)
+      bookmark.current = { id: loaded.id, playing, frame, angle, zoom, pan, speed, pmx: !!source };
+  }, [ready, loaded, playing, frame, angle, zoom, pan, speed, source, bookmark]);
+
+  useEffect(() => {
+    if (!source) return;
+    const abort = new AbortController();
+    const signal = abort.signal;
+    let current: Actor | undefined;
+    void import('../preview/actor')
+      .then(async ({ createActor }) => {
+        signal.throwIfAborted();
+        current = await createActor(ref.current!, source, signal, setProgress);
+        if (signal.aborted) current.dispose();
+        else setActor(current);
+      })
+      .catch((e) => {
+        if (!signal.aborted) setFailed('模型加载失败 · ' + String(e));
+      });
+    return () => {
+      abort.abort();
+      current?.dispose();
+    };
+  }, [source]);
   useEffect(() => {
     const canvas = ref.current!;
-    let puppet: ReturnType<typeof createPuppet>;
-    try {
-      puppet = createPuppet(canvas);
-    } catch {
-      setFailed(true);
-      return;
-    }
-    const draw = () =>
-      puppet.draw(motion, frameRef.current, display.current.angle, display.current.bones, cycle);
-    active.current = { draw };
-    const observer = new ResizeObserver(draw);
-    observer.observe(canvas);
-    draw();
-    return () => {
-      observer.disconnect();
-      active.current = null;
-      puppet.dispose();
+    const abort = new AbortController();
+    const signal = abort.signal;
+    let puppet: ReturnType<typeof createPuppet> | undefined;
+    let observer: ResizeObserver | undefined;
+    frameRef.current = 0;
+    setFrame(0);
+    setPlaying(false);
+    setBound(null);
+    if (source && !actor) return;
+    setFailed('');
+    if (!loaded) return;
+    const fail = (e: unknown) => {
+      if (!signal.aborted) {
+        setFailed(e instanceof Error ? e.message : String(e));
+        setPlaying(false);
+      }
     };
-  }, [motion, cycle]);
+    async function bind() {
+      let last = 0;
+      if (actor && loaded) {
+        const stats = await actor.loadClip(loaded.clip, display.current.physics, signal);
+        if (signal.aborted) return;
+        setBound({ loaded, binding: stats });
+        last = stats.end;
+      } else if (motion && loaded) {
+        puppet = createPuppet(canvas);
+        setBound({ loaded });
+        last = motion.end;
+      } else return;
+      const draw = () => {
+        if (signal.aborted) return;
+        const d = display.current;
+        try {
+          if (actor) actor.draw(frameRef.current, d.angle, d.zoom, d.physics, d.pan);
+          else if (motion) puppet?.draw(motion, frameRef.current, d.angle, d.bones, cycle);
+        } catch (e) {
+          fail(e);
+        }
+      };
+      active.current = draw;
+      observer = new ResizeObserver(draw);
+      observer.observe(canvas);
+      // Allow comparing two models at the same paused frame.
+      const resume = bookmark.current?.id === loaded.id ? bookmark.current : null;
+      frameRef.current = Math.min(resume?.frame ?? 0, last);
+      setFrame(frameRef.current);
+      setPlaying(
+        last > 0 &&
+          (resume?.playing ?? !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+      );
+      draw();
+    }
+    void bind().catch(fail);
+    return () => {
+      abort.abort();
+      observer?.disconnect();
+      active.current = null;
+      puppet?.dispose();
+    };
+  }, [actor, source, loaded, motion, cycle, bookmark]);
   useEffect(() => {
-    display.current = { angle, bones };
-    active.current?.draw();
-  }, [angle, bones]);
+    display.current = { angle, bones, zoom, physics, pan };
+    active.current?.();
+  }, [angle, bones, zoom, physics, pan]);
   useEffect(() => {
-    if (!playing || failed || motion.end === 0) return;
+    if (!playing || !ready || !end) return;
     let raf = 0;
     const start = performance.now(),
       initial = frameRef.current;
-    const period = cycle ? motion.end : motion.end + 1;
+    const period = cycle ? end : end + 1;
     const tick = (now: number) => {
       const f = (initial + Math.floor(Math.max(0, now - start) * 0.03 * speed)) % period;
       if (f !== frameRef.current) {
         frameRef.current = f;
         setFrame(f);
-        active.current?.draw();
+        active.current?.();
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing, failed, speed, motion, cycle]);
+  }, [playing, ready, speed, end, cycle, loaded]);
   function seek(value: number) {
     setPlaying(false);
-    frameRef.current = Math.min(motion.end, Math.max(0, value));
+    frameRef.current = Math.min(end ?? 0, Math.max(0, value));
     setFrame(frameRef.current);
-    active.current?.draw();
+    active.current?.();
   }
-  if (failed) return <p role="alert">本机无法启动 WebGL 2，未向服务器提交渲染任务。</p>;
   return (
     <>
       <div className="mv-viewbar">
@@ -117,26 +214,68 @@ function Viewer({
             {name}
           </button>
         ))}
-        <button
-          type="button"
-          className={btn + ' ml-auto inline-flex gap-2 items-center'}
-          aria-pressed={bones}
-          onClick={() => setBones(!bones)}
-        >
-          {bones ? <Box size={14} /> : <Bone size={14} />}
-          {bones ? '切回木偶' : '查看骨架'}
-        </button>
+        {source ? (
+          <div className="mv-physics">
+            <button
+              type="button"
+              aria-pressed={physical}
+              disabled={!actor?.dynamic}
+              onClick={() => setPhysics(!physics)}
+              title={
+                actor && !actor.dynamic ? '模型没有动态刚体' : '使用本机 Bullet 模拟刚体与关节'
+              }
+            >
+              <i />
+              物理演算
+            </button>
+            <button
+              type="button"
+              title="重置物理"
+              aria-label="重置物理"
+              disabled={!physical}
+              onClick={() => {
+                actor?.reset();
+                active.current?.();
+              }}
+            >
+              <RotateCcw size={14} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className={btn + ' ml-auto inline-flex gap-2 items-center'}
+            aria-pressed={bones}
+            onClick={() => setBones(!bones)}
+          >
+            {bones ? <Box size={14} /> : <Bone size={14} />}
+            {bones ? '切回木偶' : '查看骨架'}
+          </button>
+        )}
       </div>
       <div className="mv-studio">
         <canvas
           ref={ref}
+          style={{ visibility: ready ? 'visible' : 'hidden' }}
           aria-label="拖动可旋转的本机动作预览"
+          title={source ? '左右拖动旋转，上下拖动调整高度' : undefined}
           className="w-full h-[min(40vh,440px)] min-h-[230px] rounded-xl touch-none cursor-grab active:cursor-grabbing bg-[radial-gradient(ellipse_at_center,#313d53,#101620)]"
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
-            drag.current = { x: e.clientX, angle };
+            drag.current = { x: e.clientX, y: e.clientY, angle, pan };
           }}
           onPointerMove={(e) => {
+            if (drag.current && source)
+              setPan(
+                Math.max(
+                  -0.85,
+                  Math.min(
+                    0.85,
+                    drag.current.pan +
+                      (e.clientY - drag.current.y) / e.currentTarget.clientHeight / zoom,
+                  ),
+                ),
+              );
             if (drag.current)
               setAngle(Math.round(drag.current.angle + (e.clientX - drag.current.x) * 0.7));
           }}
@@ -144,80 +283,154 @@ function Viewer({
             drag.current = null;
           }}
         />
+        {source && ready && (
+          <div className="mv-zoom">
+            <button
+              type="button"
+              aria-label="放大"
+              disabled={zoom >= 2.5}
+              onClick={() => setZoom(Math.min(2.5, zoom + 0.25))}
+            >
+              <Plus size={15} />
+            </button>
+            <button
+              type="button"
+              title="重置缩放与高度"
+              onClick={() => {
+                setZoom(1);
+                setPan(0);
+              }}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              aria-label="缩小"
+              disabled={zoom <= 0.5}
+              onClick={() => setZoom(Math.max(0.5, zoom - 0.25))}
+            >
+              <Minus size={15} />
+            </button>
+          </div>
+        )}
+        {!ready && (
+          <div className="mv-curtain" role={error ? 'alert' : 'status'}>
+            {error ||
+              (source && !actor
+                ? progress
+                : source && loaded
+                  ? '正在匹配动作…'
+                  : '正在本机读取动作…')}
+          </div>
+        )}
         <span className="mv-local">
           <i />
           本机预览
         </span>
         <span className="mv-readout">
-          {Math.round(((angle % 360) + 360) % 360)}°&ensp; / &ensp;{motion.end ? '30 FPS' : 'POSE'}
+          {Math.round(((angle % 360) + 360) % 360)}°&ensp; / &ensp;{end ? '30 FPS' : 'POSE'}
         </span>
       </div>
-      {motion.end > 0 ? (
-        <div className="mv-transport">
-          <button
-            type="button"
-            className="mv-play"
-            aria-label={playing ? '暂停动作' : '播放动作'}
-            onClick={() => setPlaying(!playing)}
-          >
-            {playing ? (
-              <Pause size={16} fill="currentColor" />
-            ) : (
-              <Play size={16} fill="currentColor" />
-            )}
-          </button>
-          <button
-            type="button"
-            className={btn}
-            onClick={() => seek(frame - 1)}
-            disabled={!frame}
-            aria-label="上一帧"
-          >
-            <ChevronLeft size={15} />
-          </button>
-          <input
-            aria-label="动作进度"
-            type="range"
-            className="flex-1 min-w-20 accent-[#6fa9ff]"
-            min={0}
-            max={motion.end}
-            value={frame}
-            onChange={(e) => seek(+e.target.value)}
-          />
-          <button
-            type="button"
-            className={btn}
-            onClick={() => seek(frame + 1)}
-            disabled={frame === motion.end}
-            aria-label="下一帧"
-          >
-            <ChevronRight size={15} />
-          </button>
-          <span className="tabular-nums">
-            {frame} / {motion.end} 帧 · {(motion.end / 30).toFixed(2)} 秒
-          </span>
-          <select
-            aria-label="动作速度"
-            className={btn}
-            value={speed}
-            onChange={(e) => setSpeed(+e.target.value)}
-          >
-            {[0.25, 0.5, 1, 1.5, 2].map((s) => (
-              <option key={s} value={s}>
-                {s}×
-              </option>
-            ))}
-          </select>
-        </div>
-      ) : (
-        <span className="mv-transport">静态姿势 · 拖动木偶旋转视角</span>
+      {ready &&
+        (end ? (
+          <div className="mv-transport">
+            <button
+              type="button"
+              className="mv-play"
+              aria-label={playing ? '暂停动作' : '播放动作'}
+              onClick={() => setPlaying(!playing)}
+            >
+              {playing ? (
+                <Pause size={16} fill="currentColor" />
+              ) : (
+                <Play size={16} fill="currentColor" />
+              )}
+            </button>
+            <button
+              type="button"
+              className={btn}
+              onClick={() => seek(frame - 1)}
+              disabled={!frame}
+              aria-label="上一帧"
+            >
+              <ChevronLeft size={15} />
+            </button>
+            <input
+              aria-label="动作进度"
+              type="range"
+              className="flex-1 min-w-20 accent-[#6fa9ff]"
+              min={0}
+              max={end}
+              value={frame}
+              onChange={(e) => seek(+e.target.value)}
+            />
+            <button
+              type="button"
+              className={btn}
+              onClick={() => seek(frame + 1)}
+              disabled={frame === end}
+              aria-label="下一帧"
+            >
+              <ChevronRight size={15} />
+            </button>
+            <span className="tabular-nums">
+              {frame} / {end} 帧 · {(end / 30).toFixed(2)} 秒
+            </span>
+            <select
+              aria-label="动作速度"
+              className={btn}
+              value={speed}
+              onChange={(e) => setSpeed(+e.target.value)}
+            >
+              {[0.25, 0.5, 1, 1.5, 2].map((s) => (
+                <option key={s} value={s}>
+                  {s}×
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <span className="mv-transport">静态姿势 · 拖动旋转视角</span>
+        ))}
+      {ready && (
+        <footer>
+          {actor && binding ? (
+            <>
+              {binding.matched}/{binding.tracks} 骨骼 · {binding.morphs} 表情 · {actor.bodies} 刚体
+              · {actor.joints} 关节
+              {physical ? ' · Bullet 60 Hz' : !actor.dynamic ? ' · 无动态刚体' : ''}
+              {actor.missing > 0 && (
+                <span className="text-amber-300"> · 缺 {actor.missing} 张贴图</span>
+              )}
+            </>
+          ) : (
+            '拖动旋转视角 · 水平跟随 · 主要骨骼与足部 IK 近似预览'
+          )}
+        </footer>
       )}
     </>
   );
 }
 
-export function MotionPlayer({ data }: { data: MediaTracksResponse }) {
-  const options = usePlaybackOptions();
+export function MotionPlayer({
+  data,
+  models,
+  source,
+  setSource,
+  physics,
+  setPhysics,
+}: { data: MediaTracksResponse } & Selection) {
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) setExpanded(false);
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [expanded]);
+  const bookmark = useRef<Playback | null>(null);
+  const [stage, setStage] = useState(0);
   const files = useMemo(
     () =>
       data.tracks.filter(
@@ -236,8 +449,7 @@ export function MotionPlayer({ data }: { data: MediaTracksResponse }) {
   const matches = files.filter((f) =>
     (f.relPath || f.trackName).toLowerCase().includes(query.trim().toLowerCase()),
   );
-  const [loaded, setLoaded] = useState<{ id: string; motion: Motion } | null>(null);
-  const motion = loaded?.id === id ? loaded.motion : null;
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState('');
   const track = files.find((t) => t.id === id);
   const ticket = useRef(0);
@@ -262,9 +474,13 @@ export function MotionPlayer({ data }: { data: MediaTracksResponse }) {
         worker.onerror = () => fail('无法启动本机动作解析线程');
         worker.onmessageerror = () => fail('无法读取本机动作解析结果');
         worker.onmessage = ({ data: message }) => {
-          if (message.error) fail(message.error);
-          else if (!abort.signal.aborted && key === ticket.current)
-            setLoaded({ id: track.id, motion: message.value });
+          if (!abort.signal.aborted && key === ticket.current)
+            setLoaded({
+              id: track.id,
+              motion: message.value,
+              error: message.error,
+              clip: { bytes: message.bytes, name: track.trackName, pose: message.pose },
+            });
           worker?.terminate();
         };
         worker.postMessage({ bytes, pose: track.isPose || /\.vpd$/i.test(track.relPath ?? '') }, [
@@ -319,29 +535,39 @@ export function MotionPlayer({ data }: { data: MediaTracksResponse }) {
           {!matches.length && <p>包内没有匹配片段</p>}
         </div>
       </div>
-      <div className="mv-theater">
+      <div className={expanded ? 'mv-theater mv-expanded' : 'mv-theater'}>
         <header>
-          <span>木偶动作预览</span>
+          <span>动作预览</span>
           <strong title={track?.relPath ?? ''}>{track?.trackName}</strong>
+          <button
+            type="button"
+            aria-label={expanded ? '退出大屏' : '大屏预览'}
+            title={expanded ? '退出大屏 (Esc)' : '大屏预览'}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+          </button>
         </header>
-        {error ? (
-          <p role="alert" className="text-amber-300">
-            {error}
-          </p>
-        ) : (
-          track &&
-          (!motion ? (
-            <p>正在本机读取动作…</p>
-          ) : (
-            <Viewer
-              options={options}
-              key={id}
-              motion={motion}
-              cycle={/L[_\d]|loop|循环/i.test(track.trackName)}
-            />
-          ))
+        <ActorPicker
+          models={models}
+          source={source}
+          setSource={(next) => {
+            setSource(next);
+            setStage((i) => i + 1);
+          }}
+        />
+        {track && (
+          <Viewer
+            key={stage}
+            bookmark={bookmark}
+            source={source}
+            physics={physics}
+            setPhysics={setPhysics}
+            loaded={loaded?.id === id ? loaded : null}
+            loadError={error}
+            cycle={/L[_\d]|loop|循环/i.test(track.trackName)}
+          />
         )}
-        <footer>拖动旋转视角 · 水平跟随 · 主要骨骼与足部 IK 近似预览</footer>
       </div>
     </section>
   );

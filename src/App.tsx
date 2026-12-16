@@ -715,6 +715,17 @@ export function App() {
     [assetKinds],
   );
 
+  const motionModels = useMemo(
+    () =>
+      allVariants
+        .filter((v) =>
+          (v.fileCounts.pmx > 0 || v.pmxStats != null) &&
+          matchesLibraryScope(getEffectiveVariantKind(v), 'models'),
+        )
+        .sort((a, b) => compareCovers(a, b, coverChoices)),
+    [allVariants, getEffectiveVariantKind, coverChoices],
+  );
+
   const scopeCounts = useMemo(() => {
     let models = 0;
     let scenes = 0;
@@ -3464,6 +3475,7 @@ export function App() {
           />
         ) : activeView === 'media' ? (
           <MediaStudioView
+            models={motionModels}
             data={mediaData}
             localPlayback={!offlineDemo && (!isDesktopTauri || dataSource === 'nas')}
             puppetEnabled={!offlineDemo}

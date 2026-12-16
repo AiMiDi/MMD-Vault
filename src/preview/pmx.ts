@@ -27,11 +27,9 @@ function normalize(path: string) {
   return parts.join('/');
 }
 
-// Only return hashes belonging to this commit. Never fetch a URL supplied by an asset.
-export function textureResolver(path: string, files: CommitManifestFile[]) {
-  const entries = files
-    .filter((f) => f.availableInVault && /^[\da-f]{64}$/i.test(f.blake3Hash))
-    .map((f) => ({ path: normalize(f.relPath), hash: f.blake3Hash }));
+// PMX paths are lookup keys only. A texture must be present in the selected file list.
+export function fileResolver<T extends { relPath: string }>(path: string, files: T[]) {
+  const entries = files.map((file) => ({ path: normalize(file.relPath), file }));
   const dir = normalize(path).split('/').slice(0, -1).join('/');
   const match = (name: string) =>
     entries.find((e) => e.path === name) ??
@@ -51,7 +49,18 @@ export function textureResolver(path: string, files: CommitManifestFile[]) {
         }
       }
     }
-    return entry ? '/api/blobs/' + entry.hash : null;
+    return entry?.file ?? null;
+  };
+}
+
+export function textureResolver(path: string, files: CommitManifestFile[]) {
+  const match = fileResolver(
+    path,
+    files.filter((f) => f.availableInVault && /^[\da-f]{64}$/i.test(f.blake3Hash)),
+  );
+  return (name?: string | null) => {
+    const entry = match(name);
+    return entry ? '/api/blobs/' + entry.blake3Hash : null;
   };
 }
 

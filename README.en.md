@@ -37,7 +37,7 @@
                                                                                                                                       │ HTTP + optional X-Vault-Token
                                                                                                         ┌─────────────────────────────▼──────────────────────────────┐
                                                                                                         │  Any Browser & AI Agent MCP Clients                        │
-                                                                                                        │  • WebWorker + WebGL 2: PMX MMD Shader & Mannequin VMD     │
+                                                                                                        │  • WebWorker + WebGL 2: PMX, motion and physics            │
                                                                                                         │  • 31-Tool Multimodal MCP (on-demand reference reading)    │
                                                                                                         └────────────────────────────────────────────────────────────┘
 ```
@@ -51,9 +51,10 @@
 - **Cover-First Browsing & Custom Nested Groups**: Cards lead with crisp cover art and quick filters (`PMX`, `Blend`, `Releases`, `Needs Cover`, `SavePoints`); unlimited nested custom groups, custom asset types, and batch assignment (deleting a group never deletes any asset or version).
 - **Dual-Cover Switcher & Reference Image Library**: Upload and toggle **two cover slots (`slot=0 / slot=1`)** per model/stage; manage character turnarounds, concept art, and outfit/hair/prop reference sheets in a dedicated **Reference Gallery** featuring a lightbox with **zoom, horizontal mirror flip, dual-sheet side-by-side comparison, and filmstrip navigation**.
 
-### 2. Browser-Only Previews with Zero NAS CPU Overhead (WebWorker + WebGL 2)
+### 2. Browser Previews (Web Workers, WebGL 2 and WebAssembly)
 - **Interactive PMX 3D Preview & Diff**: Parses PMX 2.0/2.1 geometry, skeleton, rigid bodies, and materials directly inside a browser Web Worker (up to 256 MiB per PMX) and renders via WebGL 2 (Three.js) with consistent LH→RH front-facing orientation, **`MMD Toon` (albedo / toon ramp / SPA / SPH / outlines)**, **`Standard Textured`**, and **`Clay`** shading modes, fullscreen + collapsible material sidebar, bone/rigid-body overlays, and topology-checked dual-viewport vertex/weight diff heatmaps.
-- **3D Wooden Mannequin VMD / VPD Motion Player**: Loads only the selected motion pack on demand in a browser Web Worker (up to 64 MiB per file) and plays 30 fps VMD animations or static VPD poses on a 3D articulated wooden mannequin (approximating main bones and foot IK) with speed/angle controls and zero server-side compute.
+- **VMD motions and VPD poses**　Select a clip (up to 64 MiB) to preview the main bones and approximate foot IK on a wooden mannequin. Choose a PMX from the library or open a local folder with its textures. Pause to compare models at the same frame. Step through frames, adjust speed, rotate, zoom or expand the view.
+- **PMX physics**　For models with dynamic rigid bodies, enable or reset physics in the player. The browser loads babylon-mmd on demand and runs Bullet locally using the model's rigid bodies and joints. The NAS serves library files. Bone animation, morphs, physics and rendering run on the client. Simulation results may differ from native MMD.
 - **On-Demand WAV Waveforms & Audio Pairing**: Decodes WAV waveforms locally in the browser (up to 256 MiB), recommends VMD↔WAV pairings with BLAKE3 identity disambiguation, and saves multi-track integer microsecond offsets (`offsetUs`).
 
 ### 3. Git-Grade Versioning, Explicit Branches & Personal Workspace

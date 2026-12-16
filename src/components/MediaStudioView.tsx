@@ -21,12 +21,14 @@ import {
 } from 'lucide-react';
 import { buildCommitFileDownloadUrl } from '../api/vaultApi';
 import type {
+  VariantSummary,
   AssetRecord,
   AudioPairingCandidate,
   MediaTrackItem,
   MediaTracksResponse,
   SaveMediaTracksRequest,
 } from '../types/models';
+import type { ActorSource } from '../preview/actorFiles';
 import { assetKindLabel, formatNumber, shortHash } from '../utils/format';
 
 const MotionPlayer = lazy(() =>
@@ -47,6 +49,7 @@ export interface MediaAssetOption extends AssetRecord {
 }
 
 interface MediaStudioViewProps {
+  models?: VariantSummary[];
   localPlayback?: boolean;
   puppetEnabled?: boolean;
   data: MediaTracksResponse | null;
@@ -76,6 +79,7 @@ function formatUs(us: number): string {
 }
 
 export function MediaStudioView({
+  models = [],
   localPlayback = false,
   puppetEnabled = localPlayback,
   data,
@@ -87,6 +91,8 @@ export function MediaStudioView({
   onSaveTracks,
   onDownloadCategory,
 }: MediaStudioViewProps) {
+  const [source, setSource] = useState<ActorSource | null>(null);
+  const [physics, setPhysics] = useState(false);
   const [tracks, setTracks] = useState<MediaTrackItem[]>([]);
   const [selectedAudioId, setSelectedAudioId] = useState<string>('');
   const [localAudio, setLocalAudio] = useState<{info:AudioInfoResponse;url:string}|null>(null);
@@ -483,7 +489,7 @@ export function MediaStudioView({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {hasMotion && <button type="button" className="h-8 px-3 rounded-lg text-xs bg-[#253956] text-[#bad5ff] cursor-pointer" onClick={()=>setMix(!mix)}>{mix?'返回木偶预览':'音频与轨道'}</button>}
+                {hasMotion && <button type="button" className="h-8 px-3 rounded-lg text-xs bg-[#253956] text-[#bad5ff] cursor-pointer" onClick={()=>setMix(!mix)}>{mix?'返回动作预览':'音频与轨道'}</button>}
                 {(!hasMotion || mix) && DOWNLOAD_CATEGORIES.map((cat) => (
                   <button
                     key={cat.key}
@@ -508,7 +514,15 @@ export function MediaStudioView({
 
             {hasMotion && !mix && data ?
               <Suspense fallback={<span className="text-slate-400">正在加载本机渲染器…</span>}>
-                <MotionPlayer key={data.commitId} data={data}/>
+                <MotionPlayer
+                  key={data.commitId}
+                  data={data}
+                  models={models}
+                  source={source}
+                  setSource={setSource}
+                  physics={physics}
+                  setPhysics={setPhysics}
+                />
               </Suspense> : <>
             {localPlayback && audioTracks.length>0 && <div className="space-y-2">
               <select className="rounded-lg text-xs text-slate-200 bg-[#1a2330] p-2 w-full" aria-label="选择音频" value={selectedAudioId} onChange={e=>setSelectedAudioId(e.target.value)}>
