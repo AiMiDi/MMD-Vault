@@ -30,6 +30,8 @@ import {
   formatRelativeTime,
 } from '../utils/format';
 
+export type LibraryScopeKey = 'models' | 'scenes' | 'all';
+
 interface ModelGridProps {
   breadcrumb: string[];
   variants: VariantSummary[];
@@ -49,6 +51,9 @@ interface ModelGridProps {
   categories?: CategoryRecord[];
   assetCategories?: Record<string, string[]>;
   assetKinds?: Record<string, string>;
+  libraryScope?: LibraryScopeKey;
+  onLibraryScopeChange?: (scope: LibraryScopeKey) => void;
+  scopeCounts?: { models: number; scenes: number; all: number };
 }
 
 const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
@@ -247,6 +252,9 @@ export function ModelGrid({
   categories = [],
   assetCategories = {},
   assetKinds = {},
+  libraryScope = 'models',
+  onLibraryScopeChange,
+  scopeCounts,
 }: ModelGridProps) {
   const categoryById = new Map(categories.map((c) => [c.id, c]));
   const sizeValue = cardSize === 'compact' ? 0 : cardSize === 'medium' ? 1 : 2;
@@ -255,25 +263,61 @@ export function ModelGrid({
     <section className="flex-1 min-w-0 bg-[#0F1115] flex flex-col overflow-hidden">
       {/* Grid Toolbar */}
       <div className="h-[46px] shrink-0 px-4 border-b border-[#1E232D] bg-[#12151B]/90 flex items-center justify-between gap-3 select-none">
-        {/* Breadcrumb */}
-        <div className="flex items-center gap-1.5 min-w-0">
-          {breadcrumb.map((part, idx) => (
-            <span key={`${part}-${idx}`} className="flex items-center gap-1.5 min-w-0">
-              {idx > 0 && <span className="text-[#566074]">/</span>}
-              <span
-                className={
-                  idx === breadcrumb.length - 1
-                    ? 'text-[13px] font-semibold text-[#EFF2F7] truncate'
-                    : 'text-[12.5px] text-[#8E98AA] truncate'
-                }
-              >
-                {part}
+        {/* Library Scope Switcher + Breadcrumb (#196) */}
+        <div className="flex items-center gap-2.5 min-w-0">
+          {onLibraryScopeChange && (
+            <div
+              data-testid="library-scope-switcher"
+              className="flex items-center gap-0.5 bg-[#0F1115] p-0.5 rounded-lg border border-[#232833] shrink-0"
+            >
+              {(
+                [
+                  ['models', '模型库', scopeCounts?.models],
+                  ['scenes', '场景库', scopeCounts?.scenes],
+                  ['all', '全部资产', scopeCounts?.all],
+                ] as Array<[LibraryScopeKey, string, number | undefined]>
+              ).map(([key, label, count]) => {
+                const active = libraryScope === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => onLibraryScopeChange(key)}
+                    className={`px-2 py-0.5 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer ${
+                      active
+                        ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.35)]'
+                        : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {count != null && (
+                      <span className="font-mono-num text-[10px] opacity-80">{count}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5 min-w-0">
+            {breadcrumb.map((part, idx) => (
+              <span key={`${part}-${idx}`} className="flex items-center gap-1.5 min-w-0">
+                {idx > 0 && <span className="text-[#566074]">/</span>}
+                <span
+                  className={
+                    idx === breadcrumb.length - 1
+                      ? 'text-[13px] font-semibold text-[#EFF2F7] truncate'
+                      : 'text-[12.5px] text-[#8E98AA] truncate'
+                  }
+                >
+                  {part}
+                </span>
               </span>
+            ))}
+            <span className="ml-1 px-1.5 py-0.5 rounded bg-[#1A1F29] text-[11px] font-mono-num text-[#8C96A8] shrink-0">
+              {variants.length} 项
             </span>
-          ))}
-          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#1A1F29] text-[11px] font-mono-num text-[#8C96A8]">
-            {variants.length} 项
-          </span>
+          </div>
         </div>
 
         {/* Controls */}

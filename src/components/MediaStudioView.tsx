@@ -5,15 +5,16 @@ import {
   Clapperboard,
   Download,
   Film,
-  FolderOpen,
   Loader2,
   Music2,
   Pause,
   Play,
   RefreshCw,
   Save,
+  Search,
   Sliders,
   Video,
+  X,
 } from 'lucide-react';
 import { buildCommitFileDownloadUrl } from '../api/vaultApi';
 import type {
@@ -32,10 +33,16 @@ export type MediaDownloadCategory =
   | 'full_motion_pack'
   | 'full_performance';
 
+export interface MediaAssetOption extends AssetRecord {
+  skinName?: string;
+  characterName?: string;
+  vmdCount?: number;
+}
+
 interface MediaStudioViewProps {
   data: MediaTracksResponse | null;
   loading: boolean;
-  mediaAssets?: AssetRecord[];
+  mediaAssets?: MediaAssetOption[];
   selectedMediaAssetId?: string | null;
   onSelectMediaAsset?: (assetId: string) => void;
   onRefresh: () => void;
@@ -50,6 +57,8 @@ const DOWNLOAD_CATEGORIES: Array<{ key: MediaDownloadCategory; label: string }> 
   { key: 'full_motion_pack', label: '完整动作包' },
   { key: 'full_performance', label: '完整演出工程' },
 ];
+
+type MediaKindFilter = 'all' | 'motion' | 'audio';
 
 function formatUs(us: number): string {
   const sign = us < 0 ? '-' : '';
@@ -72,6 +81,11 @@ export function MediaStudioView({
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // Left sidebar search / type / subgroup filters (#196)
+  const [searchQuery, setSearchQuery] = useState('');
+  const [kindFilter, setKindFilter] = useState<MediaKindFilter>('all');
+  const [subgroupFilter, setSubgroupFilter] = useState<string>('ALL');
+
   // Playback / scrub state
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -85,6 +99,38 @@ export function MediaStudioView({
     setPlayheadRatio(0);
     setPlaying(false);
   }, [data?.commitId, data?.assetId]);
+
+  const subgroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of mediaAssets) {
+      const sub = a.skinName?.trim();
+      if (sub) {
+        counts.set(sub, (counts.get(sub) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [mediaAssets]);
+
+  const effectiveSubgroup =
+    subgroupFilter !== 'ALL' && !subgroups.some(([s]) => s === subgroupFilter)
+      ? 'ALL'
+      : subgroupFilter;
+
+  const filteredMediaAssets = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return mediaAssets.filter((asset) => {
+      if (kindFilter === 'motion' && asset.kind.toLowerCase() !== 'motion') return false;
+      if (kindFilter === 'audio' && asset.kind.toLowerCase() !== 'audio') return false;
+      if (effectiveSubgroup !== 'ALL' && (asset.skinName?.trim() || '') !== effectiveSubgroup) {
+        return false;
+      }
+      if (!q) return true;
+      return [asset.name, asset.skinName ?? '', asset.characterName ?? '', asset.workDir ?? '']
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [mediaAssets, kindFilter, effectiveSubgroup, searchQuery]);
 
   const activeAudio = useMemo(
     () =>
@@ -198,375 +244,519 @@ export function MediaStudioView({
     }
   };
 
-  if (loading && !data) {
-    return (
-      <div className="flex-1 flex flex-col items-center justify-center gap-2 text-[#8892A6]">
-        <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
-        <span className="text-[13px]">正在解析 VMD 动作轨道与 WAV 音频波形...</span>
-      </div>
-    );
-  }
-
   return (
     <div
       data-testid="media-studio-view"
-      className="flex-1 min-h-0 overflow-y-auto bg-[#0F1115] p-5 space-y-5"
+      className="flex-1 min-h-0 flex bg-[#0F1115] overflow-hidden"
     >
-      {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-0.5">
-          <h2 className="text-[16px] font-semibold text-[#F2F5FA] flex items-center gap-2">
-            <Film className="w-4.5 h-4.5 text-pink-400" />
-            <span>动作、镜头与音频工作台 (M5)</span>
-            {data?.versionLabel && (
-              <span className="font-mono-num text-[11.5px] px-2 py-0.5 rounded bg-[#1A2233] text-[#9AC0FF]">
-                {data.assetName} · {data.versionLabel}
-              </span>
-            )}
-          </h2>
-          <p className="text-[12px] text-[#8892A6]">
-            支持独立 VMD/WAV 建库、整数微秒级多轨同步偏移、BLAKE3 防错配核验与五类下载包
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {DOWNLOAD_CATEGORIES.map((cat) => (
-            <button
-              key={cat.key}
-              type="button"
-              onClick={() => onDownloadCategory(cat.key)}
-              className="h-7.5 px-2.5 rounded-lg bg-[#171C26] hover:bg-[#222A3A] border border-[#2A3346] text-[11.5px] text-[#CBD3E1] flex items-center gap-1 cursor-pointer"
-            >
-              <Download className="w-3 h-3 text-emerald-400" />
-              <span>{cat.label}</span>
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="h-7.5 px-2.5 rounded-lg bg-[#1A202B] hover:bg-[#232B3A] border border-[#2C3547] text-[11.5px] text-[#DCE2EE] flex items-center gap-1 cursor-pointer"
-          >
-            <RefreshCw className="w-3 h-3 text-[#5E9BFF]" />
-            <span>刷新</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Standalone VMD / WAV / Scene Project Selector (#119) */}
-      <div
+      {/* Left Searchable Scrollable Sidebar (2-Pane Eagle Studio Layout #196) */}
+      <aside
         data-testid="media-asset-selector"
-        className="rounded-xl bg-[#141820] border border-[#242B3A] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+        className="w-72 shrink-0 bg-[#12161E] border-r border-[#232936] flex flex-col overflow-hidden select-none"
       >
-        <div className="flex items-center gap-2 shrink-0">
-          <FolderOpen className="w-3.5 h-3.5 text-pink-400" />
-          <span className="text-[12px] font-semibold text-[#DDE4F0]">
-            动作 / 音频 / 演出工程 ({mediaAssets.length})
-          </span>
+        <div className="p-3 border-b border-[#1F2532] space-y-2.5 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-semibold text-[#EFF3FA] flex items-center gap-1.5">
+              <Film className="w-3.5 h-3.5 text-pink-400" />
+              <span>动作与音频库</span>
+            </span>
+            <span className="font-mono-num text-[10.5px] px-1.5 py-0.5 rounded bg-[#1A202C] text-[#96A2B8]">
+              {filteredMediaAssets.length} / {mediaAssets.length}
+            </span>
+          </div>
+
+          {/* Instant Search */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#707A8E] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索动作、姿势、音频..."
+              aria-label="搜索动作、姿势、音频"
+              className="w-full h-7.5 pl-8 pr-7 rounded-lg bg-[#0D1016] border border-[#262D3B] text-[12px] text-[#ECEEF2] placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="清除动作搜索"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#7D879B] hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Type Filter Chips: 全部 / 动作 VMD / 音频 WAV */}
+          <div className="flex items-center gap-1 bg-[#0D1016] p-0.5 rounded-lg border border-[#222836]">
+            {(
+              [
+                ['all', '全部'],
+                ['motion', '动作 VMD'],
+                ['audio', '音频 WAV'],
+              ] as Array<[MediaKindFilter, string]>
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setKindFilter(k)}
+                className={`flex-1 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                  kindFilter === k
+                    ? 'bg-[#253046] text-[#9CC0FF]'
+                    : 'text-[#8E98AC] hover:text-white'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* Subgroup Filter Chips (MEI / 武斗 / 走路 / 400个以上姿势 ...) */}
+          {subgroups.length > 0 && (
+            <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto pr-0.5">
+              <button
+                type="button"
+                onClick={() => setSubgroupFilter('ALL')}
+                className={`px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition cursor-pointer ${
+                  effectiveSubgroup === 'ALL'
+                    ? 'bg-[#212D44] border-[#4F8CFF]/50 text-[#9EC3FF]'
+                    : 'bg-[#0F1218] border-[#242B39] text-[#8E98AC] hover:text-white'
+                }`}
+              >
+                全部分类
+              </button>
+              {subgroups.map(([name, count]) => (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() => setSubgroupFilter(name)}
+                  className={`px-2 py-0.5 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                    effectiveSubgroup === name
+                      ? 'bg-[#212D44] border-[#4F8CFF]/50 text-[#9EC3FF]'
+                      : 'bg-[#0F1218] border-[#242B39] text-[#8E98AC] hover:text-white'
+                  }`}
+                >
+                  <span className="truncate max-w-[110px]">{name}</span>
+                  <span className="font-mono-num text-[9.5px] opacity-75">{count}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        {mediaAssets.length === 0 ? (
-          <span className="text-[11.5px] text-[#7D879B]">
-            尚未发现独立动作/音频目录（扫描工作区后将自动归集独立 VMD/WAV 项目）
-          </span>
-        ) : (
-          <div className="flex flex-wrap items-center gap-1.5 flex-1 justify-end">
-            {mediaAssets.map((asset) => {
+        {/* Scrollable Motion / Audio Project List */}
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {filteredMediaAssets.length === 0 ? (
+            <div className="py-10 px-3 text-center text-[11.5px] text-[#788296] leading-relaxed">
+              {mediaAssets.length === 0
+                ? '尚未发现动作或音频资产（扫描或导入 VMD/WAV 目录后将自动显示）'
+                : '当前搜索或分类未命中动作/音频项目'}
+            </div>
+          ) : (
+            filteredMediaAssets.map((asset) => {
               const active =
                 selectedMediaAssetId === asset.id ||
                 (!selectedMediaAssetId && data?.assetId === asset.id);
-              const kindBadgeCls =
-                asset.kind === 'audio'
+              const kindLower = asset.kind.toLowerCase();
+              const badgeCls =
+                kindLower === 'audio'
                   ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                  : asset.kind === 'scene'
+                  : kindLower === 'scene'
                     ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
-                    : asset.kind === 'motion'
-                      ? 'bg-pink-500/15 text-pink-300 border-pink-500/30'
-                      : 'bg-sky-500/15 text-sky-300 border-sky-500/30';
+                    : 'bg-pink-500/15 text-pink-300 border-pink-500/30';
               return (
                 <button
                   key={asset.id}
                   type="button"
                   onClick={() => onSelectMediaAsset?.(asset.id)}
                   title={asset.workDir ? `${asset.name} (${asset.workDir})` : asset.name}
-                  className={`px-2.5 py-1 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                  className={`w-full text-left px-2.5 py-2 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
                     active
-                      ? 'bg-[#212D44] border-[#4F8CFF]/60 text-[#9EC3FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.25)]'
-                      : 'bg-[#0F1218] border-[#252C3B] text-[#B4BECE] hover:text-white hover:border-[#344058]'
+                      ? 'bg-[#1D283E] border-[#4F8CFF]/60 text-[#F3F6FB] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.22)]'
+                      : 'bg-[#0F1218]/60 border-transparent hover:bg-[#171C26] hover:border-[#262E3E] text-[#CBD3E1]'
                   }`}
                 >
-                  {asset.kind === 'audio' ? (
-                    <Music2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                  ) : asset.kind === 'scene' ? (
-                    <Clapperboard className="w-3 h-3 text-purple-400 shrink-0" />
-                  ) : (
-                    <Film className="w-3 h-3 text-pink-400 shrink-0" />
-                  )}
-                  <span className={`px-1 py-0.2 rounded border text-[9.5px] font-semibold ${kindBadgeCls}`}>
-                    {assetKindLabel(asset.kind)}
-                  </span>
-                  <span className="truncate max-w-[180px]">{asset.name}</span>
+                  <div className="mt-0.5 shrink-0">
+                    {kindLower === 'audio' ? (
+                      <Music2 className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : kindLower === 'scene' ? (
+                      <Clapperboard className="w-3.5 h-3.5 text-purple-400" />
+                    ) : (
+                      <Film className="w-3.5 h-3.5 text-pink-400" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-medium truncate leading-snug">
+                      {asset.name}
+                    </div>
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <span
+                        className={`px-1 py-0.2 rounded border text-[9.5px] font-semibold shrink-0 ${badgeCls}`}
+                      >
+                        {assetKindLabel(asset.kind)}
+                      </span>
+                      {asset.skinName && (
+                        <span className="text-[10.5px] text-[#7D879B] truncate">
+                          {asset.skinName}
+                        </span>
+                      )}
+                      {asset.vmdCount != null && asset.vmdCount > 0 && (
+                        <span className="text-[10px] font-mono-num text-[#7E899E] ml-auto shrink-0">
+                          {asset.vmdCount} VMD
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </button>
               );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Audio Waveform & Synchronized Scrubber */}
-      <div className="rounded-2xl bg-[#141820] border border-[#242B3A] p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handleTogglePlay}
-              className="w-8 h-8 rounded-full bg-[#4F8CFF] hover:bg-[#6299FF] text-white flex items-center justify-center cursor-pointer"
-              title={playing ? '暂停试听' : '播放试听'}
-            >
-              {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-            </button>
-            <div>
-              <div className="text-[13px] font-semibold text-[#EFF3FA] flex items-center gap-2">
-                <Music2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{activeAudio?.fileName ?? '未绑定 WAV 音频'}</span>
-              </div>
-              {activeAudio && (
-                <div className="text-[11px] font-mono-num text-[#8792A7]">
-                  {activeAudio.formatTag} · {formatNumber(activeAudio.sampleRate)} Hz ·{' '}
-                  {activeAudio.bitsPerSample}-bit · {activeAudio.channels}ch · 时长{' '}
-                  {formatUs(activeAudio.durationUs)} · BLAKE3 {shortHash(activeAudio.blake3Hash, 10)}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="font-mono-num text-[12px] text-[#9EC3FF] bg-[#0F1218] px-3 py-1 rounded-lg border border-[#252D3D]">
-            帧 #{currentFrame} · {(playheadRatio * durationSec).toFixed(2)}s / {durationSec.toFixed(2)}s
-          </div>
+            })
+          )}
         </div>
+      </aside>
 
-        {/* SVG Waveform Canvas */}
-        <div
-          className="relative h-20 rounded-xl bg-[#0D1016] border border-[#202736] overflow-hidden cursor-pointer select-none"
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            handleScrub((e.clientX - rect.left) / Math.max(1, rect.width));
-          }}
-        >
-          <svg
-            viewBox="0 0 128 64"
-            preserveAspectRatio="none"
-            className="w-full h-full"
-            aria-label="音频波形预览"
-          >
-            {(activeAudio?.waveformPeaks ?? Array(128).fill(0.2)).map((peak, i) => {
-              const h = Math.max(3, peak * 54);
-              const y = (64 - h) / 2;
-              const passed = i / 128 <= playheadRatio;
-              return (
-                <rect
-                  key={i}
-                  x={i + 0.15}
-                  y={y}
-                  width={0.7}
-                  height={h}
-                  rx={0.25}
-                  fill={passed ? '#4F8CFF' : '#334155'}
-                />
-              );
-            })}
-          </svg>
-          <div
-            className="absolute top-0 bottom-0 w-0.5 bg-[#F5B942] shadow-[0_0_8px_#F5B942]"
-            style={{ left: `${playheadRatio * 100}%` }}
-          />
-        </div>
-
-        {audioUrl && (
-          <audio
-            ref={audioRef}
-            src={audioUrl}
-            onTimeUpdate={(e) => {
-              const cur = e.currentTarget.currentTime;
-              if (durationSec > 0) setPlayheadRatio(Math.min(1, cur / durationSec));
-            }}
-            onEnded={() => setPlaying(false)}
-            className="hidden"
-          />
-        )}
-      </div>
-
-      {/* Multi-Track Offset Editor & Save Form */}
-      <form
-        onSubmit={handleSave}
-        className="rounded-2xl bg-[#141820] border border-[#242B3A] overflow-hidden"
-      >
-        <div className="px-4 py-3 bg-[#171C26] border-b border-[#222938] flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-[#EFF3FA]">
-            <Sliders className="w-4 h-4 text-[#5E9BFF]" />
-            <span>多轨时间轴与微秒偏移配置 ({tracks.length} 轨道)</span>
+      {/* Right Main Workspace: Waveform + Multi-Track Timeline + VMD<->WAV Pairings */}
+      <div className="flex-1 min-w-0 overflow-y-auto p-5 space-y-5">
+        {loading && !data ? (
+          <div className="h-full min-h-[300px] flex flex-col items-center justify-center gap-2 text-[#8892A6]">
+            <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
+            <span className="text-[13px]">正在解析 VMD 动作轨道与 WAV 音频波形...</span>
           </div>
-          <span className="text-[11px] text-[#7D879B]">
-            正偏移表示该轨道晚开始（1 帧 @ 30fps = 33,333 µs）
-          </span>
-        </div>
-
-        <div className="divide-y divide-[#1D2330]">
-          {tracks.map((track) => {
-            const kindBadge =
-              track.trackKind === 'camera'
-                ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
-                : track.trackKind === 'audio'
-                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                  : 'bg-pink-500/15 text-pink-300 border-pink-500/30';
-            return (
-              <div
-                key={track.id}
-                data-testid={`media-track-${track.id}`}
-                className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-[#181D27]"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${kindBadge}`}>
-                      {track.trackKind === 'camera'
-                        ? '镜头'
-                        : track.trackKind === 'audio'
-                          ? '音频'
-                          : track.isPose
-                            ? '姿势 VPD'
-                            : '角色动作'}
+        ) : (
+          <>
+            {/* Top Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <h2 className="text-[16px] font-semibold text-[#F2F5FA] flex items-center gap-2 flex-wrap">
+                  <Film className="w-4.5 h-4.5 text-pink-400 shrink-0" />
+                  <span>动作、镜头与音频工作台 (M5)</span>
+                  {data?.versionLabel && (
+                    <span className="font-mono-num text-[11.5px] px-2 py-0.5 rounded bg-[#1A2233] text-[#9AC0FF] truncate max-w-[260px]">
+                      {data.assetName} · {data.versionLabel}
                     </span>
-                    <span className="text-[12.5px] font-semibold text-[#EEF2F9]">
-                      {track.trackName}
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono-num text-[#7E899E]">
-                    {track.relPath}
-                    {track.frameMax != null ? ` · 末帧 ${track.frameMax}` : ''}
-                    {track.keyframeCount != null ? ` · ${track.keyframeCount} 关键帧` : ''}
-                    {track.blake3Hash ? ` · ${shortHash(track.blake3Hash, 8)}` : ''}
-                  </div>
-                </div>
-
-                {/* Integer Microsecond Offset Controls */}
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => adjustOffsetUs(track.id, -33_333)}
-                    className="px-2 py-1 rounded bg-[#1B212E] hover:bg-[#262E40] text-[11px] font-mono-num text-[#CBD3E1] cursor-pointer"
-                  >
-                    -1帧
-                  </button>
-                  <input
-                    type="number"
-                    aria-label={`${track.trackName} 偏移微秒`}
-                    value={track.offsetUs}
-                    onChange={(e) => setExactOffsetUs(track.id, Number(e.target.value))}
-                    className="w-28 h-7.5 px-2 rounded bg-[#0F1218] border border-[#2B3446] font-mono-num text-[11.5px] text-white text-right"
-                  />
-                  <span className="text-[11px] font-mono-num text-[#7E899E] w-16">
-                    µs ({formatUs(track.offsetUs)})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => adjustOffsetUs(track.id, 33_333)}
-                    className="px-2 py-1 rounded bg-[#1B212E] hover:bg-[#262E40] text-[11px] font-mono-num text-[#CBD3E1] cursor-pointer"
-                  >
-                    +1帧
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Save Bar */}
-        <div className="p-3.5 bg-[#11141B] border-t border-[#222836] flex flex-wrap items-center gap-2.5">
-          <input
-            type="text"
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            placeholder="填写新版本备注（仅改偏移或配对时复用共享 WAV 哈希，0 字节重复上传）..."
-            className="flex-1 min-w-[220px] h-8.5 px-3 rounded-lg bg-[#0E1117] border border-[#2A3242] text-[12px] text-white placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF]"
-          />
-          <button
-            type="submit"
-            disabled={saving || !data}
-            className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-45 text-[12px] font-semibold text-white flex items-center gap-1.5 cursor-pointer"
-          >
-            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            <span>保存配对与偏移为新版本</span>
-          </button>
-        </div>
-      </form>
-
-      {/* VMD <-> WAV Pairing Candidates */}
-      <div className="rounded-2xl bg-[#141820] border border-[#242B3A] p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-[#EFF3FA]">
-            <Video className="w-4 h-4 text-emerald-400" />
-            <span>VMD ↔ WAV 智能配对候选 ({data?.pairings.length ?? 0})</span>
-          </div>
-          <span className="text-[11px] text-[#7D879B]">
-            以 BLAKE3 内容哈希区分同名不同内容音频，禁止自动错配
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3" data-testid="audio-pairing-list">
-          {(data?.pairings ?? []).map((cand, idx) => {
-            const isSelected = activeAudio?.fileId === cand.wavFileId;
-            return (
-              <div
-                key={`${cand.wavFileId}-${idx}`}
-                className={`rounded-xl p-3 border space-y-2 ${
-                  cand.sameNameConflict
-                    ? 'bg-[#221A14] border-amber-500/40'
-                    : isSelected
-                      ? 'bg-[#152333] border-[#4F8CFF]/60'
-                      : 'bg-[#0F1218] border-[#232A38]'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[12.5px] font-semibold text-[#EFF3FA] font-mono-num truncate">
-                      {cand.wavRelPath}
-                    </div>
-                    <div className="text-[11px] font-mono-num text-[#8792A7]">
-                      BLAKE3 {shortHash(cand.wavBlake3Hash, 12)} · 置信度{' '}
-                      {Math.round(cand.confidence * 100)}%
-                    </div>
-                  </div>
-                  {cand.sameNameConflict ? (
-                    <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-semibold">
-                      <AlertTriangle className="w-3 h-3" />
-                      <span>同名异内容</span>
-                    </span>
-                  ) : (
-                    isSelected && (
-                      <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>当前配对</span>
-                      </span>
-                    )
                   )}
-                </div>
+                </h2>
+                <p className="text-[12px] text-[#8892A6]">
+                  纯净动作/音频视图（3D 舞台场景已归入「资产库 → 场景库」）；支持整数微秒多轨对齐与 BLAKE3 防错配
+                </p>
+              </div>
 
-                <div className="text-[11px] text-[#AEB8CA] leading-snug">
-                  {cand.reasons.join(' · ')}
-                </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {DOWNLOAD_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.key}
+                    type="button"
+                    onClick={() => onDownloadCategory(cat.key)}
+                    className="h-7.5 px-2.5 rounded-lg bg-[#171C26] hover:bg-[#222A3A] border border-[#2A3346] text-[11.5px] text-[#CBD3E1] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3 h-3 text-emerald-400" />
+                    <span>{cat.label}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  className="h-7.5 px-2.5 rounded-lg bg-[#1A202B] hover:bg-[#232B3A] border border-[#2C3547] text-[11.5px] text-[#DCE2EE] flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 text-[#5E9BFF] ${loading ? 'animate-spin' : ''}`} />
+                  <span>刷新</span>
+                </button>
+              </div>
+            </div>
 
-                <div className="flex justify-end">
+            {/* Audio Waveform & Synchronized Scrubber */}
+            <div className="rounded-2xl bg-[#141820] border border-[#242B3A] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={() => handleApplyPairing(cand)}
-                    className="h-7 px-3 rounded-lg bg-[#1E293D] hover:bg-[#283854] border border-[#354C75] text-[11px] font-medium text-[#A9CAFF] cursor-pointer"
+                    onClick={handleTogglePlay}
+                    className="w-8 h-8 rounded-full bg-[#4F8CFF] hover:bg-[#6299FF] text-white flex items-center justify-center cursor-pointer"
+                    title={playing ? '暂停试听' : '播放试听'}
                   >
-                    {isSelected ? '已选定此音频' : '采纳此配对'}
+                    {playing ? (
+                      <Pause className="w-4 h-4" />
+                    ) : (
+                      <Play className="w-4 h-4 ml-0.5" />
+                    )}
                   </button>
+                  <div>
+                    <div className="text-[13px] font-semibold text-[#F0F4FA] flex items-center gap-1.5">
+                      <Music2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{activeAudio ? activeAudio.fileName : '未绑定 WAV 音频'}</span>
+                    </div>
+                    {activeAudio && (
+                      <div className="text-[11px] font-mono-num text-[#8792A7]">
+                        {activeAudio.formatTag} · {formatNumber(activeAudio.sampleRate)} Hz ·{' '}
+                        {activeAudio.bitsPerSample}bit · {activeAudio.channels}ch · 时长{' '}
+                        {(activeAudio.durationUs / 1_000_000).toFixed(2)}s · BLAKE3{' '}
+                        {shortHash(activeAudio.blake3Hash, 10)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="text-[11.5px] font-mono-num text-[#9AC0FF] bg-[#10141D] border border-[#242D3E] px-2.5 py-1 rounded-lg">
+                  帧 #{currentFrame} · {(playheadRatio * durationSec).toFixed(2)}s /{' '}
+                  {durationSec.toFixed(2)}s (30fps)
                 </div>
               </div>
-            );
-          })}
-        </div>
+
+              {audioUrl && (
+                <audio
+                  ref={audioRef}
+                  src={audioUrl}
+                  onTimeUpdate={(e) => {
+                    const el = e.currentTarget;
+                    if (el.duration > 0) setPlayheadRatio(el.currentTime / el.duration);
+                  }}
+                  onEnded={() => setPlaying(false)}
+                  className="hidden"
+                />
+              )}
+
+              {/* SVG Waveform Visualization */}
+              <div
+                data-testid="audio-waveform"
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  if (rect.width > 0) {
+                    handleScrub((e.clientX - rect.left) / rect.width);
+                  }
+                }}
+                className="relative h-20 rounded-xl bg-[#0D1016] border border-[#222938] px-2 py-2 cursor-pointer overflow-hidden"
+                title="点击波形任意位置跳转试听与帧预览"
+              >
+                <svg
+                  viewBox="0 0 640 64"
+                  preserveAspectRatio="none"
+                  className="w-full h-full"
+                  aria-label="WAV 音频波形"
+                >
+                  {(activeAudio?.waveformPeaks ?? Array.from({ length: 64 }, () => 0.25)).map(
+                    (peak, idx, arr) => {
+                      const barW = 640 / arr.length;
+                      const h = Math.max(4, peak * 58);
+                      const y = (64 - h) / 2;
+                      const passed = idx / arr.length <= playheadRatio;
+                      return (
+                        <rect
+                          key={idx}
+                          x={idx * barW + 1}
+                          y={y}
+                          width={Math.max(1.5, barW - 2)}
+                          height={h}
+                          rx={1}
+                          fill={passed ? '#4F8CFF' : '#2F3B52'}
+                        />
+                      );
+                    },
+                  )}
+                </svg>
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-amber-400 pointer-events-none"
+                  style={{ left: `${playheadRatio * 100}%` }}
+                />
+              </div>
+
+              <input
+                type="range"
+                min={0}
+                max={1000}
+                value={Math.round(playheadRatio * 1000)}
+                onChange={(e) => handleScrub(Number(e.target.value) / 1000)}
+                aria-label="音轨时间轴进度"
+                className="w-full accent-[#4F8CFF] cursor-pointer"
+              />
+            </div>
+
+            {/* Multi-Track Timeline with Integer Microsecond Offsets */}
+            <form
+              onSubmit={handleSave}
+              className="rounded-2xl bg-[#141820] border border-[#242B3A] overflow-hidden"
+            >
+              <div className="px-4 py-3 bg-[#171C26] border-b border-[#222938] flex items-center justify-between">
+                <div className="flex items-center gap-2 text-[13px] font-semibold text-[#EFF3FA]">
+                  <Sliders className="w-4 h-4 text-[#5E9BFF]" />
+                  <span>多轨时间轴与微秒偏移配置 ({tracks.length} 轨道)</span>
+                </div>
+                <span className="text-[11px] text-[#7D879B]">
+                  正偏移表示该轨道晚开始（1 帧 @ 30fps = 33,333 µs）
+                </span>
+              </div>
+
+              <div className="divide-y divide-[#1D2330]">
+                {tracks.length === 0 ? (
+                  <div className="px-4 py-6 text-center text-[12px] text-[#7A8499]">
+                    当前项目尚未包含已解析的动作/镜头/音频轨道
+                  </div>
+                ) : (
+                  tracks.map((track) => {
+                    const kindBadge =
+                      track.trackKind === 'camera'
+                        ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                        : track.trackKind === 'audio'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-pink-500/15 text-pink-300 border-pink-500/30';
+                    return (
+                      <div
+                        key={track.id}
+                        data-testid={`media-track-${track.id}`}
+                        className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-[#181D27]"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${kindBadge}`}
+                            >
+                              {track.trackKind === 'camera'
+                                ? '镜头'
+                                : track.trackKind === 'audio'
+                                  ? '音频'
+                                  : track.isPose
+                                    ? '姿势 VPD'
+                                    : '角色动作'}
+                            </span>
+                            <span className="text-[12.5px] font-semibold text-[#EEF2F9]">
+                              {track.trackName}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono-num text-[#7E899E]">
+                            {track.relPath}
+                            {track.frameMax != null ? ` · 末帧 ${track.frameMax}` : ''}
+                            {track.keyframeCount != null ? ` · ${track.keyframeCount} 关键帧` : ''}
+                            {track.blake3Hash ? ` · ${shortHash(track.blake3Hash, 8)}` : ''}
+                          </div>
+                        </div>
+
+                        {/* Integer Microsecond Offset Controls */}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => adjustOffsetUs(track.id, -33_333)}
+                            className="px-2 py-1 rounded bg-[#1B212E] hover:bg-[#262E40] text-[11px] font-mono-num text-[#CBD3E1] cursor-pointer"
+                          >
+                            -1帧
+                          </button>
+                          <input
+                            type="number"
+                            aria-label={`${track.trackName} 偏移微秒`}
+                            value={track.offsetUs}
+                            onChange={(e) => setExactOffsetUs(track.id, Number(e.target.value))}
+                            className="w-28 h-7.5 px-2 rounded bg-[#0F1218] border border-[#2B3446] font-mono-num text-[11.5px] text-white text-right"
+                          />
+                          <span className="text-[11px] font-mono-num text-[#7E899E] w-16">
+                            µs ({formatUs(track.offsetUs)})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => adjustOffsetUs(track.id, 33_333)}
+                            className="px-2 py-1 rounded bg-[#1B212E] hover:bg-[#262E40] text-[11px] font-mono-num text-[#CBD3E1] cursor-pointer"
+                          >
+                            +1帧
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Save Bar */}
+              <div className="p-3.5 bg-[#11141B] border-t border-[#222836] flex flex-wrap items-center gap-2.5">
+                <input
+                  type="text"
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  placeholder="填写新版本备注（仅改偏移或配对时复用共享 WAV 哈希，0 字节重复上传）..."
+                  className="flex-1 min-w-[220px] h-8.5 px-3 rounded-lg bg-[#0E1117] border border-[#2A3242] text-[12px] text-white placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF]"
+                />
+                <button
+                  type="submit"
+                  disabled={saving || !data}
+                  className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-45 text-[12px] font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                >
+                  {saving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>保存配对与偏移为新版本</span>
+                </button>
+              </div>
+            </form>
+
+            {/* VMD <-> WAV Pairing Candidates */}
+            <div className="rounded-2xl bg-[#141820] border border-[#242B3A] p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-[13px] font-semibold text-[#EFF3FA]">
+                  <Video className="w-4 h-4 text-emerald-400" />
+                  <span>VMD ↔ WAV 智能配对候选 ({data?.pairings.length ?? 0})</span>
+                </div>
+                <span className="text-[11px] text-[#7D879B]">
+                  以 BLAKE3 内容哈希区分同名不同内容音频，禁止自动错配
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3" data-testid="audio-pairing-list">
+                {(data?.pairings ?? []).map((cand, idx) => {
+                  const isSelected = activeAudio?.fileId === cand.wavFileId;
+                  return (
+                    <div
+                      key={`${cand.wavFileId}-${idx}`}
+                      className={`rounded-xl p-3 border space-y-2 ${
+                        cand.sameNameConflict
+                          ? 'bg-[#221A14] border-amber-500/40'
+                          : isSelected
+                            ? 'bg-[#152333] border-[#4F8CFF]/60'
+                            : 'bg-[#0F1218] border-[#232A38]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-semibold text-[#EFF3FA] font-mono-num truncate">
+                            {cand.wavRelPath}
+                          </div>
+                          <div className="text-[11px] font-mono-num text-[#8792A7]">
+                            BLAKE3 {shortHash(cand.wavBlake3Hash, 12)} · 置信度{' '}
+                            {Math.round(cand.confidence * 100)}%
+                          </div>
+                        </div>
+                        {cand.sameNameConflict ? (
+                          <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-semibold">
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>同名异内容</span>
+                          </span>
+                        ) : (
+                          isSelected && (
+                            <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>当前配对</span>
+                            </span>
+                          )
+                        )}
+                      </div>
+
+                      <div className="text-[11px] text-[#AEB8CA] leading-snug">
+                        {cand.reasons.join(' · ')}
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => handleApplyPairing(cand)}
+                          className="h-7 px-3 rounded-lg bg-[#1E293D] hover:bg-[#283854] border border-[#354C75] text-[11px] font-medium text-[#A9CAFF] cursor-pointer"
+                        >
+                          {isSelected ? '已选定此音频' : '采纳此配对'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

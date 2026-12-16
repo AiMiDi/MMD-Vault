@@ -193,11 +193,91 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supportsBlendAssembly: false,
 };
 
+export type DataSourceMode = 'local' | 'nas';
+
+const DATA_SOURCE_STORAGE_KEY = 'mmd_vault_data_source';
+const REMOTE_URL_STORAGE_KEY = 'mmd_vault_remote_url';
+const REMOTE_TOKEN_STORAGE_KEY = 'mmd_vault_remote_token';
+
+let runtimeDataSource: DataSourceMode = (() => {
+  if (typeof window === 'undefined') return 'local';
+  try {
+    return window.localStorage.getItem(DATA_SOURCE_STORAGE_KEY) === 'nas' ? 'nas' : 'local';
+  } catch {
+    return 'local';
+  }
+})();
+
+let runtimeRemoteUrl = (() => {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(REMOTE_URL_STORAGE_KEY) || '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+})();
+
+let runtimeRemoteToken = (() => {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(REMOTE_TOKEN_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+})();
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
 }
 
+export function getActiveDataSource(): DataSourceMode {
+  return isTauriRuntime() ? runtimeDataSource : 'local';
+}
+
+export function setActiveDataSource(mode: DataSourceMode): void {
+  runtimeDataSource = mode === 'nas' ? 'nas' : 'local';
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(DATA_SOURCE_STORAGE_KEY, runtimeDataSource);
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+export function setRemoteSourceConfig(url: string, token = ''): void {
+  runtimeRemoteUrl = url.trim().replace(/\/+$/, '');
+  runtimeRemoteToken = token.trim();
+  if (typeof window !== 'undefined') {
+    try {
+      if (runtimeRemoteUrl) {
+        window.localStorage.setItem(REMOTE_URL_STORAGE_KEY, runtimeRemoteUrl);
+      } else {
+        window.localStorage.removeItem(REMOTE_URL_STORAGE_KEY);
+      }
+      if (runtimeRemoteToken) {
+        window.localStorage.setItem(REMOTE_TOKEN_STORAGE_KEY, runtimeRemoteToken);
+      } else {
+        window.localStorage.removeItem(REMOTE_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+export function getRemoteSourceConfig(): { url: string; token: string } {
+  return { url: runtimeRemoteUrl, token: runtimeRemoteToken };
+}
+
+export function isUsingRemoteNasSource(): boolean {
+  return isTauriRuntime() && runtimeDataSource === 'nas' && runtimeRemoteUrl.length > 0;
+}
+
 export function getApiBaseUrl(): string {
+  if (isUsingRemoteNasSource()) {
+    return runtimeRemoteUrl;
+  }
   const envBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
   if (envBase && envBase.trim().length > 0) {
     return envBase.replace(/\/+$/, '');
@@ -215,6 +295,13 @@ export function getStoredWebApiToken(): string {
   } catch {
     return '';
   }
+}
+
+function getActiveAuthToken(): string {
+  if (isUsingRemoteNasSource()) {
+    return runtimeRemoteToken || getStoredWebApiToken();
+  }
+  return getStoredWebApiToken();
 }
 
 export function setStoredWebApiToken(token: string): void {
@@ -237,7 +324,7 @@ export function buildRawFileUrl(path: string | null | undefined): string | null 
   if (!trimmed) return null;
   if (/^(https?:|data:|blob:)/i.test(trimmed)) return trimmed;
   const base = getApiBaseUrl();
-  const token = getStoredWebApiToken();
+  const token = getActiveAuthToken();
   // Relative API URLs (e.g. /api/blobs/<hash>) must NOT be double-wrapped into /api/files/raw
   if (trimmed.startsWith('/api/')) {
     const url = `${base}${trimmed}`;
@@ -252,21 +339,21 @@ export function buildRawFileUrl(path: string | null | undefined): string | null 
 export function buildBlobUrl(hash: string | null | undefined): string | null {
   if (!hash) return null;
   const base = getApiBaseUrl();
-  const token = getStoredWebApiToken();
+  const token = getActiveAuthToken();
   const tokenParam = token ? `?token=${encodeURIComponent(token)}` : '';
   return `${base}/api/blobs/${encodeURIComponent(hash)}${tokenParam}`;
 }
 
 export function buildCommitFileDownloadUrl(commitId: string, fileId: string): string {
   const base = getApiBaseUrl();
-  const token = getStoredWebApiToken();
+  const token = getActiveAuthToken();
   const tokenParam = token ? `?token=${encodeURIComponent(token)}` : '';
   return `${base}/api/v2/commits/${encodeURIComponent(commitId)}/files/${encodeURIComponent(fileId)}/content${tokenParam}`;
 }
 
 export function buildDownloadContentUrl(downloadIdOrUrl: string): string {
   const base = getApiBaseUrl();
-  const token = getStoredWebApiToken();
+  const token = getActiveAuthToken();
   const isFullOrApiPath =
     /^(https?:|\/api\/)/i.test(downloadIdOrUrl);
   const rawUrl = isFullOrApiPath
@@ -286,7 +373,7 @@ async function callBackend<T>(
   httpPath: string,
   httpBody?: unknown,
 ): Promise<T> {
-  if (isTauriRuntime()) {
+  if (isTauriRuntime() && !isUsingRemoteNasSource()) {
     try {
       return await window.__TAURI_INTERNALS__!.invoke<T>(tauriCmd, tauriArgs);
     } catch (err) {
@@ -300,7 +387,7 @@ async function callBackend<T>(
   if (httpBody !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  const webToken = getStoredWebApiToken();
+  const webToken = getActiveAuthToken();
   if (webToken) {
     headers['X-Vault-Token'] = webToken;
   }
@@ -893,6 +980,35 @@ export const vaultApi = {
     };
   },
 
+  async getLocalSettingsDirect(): Promise<AppSettings | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const data = await window.__TAURI_INTERNALS__!.invoke<Record<string, unknown>>(
+        'get_settings',
+        undefined,
+      );
+      return {
+        workspaceRoot: String(data.workspaceRoot ?? ''),
+        vaultRoot: String(data.vaultRoot ?? ''),
+        blenderPath: String(data.blenderPath ?? ''),
+        pmxEditorPath: String(data.pmxEditorPath ?? ''),
+        mdPath: String(data.mdPath ?? ''),
+        pythonPath: String(data.pythonPath ?? ''),
+        autoSafetyBackup: data.autoSafetyBackup !== false,
+        autoGenerateThumbnails: data.autoGenerateThumbnails !== false,
+        remoteVaultUrl: String(data.remoteVaultUrl ?? ''),
+        remoteApiToken: String(data.remoteApiToken ?? ''),
+        autoPushToNas: Boolean(data.autoPushToNas ?? false),
+        extra:
+          data.extra && typeof data.extra === 'object'
+            ? (data.extra as Record<string, string>)
+            : {},
+      };
+    } catch {
+      return null;
+    }
+  },
+
   async getSettings(): Promise<AppSettings> {
     const data = await callBackend<Record<string, unknown>>(
       'get_settings',
@@ -1081,7 +1197,7 @@ export const vaultApi = {
     const headers: Record<string, string> = {
       'Content-Type': file.type || 'image/png',
     };
-    const webToken = getStoredWebApiToken();
+    const webToken = getActiveAuthToken();
     if (webToken) {
       headers['X-Vault-Token'] = webToken;
     }

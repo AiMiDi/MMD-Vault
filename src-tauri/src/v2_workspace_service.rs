@@ -434,6 +434,8 @@ pub struct SyncFinalizeRequest {
     pub variant_name: String,
     #[serde(default)]
     pub variant_work_dir: String,
+    #[serde(default)]
+    pub variant_tags: Vec<String>,
     pub asset_id: Option<String>,
     pub commit_id: String,
     #[serde(default)]
@@ -1759,6 +1761,18 @@ pub fn handle_sync_finalize_preverified(
                 req.pmx_stats.as_ref(),
                 req.thumbnail_path.as_deref(),
             )?;
+        }
+        if !req.variant_tags.is_empty() {
+            let _ = engine.db().update_variant_metadata(
+                &variant_id,
+                vault_core::UpdateVariantInput {
+                    name: None,
+                    character_name: None,
+                    skin_name: None,
+                    work_dir: None,
+                    tags: Some(req.variant_tags.clone()),
+                },
+            );
         }
         Ok(())
     })();

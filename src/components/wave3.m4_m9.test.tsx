@@ -8,11 +8,12 @@ import {
   buildDemoResolveAssembly,
 } from '../data/wave3DemoData';
 import { DEMO_LIBRARY, buildDemoVariantDetail, buildDemoAssetGraph } from '../data/demoData';
-import { MediaStudioView } from './MediaStudioView';
+import { MediaStudioView, type MediaAssetOption } from './MediaStudioView';
 import { ModelGrid } from './ModelGrid';
 import { OutfitBuilderView } from './OutfitBuilderView';
 import { PartsWardrobeView } from './PartsWardrobeView';
 import { Sidebar } from './Sidebar';
+import { TopHeader } from './TopHeader';
 import { VersionInspector } from './VersionInspector';
 import { Preview3DModal } from './modals/Preview3DModal';
 import { SettingsModal } from './modals/SettingsModal';
@@ -655,5 +656,175 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     expect(dialog.className).toContain('h-screen');
     fireEvent.click(screen.getByRole('button', { name: '退出全屏' }));
     expect(dialog.className).toContain('w-[95vw]');
+  });
+
+  it('Desktop Data Source Switcher, Library Scope Separation, and 2-Pane MediaStudioView Sidebar (#196)', () => {
+    // 1. TopHeader Desktop Local <-> NAS switcher
+    const onChangeDataSource = vi.fn();
+    const { rerender } = render(
+      <TopHeader
+        activeView="library"
+        onChangeView={vi.fn()}
+        showDataSourceSwitcher={true}
+        dataSource="local"
+        remoteNasConfigured={true}
+        onChangeDataSource={onChangeDataSource}
+        searchQuery=""
+        onSearchChange={vi.fn()}
+        quickFilter="all"
+        onQuickFilterChange={vi.fn()}
+        stats={DEMO_LIBRARY.stats}
+        scanning={false}
+        onScanWorkspace={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        canCreateSnapshot={true}
+      />,
+    );
+
+    const switcher = screen.getByTestId('data-source-switcher');
+    expect(within(switcher).getByRole('button', { name: /本地库/ })).toBeInTheDocument();
+    fireEvent.click(within(switcher).getByRole('button', { name: /NAS 库/ }));
+    expect(onChangeDataSource).toHaveBeenCalledWith('nas');
+
+    // In Web mode (showDataSourceSwitcher=false), switcher is hidden
+    rerender(
+      <TopHeader
+        activeView="library"
+        onChangeView={vi.fn()}
+        showDataSourceSwitcher={false}
+        dataSource="local"
+        remoteNasConfigured={false}
+        onChangeDataSource={onChangeDataSource}
+        searchQuery=""
+        onSearchChange={vi.fn()}
+        quickFilter="all"
+        onQuickFilterChange={vi.fn()}
+        stats={DEMO_LIBRARY.stats}
+        scanning={false}
+        onScanWorkspace={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        canCreateSnapshot={true}
+      />,
+    );
+    expect(screen.queryByTestId('data-source-switcher')).not.toBeInTheDocument();
+
+    // 2. ModelGrid Library Scope Switcher (模型库 | 场景库 | 全部资产)
+    const onLibraryScopeChange = vi.fn();
+    render(
+      <ModelGrid
+        breadcrumb={['全部模型']}
+        variants={DEMO_LIBRARY.characters[0].skins[2].variants}
+        selectedVariantId={null}
+        onSelectVariant={vi.fn()}
+        sortKey="updatedAt"
+        onSortChange={vi.fn()}
+        cardSize="medium"
+        onCardSizeChange={vi.fn()}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        onScanWorkspace={vi.fn()}
+        onRefreshThumbnails={vi.fn()}
+        hasActiveSearchOrFilter={false}
+        onResetFilters={vi.fn()}
+        libraryScope="models"
+        onLibraryScopeChange={onLibraryScopeChange}
+        scopeCounts={{ models: 143, scenes: 28, all: 223 }}
+      />,
+    );
+
+    const scopeBar = screen.getByTestId('library-scope-switcher');
+    expect(within(scopeBar).getByText('143')).toBeInTheDocument();
+    expect(within(scopeBar).getByText('28')).toBeInTheDocument();
+    expect(within(scopeBar).getByText('223')).toBeInTheDocument();
+    fireEvent.click(within(scopeBar).getByRole('button', { name: /场景库/ }));
+    expect(onLibraryScopeChange).toHaveBeenCalledWith('scenes');
+    fireEvent.click(within(scopeBar).getByRole('button', { name: /全部资产/ }));
+    expect(onLibraryScopeChange).toHaveBeenCalledWith('all');
+
+    // 3. Pure 2-pane MediaStudioView left searchable sidebar + type & subgroup filters
+    const media = buildDemoMediaTracks();
+    const onSelectMediaAsset = vi.fn();
+    const mediaList: MediaAssetOption[] = [
+      {
+        id: 'm-mei-1',
+        kind: 'motion',
+        name: 'MEI_极乐净土_双人',
+        skinName: 'MEI',
+        vmdCount: 3,
+        legacyVariantId: null,
+        origin: 'workspace_scan',
+        status: 'active',
+        workspaceId: null,
+        workDir: '/data/models/MEI_极乐净土',
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+      },
+      {
+        id: 'm-wudou-1',
+        kind: 'motion',
+        name: '武斗_剑舞连招',
+        skinName: '武斗',
+        vmdCount: 2,
+        legacyVariantId: null,
+        origin: 'workspace_scan',
+        status: 'active',
+        workspaceId: null,
+        workDir: '/data/models/武斗_剑舞连招',
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+      },
+      {
+        id: 'a-ost-1',
+        kind: 'audio',
+        name: '夜曲_WAV原曲',
+        skinName: '配乐',
+        vmdCount: 0,
+        legacyVariantId: null,
+        origin: 'workspace_scan',
+        status: 'active',
+        workspaceId: null,
+        workDir: '/data/models/夜曲',
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+      },
+    ];
+
+    render(
+      <MediaStudioView
+        data={media}
+        loading={false}
+        mediaAssets={mediaList}
+        selectedMediaAssetId="m-mei-1"
+        onSelectMediaAsset={onSelectMediaAsset}
+        onRefresh={vi.fn()}
+        onSaveTracks={vi.fn().mockResolvedValue(undefined)}
+        onDownloadCategory={vi.fn()}
+      />,
+    );
+
+    const sidebar = screen.getByTestId('media-asset-selector');
+    // Filter by subgroup chip "武斗 1"
+    fireEvent.click(within(sidebar).getByRole('button', { name: /^武斗\s*1$/ }));
+    expect(within(sidebar).getByText('武斗_剑舞连招')).toBeInTheDocument();
+    expect(within(sidebar).queryByText('MEI_极乐净土_双人')).not.toBeInTheDocument();
+
+    // Reset subgroup to 全部分类，filter by type "音频 WAV"
+    fireEvent.click(within(sidebar).getByRole('button', { name: '全部分类' }));
+    fireEvent.click(within(sidebar).getByRole('button', { name: '音频 WAV' }));
+    expect(within(sidebar).getByText('夜曲_WAV原曲')).toBeInTheDocument();
+    expect(within(sidebar).queryByText('武斗_剑舞连招')).not.toBeInTheDocument();
+
+    // Switch back to 全部 and search by keyword
+    fireEvent.click(within(sidebar).getByRole('button', { name: '全部' }));
+    fireEvent.change(within(sidebar).getByPlaceholderText('搜索动作、姿势、音频...'), {
+      target: { value: '剑舞' },
+    });
+    expect(within(sidebar).getByText('武斗_剑舞连招')).toBeInTheDocument();
+    expect(within(sidebar).queryByText('夜曲_WAV原曲')).not.toBeInTheDocument();
+    fireEvent.click(within(sidebar).getByRole('button', { name: /武斗_剑舞连招/ }));
+    expect(onSelectMediaAsset).toHaveBeenCalledWith('m-wudou-1');
   });
 });

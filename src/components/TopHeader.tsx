@@ -3,16 +3,19 @@ import {
   BarChart3,
   Database,
   FolderGit2,
+  HardDrive,
   Layers,
   Music2,
   Plus,
   RefreshCw,
   Search,
+  Server,
   Shirt,
   Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
+import type { DataSourceMode } from '../api/vaultApi';
 import type { QuickFilterKey, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
 
@@ -23,6 +26,10 @@ interface TopHeaderProps {
   onChangeView: (view: MainViewKey) => void;
   workspacePendingCount?: number;
   v2Enabled?: boolean;
+  showDataSourceSwitcher?: boolean;
+  dataSource?: DataSourceMode;
+  remoteNasConfigured?: boolean;
+  onChangeDataSource?: (mode: DataSourceMode) => void;
   searchQuery: string;
   onSearchChange: (value: string) => void;
   quickFilter: QuickFilterKey;
@@ -48,6 +55,10 @@ export function TopHeader({
   onChangeView,
   workspacePendingCount = 0,
   v2Enabled = true,
+  showDataSourceSwitcher = false,
+  dataSource = 'local',
+  remoteNasConfigured = false,
+  onChangeDataSource,
   searchQuery,
   onSearchChange,
   quickFilter,
@@ -114,10 +125,51 @@ export function TopHeader({
             模型管理器
           </div>
           <div className="text-[10px] text-[#7D8596] tracking-wide">
-            BLENDER · PMX VAULT
+            {showDataSourceSwitcher && dataSource === 'nas'
+              ? 'NAS 远端库'
+              : 'BLENDER · PMX VAULT'}
           </div>
         </div>
       </div>
+
+      {/* Desktop Client 1-Click Data Source Switcher: 本地库 | NAS 库 (#196) */}
+      {showDataSourceSwitcher && onChangeDataSource && (
+        <div
+          data-testid="data-source-switcher"
+          className="flex items-center gap-0.5 bg-[#0F1115] p-1 rounded-lg border border-[#252C3A] shrink-0"
+        >
+          <button
+            type="button"
+            onClick={() => onChangeDataSource('local')}
+            title="切换至本机本地仓库"
+            className={`px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer ${
+              dataSource === 'local'
+                ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+                : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+            }`}
+          >
+            <HardDrive className="w-3 h-3 shrink-0" />
+            <span>本地库</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeDataSource('nas')}
+            title={
+              remoteNasConfigured
+                ? '一键切换直连 NAS 远端历史仓库'
+                : '尚未配置 NAS 地址，点击前往设置'
+            }
+            className={`px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer ${
+              dataSource === 'nas'
+                ? 'bg-emerald-500/20 text-emerald-300 shadow-[inset_0_0_0_1px_rgba(52,211,153,0.45)]'
+                : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+            }`}
+          >
+            <Server className="w-3 h-3 shrink-0" />
+            <span>NAS 库</span>
+          </button>
+        </div>
+      )}
 
       {/* Primary View Switcher: 资产库 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计 */}
       <nav
@@ -277,7 +329,9 @@ export function TopHeader({
         type="button"
         onClick={onOpenSettings}
         title="点击查看仓库去重健康状态与路径设置"
-        className="hidden lg:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0"
+        className={`${
+          showDataSourceSwitcher ? 'hidden 2xl:flex' : 'hidden xl:flex'
+        } items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0`}
       >
         <Database className="w-3.5 h-3.5 text-emerald-400" />
         <span className="font-mono-num">

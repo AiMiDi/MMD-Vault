@@ -1,15 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, WifiOff } from 'lucide-react';
+import { HardDrive, RefreshCw, Server, WifiOff } from 'lucide-react';
 import {
   ApiHttpError,
   ApiUnavailableError,
+  getActiveDataSource,
+  getRemoteSourceConfig,
   HeadMovedError,
+  isTauriRuntime,
+  setActiveDataSource,
+  setRemoteSourceConfig,
   V1_FALLBACK_CAPABILITIES,
   vaultApi,
+  type DataSourceMode,
 } from './api/vaultApi';
 import { BottomDock } from './components/BottomDock';
-import { MediaStudioView, type MediaDownloadCategory } from './components/MediaStudioView';
-import { ModelGrid } from './components/ModelGrid';
+import {
+  MediaStudioView,
+  type MediaAssetOption,
+  type MediaDownloadCategory,
+} from './components/MediaStudioView';
+import { ModelGrid, type LibraryScopeKey } from './components/ModelGrid';
 import { OutfitBuilderView } from './components/OutfitBuilderView';
 import { PartsWardrobeView } from './components/PartsWardrobeView';
 import { Sidebar, type NavSelection } from './components/Sidebar';
@@ -120,7 +130,65 @@ const EMPTY_SETTINGS: AppSettings = {
   extra: {},
 };
 
+function matchesLibraryScope(kind: string, scope: LibraryScopeKey): boolean {
+  const normalized = kind.trim().toLowerCase();
+  if (scope === 'scenes') return normalized === 'scene';
+  if (scope === 'models') {
+    return normalized !== 'scene' && normalized !== 'motion' && normalized !== 'audio';
+  }
+  return true;
+}
+
+function buildMediaAssetOptions(
+  assetsV2: AssetRecord[],
+  variants: VariantSummary[],
+): MediaAssetOption[] {
+  const variantById = new Map<string, VariantSummary>();
+  for (const v of variants) {
+    variantById.set(v.id, v);
+    if (v.assetId) variantById.set(v.assetId, v);
+  }
+  const result: MediaAssetOption[] = [];
+  for (const a of assetsV2) {
+    const kind = (a.kind || '').toLowerCase();
+    const linked =
+      (a.legacyVariantId ? variantById.get(a.legacyVariantId) : undefined) ??
+      variantById.get(a.id);
+    if (kind === 'motion' || kind === 'audio') {
+      result.push({
+        ...a,
+        skinName: linked?.skinName,
+        characterName: linked?.characterName,
+        vmdCount: linked?.fileCounts.vmd,
+      });
+    } else if (kind === 'scene') {
+      // Exclude plain 3D stage .pmx scenes from Motion & Audio Studio;
+      // keep genuine M9 performance scene projects or VMD-only scene records.
+      const origin = (a.origin || '').toLowerCase();
+      const isPerformanceProject =
+        origin === 'assembly' ||
+        origin === 'scene_builder' ||
+        (linked != null && linked.fileCounts.vmd > 0 && linked.fileCounts.pmx === 0);
+      if (isPerformanceProject) {
+        result.push({
+          ...a,
+          skinName: linked?.skinName,
+          characterName: linked?.characterName,
+          vmdCount: linked?.fileCounts.vmd,
+        });
+      }
+    }
+  }
+  return result;
+}
+
 export function App() {
+  const isDesktopTauri = isTauriRuntime();
+  const [dataSource, setDataSource] = useState<DataSourceMode>(() => getActiveDataSource());
+  const [localRemoteConfig, setLocalRemoteConfig] = useState<{ url: string; token: string }>(() =>
+    getRemoteSourceConfig(),
+  );
+
   // Core library & connection state
   const [library, setLibrary] = useState<LibraryTreeResponse>(EMPTY_LIBRARY);
   const [settings, setSettings] = useState<AppSettings>(EMPTY_SETTINGS);
@@ -133,6 +201,7 @@ export function App() {
   const [canLaunchDesktop, setCanLaunchDesktop] = useState(true);
   const [capabilities, setCapabilities] = useState<CapabilitiesV2>(V1_FALLBACK_CAPABILITIES);
   const [activeView, setActiveView] = useState<MainViewKey>('library');
+  const [libraryScope, setLibraryScope] = useState<LibraryScopeKey>('models');
 
   // M2W Personal Workspace, M3G Storage Stats, M4L Compatibility states
   const [workspaceStatus, setWorkspaceStatus] = useState<WorkspaceStatusResponse | null>(null);
@@ -158,7 +227,7 @@ export function App() {
 
   const [mediaData, setMediaData] = useState<MediaTracksResponse | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
-  const [mediaAssets, setMediaAssets] = useState<AssetRecord[]>([]);
+  const [mediaAssets, setMediaAssets] = useState<MediaAssetOption[]>([]);
   const [selectedMediaAssetId, setSelectedMediaAssetId] = useState<string | null>(null);
   const lastLoadedMediaKeyRef = useRef<string | null>(null);
 
@@ -346,12 +415,20 @@ export function App() {
     assetGraph?.asset.id ?? selectedVariant?.assetId ?? selectedVariant?.id ?? '';
 
   const isNasServer = useMemo(() => {
+    if (isDesktopTauri && dataSource === 'nas') return true;
     const mode = (serverHealth?.mode ?? capabilities.mode ?? '').toLowerCase();
     if (mode === 'docker' || mode === 'nas') return true;
     if (serverHealth && !serverHealth.canLaunchDesktop) return true;
     if (capabilities.canLaunchDesktopApps === false) return true;
     return !canLaunchDesktop;
-  }, [serverHealth, capabilities.mode, capabilities.canLaunchDesktopApps, canLaunchDesktop]);
+  }, [
+    isDesktopTauri,
+    dataSource,
+    serverHealth,
+    capabilities.mode,
+    capabilities.canLaunchDesktopApps,
+    canLaunchDesktop,
+  ]);
 
   const nasConfigured = !isNasServer && Boolean(settings.remoteVaultUrl?.trim());
 
@@ -359,6 +436,22 @@ export function App() {
   const loadLibraryAndSettings = useCallback(
     async (silent = false) => {
       try {
+        if (isDesktopTauri) {
+          const localCfg = await vaultApi.getLocalSettingsDirect().catch(() => null);
+          let effectiveUrl = getRemoteSourceConfig().url;
+          if (localCfg) {
+            effectiveUrl = (localCfg.remoteVaultUrl ?? '').trim();
+            const effectiveToken = (localCfg.remoteApiToken ?? '').trim();
+            setLocalRemoteConfig({ url: effectiveUrl, token: effectiveToken });
+            setRemoteSourceConfig(effectiveUrl, effectiveToken);
+          }
+          if (getActiveDataSource() === 'nas' && !effectiveUrl) {
+            setActiveDataSource('local');
+            setDataSource('local');
+          }
+        }
+
+        const activeSource = getActiveDataSource();
         const [lib, cfg, health, caps, catRes, assetsV2] = await Promise.all([
           vaultApi.getLibrary(),
           vaultApi.getSettings().catch(() => null),
@@ -373,25 +466,32 @@ export function App() {
           setSettings(cfg);
           setSettingsLoaded(true);
           setSettingsLoadError(null);
+          if (isDesktopTauri && activeSource === 'local') {
+            const url = (cfg.remoteVaultUrl ?? '').trim();
+            const token = (cfg.remoteApiToken ?? '').trim();
+            setLocalRemoteConfig({ url, token });
+            setRemoteSourceConfig(url, token);
+          }
         }
         if (health) {
           setServerHealth(health);
         }
         setCapabilities(caps);
-        const standaloneMedia = assetsV2.filter((a) =>
-          ['motion', 'audio', 'scene'].includes(a.kind.toLowerCase()),
-        );
+
+        const flatVariants = lib.characters.flatMap((c) => c.skins.flatMap((s) => s.variants));
+        const standaloneMedia = buildMediaAssetOptions(assetsV2, flatVariants);
         setMediaAssets(standaloneMedia);
         setSelectedMediaAssetId((prev) => {
-          if (prev && (standaloneMedia.some((a) => a.id === prev) || assetsV2.some((a) => a.id === prev))) {
+          if (prev && standaloneMedia.some((a) => a.id === prev)) {
             return prev;
           }
-          return standaloneMedia[0]?.id ?? prev;
+          return standaloneMedia[0]?.id ?? null;
         });
+
+        const mergedKinds: Record<string, string> = { ...(catRes?.assetKinds ?? {}) };
         if (catRes) {
           setCategories(catRes.categories);
           const mergedCats: Record<string, string[]> = { ...catRes.assetCategories };
-          const mergedKinds: Record<string, string> = { ...(catRes.assetKinds ?? {}) };
           for (const a of assetsV2) {
             if (a.kind) {
               mergedKinds[a.id] = a.kind;
@@ -407,7 +507,10 @@ export function App() {
           setAssetCategories(mergedCats);
           setAssetKinds(mergedKinds);
         }
-        if (health) {
+
+        if (isDesktopTauri && activeSource === 'nas') {
+          setCanLaunchDesktop(false);
+        } else if (health) {
           setCanLaunchDesktop(health.canLaunchDesktop);
         } else if (typeof caps.canLaunchDesktopApps === 'boolean') {
           setCanLaunchDesktop(caps.canLaunchDesktopApps);
@@ -415,21 +518,25 @@ export function App() {
           setCanLaunchDesktop(!cfg.vaultRoot.startsWith('/'));
         }
 
-        // Preserve selection if still present, else select first variant
-        const firstId = lib.characters[0]?.skins[0]?.variants[0]?.id ?? null;
+        // Preserve selection if still present, else prefer first model variant
+        const firstModel = flatVariants.find((v) =>
+          matchesLibraryScope(
+            mergedKinds[v.assetId ?? v.id] ?? mergedKinds[v.id] ?? v.assetKind ?? 'model',
+            'models',
+          ),
+        );
+        const firstId = firstModel?.id ?? flatVariants[0]?.id ?? null;
         setSelectedVariantId((prev) => {
-          if (
-            prev &&
-            lib.characters.some((c) =>
-              c.skins.some((s) => s.variants.some((v) => v.id === prev)),
-            )
-          ) {
+          if (prev && flatVariants.some((v) => v.id === prev)) {
             return prev;
           }
           return firstId;
         });
         if (!silent) {
-          pushToast('success', '已连接模型仓库服务');
+          pushToast(
+            'success',
+            activeSource === 'nas' ? '已直连 NAS 远端仓库' : '已连接模型仓库服务',
+          );
         }
       } catch (err) {
         if (err instanceof ApiUnavailableError) {
@@ -487,7 +594,7 @@ export function App() {
         }
       }
     },
-    [pushToast],
+    [isDesktopTauri, pushToast],
   );
 
   useEffect(() => {
@@ -554,21 +661,86 @@ export function App() {
     void loadVariantDetail(selectedVariant);
   }, [selectedVariant?.id, offlineDemo, capabilities.apiVersion]);
 
+  const getEffectiveVariantKind = useCallback(
+    (v: VariantSummary) =>
+      (assetKinds[v.assetId ?? v.id] ?? assetKinds[v.id] ?? v.assetKind ?? 'model').toLowerCase(),
+    [assetKinds],
+  );
+
+  const scopeCounts = useMemo(() => {
+    let models = 0;
+    let scenes = 0;
+    for (const v of allVariants) {
+      const k = getEffectiveVariantKind(v);
+      if (matchesLibraryScope(k, 'scenes')) scenes += 1;
+      if (matchesLibraryScope(k, 'models')) models += 1;
+    }
+    return { models, scenes, all: allVariants.length };
+  }, [allVariants, getEffectiveVariantKind]);
+
+  const scopedCharacters = useMemo(() => {
+    if (libraryScope === 'all') return library.characters;
+    return library.characters
+      .map((ch) => ({
+        ...ch,
+        skins: ch.skins
+          .map((sk) => ({
+            ...sk,
+            variants: sk.variants.filter((v) =>
+              matchesLibraryScope(getEffectiveVariantKind(v), libraryScope),
+            ),
+          }))
+          .filter((sk) => sk.variants.length > 0),
+      }))
+      .filter((ch) => ch.skins.length > 0);
+  }, [library.characters, libraryScope, getEffectiveVariantKind]);
+
+  const handleLibraryScopeChange = useCallback(
+    (nextScope: LibraryScopeKey) => {
+      setLibraryScope(nextScope);
+      setNavSelection({ type: 'all' });
+      const currentMatches =
+        selectedVariant != null &&
+        matchesLibraryScope(getEffectiveVariantKind(selectedVariant), nextScope);
+      if (!currentMatches) {
+        const firstInScope = allVariants.find((v) =>
+          matchesLibraryScope(getEffectiveVariantKind(v), nextScope),
+        );
+        if (firstInScope) {
+          setSelectedVariantId(firstInScope.id);
+        }
+      }
+    },
+    [allVariants, selectedVariant, getEffectiveVariantKind],
+  );
+
   // Filtered & sorted variants for Center Grid
   const { visibleVariants, breadcrumb } = useMemo(() => {
     let pool: VariantSummary[] = [];
-    let crumbs: string[] = ['全部模型'];
+    let crumbs: string[] = [
+      libraryScope === 'scenes'
+        ? '全部场景'
+        : libraryScope === 'all'
+          ? '全部资产'
+          : '全部模型',
+    ];
 
     if (navSelection.type === 'all') {
-      pool = allVariants;
+      pool = allVariants.filter((v) =>
+        matchesLibraryScope(getEffectiveVariantKind(v), libraryScope),
+      );
     } else if (navSelection.type === 'character') {
-      const ch = library.characters.find((c) => c.id === navSelection.characterId);
+      const ch =
+        scopedCharacters.find((c) => c.id === navSelection.characterId) ??
+        library.characters.find((c) => c.id === navSelection.characterId);
       if (ch) {
         crumbs = [ch.name];
         pool = ch.skins.flatMap((s) => s.variants);
       }
     } else if (navSelection.type === 'skin') {
-      const ch = library.characters.find((c) => c.id === navSelection.characterId);
+      const ch =
+        scopedCharacters.find((c) => c.id === navSelection.characterId) ??
+        library.characters.find((c) => c.id === navSelection.characterId);
       const sk = ch?.skins.find((s) => s.id === navSelection.skinId);
       if (ch && sk) {
         crumbs = [ch.name, sk.name];
@@ -645,6 +817,9 @@ export function App() {
   }, [
     allVariants,
     library.characters,
+    scopedCharacters,
+    libraryScope,
+    getEffectiveVariantKind,
     categories,
     assetCategories,
     assetKinds,
@@ -1609,7 +1784,7 @@ export function App() {
       if (app === 'explorer') {
         await handleCopyPath(targetPath);
       } else {
-        pushToast('info', '当前为 NAS 网页模式', '请在本地电脑客户端中启动外部 3D 软件');
+        pushToast('info', '当前为 NAS 远端/网页模式', '请切回本地库后启动外部 3D 软件');
       }
       return;
     }
@@ -1664,7 +1839,11 @@ export function App() {
       setSettingsLoaded(true);
       if (freshHealth) {
         setServerHealth(freshHealth);
-        setCanLaunchDesktop(freshHealth.canLaunchDesktop);
+        setCanLaunchDesktop(
+          isDesktopTauri && getActiveDataSource() === 'nas'
+            ? false
+            : freshHealth.canLaunchDesktop,
+        );
       }
     } catch (err) {
       if (err instanceof ApiUnavailableError) {
@@ -1674,7 +1853,7 @@ export function App() {
     } finally {
       setSettingsLoading(false);
     }
-  }, [offlineDemo]);
+  }, [offlineDemo, isDesktopTauri]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     if (offlineDemo || !settingsLoaded) {
@@ -1686,6 +1865,12 @@ export function App() {
       const saved = await vaultApi.updateSettings(next);
       setSettings(saved);
       setSettingsLoaded(true);
+      if (isDesktopTauri && getActiveDataSource() === 'local') {
+        const url = (saved.remoteVaultUrl ?? '').trim();
+        const token = (saved.remoteApiToken ?? '').trim();
+        setLocalRemoteConfig({ url, token });
+        setRemoteSourceConfig(url, token);
+      }
       setSettingsOpen(false);
       await loadLibraryAndSettings(true);
       pushToast('success', '仓库与软件设置已保存');
@@ -2251,11 +2436,51 @@ export function App() {
     [offlineDemo, loadParts, pushToast],
   );
 
+  const handleChangeDataSource = useCallback(
+    async (nextMode: DataSourceMode) => {
+      if (!isDesktopTauri || nextMode === dataSource) return;
+      if (nextMode === 'nas' && !localRemoteConfig.url.trim()) {
+        pushToast(
+          'info',
+          '尚未配置 NAS 远端地址',
+          '请在「仓库与软件设置 → NAS 远程历史仓库」填入 NAS 服务地址并保存后再一键切换',
+        );
+        void handleOpenSettings();
+        return;
+      }
+      setRemoteSourceConfig(localRemoteConfig.url, localRemoteConfig.token);
+      setActiveDataSource(nextMode);
+      setDataSource(nextMode);
+      // Clear cached views so every tab reloads fresh from the selected source
+      setParts([]);
+      setMediaData(null);
+      setMediaAssets([]);
+      setSelectedMediaAssetId(null);
+      lastLoadedMediaKeyRef.current = null;
+      setWorkspaceStatus(null);
+      setStorageStats(null);
+      setVariantDetail(null);
+      setAssetGraph(null);
+      setSelectedVariantId(null);
+      setNavSelection({ type: 'all' });
+      await loadLibraryAndSettings(false);
+    },
+    [
+      isDesktopTauri,
+      dataSource,
+      localRemoteConfig.url,
+      localRemoteConfig.token,
+      handleOpenSettings,
+      loadLibraryAndSettings,
+      pushToast,
+    ],
+  );
+
   // ---------- Wave 3: M5 Motion & Audio Studio Handlers ----------
 
-  const mediaSelectorAssets = useMemo<AssetRecord[]>(() => {
+  const mediaSelectorAssets = useMemo<MediaAssetOption[]>(() => {
     const list = [...mediaAssets];
-    if (selectedVariant) {
+    if (selectedVariant && (list.length === 0 || selectedVariant.fileCounts.vmd > 0)) {
       const modelId = activeAssetId || selectedVariant.id;
       if (modelId && !list.some((a) => a.id === modelId)) {
         list.push({
@@ -2270,6 +2495,9 @@ export function App() {
           availability: selectedVariant.availability,
           createdAt: selectedVariant.createdAt,
           updatedAt: selectedVariant.updatedAt,
+          skinName: selectedVariant.skinName,
+          characterName: selectedVariant.characterName,
+          vmdCount: selectedVariant.fileCounts.vmd,
         });
       }
     }
@@ -2285,9 +2513,7 @@ export function App() {
       let currentMediaAssets = mediaAssets;
       if (refreshAssetList || currentMediaAssets.length === 0) {
         const fetchedAssets = await vaultApi.listAssetsV2().catch(() => []);
-        const standalone = fetchedAssets.filter((a) =>
-          ['motion', 'audio', 'scene'].includes(a.kind.toLowerCase()),
-        );
+        const standalone = buildMediaAssetOptions(fetchedAssets, allVariants);
         if (standalone.length > 0 || refreshAssetList) {
           currentMediaAssets = standalone;
           setMediaAssets(standalone);
@@ -2298,8 +2524,9 @@ export function App() {
         overrideAssetId ??
         selectedMediaAssetId ??
         currentMediaAssets[0]?.id ??
-        activeAssetId ??
-        selectedVariant?.id;
+        (selectedVariant && selectedVariant.fileCounts.vmd > 0
+          ? activeAssetId || selectedVariant.id
+          : undefined);
 
       if (!targetId) {
         setMediaData(null);
@@ -2323,7 +2550,15 @@ export function App() {
         setMediaLoading(false);
       }
     },
-    [offlineDemo, mediaAssets, selectedMediaAssetId, activeAssetId, selectedVariant?.id, pushToast],
+    [
+      offlineDemo,
+      mediaAssets,
+      allVariants,
+      selectedMediaAssetId,
+      activeAssetId,
+      selectedVariant,
+      pushToast,
+    ],
   );
 
   const handleSelectMediaAsset = useCallback(
@@ -2763,20 +2998,62 @@ export function App() {
           <div className="flex items-center gap-2 min-w-0">
             <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span className="truncate">
-              <strong>后端未连接 — 显示离线预览数据</strong>
+              <strong>
+                {isDesktopTauri && dataSource === 'nas'
+                  ? 'NAS 远端库暂未连通 — 显示离线预览数据'
+                  : '后端未连接 — 显示离线预览数据'}
+              </strong>
               <span className="hidden sm:inline text-amber-200/80 ml-2">
-                （等待本地服务 http://127.0.0.1:17420 启动）
+                {isDesktopTauri && dataSource === 'nas'
+                  ? `（远端地址 ${localRemoteConfig.url || '未设置'}）`
+                  : '（等待本地服务 http://127.0.0.1:17420 启动）'}
               </span>
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {isDesktopTauri && dataSource === 'nas' && (
+              <button
+                type="button"
+                onClick={() => void handleChangeDataSource('local')}
+                className="h-6 px-2.5 rounded bg-[#1A202D] hover:bg-[#232B3D] border border-amber-400/35 text-amber-100 text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer"
+              >
+                <HardDrive className="w-3 h-3" />
+                <span>切回本地库</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleReconnect}
+              disabled={reconnecting}
+              className="h-6 px-2.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
+              <span>{reconnecting ? '连接中...' : '重新连接'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Desktop Client Remote NAS Direct-Connect Banner */}
+      {isDesktopTauri && dataSource === 'nas' && !offlineDemo && (
+        <div
+          data-testid="nas-direct-banner"
+          className="h-7 shrink-0 bg-emerald-500/12 border-b border-emerald-500/30 px-4 flex items-center justify-between text-[11.5px] text-emerald-200 select-none"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Server className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="truncate">
+              <strong>当前直连 NAS 远端库</strong>
+              <span className="text-emerald-200/75 ml-2 font-mono">{localRemoteConfig.url}</span>
             </span>
           </div>
           <button
             type="button"
-            onClick={handleReconnect}
-            disabled={reconnecting}
-            className="h-6 px-2.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0"
+            onClick={() => void handleChangeDataSource('local')}
+            className="h-5 px-2 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 text-[11px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0"
           >
-            <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
-            <span>{reconnecting ? '连接中...' : '重新连接'}</span>
+            <HardDrive className="w-3 h-3" />
+            <span>切回本地库</span>
           </button>
         </div>
       )}
@@ -2787,6 +3064,10 @@ export function App() {
         onChangeView={setActiveView}
         workspacePendingCount={workspacePendingCount}
         v2Enabled={v2Enabled}
+        showDataSourceSwitcher={isDesktopTauri}
+        dataSource={dataSource}
+        remoteNasConfigured={Boolean(localRemoteConfig.url.trim())}
+        onChangeDataSource={(mode) => void handleChangeDataSource(mode)}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         quickFilter={quickFilter}
@@ -2872,7 +3153,23 @@ export function App() {
         ) : (
           <>
             <Sidebar
-              characters={library.characters}
+              characters={scopedCharacters}
+              allCharacters={library.characters}
+              scopeLabel={
+                libraryScope === 'scenes'
+                  ? '全部场景'
+                  : libraryScope === 'all'
+                    ? '全部资产'
+                    : '全部模型'
+              }
+              treeHeading={
+                libraryScope === 'scenes'
+                  ? '舞台与场景目录'
+                  : libraryScope === 'all'
+                    ? '全部资产目录'
+                    : '角色与皮肤目录'
+              }
+              treeUnit={libraryScope === 'scenes' ? '分类' : '角色'}
               stats={library.stats}
               selection={navSelection}
               onSelect={setNavSelection}
@@ -2915,6 +3212,9 @@ export function App() {
               categories={categories}
               assetCategories={assetCategories}
               assetKinds={assetKinds}
+              libraryScope={libraryScope}
+              onLibraryScopeChange={handleLibraryScopeChange}
+              scopeCounts={scopeCounts}
             />
 
             <VersionInspector

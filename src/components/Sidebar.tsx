@@ -38,6 +38,10 @@ export type NavSelection =
 
 interface SidebarProps {
   characters: CharacterNode[];
+  allCharacters?: CharacterNode[];
+  scopeLabel?: string;
+  treeHeading?: string;
+  treeUnit?: string;
   stats: VaultStats;
   selection: NavSelection;
   onSelect: (sel: NavSelection) => void;
@@ -52,6 +56,10 @@ interface SidebarProps {
 
 export function Sidebar({
   characters,
+  allCharacters,
+  scopeLabel = '全部模型',
+  treeHeading = '角色与皮肤目录',
+  treeUnit = '角色',
   stats,
   selection,
   onSelect,
@@ -88,10 +96,12 @@ export function Sidebar({
     [characters],
   );
 
-  // Collect preset + custom asset kinds with live counts
+  const globalCharacters = allCharacters ?? characters;
+
+  // Collect preset + custom asset kinds with live vault-wide counts
   const kindPills = useMemo(() => {
     const counts = new Map<string, number>();
-    const allVariants = characters.flatMap((c) => c.skins.flatMap((s) => s.variants));
+    const allVariants = globalCharacters.flatMap((c) => c.skins.flatMap((s) => s.variants));
     for (const v of allVariants) {
       const k = assetKinds[v.assetId ?? v.id] ?? assetKinds[v.id] ?? v.assetKind ?? 'model';
       counts.set(k, (counts.get(k) ?? 0) + 1);
@@ -103,12 +113,12 @@ export function Sidebar({
       label: assetKindLabel(key),
       count: counts.get(key) ?? 0,
     }));
-  }, [characters, assetKinds]);
+  }, [globalCharacters, assetKinds]);
 
   // Compute live asset count per category uniquely per variant (fallback to server assetCount)
   const categoryLiveCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    const allVariants = characters.flatMap((c) => c.skins.flatMap((s) => s.variants));
+    const allVariants = globalCharacters.flatMap((c) => c.skins.flatMap((s) => s.variants));
     const hasClientMap = Object.keys(assetCategories).length > 0;
     if (hasClientMap && allVariants.length > 0) {
       for (const v of allVariants) {
@@ -130,7 +140,7 @@ export function Sidebar({
       }
     }
     return counts;
-  }, [characters, categories, assetCategories]);
+  }, [globalCharacters, categories, assetCategories]);
 
   // Organize categories into parent -> children tree
   const childrenByParent = useMemo(() => {
@@ -401,7 +411,7 @@ export function Sidebar({
         >
           <span className="flex items-center gap-2 min-w-0">
             <Layers className="w-4 h-4 shrink-0 text-[#5E9BFF]" />
-            <span className="truncate">全部模型</span>
+            <span className="truncate">{scopeLabel}</span>
           </span>
           <span className="font-mono-num text-[11px] px-1.5 py-0.5 rounded bg-[#0F1115]/80 text-[#96A0B4]">
             {totalVariantCount}
@@ -414,8 +424,8 @@ export function Sidebar({
         {/* Character -> Skin Tree */}
         <div className="space-y-1">
           <div className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#666F82] flex items-center justify-between">
-            <span>角色与皮肤目录</span>
-            <span className="font-mono-num text-[#7B8498]">{characters.length} 角色</span>
+            <span>{treeHeading}</span>
+            <span className="font-mono-num text-[#7B8498]">{characters.length} {treeUnit}</span>
           </div>
 
           {characters.length === 0 ? (

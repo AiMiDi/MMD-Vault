@@ -3,7 +3,13 @@ import {
   buildCommitFileDownloadUrl,
   buildDownloadContentUrl,
   buildRawFileUrl,
+  getActiveDataSource,
+  getApiBaseUrl,
   HeadMovedError,
+  isTauriRuntime,
+  isUsingRemoteNasSource,
+  setActiveDataSource,
+  setRemoteSourceConfig,
   setStoredWebApiToken,
   V1_FALLBACK_CAPABILITIES,
   vaultApi,
@@ -28,6 +34,9 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     setStoredWebApiToken('');
+    setActiveDataSource('local');
+    setRemoteSourceConfig('', '');
+    delete window.__TAURI_INTERNALS__;
   });
 
   it('gracefully degrades to v1 capabilities when /api/v2/capabilities returns 404', async () => {
@@ -267,5 +276,99 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(uploaded.slot).toBe(1);
     expect(fetchMock.mock.calls[2][0]).toBe('/api/variants/var-1/thumbnail?slot=1');
     expect(fetchMock.mock.calls[2][1]?.method).toBe('PUT');
+  });
+
+  it('routes desktop Tauri client between local invoke and remote NAS HTTP API seamlessly (#196)', async () => {
+    const invokeMock = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_library_tree') {
+        return {
+          characters: [],
+          stats: {
+            totalCharacters: 0,
+            totalVariants: 0,
+            totalVersions: 0,
+            totalBlobs: 0,
+            totalLogicalBytes: 0,
+            totalStoredBytes: 0,
+            savedBytes: 0,
+            dedupRatio: 0,
+          },
+        };
+      }
+      if (cmd === 'get_settings') {
+        return {
+          workspaceRoot: 'F:\\blender',
+          vaultRoot: 'F:\\vault',
+          blenderPath: '',
+          pmxEditorPath: '',
+          mdPath: '',
+          pythonPath: '',
+          autoSafetyBackup: true,
+          autoGenerateThumbnails: true,
+          remoteVaultUrl: 'http://nas.example.local:17420',
+          remoteApiToken: 'secret-tok',
+          autoPushToNas: false,
+        };
+      }
+      return {};
+    });
+
+    window.__TAURI_INTERNALS__ = { invoke: invokeMock };
+    expect(isTauriRuntime()).toBe(true);
+    expect(getActiveDataSource()).toBe('local');
+    expect(isUsingRemoteNasSource()).toBe(false);
+
+    // Local mode goes through Tauri invoke
+    await vaultApi.getLibrary();
+    expect(invokeMock).toHaveBeenCalledWith('get_library_tree', undefined);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Switch to NAS mode: all API calls & media/blob URLs route to remote NAS with token
+    setRemoteSourceConfig('http://nas.example.local:17420/', 'secret-tok');
+    setActiveDataSource('nas');
+    expect(getActiveDataSource()).toBe('nas');
+    expect(isUsingRemoteNasSource()).toBe(true);
+    expect(getApiBaseUrl()).toBe('http://nas.example.local:17420');
+    expect(buildRawFileUrl('/api/blobs/abc123')).toBe(
+      'http://nas.example.local:17420/api/blobs/abc123?token=secret-tok',
+    );
+    expect(buildCommitFileDownloadUrl('c-1', 'f-wav')).toBe(
+      'http://nas.example.local:17420/api/v2/commits/c-1/files/f-wav/content?token=secret-tok',
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        characters: [],
+        stats: {
+          totalCharacters: 1,
+          totalVariants: 223,
+          totalVersions: 223,
+          totalBlobs: 500,
+          totalLogicalBytes: 1000,
+          totalStoredBytes: 500,
+          savedBytes: 500,
+          dedupRatio: 0.5,
+        },
+      }),
+    );
+
+    const nasLib = await vaultApi.getLibrary();
+    expect(nasLib.stats.totalVariants).toBe(223);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [reqUrl, reqInit] = fetchMock.mock.calls[0];
+    expect(reqUrl).toBe('http://nas.example.local:17420/api/library');
+    const headers = reqInit?.headers as Record<string, string>;
+    expect(headers['X-Vault-Token']).toBe('secret-tok');
+
+    // Local settings helper still reads local PC settings directly via Tauri invoke
+    const localCfg = await vaultApi.getLocalSettingsDirect();
+    expect(invokeMock).toHaveBeenCalledWith('get_settings', undefined);
+    expect(localCfg?.remoteVaultUrl).toBe('http://nas.example.local:17420');
+
+    // Switch back to local mode: Tauri invoke resumes
+    setActiveDataSource('local');
+    expect(isUsingRemoteNasSource()).toBe(false);
+    await vaultApi.getLibrary();
+    expect(invokeMock).toHaveBeenCalledTimes(3);
   });
 });
