@@ -23,8 +23,8 @@ use crate::v2_parts::{ExtractPartRequest, IndexPartsRequest, SearchPartsQuery};
 use crate::v2_preview3d::Preview3dQuery;
 use crate::v2_references::{
     CreateReferenceRequest, CreateReferenceVersionRequest, ListReferencesQuery,
-    RestoreReferenceVersionRequest, UpdateReferenceRequest, UpdateReferenceVersionRequest,
-    UploadReferenceImageQuery,
+    RestoreReferenceVersionRequest, UpdateReferenceRequest, UpdateReferenceTypeLabelsRequest,
+    UpdateReferenceVersionRequest, UploadReferenceImageQuery,
 };
 use crate::v2_streaming::body_from_blocking_reader;
 use crate::v2_workspace_service::{
@@ -365,6 +365,10 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route(
             "/api/v2/references",
             get(handle_v2_list_references).post(handle_v2_create_reference),
+        )
+        .route(
+            "/api/v2/references/type-labels",
+            get(handle_v2_get_reference_type_labels).put(handle_v2_update_reference_type_labels),
         )
         .route(
             "/api/v2/references/:id",
@@ -1740,5 +1744,20 @@ async fn handle_v2_restore_reference_version(
     let body = req.map(|Json(r)| r).unwrap_or_default();
     let res =
         run_blocking(move || state.restore_reference_version_v2(&id, &version_id, body)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_get_reference_type_labels(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_reference_type_labels_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_update_reference_type_labels(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateReferenceTypeLabelsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.update_reference_type_labels_v2(req)).await?;
     Ok(Json(res))
 }

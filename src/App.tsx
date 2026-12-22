@@ -260,6 +260,7 @@ export function App() {
 
   // Wave 3: M4 Parts Wardrobe, M5 Media Studio, M6 3D Preview, M7-M9 Outfit Builder, References (#203)
   const [references, setReferences] = useState<ReferenceSetDto[]>([]);
+  const [refTypeLabels, setRefTypeLabels] = useState<Record<string, string>>({});
   const [referencesLoading, setReferencesLoading] = useState(false);
   const referencesLoadedRef = useRef(false);
 
@@ -519,6 +520,7 @@ export function App() {
         setLibrary(lib);
         if (refRes) {
           setReferences(refRes.references);
+          setRefTypeLabels(refRes.refTypeLabels ?? {});
           referencesLoadedRef.current = true;
         }
         if (cfg) {
@@ -628,6 +630,7 @@ export function App() {
           setAssetCategories(demoCats.assetCategories);
           setAssetKinds(demoCats.assetKinds ?? {});
           setReferences(demoRefs.references);
+          setRefTypeLabels(demoRefs.refTypeLabels ?? {});
           referencesLoadedRef.current = true;
           setMediaAssets([
             {
@@ -2601,6 +2604,7 @@ export function App() {
       // Clear cached views so every tab reloads fresh from the selected source
       setParts([]);
       setReferences([]);
+      setRefTypeLabels({});
       referencesLoadedRef.current = false;
       setMediaData(null);
       setMediaAssets([]);
@@ -3110,7 +3114,11 @@ export function App() {
   const loadReferences = useCallback(
     async (silent = false) => {
       if (offlineDemo) {
-        setReferences(vaultApi.demo.references().references);
+        const demoRefs = vaultApi.demo.references();
+        setReferences(demoRefs.references);
+        setRefTypeLabels((prev) =>
+          Object.keys(prev).length > 0 ? prev : (demoRefs.refTypeLabels ?? {}),
+        );
         referencesLoadedRef.current = true;
         return;
       }
@@ -3118,6 +3126,7 @@ export function App() {
       try {
         const res = await vaultApi.listReferences();
         setReferences(res.references);
+        setRefTypeLabels(res.refTypeLabels ?? {});
         referencesLoadedRef.current = true;
       } catch (err) {
         if (!silent) {
@@ -3129,6 +3138,30 @@ export function App() {
         }
       } finally {
         setReferencesLoading(false);
+      }
+    },
+    [offlineDemo, pushToast],
+  );
+
+  const handleUpdateRefTypeLabels = useCallback(
+    async (labels: Record<string, string>): Promise<Record<string, string> | null> => {
+      if (offlineDemo) {
+        setRefTypeLabels(labels);
+        pushToast('success', '已更新参考图分类名称（演示模式）');
+        return labels;
+      }
+      try {
+        const res = await vaultApi.updateReferenceTypeLabels(labels);
+        setRefTypeLabels(res.labels);
+        pushToast('success', '已更新参考图分类名称');
+        return res.labels;
+      } catch (err) {
+        pushToast(
+          'error',
+          '更新分类名称失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
       }
     },
     [offlineDemo, pushToast],
@@ -3733,8 +3766,11 @@ export function App() {
             knownCharacters={library.characters.map((c) => c.name)}
             knownSkinsByCharacter={knownSkinsByCharacter}
             categories={categories}
+            refTypeLabels={refTypeLabels}
+            onUpdateRefTypeLabels={handleUpdateRefTypeLabels}
             onRefresh={() => { void loadReferences(false); void reloadCategories(); }}
             onCreateGroup={v2Enabled ? handleCreateCategory : undefined}
+            onRenameGroup={v2Enabled ? (id, name) => handleUpdateCategory(id, { name }) : undefined}
             onCreateReference={handleCreateReference}
             onUploadImage={handleUploadReferenceImage}
             onUpdateReference={handleUpdateReference}

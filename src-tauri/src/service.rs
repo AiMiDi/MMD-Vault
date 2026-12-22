@@ -52,8 +52,9 @@ use crate::v2_references::{
     sanitize_upload_image_name, snapshot_all_references, snapshot_reference_version_detail,
     snapshot_single_reference, stage_reference_source_images, CreateReferenceRequest,
     CreateReferenceVersionRequest, ListReferencesQuery, ReferenceListResponse, ReferenceSetDto,
-    ReferenceVersionDetailDto, ReferenceVersionListResponse, RestoreReferenceVersionRequest,
-    UpdateReferenceRequest, UpdateReferenceVersionRequest,
+    ReferenceTypeLabelsResponse, ReferenceVersionDetailDto, ReferenceVersionListResponse,
+    RestoreReferenceVersionRequest, UpdateReferenceRequest, UpdateReferenceTypeLabelsRequest,
+    UpdateReferenceVersionRequest,
 };
 use crate::v2_workspace_service::{
     build_workspace_summary_dto, check_sync_finalize_idempotent, collect_sync_prepare_db_snapshot,
@@ -3377,12 +3378,38 @@ impl AppState {
         query: ListReferencesQuery,
     ) -> Result<ReferenceListResponse, ApiError> {
         // Phase 1: Pure SQLite snapshot + CAS handles under brief lock (0 image header reads!)
-        let (raw_sets, known_chars) = {
+        let (raw_sets, known_chars, type_labels) = {
             let engine = self.lock_engine()?;
             snapshot_all_references(&engine)?
         };
         // Phase 2: Lock-free 64 KiB header dimension probing & filtering
-        Ok(filter_and_build_reference_list(raw_sets, known_chars, &query))
+        Ok(filter_and_build_reference_list(
+            raw_sets,
+            known_chars,
+            type_labels,
+            &query,
+        ))
+    }
+
+    pub fn get_reference_type_labels_v2(&self) -> Result<ReferenceTypeLabelsResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let labels = engine.db().get_reference_type_labels()?;
+        Ok(ReferenceTypeLabelsResponse {
+            labels,
+            defaults: vault_core::VaultDb::default_reference_type_labels(),
+        })
+    }
+
+    pub fn update_reference_type_labels_v2(
+        &self,
+        req: UpdateReferenceTypeLabelsRequest,
+    ) -> Result<ReferenceTypeLabelsResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let labels = engine.db().set_reference_type_labels(&req.labels)?;
+        Ok(ReferenceTypeLabelsResponse {
+            labels,
+            defaults: vault_core::VaultDb::default_reference_type_labels(),
+        })
     }
 
     pub fn create_reference_v2(

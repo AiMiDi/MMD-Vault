@@ -1,5 +1,5 @@
 import type { CategoryRecord, ReferenceSetDto, UpdateReferenceRequest } from '../types/models';
-import { referenceTypeMeta } from './format';
+import { referenceTypeMeta, type ReferenceTypeLabelMap } from './format';
 
 export function parseTagInput(raw: string) {
   return [
@@ -143,6 +143,7 @@ export function filterReferences(
   index: ReferenceIndex,
   f: ReferenceFilter,
   sort: ReferenceSort,
+  typeLabels?: ReferenceTypeLabelMap | null,
 ) {
   const query = f.query.trim().toLowerCase();
   const group = f.category === '' ? index.ungrouped : index.groups.get(f.category ?? '');
@@ -160,7 +161,7 @@ export function filterReferences(
         r.characterName,
         r.skinName,
         r.refType,
-        referenceTypeMeta(r.refType).label,
+        referenceTypeMeta(r.refType, typeLabels).label,
         r.notes,
         ...r.tags,
         ...r.images.map((i) => i.fileName),

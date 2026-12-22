@@ -1484,7 +1484,13 @@ export interface ReferenceListResponse {
   skins: string[];
   skinsByCharacter: Record<string, string[]>;
   refTypes: string[];
+  refTypeLabels?: Record<string, string>;
   allTags: string[];
+}
+
+export interface ReferenceTypeLabelsResponse {
+  labels: Record<string, string>;
+  defaults: Record<string, string>;
 }
 
 export interface ReferenceListQuery {

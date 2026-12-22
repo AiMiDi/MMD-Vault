@@ -147,7 +147,22 @@ pub struct ReferenceListResponse {
     pub skins: Vec<String>,
     pub skins_by_character: BTreeMap<String, Vec<String>>,
     pub ref_types: Vec<String>,
+    #[serde(default)]
+    pub ref_type_labels: BTreeMap<String, String>,
     pub all_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReferenceTypeLabelsRequest {
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceTypeLabelsResponse {
+    pub labels: BTreeMap<String, String>,
+    pub defaults: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,14 +565,15 @@ pub fn snapshot_single_reference(
     })
 }
 
-/// Snapshots ALL `kind = 'reference'` assets + known character names under a brief SQLite lock.
+/// Snapshots ALL `kind = 'reference'` assets, known character names, and custom type labels under a brief SQLite lock.
 pub fn snapshot_all_references(
     engine: &VaultEngine,
-) -> Result<(Vec<RawReferenceSnapshot>, Vec<String>), ApiError> {
+) -> Result<(Vec<RawReferenceSnapshot>, Vec<String>, BTreeMap<String, String>), ApiError> {
     let db = engine.db();
     let all_assets = db.list_assets()?;
     let meta_map = db.list_all_reference_meta()?;
     let known_chars = db.list_character_names()?;
+    let type_labels = db.get_reference_type_labels()?;
 
     let mut out = Vec::new();
     for asset in all_assets {
@@ -612,7 +628,7 @@ pub fn snapshot_all_references(
         });
     }
 
-    Ok((out, known_chars))
+    Ok((out, known_chars, type_labels))
 }
 
 /// Lock-free hydration of reference image files (reads at most 64 KiB header per image!).
@@ -736,10 +752,11 @@ pub fn hydrate_reference_version_detail(
     }
 }
 
-/// Applies query filters & builds facet arrays (`characters`, `skins`, `skinsByCharacter`, `refTypes`, `allTags`) lock-free.
+/// Applies query filters & builds facet arrays (`characters`, `skins`, `skinsByCharacter`, `refTypes`, `refTypeLabels`, `allTags`) lock-free.
 pub fn filter_and_build_reference_list(
     raw_sets: Vec<RawReferenceSnapshot>,
     known_characters: Vec<String>,
+    ref_type_labels: BTreeMap<String, String>,
     query: &ListReferencesQuery,
 ) -> ReferenceListResponse {
     let mut all_hydrated: Vec<ReferenceSetDto> =
@@ -835,7 +852,14 @@ pub fn filter_and_build_reference_list(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| VaultDb::normalize_ref_type(Some(s)));
+        .map(|s| {
+            let lower = s.to_lowercase();
+            ref_type_labels
+                .iter()
+                .find(|(_, label)| label.to_lowercase() == lower)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| VaultDb::normalize_ref_type(Some(s)))
+        });
     let tag_lower = query
         .tag
         .as_deref()
@@ -881,15 +905,20 @@ pub fn filter_and_build_reference_list(
                 }
             }
             if let Some(ref q) = q_lower {
-                let hit = r.title.to_ascii_lowercase().contains(q)
-                    || r.character_name.to_ascii_lowercase().contains(q)
-                    || r.skin_name.to_ascii_lowercase().contains(q)
-                    || r.notes.to_ascii_lowercase().contains(q)
-                    || r.ref_type.to_ascii_lowercase().contains(q)
-                    || r.tags.iter().any(|t| t.to_ascii_lowercase().contains(q))
+                let type_label_lower = ref_type_labels
+                    .get(&r.ref_type)
+                    .map(|l| l.to_lowercase())
+                    .unwrap_or_default();
+                let hit = r.title.to_lowercase().contains(q)
+                    || r.character_name.to_lowercase().contains(q)
+                    || r.skin_name.to_lowercase().contains(q)
+                    || r.notes.to_lowercase().contains(q)
+                    || r.ref_type.to_lowercase().contains(q)
+                    || type_label_lower.contains(q)
+                    || r.tags.iter().any(|t| t.to_lowercase().contains(q))
                     || r.images
                         .iter()
-                        .any(|i| i.file_name.to_ascii_lowercase().contains(q));
+                        .any(|i| i.file_name.to_lowercase().contains(q));
                 if !hit {
                     return false;
                 }
@@ -906,6 +935,7 @@ pub fn filter_and_build_reference_list(
         skins: skin_set.into_iter().collect(),
         skins_by_character,
         ref_types,
+        ref_type_labels,
         all_tags: tag_set.into_iter().collect(),
     }
 }

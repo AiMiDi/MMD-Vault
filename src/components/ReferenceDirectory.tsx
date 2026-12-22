@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   Images,
   Library,
+  Pencil,
   Search,
   Tag,
   UserRound,
@@ -21,7 +22,7 @@ import type {
   ReferenceSetDto,
   UpdateReferenceRequest,
 } from '../types/models';
-import { REFERENCE_TYPE_OPTIONS } from '../utils/format';
+import { getReferenceTypeOptions, type ReferenceTypeLabelMap } from '../utils/format';
 import {
   allRefs,
   batchPatch,
@@ -39,6 +40,7 @@ type DirectoryProps = {
   filters: ReferenceFilter;
   onChange: (filter: ReferenceFilter, folders?: boolean) => void;
   onCreateGroup?: (req: CreateCategoryRequest) => Promise<CategoryRecord | null>;
+  onRenameGroup?: (categoryId: string, name: string) => Promise<void> | void;
 };
 
 export function ReferenceDirectory({
@@ -48,6 +50,7 @@ export function ReferenceDirectory({
   filters,
   onChange,
   onCreateGroup,
+  onRenameGroup,
 }: DirectoryProps) {
   const [tab, setTab] = useState('角色');
   const [query, setQuery] = useState('');
@@ -57,6 +60,9 @@ export function ReferenceDirectory({
   const [parent, setParent] = useState('');
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
+  const [renamingGroup, setRenamingGroup] = useState<{ id: string; name: string } | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
   const match = (s: string) => s.toLowerCase().includes(query.trim().toLowerCase());
   const choose = (changes: Partial<ReferenceFilter>) => onChange({ ...filters, ...changes });
   const all = filters === allRefs;
@@ -85,6 +91,18 @@ export function ReferenceDirectory({
       choose({ category: created.id });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function submitRenameGroup() {
+    if (!onRenameGroup || !renamingGroup || !renameValue.trim() || renamingBusy) return;
+    setRenamingBusy(true);
+    try {
+      await onRenameGroup(renamingGroup.id, renameValue.trim());
+      setRenamingGroup(null);
+      setRenameValue('');
+    } finally {
+      setRenamingBusy(false);
     }
   }
 
@@ -294,6 +312,22 @@ export function ReferenceDirectory({
                     <span>{query.trim() ? cat.label : cat.name}</span>
                     <small>{index.groups.get(cat.id)?.size}</small>
                   </button>
+                  {onRenameGroup && (
+                    <button
+                      type="button"
+                      className="p-1 rounded text-[#7F8CA5] hover:text-white hover:bg-[#222C3B] shrink-0"
+                      aria-label={`重命名分组 ${cat.name}`}
+                      title={`重命名分组 ${cat.name}`}
+                      data-testid={`rename-group-btn-${cat.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setRenamingGroup({ id: cat.id, name: cat.name });
+                        setRenameValue(cat.name);
+                      }}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -365,6 +399,44 @@ export function ReferenceDirectory({
           </button>
         </form>
       </ModalShell>
+
+      <ModalShell
+        open={Boolean(renamingGroup)}
+        onClose={() => !renamingBusy && setRenamingGroup(null)}
+        title="重命名分组"
+        maxWidthClass="max-w-md"
+      >
+        <form
+          className="ref-form"
+          data-testid="rename-group-modal"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitRenameGroup();
+          }}
+        >
+          <label>
+            分组名称
+            <input
+              value={renameValue}
+              autoFocus
+              aria-label="新的分组名称"
+              placeholder="输入新的分组名称"
+              onChange={(e) => setRenameValue(e.target.value)}
+            />
+          </label>
+          <p>改名仅更新分组显示名称，已有参考图及子分组关联保持不变。</p>
+          <button
+            className="ref-action ref-blue"
+            disabled={
+              !renameValue.trim() ||
+              renameValue.trim() === renamingGroup?.name ||
+              renamingBusy
+            }
+          >
+            {renamingBusy ? '保存中...' : '保存名称'}
+          </button>
+        </form>
+      </ModalShell>
     </aside>
   );
 }
@@ -419,12 +491,14 @@ export function CharacterFolders({
 export function BatchOrganizer({
   selected,
   index,
+  refTypeLabels,
   onSave,
   onClose,
   onComplete,
 }: {
   selected: ReferenceSetDto[];
   index: ReferenceIndex;
+  refTypeLabels?: ReferenceTypeLabelMap;
   onSave: (
     id: string,
     req: UpdateReferenceRequest,
@@ -433,6 +507,7 @@ export function BatchOrganizer({
   onClose: () => void;
   onComplete: (failed: string[]) => void;
 }) {
+  const typeOptions = useMemo(() => getReferenceTypeOptions(refTypeLabels), [refTypeLabels]);
   const [edits, setEdits] = useState({ character: '', skin: '', type: '', tags: '', group: '' });
   const [progress, setProgress] = useState<number | null>(null);
   const changes = useMemo(
@@ -493,7 +568,7 @@ export function BatchOrganizer({
           设为类型
           <select value={edits.type} onChange={(e) => setEdits({ ...edits, type: e.target.value })}>
             <option value="">保留原类型</option>
-            {REFERENCE_TYPE_OPTIONS.map((o) => (
+            {typeOptions.map((o) => (
               <option key={o.key} value={o.key}>
                 {o.label}
               </option>

@@ -168,6 +168,8 @@ pub fn run_tauri_desktop(
             tauri_commands::set_asset_categories_v2,
             tauri_commands::batch_assign_category_v2,
             tauri_commands::list_references_v2,
+            tauri_commands::get_reference_type_labels_v2,
+            tauri_commands::update_reference_type_labels_v2,
             tauri_commands::create_reference_v2,
             tauri_commands::upload_reference_image_v2,
             tauri_commands::update_reference_v2,
@@ -4657,5 +4659,244 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(ver_after["ok"], true);
         assert_eq!(ver_after["checkedBlobs"].as_u64().unwrap(), blobs_before);
+    }
+
+    #[tokio::test]
+    async fn reference_type_labels_rename_preserves_refs_filtering_settings_and_restart_persistence() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // 1. Default reference type labels include outfit -> 服装细节
+        let (st, initial_labels) =
+            json_request(&app, "GET", "/api/v2/references/type-labels", None).await;
+        assert_eq!(st, StatusCode::OK, "get type-labels failed: {initial_labels}");
+        assert_eq!(initial_labels["labels"]["outfit"], "服装细节");
+        assert_eq!(initial_labels["defaults"]["outfit"], "服装细节");
+
+        // 2. Create custom category + existing outfit & turnaround reference sets + upload image
+        let (st, cat) = json_request(
+            &app,
+            "POST",
+            "/api/v2/categories",
+            Some(json!({ "name": "原分组", "color": "#38bdf8" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create category failed: {cat}");
+        let cat_id = cat["id"].as_str().unwrap().to_string();
+
+        let (st, outfit_ref) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "信浓礼服实拍",
+                "characterName": "信浓",
+                "skinName": "礼服",
+                "refType": "outfit",
+                "tags": ["比例", "涂装"],
+                "categoryIds": [cat_id]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create outfit ref failed: {outfit_ref}");
+        let outfit_id = outfit_ref["assetId"].as_str().unwrap().to_string();
+
+        let upload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v2/references/{outfit_id}/images?fileName=figure_front.png"))
+                    .body(Body::from(minimal_png_bytes(64, 64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::CREATED);
+
+        let (st, turn_ref) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "信浓三视图",
+                "characterName": "信浓",
+                "refType": "turnaround"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create turnaround ref failed: {turn_ref}");
+
+        // 3. Reject empty, unknown, and duplicate label updates
+        let (st, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/references/type-labels",
+            Some(json!({ "labels": { "outfit": "   " } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/references/type-labels",
+            Some(json!({ "labels": { "unknown_key": "测试" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/references/type-labels",
+            Some(json!({ "labels": { "outfit": "三视图" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // 4. Rename "outfit" ("服装细节") -> "手办参考"
+        let (st, updated_labels) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/references/type-labels",
+            Some(json!({ "labels": { "outfit": "手办参考" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rename type-labels failed: {updated_labels}");
+        assert_eq!(updated_labels["labels"]["outfit"], "手办参考");
+        assert_eq!(updated_labels["defaults"]["outfit"], "服装细节");
+        assert_eq!(updated_labels["labels"]["turnaround"], "三视图");
+
+        // 5. Existing reference set keeps canonical refType="outfit", images, and categoryIds
+        let (st, list_all) = json_request(&app, "GET", "/api/v2/references", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_all["refTypeLabels"]["outfit"], "手办参考");
+        let existing = list_all["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["assetId"] == outfit_id)
+            .expect("existing outfit ref must remain listed");
+        assert_eq!(existing["refType"], "outfit");
+        assert_eq!(existing["imageCount"], 1);
+        assert_eq!(existing["categoryIds"], json!([cat_id]));
+
+        // 6. Filtering by canonical key, renamed display name, and keyword search all match
+        let (st, by_key) =
+            json_request(&app, "GET", "/api/v2/references?refType=outfit", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(by_key["references"].as_array().unwrap().len(), 1);
+        assert_eq!(by_key["references"][0]["assetId"], outfit_id);
+
+        let (st, by_renamed_label) = json_request(
+            &app,
+            "GET",
+            "/api/v2/references?refType=%E6%89%8B%E5%8A%9E%E5%8F%82%E8%80%83",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(by_renamed_label["references"].as_array().unwrap().len(), 1);
+        assert_eq!(by_renamed_label["references"][0]["assetId"], outfit_id);
+
+        let (st, by_query) = json_request(
+            &app,
+            "GET",
+            "/api/v2/references?q=%E6%89%8B%E5%8A%9E%E5%8F%82%E8%80%83",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(by_query["references"].as_array().unwrap().len(), 1);
+        assert_eq!(by_query["references"][0]["assetId"], outfit_id);
+
+        // 7. Creating a new reference using the renamed label normalizes to canonical "outfit"
+        let (st, new_figure_ref) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({
+                "title": "信浓手办背面",
+                "characterName": "信浓",
+                "refType": "手办参考"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create with renamed label failed: {new_figure_ref}");
+        assert_eq!(new_figure_ref["refType"], "outfit");
+
+        // 8. Renaming custom group preserves associations and categoryId filter
+        let (st, renamed_cat) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/categories/{cat_id}"),
+            Some(json!({ "name": "手办专项组" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rename category failed: {renamed_cat}");
+        assert_eq!(renamed_cat["name"], "手办专项组");
+
+        let (st, by_cat) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/references?categoryId={cat_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(by_cat["references"].as_array().unwrap().len(), 1);
+        assert_eq!(by_cat["references"][0]["assetId"], outfit_id);
+
+        // 9. Saving general AppSettings must NOT overwrite referenceTypeLabels
+        let (st, current_settings) = json_request(&app, "GET", "/api/settings", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = json_request(&app, "PUT", "/api/settings", Some(current_settings)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, labels_after_settings) =
+            json_request(&app, "GET", "/api/v2/references/type-labels", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(labels_after_settings["labels"]["outfit"], "手办参考");
+
+        // 10. Simulate server restart / page reload -> custom label and associations persist
+        drop(app);
+        drop(state);
+
+        let reopened_state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        let reopened_app = http_server::build_router(reopened_state, None);
+
+        let (st, persisted_labels) =
+            json_request(&reopened_app, "GET", "/api/v2/references/type-labels", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(persisted_labels["labels"]["outfit"], "手办参考");
+
+        let (st, persisted_list) =
+            json_request(&reopened_app, "GET", "/api/v2/references?refType=outfit", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(persisted_list["refTypeLabels"]["outfit"], "手办参考");
+        assert_eq!(persisted_list["references"].as_array().unwrap().len(), 2);
+
+        // 11. Restoring back to default removes override cleanly
+        let (st, reset_labels) = json_request(
+            &reopened_app,
+            "PUT",
+            "/api/v2/references/type-labels",
+            Some(json!({ "labels": { "outfit": "服装细节" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reset_labels["labels"]["outfit"], "服装细节");
     }
 }

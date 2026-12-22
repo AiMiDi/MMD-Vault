@@ -3064,6 +3064,9 @@ impl VaultDb {
         if let Some(v) = raw.remove("autoPushToNas") {
             settings.auto_push_to_nas = v == "true" || v == "1";
         }
+        // Keep reference type display label overrides managed via dedicated endpoints so saving
+        // general Settings never clobbers custom reference category names.
+        raw.remove(Self::REFERENCE_TYPE_LABELS_SETTING_KEY);
         settings.extra = raw;
         Ok(settings)
     }
@@ -3102,6 +3105,9 @@ impl VaultDb {
             },
         )?;
         for (k, v) in &settings.extra {
+            if k == Self::REFERENCE_TYPE_LABELS_SETTING_KEY {
+                continue;
+            }
             self.set_setting(k, v)?;
         }
         Ok(())
@@ -4307,6 +4313,98 @@ impl VaultDb {
         Ok((var.id.clone(), var.id))
     }
 
+    pub const REFERENCE_TYPE_LABELS_SETTING_KEY: &'static str = "referenceTypeLabels";
+
+    pub const CANONICAL_REFERENCE_TYPE_DEFAULTS: &'static [(&'static str, &'static str)] = &[
+        ("turnaround", "三视图"),
+        ("concept", "角色设定"),
+        ("outfit", "服装细节"),
+        ("hair", "发型参考"),
+        ("face", "五官表情"),
+        ("prop", "道具配饰"),
+        ("other", "其他"),
+    ];
+
+    pub fn default_reference_type_labels() -> std::collections::BTreeMap<String, String> {
+        Self::CANONICAL_REFERENCE_TYPE_DEFAULTS
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    /// Returns the effective display label map for all canonical reference types,
+    /// merging any user-customized names persisted in `settings['referenceTypeLabels']`.
+    pub fn get_reference_type_labels(&self) -> VaultResult<std::collections::BTreeMap<String, String>> {
+        let mut labels = Self::default_reference_type_labels();
+        if let Some(raw_json) = self.get_setting(Self::REFERENCE_TYPE_LABELS_SETTING_KEY)? {
+            if let Ok(overrides) =
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw_json)
+            {
+                for (k, v) in overrides {
+                    let clean_key = k.trim().to_ascii_lowercase();
+                    let clean_val = v.trim();
+                    if labels.contains_key(&clean_key) && !clean_val.is_empty() {
+                        labels.insert(clean_key, clean_val.to_string());
+                    }
+                }
+            }
+        }
+        Ok(labels)
+    }
+
+    /// Validates and persists custom display names for canonical reference types in `settings`.
+    /// Canonical keys in `reference_meta.ref_type` remain unchanged so existing references,
+    /// filters, and links stay intact.
+    pub fn set_reference_type_labels(
+        &self,
+        requested: &std::collections::BTreeMap<String, String>,
+    ) -> VaultResult<std::collections::BTreeMap<String, String>> {
+        let defaults = Self::default_reference_type_labels();
+        let mut effective = self.get_reference_type_labels()?;
+
+        for (raw_key, raw_val) in requested {
+            let key = raw_key.trim().to_ascii_lowercase();
+            if !defaults.contains_key(&key) {
+                return Err(VaultError::InvalidArgument(format!(
+                    "Unknown reference type key: '{raw_key}'"
+                )));
+            }
+            let val = raw_val.trim();
+            if val.is_empty() {
+                return Err(VaultError::InvalidArgument(format!(
+                    "分类名称不能为空 ({key})"
+                )));
+            }
+            if val.chars().count() > 32 {
+                return Err(VaultError::InvalidArgument(format!(
+                    "分类名称过长（最多 32 个字符）: '{val}'"
+                )));
+            }
+            effective.insert(key, val.to_string());
+        }
+
+        // Prevent duplicate display labels across distinct reference type keys
+        let mut seen_lower: HashMap<String, String> = HashMap::new();
+        for (key, label) in &effective {
+            let norm = label.to_lowercase();
+            if let Some(other_key) = seen_lower.insert(norm, key.clone()) {
+                return Err(VaultError::Conflict(format!(
+                    "分类名称重复：'{label}' 同时被 '{other_key}' 与 '{key}' 使用"
+                )));
+            }
+        }
+
+        let mut overrides = std::collections::BTreeMap::new();
+        for (k, v) in &effective {
+            if defaults.get(k).map(String::as_str) != Some(v.as_str()) {
+                overrides.insert(k.clone(), v.clone());
+            }
+        }
+        let json = serde_json::to_string(&overrides)?;
+        self.set_setting(Self::REFERENCE_TYPE_LABELS_SETTING_KEY, &json)?;
+        Ok(effective)
+    }
+
     /// Normalizes a reference image set type into one of the canonical values.
     pub fn normalize_ref_type(raw: Option<&str>) -> String {
         match raw
@@ -4324,6 +4422,21 @@ impl VaultDb {
             "other" | "其他" => "other".to_string(),
             _ => "concept".to_string(),
         }
+    }
+
+    /// Normalizes a reference type against BOTH custom persisted display names and canonical keys/aliases.
+    pub fn normalize_ref_type_with_labels(&self, raw: Option<&str>) -> String {
+        if let Some(clean) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = clean.to_lowercase();
+            if let Ok(labels) = self.get_reference_type_labels() {
+                for (key, label) in labels {
+                    if label.to_lowercase() == lower {
+                        return key;
+                    }
+                }
+            }
+        }
+        Self::normalize_ref_type(raw)
     }
 
     /// Creates a fresh standalone `kind = "reference"` asset backed by `_参考图库/参考图集`
@@ -4385,7 +4498,7 @@ impl VaultDb {
             params![id, clean_title, origin, now],
         )?;
 
-        let clean_type = Self::normalize_ref_type(ref_type);
+        let clean_type = self.normalize_ref_type_with_labels(ref_type);
         self.upsert_reference_meta(
             &id,
             &clean_type,
@@ -4405,7 +4518,7 @@ impl VaultDb {
         notes: &str,
     ) -> VaultResult<ReferenceMetaRecord> {
         let now = Utc::now().to_rfc3339();
-        let clean_type = Self::normalize_ref_type(Some(ref_type));
+        let clean_type = self.normalize_ref_type_with_labels(Some(ref_type));
         let clean_char = character_name.trim().to_string();
         let clean_skin = skin_name.trim().to_string();
         let clean_notes = notes.trim().to_string();
@@ -4544,7 +4657,7 @@ impl VaultDb {
 
         let existing_meta = self.get_reference_meta(&asset_id)?;
         let final_type = ref_type
-            .map(|s| Self::normalize_ref_type(Some(s)))
+            .map(|s| self.normalize_ref_type_with_labels(Some(s)))
             .or_else(|| existing_meta.as_ref().map(|m| m.ref_type.clone()))
             .unwrap_or_else(|| "concept".to_string());
         let final_char = character_name

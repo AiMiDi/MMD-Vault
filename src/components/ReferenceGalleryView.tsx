@@ -15,6 +15,7 @@ import {
   Loader2,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -70,9 +71,11 @@ import type {
 import {
   formatBytes,
   formatRelativeTime,
+  getReferenceTypeOptions,
   REFERENCE_TYPE_OPTIONS,
   referenceTypeMeta,
   shortHash,
+  type ReferenceTypeLabelMap,
 } from '../utils/format';
 
 interface ReferenceGalleryViewProps {
@@ -81,8 +84,13 @@ interface ReferenceGalleryViewProps {
   knownCharacters: string[];
   knownSkinsByCharacter?: Record<string, string[]>;
   categories: CategoryRecord[];
+  refTypeLabels?: ReferenceTypeLabelMap;
+  onUpdateRefTypeLabels?: (
+    labels: Record<string, string>,
+  ) => Promise<Record<string, string> | null>;
   onRefresh: () => void;
   onCreateGroup?: (req: CreateCategoryRequest) => Promise<CategoryRecord | null>;
+  onRenameGroup?: (categoryId: string, name: string) => Promise<void> | void;
   onCreateReference: (
     req: CreateReferenceRequest,
     files: File[],
@@ -132,8 +140,11 @@ export function ReferenceGalleryView({
   knownCharacters,
   knownSkinsByCharacter = {},
   categories,
+  refTypeLabels,
+  onUpdateRefTypeLabels,
   onRefresh,
   onCreateGroup,
+  onRenameGroup,
   onCreateReference,
   onUploadImage,
   onUpdateReference,
@@ -155,10 +166,11 @@ export function ReferenceGalleryView({
   const [batch, setBatch] = useState<ReferenceSetDto[] | null>(null);
   const [notice, setNotice] = useState('');
   const gridRef = useRef<HTMLDivElement>(null);
+  const typeOptions = useMemo(() => getReferenceTypeOptions(refTypeLabels), [refTypeLabels]);
   const index = useMemo(() => indexReferences(references, categories), [references, categories]);
   const { results: filteredReferences, typeCounts } = useMemo(
-    () => filterReferences(references, index, filters, sort),
-    [references, index, filters, sort],
+    () => filterReferences(references, index, filters, sort, refTypeLabels),
+    [references, index, filters, sort, refTypeLabels],
   );
   const selectedIds = useMemo(() => new Set(selection), [selection]);
   const selected = selection ? filteredReferences.filter((r) => selectedIds.has(r.assetId)) : [];
@@ -208,6 +220,63 @@ export function ReferenceGalleryView({
   if (filters.untagged) activeChips.push(['无标签', { untagged: false }]);
   for (const tag of filters.tags)
     activeChips.push(['#' + tag, { tags: filters.tags.filter((t) => t !== tag) }]);
+
+  // Reference type display-name customization state
+  const [typeLabelsModalOpen, setTypeLabelsModalOpen] = useState(false);
+  const [typeLabelDrafts, setTypeLabelDrafts] = useState<Record<string, string>>({});
+  const [savingTypeLabels, setSavingTypeLabels] = useState(false);
+  const [typeLabelsError, setTypeLabelsError] = useState('');
+
+  const openTypeLabelsModal = () => {
+    const next: Record<string, string> = {};
+    for (const opt of typeOptions) {
+      next[opt.key] = opt.label;
+    }
+    setTypeLabelDrafts(next);
+    setTypeLabelsError('');
+    setTypeLabelsModalOpen(true);
+  };
+
+  const handleSaveTypeLabels = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateRefTypeLabels || savingTypeLabels) return;
+    const payload: Record<string, string> = {};
+    const seen = new Map<string, string>();
+    for (const opt of REFERENCE_TYPE_OPTIONS) {
+      const value = (typeLabelDrafts[opt.key] ?? opt.label).trim();
+      if (!value) {
+        setTypeLabelsError(`「${opt.label}」的分类名称不能为空`);
+        return;
+      }
+      if ([...value].length > 32) {
+        setTypeLabelsError(`分类名称「${value}」长度不能超过 32 个字符`);
+        return;
+      }
+      const lower = value.toLowerCase();
+      const prevKey = seen.get(lower);
+      if (prevKey && prevKey !== opt.key) {
+        setTypeLabelsError(`分类名称「${value}」与其他分类重复`);
+        return;
+      }
+      seen.set(lower, opt.key);
+      payload[opt.key] = value;
+    }
+    setSavingTypeLabels(true);
+    setTypeLabelsError('');
+    try {
+      const saved = await onUpdateRefTypeLabels(payload);
+      if (saved) {
+        setTypeLabelsModalOpen(false);
+        setNotice('已保存参考图分类名称');
+      } else {
+        setTypeLabelsError('保存分类名称失败，请检查输入后重试');
+      }
+    } catch (err) {
+      setTypeLabelsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingTypeLabels(false);
+    }
+  };
 
   // Create/Upload modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -825,6 +894,7 @@ export function ReferenceGalleryView({
             folders={folders}
             filters={filters}
             onCreateGroup={onCreateGroup}
+            onRenameGroup={onRenameGroup}
             onChange={(next, albums) => {
               navigate(next, albums);
               if (window.innerWidth <= 820) setDirectoryOpen(false);
@@ -912,7 +982,7 @@ export function ReferenceGalleryView({
                 <button aria-pressed={!filters.type} onClick={() => filter({ type: '' })}>
                   全部
                 </button>
-                {REFERENCE_TYPE_OPTIONS.map((opt) => (
+                {typeOptions.map((opt) => (
                   <button
                     key={opt.key}
                     aria-pressed={filters.type === opt.key}
@@ -923,6 +993,19 @@ export function ReferenceGalleryView({
                   </button>
                 ))}
               </div>
+              {onUpdateRefTypeLabels && (
+                <button
+                  type="button"
+                  data-testid="reference-edit-type-labels-btn"
+                  className="ref-action"
+                  title="修改参考图分类显示名称（保留已有图集关联）"
+                  aria-label="修改分类名称"
+                  onClick={openTypeLabelsModal}
+                >
+                  <Pencil size={14} />
+                  改名
+                </button>
+              )}
               <select
                 aria-label="参考图排序"
                 className="ref-action"
@@ -1053,7 +1136,7 @@ export function ReferenceGalleryView({
             ) : (
               <div className="ref-grid">
                 {filteredReferences.map((ref) => {
-                  const typeMeta = referenceTypeMeta(ref.refType);
+                  const typeMeta = referenceTypeMeta(ref.refType, refTypeLabels);
                   const cover = ref.coverUrl || ref.previewImages[0] || ref.images[0]?.url || null;
                   const isAppending = appendingAssetId === ref.assetId;
                   const catBadges = ref.categoryIds
@@ -1238,6 +1321,7 @@ export function ReferenceGalleryView({
         <BatchOrganizer
           selected={batch}
           index={index}
+          refTypeLabels={refTypeLabels}
           onSave={onUpdateReference}
           onClose={() => setBatch(null)}
           onComplete={(failed) => {
@@ -1413,7 +1497,7 @@ export function ReferenceGalleryView({
               <div className="space-y-1.5">
                 <span className="text-[11.5px] font-medium text-[#B8C2D6]">参考类型</span>
                 <div className="flex flex-wrap gap-1.5">
-                  {REFERENCE_TYPE_OPTIONS.map((opt) => (
+                  {typeOptions.map((opt) => (
                     <button
                       key={opt.key}
                       type="button"
@@ -1585,9 +1669,9 @@ export function ReferenceGalleryView({
           <div className="shrink-0 px-3 py-2 bg-[#12161F] border-b border-[#232A38] flex flex-wrap items-center justify-between gap-2 select-none">
             <div className="flex items-center gap-2.5 min-w-0">
               <span
-                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold shrink-0 ${referenceTypeMeta(activeSet.refType).badgeClass}`}
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold shrink-0 ${referenceTypeMeta(activeSet.refType, refTypeLabels).badgeClass}`}
               >
-                {referenceTypeMeta(activeSet.refType).label}
+                {referenceTypeMeta(activeSet.refType, refTypeLabels).label}
               </span>
               <h2 className="text-[14px] font-semibold text-[#F1F4FA] truncate">
                 {activeSet.title}
@@ -2503,7 +2587,7 @@ export function ReferenceGalleryView({
                       aria-label="编辑参考类型"
                       className="w-full h-8 px-2.5 rounded-lg bg-[#0D1016] border border-[#262E3F] text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
                     >
-                      {REFERENCE_TYPE_OPTIONS.map((opt) => (
+                      {typeOptions.map((opt) => (
                         <option key={opt.key} value={opt.key} className="bg-[#14171D]">
                           {opt.label}
                         </option>
@@ -2609,6 +2693,110 @@ export function ReferenceGalleryView({
           </div>
         </div>
       )}
+      <ModalShell
+        open={typeLabelsModalOpen}
+        onClose={() => !savingTypeLabels && setTypeLabelsModalOpen(false)}
+        title="修改参考图分类名称"
+        maxWidthClass="max-w-lg"
+      >
+        <form
+          data-testid="reference-type-labels-modal"
+          onSubmit={handleSaveTypeLabels}
+          className="space-y-3 text-[12.5px] text-[#cad3e4]"
+        >
+          <p className="text-[11.5px] text-[#8E98AC] leading-relaxed">
+            修改的是参考图分类的显示名称，已有参考图集、关联关系与筛选记录均会自动保留。
+          </p>
+          <div className="space-y-2 max-h-[52vh] overflow-y-auto pr-1">
+            {REFERENCE_TYPE_OPTIONS.map((opt) => {
+              const currentVal = typeLabelDrafts[opt.key] ?? opt.label;
+              const isModified = currentVal.trim() !== opt.label;
+              return (
+                <div
+                  key={opt.key}
+                  className="grid grid-cols-[112px_1fr_auto] items-center gap-2"
+                >
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[12px] text-[#DCE4F5] font-medium truncate">
+                      {opt.label}
+                    </span>
+                    <span className="font-mono text-[10px] text-[#6E788E] truncate">
+                      {opt.key}
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={32}
+                    data-testid={`ref-type-label-input-${opt.key}`}
+                    aria-label={`${opt.label} 分类名称`}
+                    value={currentVal}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTypeLabelDrafts((prev) => ({ ...prev, [opt.key]: val }));
+                      if (typeLabelsError) setTypeLabelsError('');
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#0D1016] border border-[#262E3F] text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!isModified || savingTypeLabels}
+                    onClick={() => {
+                      setTypeLabelDrafts((prev) => ({ ...prev, [opt.key]: opt.label }));
+                      if (typeLabelsError) setTypeLabelsError('');
+                    }}
+                    className="h-8 px-2 rounded-lg border border-[#2A3346] bg-[#161B26] hover:bg-[#21293A] disabled:opacity-35 text-[11px] text-[#B8C2D6] cursor-pointer"
+                  >
+                    恢复默认
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          {typeLabelsError && (
+            <div
+              role="alert"
+              className="rounded-lg bg-rose-500/12 border border-rose-500/40 px-3 py-2 text-[11.5px] text-rose-200"
+            >
+              {typeLabelsError}
+            </div>
+          )}
+          <div className="pt-2 border-t border-[#222836] flex items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={savingTypeLabels}
+              onClick={() => {
+                const defaults: Record<string, string> = {};
+                for (const opt of REFERENCE_TYPE_OPTIONS) {
+                  defaults[opt.key] = opt.label;
+                }
+                setTypeLabelDrafts(defaults);
+                setTypeLabelsError('');
+              }}
+              className="ref-action"
+            >
+              全部恢复默认
+            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={savingTypeLabels}
+                onClick={() => setTypeLabelsModalOpen(false)}
+                className="ref-action"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                data-testid="reference-type-labels-save-btn"
+                disabled={savingTypeLabels}
+                className="ref-action ref-blue"
+              >
+                {savingTypeLabels ? '保存中…' : '保存分类名称'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </ModalShell>
       <ModalShell
         open={deleteTarget !== null}
         onClose={() => !deleting && setDeleteTarget(null)}

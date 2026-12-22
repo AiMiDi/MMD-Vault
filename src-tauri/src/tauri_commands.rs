@@ -35,9 +35,9 @@ use crate::v2_parts::{
 use crate::v2_preview3d::{Preview3dQuery, Preview3dResponse};
 use crate::v2_references::{
     CreateReferenceRequest, CreateReferenceVersionRequest, ListReferencesQuery,
-    ReferenceListResponse, ReferenceSetDto, ReferenceVersionDetailDto,
+    ReferenceListResponse, ReferenceSetDto, ReferenceTypeLabelsResponse, ReferenceVersionDetailDto,
     ReferenceVersionListResponse, RestoreReferenceVersionRequest, UpdateReferenceRequest,
-    UpdateReferenceVersionRequest,
+    UpdateReferenceTypeLabelsRequest, UpdateReferenceVersionRequest,
 };
 use crate::v2_workspace_service::{
     drain_outbox_to_remote, probe_remote_verification_context, probe_workspace_remote_contexts,
@@ -976,6 +976,23 @@ pub async fn list_references_v2(
 ) -> Result<ReferenceListResponse, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.list_references_v2(query.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn get_reference_type_labels_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<ReferenceTypeLabelsResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_reference_type_labels_v2()).await
+}
+
+#[tauri::command]
+pub async fn update_reference_type_labels_v2(
+    state: State<'_, Arc<AppState>>,
+    request: UpdateReferenceTypeLabelsRequest,
+) -> Result<ReferenceTypeLabelsResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.update_reference_type_labels_v2(request)).await
 }
 
 #[tauri::command]

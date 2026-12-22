@@ -210,15 +210,36 @@ export const REFERENCE_TYPE_OPTIONS: Array<{
   },
 ];
 
-export function referenceTypeMeta(refType: string | null | undefined) {
+export type ReferenceTypeLabelMap = Partial<Record<string, string>>;
+
+export function getReferenceTypeOptions(labelOverrides?: ReferenceTypeLabelMap | null) {
+  return REFERENCE_TYPE_OPTIONS.map((item) => {
+    const custom = labelOverrides?.[item.key]?.trim();
+    return {
+      ...item,
+      defaultLabel: item.label,
+      label: custom || item.label,
+    };
+  });
+}
+
+export function referenceTypeMeta(
+  refType: string | null | undefined,
+  labelOverrides?: ReferenceTypeLabelMap | null,
+) {
   const key = (refType || 'concept').trim().toLowerCase();
-  return (
+  const base =
     REFERENCE_TYPE_OPTIONS.find((item) => item.key === key) ?? {
       key: 'other' as const,
       label: key || '其他',
       badgeClass: 'bg-slate-500/18 text-slate-300 border-slate-400/35',
-    }
-  );
+    };
+  const custom = labelOverrides?.[base.key]?.trim();
+  return {
+    ...base,
+    defaultLabel: base.label,
+    label: custom || base.label,
+  };
 }
 
 export function assetKindLabel(kind: string | null | undefined): string {

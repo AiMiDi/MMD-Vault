@@ -2815,6 +2815,14 @@ export const vaultApi = {
     for (const [k, v] of Object.entries(rawSkinsByChar)) {
       if (Array.isArray(v)) skinsByCharacter[k] = v.map(String);
     }
+    const rawTypeLabels =
+      data.refTypeLabels && typeof data.refTypeLabels === 'object'
+        ? (data.refTypeLabels as Record<string, unknown>)
+        : {};
+    const refTypeLabels: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawTypeLabels)) {
+      if (typeof v === 'string' && v.trim()) refTypeLabels[k] = v.trim();
+    }
     return {
       references,
       total: Number(data.total ?? references.length),
@@ -2822,7 +2830,55 @@ export const vaultApi = {
       skins: Array.isArray(data.skins) ? data.skins.map(String) : [],
       skinsByCharacter,
       refTypes: Array.isArray(data.refTypes) ? data.refTypes.map(String) : [],
+      refTypeLabels,
       allTags: Array.isArray(data.allTags) ? data.allTags.map(String) : [],
+    };
+  },
+
+  async getReferenceTypeLabels(): Promise<import('../types/models').ReferenceTypeLabelsResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_reference_type_labels_v2',
+      undefined,
+      'GET',
+      '/api/v2/references/type-labels',
+    );
+    const parseMap = (raw: unknown): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (raw && typeof raw === 'object') {
+        for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+        }
+      }
+      return out;
+    };
+    return {
+      labels: parseMap(data.labels),
+      defaults: parseMap(data.defaults),
+    };
+  },
+
+  async updateReferenceTypeLabels(
+    labels: Record<string, string>,
+  ): Promise<import('../types/models').ReferenceTypeLabelsResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'update_reference_type_labels_v2',
+      { request: { labels } },
+      'PUT',
+      '/api/v2/references/type-labels',
+      { labels },
+    );
+    const parseMap = (raw: unknown): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (raw && typeof raw === 'object') {
+        for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+        }
+      }
+      return out;
+    };
+    return {
+      labels: parseMap(data.labels),
+      defaults: parseMap(data.defaults),
     };
   },
 
