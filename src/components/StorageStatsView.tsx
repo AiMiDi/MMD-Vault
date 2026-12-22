@@ -1,5 +1,8 @@
+import { useState } from 'react';
 import {
+  AlertTriangle,
   Blocks,
+  CheckCircle2,
   Database,
   HardDrive,
   Info,
@@ -7,21 +10,58 @@ import {
   Loader2,
   RefreshCw,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
-import type { StorageStatsResponse } from '../types/models';
+import type { GcV2Report, StorageStatsResponse } from '../types/models';
 import { formatBytes, formatNumber } from '../utils/format';
 
 interface StorageStatsViewProps {
   stats: StorageStatsResponse | null;
   loading: boolean;
   onRefresh: () => void;
+  onRunGc?: (dryRun: boolean) => Promise<GcV2Report | null>;
 }
 
 export function StorageStatsView({
   stats,
   loading,
   onRefresh,
+  onRunGc,
 }: StorageStatsViewProps) {
+  const [gcPreview, setGcPreview] = useState<GcV2Report | null>(null);
+  const [gcLastDone, setGcLastDone] = useState<GcV2Report | null>(null);
+  const [gcBusy, setGcBusy] = useState<'preview' | 'execute' | null>(null);
+  const [gcError, setGcError] = useState<string | null>(null);
+
+  const handlePreviewGc = async () => {
+    if (!onRunGc || gcBusy) return;
+    setGcBusy('preview');
+    setGcError(null);
+    setGcLastDone(null);
+    try {
+      const report = await onRunGc(true);
+      setGcPreview(report);
+    } catch (err) {
+      setGcError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGcBusy(null);
+    }
+  };
+
+  const handleExecuteGc = async () => {
+    if (!onRunGc || gcBusy) return;
+    setGcBusy('execute');
+    setGcError(null);
+    try {
+      const report = await onRunGc(false);
+      setGcLastDone(report);
+      setGcPreview(null);
+    } catch (err) {
+      setGcError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGcBusy(null);
+    }
+  };
   if (loading && !stats) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[#8892A6]">
@@ -104,15 +144,33 @@ export function StorageStatsView({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="h-8 px-3 rounded-lg bg-[#1A202B] hover:bg-[#232B3A] disabled:opacity-50 border border-[#2C3547] text-[12px] text-[#DCE2EE] flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#5E9BFF] ${loading ? 'animate-spin' : ''}`} />
-          <span>刷新统计</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {onRunGc && (
+            <button
+              type="button"
+              data-testid="storage-gc-preview-btn"
+              onClick={() => void handlePreviewGc()}
+              disabled={loading || gcBusy !== null}
+              className="h-8 px-3 rounded-lg bg-[#1C2434] hover:bg-[#243047] disabled:opacity-50 border border-[#344A75] text-[12px] text-[#B2CEFF] flex items-center gap-1.5 cursor-pointer"
+            >
+              {gcBusy === 'preview' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5E9BFF]" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5 text-amber-300" />
+              )}
+              <span>{gcBusy === 'preview' ? '正在扫描可回收空间...' : '扫描可回收空间 (GC)'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className="h-8 px-3 rounded-lg bg-[#1A202B] hover:bg-[#232B3A] disabled:opacity-50 border border-[#2C3547] text-[12px] text-[#DCE2EE] flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#5E9BFF] ${loading ? 'animate-spin' : ''}`} />
+            <span>刷新统计</span>
+          </button>
+        </div>
       </div>
 
       {/* Explicit Logical != Reclaimable Warning (§9.8) */}
@@ -120,9 +178,105 @@ export function StorageStatsView({
         <Info className="w-4 h-4 text-[#5E9BFF] shrink-0 mt-0.5" />
         <div>
           <strong>口径说明（逻辑总量 ≠ 删除可释放空间）</strong>：同一文件或数据块在多个角色、分支与历史版本间共享时底层仅存一份。
-          删除单个版本或分支不会立即释放共享对象，仅当所有引用均解除并执行 GC 后才会回收物理空间。
+          删除旧历史版本或已删除分支后，可执行上方「扫描可回收空间 (GC)」预览并安全回收未引用对象、分块与过期导出包，不会影响仍在使用的版本或本机已下载目录。
         </div>
       </div>
+
+      {gcError && (
+        <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[12px] text-rose-200 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <span>GC 执行失败：{gcError}</span>
+        </div>
+      )}
+
+      {gcPreview && (
+        <div
+          data-testid="storage-gc-preview-card"
+          className="rounded-xl bg-[#161B26] border border-amber-500/40 p-4 space-y-3 text-[12px]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-amber-200 flex items-center gap-1.5">
+              <Trash2 className="w-4 h-4 text-amber-300" />
+              <span>
+                GC 预览：可释放{' '}
+                <strong className="font-mono-num">{formatBytes(gcPreview.reclaimableBytes)}</strong>
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setGcPreview(null)}
+                disabled={gcBusy !== null}
+                className="h-7 px-2.5 rounded-lg bg-[#202736] hover:bg-[#293246] text-[11.5px] text-[#CBD3E1] cursor-pointer"
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                data-testid="storage-gc-execute-btn"
+                onClick={() => void handleExecuteGc()}
+                disabled={
+                  gcBusy !== null ||
+                  (gcPreview.reclaimableBytes === 0 &&
+                    gcPreview.candidateVersions === 0 &&
+                    gcPreview.candidateBlobs === 0 &&
+                    gcPreview.candidateChunks === 0)
+                }
+                className="h-7 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-[11.5px] font-semibold text-[#11141A] flex items-center gap-1.5 cursor-pointer"
+              >
+                {gcBusy === 'execute' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>{gcBusy === 'execute' ? '正在回收...' : '确认执行物理回收'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono-num text-[11px] text-[#CBD3E1]">
+            <div className="rounded-lg bg-[#10141D] border border-[#232B3C] p-2">
+              不可达提交：{gcPreview.candidateVersions}
+            </div>
+            <div className="rounded-lg bg-[#10141D] border border-[#232B3C] p-2">
+              待回收对象/分块：{gcPreview.candidateBlobs} / {gcPreview.candidateChunks}
+            </div>
+            <div className="rounded-lg bg-[#10141D] border border-[#232B3C] p-2">
+              磁盘孤儿块：{gcPreview.orphanDiskFiles} ({formatBytes(gcPreview.orphanDiskBytes)})
+            </div>
+            <div className="rounded-lg bg-[#10141D] border border-[#232B3C] p-2">
+              过期导出/孤儿缩略图：
+              {gcPreview.expiredExportFiles + gcPreview.orphanThumbnailFiles} (
+              {formatBytes(gcPreview.expiredExportBytes + gcPreview.orphanThumbnailBytes)})
+            </div>
+          </div>
+
+          {gcPreview.retainedReasons.length > 0 && (
+            <div className="text-[11px] text-[#95A4BE]">
+              当前受保护活根：{gcPreview.retainedReasons.join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+
+      {gcLastDone && (
+        <div
+          data-testid="storage-gc-done-card"
+          className="p-3.5 rounded-xl bg-emerald-500/12 border border-emerald-500/35 text-[12px] text-emerald-200 flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>
+            垃圾回收完成：实际释放{' '}
+            <strong className="font-mono-num">{formatBytes(gcLastDone.reclaimedBytes)}</strong>（清理{' '}
+            {gcLastDone.removedVersions} 个不可达提交、{gcLastDone.removedBlobs} 个对象、
+            {gcLastDone.removedChunks} 个分块
+            {gcLastDone.orphanDiskFiles + gcLastDone.expiredExportFiles + gcLastDone.orphanThumbnailFiles > 0
+              ? `、${gcLastDone.orphanDiskFiles + gcLastDone.expiredExportFiles + gcLastDone.orphanThumbnailFiles} 个残留磁盘文件`
+              : ''}
+            ）。
+          </span>
+        </div>
+      )}
 
       {/* Top 4 Headline KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -174,10 +328,11 @@ export function StorageStatsView({
             <span>数据库与缓存占用</span>
           </div>
           <div className="font-mono-num text-[20px] font-bold text-[#F3F6FB]">
-            {formatBytes(stats.dbAndIndexBytes + stats.cacheBytes)}
+            {formatBytes(stats.dbAndIndexBytes + stats.cacheBytes + (stats.exportsBytes ?? 0))}
           </div>
           <div className="text-[11px] font-mono-num text-[#7B8599]">
             DB {formatBytes(stats.dbAndIndexBytes)} · 缓存 {formatBytes(stats.cacheBytes)}
+            {(stats.exportsBytes ?? 0) > 0 ? ` · 导出 ${formatBytes(stats.exportsBytes ?? 0)}` : ''}
             {stats.workspaceCopiesBytes > 0
               ? ` · 副本 ${formatBytes(stats.workspaceCopiesBytes)}`
               : ''}

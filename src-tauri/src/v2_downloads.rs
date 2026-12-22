@@ -253,8 +253,21 @@ impl DownloadAndRestoreRegistry {
     }
 
     pub fn store_artifact(&self, artifact: ReadyDownloadArtifact) {
+        let mut expired_paths: Vec<PathBuf> = Vec::new();
         if let Ok(mut guard) = self.artifacts.lock() {
+            let now = Utc::now();
+            guard.retain(|_, existing| {
+                if existing.expires_at_dt <= now {
+                    expired_paths.push(existing.file_path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             guard.insert(artifact.download_id.clone(), artifact);
+        }
+        for path in expired_paths {
+            let _ = fs::remove_file(path);
         }
     }
 

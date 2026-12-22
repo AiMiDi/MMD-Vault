@@ -1,9 +1,9 @@
 use crate::api_types::{
     CapabilitiesV2Response, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
     CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
-    DeleteVariantResponse, ExportReleaseHttpRequest, ExportReleaseResponse, GcV2HttpRequest,
-    GenerateThumbnailsRequest, GenerateThumbnailsResponse, ImportSavePointsResponse,
-    LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
+    DeleteVariantResponse, DeleteVersionsV2HttpRequest, ExportReleaseHttpRequest,
+    ExportReleaseResponse, GcV2HttpRequest, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
+    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
     RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
     SetAssetCategoriesHttpResponse, StartAsyncPushResponse, StorageEstimateHttpRequest,
     StorageEstimateHttpResponse, StorageStatsHttpResponse, SyncPullRequest, SyncPullResponse,
@@ -703,6 +703,25 @@ pub async fn gc_vault_v2(
         })
     })
     .await
+}
+
+#[tauri::command]
+pub async fn delete_versions_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: DeleteVersionsV2HttpRequest,
+) -> Result<vault_core::DeleteVersionsReport, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_versions_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn resolve_ai_ref_v2(
+    state: State<'_, Arc<AppState>>,
+    raw_ref: String,
+) -> Result<crate::v2_airef::ResolvedAiRefResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.resolve_ai_ref_v2(&raw_ref)).await
 }
 
 #[tauri::command]

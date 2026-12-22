@@ -67,4 +67,7 @@ pub enum VaultError {
 
     #[error("RELEASE_BLOCKED: {}", reasons.join("; "))]
     ReleaseBlocked { reasons: Vec<String> },
+
+    #[error("PROTECTED_VERSION: {}", details.join("; "))]
+    ProtectedVersion { details: Vec<String> },
 }

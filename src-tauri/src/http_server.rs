@@ -1,14 +1,15 @@
 use crate::api_types::{
     BlobCheckRequest, ChunkCheckRequest, CompareVersionsRequest, CreateCommitV2HttpRequest,
-    CreateRefV2Request, CreateVersionHttpRequest, ExportReleaseHttpRequest, GcV2HttpRequest,
-    GenerateThumbnailsRequest, LaunchExternalRequest, MergePreviewV2Request,
-    RestoreVersionHttpRequest, ScanWorkspaceRequest, SetReleaseHttpRequest,
+    CreateRefV2Request, CreateVersionHttpRequest, DeleteVersionsV2HttpRequest,
+    ExportReleaseHttpRequest, GcV2HttpRequest, GenerateThumbnailsRequest, LaunchExternalRequest,
+    MergePreviewV2Request, RestoreVersionHttpRequest, ScanWorkspaceRequest, SetReleaseHttpRequest,
     StorageEstimateHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
     UpdateVariantHttpRequest,
 };
 use crate::image_meta::content_type_for_path;
 use crate::service::{ApiError, AppState};
 use crate::sync_client;
+use crate::v2_airef::ResolveAiRefRequest;
 use crate::v2_assemblies::{
     BuildAssemblyRequest, CreateAdaptationRequest, ResolveAssemblyRequest, SaveAssemblyRequest,
 };
@@ -241,6 +242,14 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             delete(handle_v2_delete_ref),
         )
         .route("/api/v2/assets/:id/commits", post(handle_v2_create_commit))
+        .route(
+            "/api/v2/assets/:id/versions/delete",
+            post(handle_v2_delete_versions),
+        )
+        .route(
+            "/api/v2/refs/resolve",
+            get(handle_v2_resolve_ai_ref_get).post(handle_v2_resolve_ai_ref_post),
+        )
         .route("/api/v2/merges/preview", post(handle_v2_merge_preview))
         .route("/api/v2/merges/commit", post(handle_v2_merge_commit))
         .route("/api/v2/commits/:id/manifest", get(handle_v2_commit_manifest))
@@ -768,6 +777,31 @@ async fn handle_v2_create_commit(
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.create_commit_v2(&id, req)).await?;
     Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn handle_v2_delete_versions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DeleteVersionsV2HttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.delete_versions_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_resolve_ai_ref_get(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ResolveAiRefRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.resolve_ai_ref_v2(&query.raw_ref)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_resolve_ai_ref_post(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ResolveAiRefRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.resolve_ai_ref_v2(&req.raw_ref)).await?;
+    Ok(Json(res))
 }
 
 async fn handle_v2_merge_preview(

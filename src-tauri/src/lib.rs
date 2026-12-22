@@ -6,6 +6,7 @@ pub mod python_bridge;
 pub mod security;
 pub mod service;
 pub mod sync_client;
+pub mod v2_airef;
 pub mod v2_assemblies;
 pub mod v2_downloads;
 pub mod v2_jobs;
@@ -140,6 +141,8 @@ pub fn run_tauri_desktop(
             tauri_commands::get_storage_stats_v2,
             tauri_commands::estimate_storage_v2,
             tauri_commands::gc_vault_v2,
+            tauri_commands::delete_versions_v2,
+            tauri_commands::resolve_ai_ref_v2,
             tauri_commands::preview_compatibility_v2,
             tauri_commands::get_file_analysis_v2,
             tauri_commands::index_parts_v2,
@@ -4000,5 +4003,659 @@ mod tests {
         assert_eq!(final_arr[0]["isCurrent"], true);
         assert_eq!(final_arr[0]["message"], "恢复自版本 v1.1-baseline");
         assert!(final_arr.iter().any(|v| v["versionLabel"] == "v2.0-final" && v["isRelease"] == true));
+    }
+
+    #[tokio::test]
+    async fn http_reference_image_removal_history_prune_and_local_copy_independence() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let local_downloads = tmp.path().join("local_downloads").join("J7");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&local_downloads).unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // Two distinct PNG payloads: one exclusive to J7 (removed later), one shared across two sets
+        let mut img_excl = minimal_png_bytes(800, 600);
+        img_excl.extend_from_slice(b"J7_EXCLUSIVE_REMOVED_IMAGE_PAYLOAD_1234567890");
+        let mut img_shared = minimal_png_bytes(1024, 1024);
+        img_shared.extend_from_slice(b"SHARED_ACROSS_SETS_IMAGE_PAYLOAD_ABCDEFGHIJ");
+
+        // Simulate two independent local download copies outside vault (like the real J7 clue)
+        let local_copy_1 = local_downloads.join("copy1_excl.png");
+        let local_copy_2 = local_downloads.join("copy2_excl.png");
+        fs::write(&local_copy_1, &img_excl).unwrap();
+        fs::write(&local_copy_2, &img_excl).unwrap();
+
+        // Create Reference Set A ("J7") and Reference Set B ("OtherSet")
+        let (st, ref_a) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({ "title": "J7 参考图", "characterName": "J7", "skinName": "原皮", "refType": "concept" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let ref_a_id = ref_a["assetId"].as_str().unwrap().to_string();
+
+        let (st, ref_b) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({ "title": "其他图集", "characterName": "Other", "skinName": "原皮", "refType": "concept" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let ref_b_id = ref_b["assetId"].as_str().unwrap().to_string();
+
+        let upload_img = |uri: String, bytes: Vec<u8>| {
+            let app_clone = app.clone();
+            async move {
+                let resp = app_clone
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(&uri)
+                            .header("content-type", "image/png")
+                            .body(Body::from(bytes))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let b = resp.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                (status, val)
+            }
+        };
+
+        // Upload img_excl (v1.0) and img_shared (v1.1) to J7; upload img_shared to OtherSet
+        let (st, a_v1) = upload_img(
+            format!("/api/v2/references/{ref_a_id}/images?fileName=excl.png&versionLabel=v1.0"),
+            img_excl.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let v1_0_id = a_v1["activeVersionId"].as_str().unwrap().to_string();
+        let excl_hash = a_v1["images"][0]["blake3Hash"].as_str().unwrap().to_string();
+
+        let (st, a_v2) = upload_img(
+            format!("/api/v2/references/{ref_a_id}/images?fileName=shared.png&versionLabel=v1.1"),
+            img_shared.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let v1_1_id = a_v2["activeVersionId"].as_str().unwrap().to_string();
+        let excl_file_id_in_v1_1 = a_v2["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|im| im["fileName"] == "excl.png")
+            .unwrap()["fileId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let shared_hash = a_v2["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|im| im["fileName"] == "shared.png")
+            .unwrap()["blake3Hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st, _b_v1) = upload_img(
+            format!("/api/v2/references/{ref_b_id}/images?fileName=shared.png"),
+            img_shared.clone(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Remove excl.png from J7 -> creates v1.2; current view hides excl.png, historical blob & local copies remain
+        let (st, a_after_rm) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v2/references/{ref_a_id}/images/{excl_file_id_in_v1_1}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "remove image failed: {a_after_rm}");
+        assert_eq!(a_after_rm["imageCount"], 1);
+        let v1_2_id = a_after_rm["activeVersionId"].as_str().unwrap().to_string();
+
+        // Confirm historical excl.png blob is still reachable before history prune
+        let blob_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{excl_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_before.status(), StatusCode::OK);
+
+        // Dry-run history delete targeting all 3 versions -> protects v1.2 (current/HEAD), marks v1.0 & v1.1 deletable
+        let (st, dry) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{ref_a_id}/versions/delete"),
+            Some(json!({
+                "versionIds": [v1_0_id, v1_1_id, v1_2_id],
+                "dryRun": true,
+                "runGc": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "dry run failed: {dry}");
+        assert_eq!(dry["protected"].as_array().unwrap().len(), 1);
+        assert_eq!(dry["protected"][0]["versionId"], v1_2_id);
+        assert_eq!(dry["deletable"].as_array().unwrap().len(), 2);
+        assert!(dry["estimatedReclaimableBytes"].as_u64().unwrap() > 0);
+        assert!(dry["sharedProtectedFiles"].as_u64().unwrap() >= 1);
+
+        // Attempting real delete including v1.2 MUST return 409 PROTECTED_VERSION
+        let (st, err_resp) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{ref_a_id}/versions/delete"),
+            Some(json!({
+                "versionIds": [v1_0_id, v1_2_id],
+                "dryRun": false,
+                "runGc": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err_resp["errorCode"], "PROTECTED_VERSION");
+
+        // Real delete of old history versions [v1.0, v1.1] -> reclaims exclusive excl.png, protects shared.png & local copies!
+        let (st, del_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{ref_a_id}/versions/delete"),
+            Some(json!({
+                "versionIds": [v1_0_id, v1_1_id],
+                "dryRun": false,
+                "runGc": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "real history delete failed: {del_res}");
+        assert_eq!(del_res["deletedVersionIds"].as_array().unwrap().len(), 2);
+        assert!(del_res["removedBlobs"].as_u64().unwrap() >= 1);
+        assert!(del_res["reclaimedBytes"].as_u64().unwrap() > 0);
+
+        // excl.png blob is now gone (404), shared.png is still 200, AND both local download copies remain intact!
+        let blob_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{excl_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_after.status(), StatusCode::NOT_FOUND);
+
+        let shared_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{shared_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shared_after.status(), StatusCode::OK);
+        assert_eq!(fs::read(&local_copy_1).unwrap(), img_excl);
+        assert_eq!(fs::read(&local_copy_2).unwrap(), img_excl);
+
+        // Deleting refA immediately sweeps only exclusive blobs (shared.png protected by refB)
+        let (st, _) = json_request(&app, "DELETE", &format!("/api/v2/references/{ref_a_id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let shared_still_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{shared_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shared_still_ok.status(), StatusCode::OK);
+
+        // Deleting refB immediately sweeps shared.png too (0 blobs remaining)
+        let (st, _) = json_request(&app, "DELETE", &format!("/api/v2/references/{ref_b_id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let shared_gone = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{shared_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shared_gone.status(), StatusCode::NOT_FOUND);
+        let (st, verify) = json_request(&app, "POST", "/api/vault/verify", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(verify["ok"], true);
+        assert_eq!(verify["checkedBlobs"], 0);
+    }
+
+    #[tokio::test]
+    async fn http_ai_ref_resolve_compact_and_legacy_formats() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let var_dir = workspace.join("安克雷奇_睡衣");
+        fs::create_dir_all(&var_dir).unwrap();
+        fs::write(var_dir.join("model.pmx"), build_synthetic_pmx("body.png", 1.0, false)).unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // Seed model variant with 2 versions
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, lib) = json_request(&app, "GET", "/api/library", None).await;
+        let variant_id = lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, mv1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/variants/{variant_id}/versions"),
+            Some(json!({ "message": "初版", "versionLabel": "v1.0" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let mv1_id = mv1["id"].as_str().unwrap().to_string();
+
+        // Seed reference set with 2 versions
+        let (st, ref_set) = json_request(
+            &app,
+            "POST",
+            "/api/v2/references",
+            Some(json!({ "title": "安克雷奇三视图", "characterName": "安克雷奇", "skinName": "睡衣", "refType": "turnaround" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let ref_id = ref_set["assetId"].as_str().unwrap().to_string();
+
+        let upload_img = |uri: String, bytes: Vec<u8>| {
+            let app_clone = app.clone();
+            async move {
+                let resp = app_clone
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(&uri)
+                            .header("content-type", "image/png")
+                            .body(Body::from(bytes))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let b = resp.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                (status, val)
+            }
+        };
+
+        let mut png1 = minimal_png_bytes(1024, 1024);
+        png1.extend_from_slice(b"FRONT_V1");
+        let mut png2 = minimal_png_bytes(1280, 720);
+        png2.extend_from_slice(b"SIDE_V2");
+
+        let (st, up1) = upload_img(
+            format!("/api/v2/references/{ref_id}/images?fileName=front.png&versionLabel=v1.0"),
+            png1,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let rv1_id = up1["activeVersionId"].as_str().unwrap().to_string();
+        let rf1_id = up1["images"][0]["fileId"].as_str().unwrap().to_string();
+        let rf1_hash = up1["images"][0]["blake3Hash"].as_str().unwrap().to_string();
+
+        let (st, up2) = upload_img(
+            format!("/api/v2/references/{ref_id}/images?fileName=side.png&versionLabel=v1.1"),
+            png2,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let side_file = up2["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|im| im["fileName"] == "side.png")
+            .unwrap();
+        let side_file_id = side_file["fileId"].as_str().unwrap().to_string();
+        let side_hash = side_file["blake3Hash"].as_str().unwrap().to_string();
+
+        let ref_short = &ref_id[..8];
+        let rv1_short = &rv1_id[..8];
+        let rf1_short = &rf1_id[..8];
+        let side_short = &side_file_id[..8];
+        let var_short = &variant_id[..8];
+        let mv1_short = &mv1_id[..8];
+
+        // 1. Compact current reference image ref vs legacy reference image ref
+        let compact_cur = format!("mmd-vault://r/{ref_short}/{side_short} | 安克雷奇三视图/side.png");
+        let legacy_cur = format!(
+            "mmd-vault://reference/{ref_id}/{side_file_id} | 安克雷奇三视图/side.png [character=安克雷奇, skin=睡衣, refType=turnaround, assetId={ref_id}, fileId={side_file_id}, blake3={side_hash}]"
+        );
+        assert!(compact_cur.len() * 2 < legacy_cur.len(), "compact ref must be < 50% of legacy ref length");
+
+        let (st1, res_compact) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": compact_cur })),
+        )
+        .await;
+        let (st2, res_legacy) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": legacy_cur })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "compact resolve failed: {res_compact}");
+        assert_eq!(st2, StatusCode::OK, "legacy resolve failed: {res_legacy}");
+        assert_eq!(res_compact["isLegacyFormat"], false);
+        assert_eq!(res_legacy["isLegacyFormat"], true);
+        assert_eq!(res_compact["assetId"], ref_id);
+        assert_eq!(res_legacy["assetId"], ref_id);
+        assert_eq!(res_compact["fileId"], side_file_id);
+        assert_eq!(res_legacy["fileId"], side_file_id);
+        assert_eq!(res_compact["blake3Hash"], side_hash);
+        assert_eq!(res_legacy["blake3Hash"], side_hash);
+        assert_eq!(res_compact["url"], format!("/api/blobs/{side_hash}"));
+        assert_eq!(res_legacy["url"], format!("/api/blobs/{side_hash}"));
+
+        // 2. Historical reference image ref (compact @ver8 vs legacy @v1.0 [versionId=...])
+        let compact_hist = format!("mmd-vault://r/{ref_short}@{rv1_short}/{rf1_short} | 安克雷奇三视图@v1.0/front.png");
+        let legacy_hist = format!(
+            "mmd-vault://reference/{ref_id}@v1.0/{rf1_id} | 安克雷奇三视图/front.png [character=安克雷奇, skin=睡衣, refType=turnaround, assetId={ref_id}, versionId={rv1_id}, fileId={rf1_id}, blake3={rf1_hash}]"
+        );
+        let (st3, r_ch) = json_request(&app, "POST", "/api/v2/refs/resolve", Some(json!({ "ref": compact_hist }))).await;
+        let (st4, r_lh) = json_request(&app, "POST", "/api/v2/refs/resolve", Some(json!({ "ref": legacy_hist }))).await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(r_ch["versionId"], rv1_id);
+        assert_eq!(r_lh["versionId"], rv1_id);
+        assert_eq!(r_ch["fileId"], rf1_id);
+        assert_eq!(r_lh["fileId"], rf1_id);
+        assert_eq!(r_ch["blake3Hash"], rf1_hash);
+        assert_eq!(r_lh["blake3Hash"], rf1_hash);
+
+        // 3. Resilient fallback: unversioned ref pointing to rf1_id from v1.0 still resolves after v1.1 was created!
+        let stale_unversioned = format!("mmd-vault://r/{ref_short}/{rf1_short}");
+        let (st_fb, r_fb) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/refs/resolve?ref={}", stale_unversioned.replace("://", "%3A%2F%2F").replace('/', "%2F")),
+            None,
+        )
+        .await;
+        assert_eq!(st_fb, StatusCode::OK, "cross-version fallback failed: {r_fb}");
+        assert_eq!(r_fb["versionId"], rv1_id);
+        assert_eq!(r_fb["fileId"], rf1_id);
+        assert_eq!(r_fb["blake3Hash"], rf1_hash);
+
+        // 4. Compact & legacy model asset and version refs
+        let (st_a1, r_a1) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": format!("mmd-vault://a/{var_short} | 安克雷奇/睡衣 (v1.0)") })),
+        )
+        .await;
+        let (st_a2, r_a2) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": format!("mmd-vault://asset/{variant_id} | 安克雷奇 / 睡衣 [kind=model, version=v1.0, versionId={mv1_id}]") })),
+        )
+        .await;
+        assert_eq!(st_a1, StatusCode::OK);
+        assert_eq!(st_a2, StatusCode::OK);
+        assert_eq!(r_a1["assetId"], r_a2["assetId"]);
+
+        let (st_v1, r_v1) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": format!("mmd-vault://v/{var_short}@{mv1_short} | 安克雷奇/睡衣@v1.0") })),
+        )
+        .await;
+        let (st_v2, r_v2) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": format!("mmd-vault://version/{variant_id}@v1.0 | 安克雷奇 / 睡衣 [variantId={variant_id}, versionId={mv1_id}]") })),
+        )
+        .await;
+        assert_eq!(st_v1, StatusCode::OK);
+        assert_eq!(st_v2, StatusCode::OK);
+        assert_eq!(r_v1["versionId"], mv1_id);
+        assert_eq!(r_v2["versionId"], mv1_id);
+    }
+
+    #[tokio::test]
+    async fn http_concurrent_upload_protected_from_delete_and_gc_and_legacy_asset_ref_after_prune() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        let var_dir = workspace.join("信浓_赛车服");
+        fs::create_dir_all(&var_dir).unwrap();
+
+        let pmx_v1 = build_synthetic_pmx("tex/a.png", 1.0, false);
+        let pmx_v2 = build_synthetic_pmx("tex/a.png", 2.0, true);
+        let pmx_v1_hash = vault_core::CasStore::hash_bytes(&pmx_v1);
+        fs::write(var_dir.join("shinano.pmx"), &pmx_v1).unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // Create v1.0 & v1.1 on variant
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, lib) = json_request(&app, "GET", "/api/library", None).await;
+        let variant_id = lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st, v1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/variants/{variant_id}/versions"),
+            Some(json!({ "message": "v1", "versionLabel": "v1.0" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let v1_id = v1["id"].as_str().unwrap().to_string();
+
+        fs::write(var_dir.join("shinano.pmx"), &pmx_v2).unwrap();
+        let (st, v2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/variants/{variant_id}/versions"),
+            Some(json!({ "message": "v2", "versionLabel": "v1.1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let v2_id = v2["id"].as_str().unwrap().to_string();
+
+        // 1. Client A starts multi-step sync: uploads a fresh blob + fresh chunk AND checks existing pmx_v1_hash
+        let inflight_blob = b"INFLIGHT_HTTP_SYNC_BLOB_DATA_2026".to_vec();
+        let inflight_blob_hash = vault_core::CasStore::hash_bytes(&inflight_blob);
+        let put_blob_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{inflight_blob_hash}"))
+                    .body(Body::from(inflight_blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_blob_resp.status(), StatusCode::OK);
+
+        let inflight_chunk = b"INFLIGHT_HTTP_SYNC_CHUNK_DATA_2026".to_vec();
+        let inflight_chunk_hash = vault_core::CasStore::hash_bytes(&inflight_chunk);
+        let put_chunk_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{inflight_chunk_hash}"))
+                    .body(Body::from(inflight_chunk.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_chunk_resp.status(), StatusCode::OK);
+
+        // Client A probes pmx_v1_hash via /api/blobs/check -> NAS reports existing AND pins it!
+        let (st, chk) = json_request(
+            &app,
+            "POST",
+            "/api/blobs/check",
+            Some(json!({ "hashes": [pmx_v1_hash] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(chk["existing"].as_array().unwrap().len(), 1);
+
+        // 2. Client B deletes old history v1.0 AND runs full GC while Client A hasn't committed yet!
+        let (st, del) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{variant_id}/versions/delete"),
+            Some(json!({ "versionIds": [v1_id], "dryRun": false, "runGc": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "delete v1 failed: {del}");
+        assert_eq!(del["deletedVersionIds"], json!([v1_id]));
+
+        let (st, gc) = json_request(
+            &app,
+            "POST",
+            "/api/v2/vault/gc",
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "gc failed: {gc}");
+
+        // 3. ALL 3 in-flight / checked objects MUST still be intact!
+        let r_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{inflight_blob_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_b.status(), StatusCode::OK, "in-flight uploaded blob must survive concurrent delete/GC");
+
+        let r_c = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v2/chunks/{inflight_chunk_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_c.status(), StatusCode::OK, "in-flight uploaded chunk must survive concurrent delete/GC");
+
+        let r_p = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{pmx_v1_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_p.status(), StatusCode::OK, "check_blobs-pinned hash must survive concurrent delete/GC");
+
+        // 4. Client A completes sync/receive-version using both inflight_blob_hash and pmx_v1_hash!
+        let synced_ver_id = uuid::Uuid::new_v4().to_string();
+        let (st, recv) = json_request(
+            &app,
+            "POST",
+            "/api/sync/receive-version",
+            Some(json!({
+                "characterName": "SyncedChar",
+                "skinName": "SyncedSkin",
+                "variantName": "SyncedVar",
+                "workDir": "/synced/var",
+                "versionId": synced_ver_id,
+                "branchName": "main",
+                "versionLabel": "v1.0",
+                "message": "concurrent upload finalized safely",
+                "isRelease": false,
+                "sourceType": "snapshot",
+                "files": [
+                    { "relPath": "new.txt", "absSourcePath": "", "role": "other", "blake3Hash": inflight_blob_hash, "rawSize": inflight_blob.len() },
+                    { "relPath": "reused.pmx", "absSourcePath": "", "role": "pmx", "blake3Hash": pmx_v1_hash, "rawSize": pmx_v1.len() }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "receive-version after concurrent delete/GC failed: {recv}");
+
+        // 5. Legacy `mmd-vault://asset/<uuid> | ... [versionId=<pruned_v1_id>]` gracefully falls back to active v1.1!
+        let legacy_asset_ref_with_pruned_ver = format!(
+            "mmd-vault://asset/{variant_id} | 信浓 / 赛车服 / 信浓_赛车服 [kind=model, version=v1.0, versionId={v1_id}, dir=/old]"
+        );
+        let (st, resolved_legacy) = json_request(
+            &app,
+            "POST",
+            "/api/v2/refs/resolve",
+            Some(json!({ "ref": legacy_asset_ref_with_pruned_ver })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "legacy asset ref fallback failed: {resolved_legacy}");
+        assert_eq!(resolved_legacy["assetId"], variant_id);
+        assert_eq!(resolved_legacy["versionId"], v2_id);
+        assert_eq!(resolved_legacy["isLegacyFormat"], true);
+
+        // 6. Verify vault integrity AND verify restarting/upgrading AppState does NOT auto-delete anything!
+        let (st, ver_before) = json_request(&app, "POST", "/api/vault/verify", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ver_before["ok"], true);
+        let blobs_before = ver_before["checkedBlobs"].as_u64().unwrap();
+        assert!(blobs_before >= 3);
+
+        drop(app);
+        drop(state);
+
+        let reopened_state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let reopened_app = http_server::build_router(reopened_state, None);
+        let (st, ver_after) = json_request(&reopened_app, "POST", "/api/vault/verify", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ver_after["ok"], true);
+        assert_eq!(ver_after["checkedBlobs"].as_u64().unwrap(), blobs_before);
     }
 }

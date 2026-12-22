@@ -42,6 +42,10 @@ import { DownloadModal } from './components/modals/DownloadModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { MergeModal } from './components/modals/MergeModal';
 import { Preview3DModal } from './components/modals/Preview3DModal';
+import {
+  PruneHistoryModal,
+  type PruneHistoryVersionItem,
+} from './components/modals/PruneHistoryModal';
 import { RestoreModal, type RestoreSubmitPayload } from './components/modals/RestoreModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import {
@@ -71,10 +75,13 @@ import type {
   CreateReferenceVersionRequest,
   CreateShelfRequest,
   CreateVersionRequest,
+  DeleteVersionsReport,
+  DeleteVersionsRequest,
   DownloadPlanRequest,
   ExportReleaseRequest,
   ExportReleaseResponse,
   ExternalApp,
+  GcV2Report,
   GraphCommitNode,
   HealthInfo,
   JobStatusRecord,
@@ -235,6 +242,14 @@ export function App() {
   const [storageLoading, setStorageLoading] = useState(false);
 
   const [compatOpen, setCompatOpen] = useState(false);
+  const [pruneHistoryTarget, setPruneHistoryTarget] = useState<{
+    assetId: string;
+    assetTitle: string;
+    versions: PruneHistoryVersionItem[];
+    anchorVersionId?: string | null;
+    isReference?: boolean;
+    onAfterComplete?: () => void;
+  } | null>(null);
   const [compatPmxChoices, setCompatPmxChoices] = useState<CompatFileChoice[]>([]);
   const [compatVmdChoices, setCompatVmdChoices] = useState<CompatFileChoice[]>([]);
 
@@ -1527,6 +1542,36 @@ export function App() {
     }
   };
 
+  const handleDeleteVersions = useCallback(
+    async (
+      assetId: string,
+      req: DeleteVersionsRequest,
+    ): Promise<DeleteVersionsReport | null> => {
+      if (offlineDemo) {
+        return {
+          assetId,
+          dryRun: req.dryRun ?? true,
+          requestedCount: req.versionIds.length,
+          deletable: [],
+          protected: [],
+          deletedVersionIds: [],
+          reparentedCommits: [],
+          estimatedReclaimableBytes: 0,
+          reclaimableBlobs: 0,
+          reclaimableChunks: 0,
+          sharedProtectedFiles: 0,
+          sharedProtectedChunks: 0,
+          removedBlobs: 0,
+          removedChunks: 0,
+          reclaimedBytes: 0,
+          remainingVersions: 0,
+        };
+      }
+      return vaultApi.deleteVersions(assetId, req);
+    },
+    [offlineDemo],
+  );
+
   const handleOpenDownloadModal = async (
     commit: GraphCommitNode, mediaGraph?: AssetGraphResponse, category?: MediaDownloadCategory,
   ) => {
@@ -2064,6 +2109,24 @@ export function App() {
       setStorageLoading(false);
     }
   }, [offlineDemo, pushToast]);
+
+  const handleRunVaultGc = useCallback(
+    async (dryRun: boolean): Promise<GcV2Report | null> => {
+      if (offlineDemo) return null;
+      const report = await vaultApi.runVaultGc(dryRun);
+      if (!dryRun) {
+        await loadStorageStats();
+        await loadLibraryAndSettings(true);
+        pushToast(
+          'success',
+          '仓库空间回收完成',
+          `释放 ${formatBytes(report.reclaimedBytes)}（清理 ${report.removedBlobs} 对象 / ${report.removedChunks} 分块 / ${report.removedVersions} 提交）`,
+        );
+      }
+      return report;
+    },
+    [offlineDemo, loadStorageStats, loadLibraryAndSettings, pushToast],
+  );
 
   useEffect(() => {
     if (activeView === 'workspace' && !workspaceStatus) {
@@ -3682,6 +3745,26 @@ export function App() {
             onCreateVersion={handleCreateReferenceVersion}
             onUpdateVersion={handleUpdateReferenceVersion}
             onRestoreVersion={handleRestoreReferenceVersion}
+            onOpenPruneHistory={(refSet, verList, onDone) =>
+              setPruneHistoryTarget({
+                assetId: refSet.assetId,
+                assetTitle: refSet.title,
+                anchorVersionId: verList.activeVersionId,
+                isReference: true,
+                versions: verList.versions.map((v) => ({
+                  id: v.versionId,
+                  versionLabel: v.versionLabel,
+                  branchName: 'main',
+                  message: v.message,
+                  isRelease: v.isRelease,
+                  isCurrent: v.isCurrent,
+                  fileCount: v.imageCount,
+                  rawSize: v.totalBytes,
+                  createdAt: v.createdAt,
+                })),
+                onAfterComplete: onDone,
+              })
+            }
             onCopiedAiRef={handleCopiedAiRef}
           />
         ) : activeView === 'parts' ? (
@@ -3756,6 +3839,7 @@ export function App() {
             stats={storageStats}
             loading={storageLoading}
             onRefresh={() => void loadStorageStats()}
+            onRunGc={v2Enabled && !offlineDemo ? handleRunVaultGc : undefined}
           />
         ) : (
           <>
@@ -3871,6 +3955,40 @@ export function App() {
               onOpenDownload={(commit) => void handleOpenDownloadModal(commit)}
               onOpenPreview3d={(commit) => void handleOpenPreview3d(commit)}
               onOpenMerge={() => setMergeOpen(true)}
+              onOpenPruneHistory={() => {
+                if (!selectedVariant) return;
+                const commits = assetGraph?.commits ?? [];
+                const sourceList: PruneHistoryVersionItem[] =
+                  commits.length > 0
+                    ? commits.map((c) => ({
+                        id: c.id,
+                        versionLabel: c.versionLabel,
+                        branchName: c.branchName,
+                        message: c.message,
+                        isRelease: c.isRelease,
+                        fileCount: c.fileCount,
+                        rawSize: c.totalRawSize,
+                        createdAt: c.createdAt,
+                        branches: c.branches,
+                        tags: c.tags,
+                      }))
+                    : (variantDetail?.versions ?? []).map((v) => ({
+                        id: v.id,
+                        versionLabel: v.versionLabel,
+                        branchName: v.branchName,
+                        message: v.message,
+                        isRelease: v.isRelease,
+                        fileCount: v.fileCount,
+                        rawSize: v.totalRawSize,
+                        createdAt: v.createdAt,
+                      }));
+                setPruneHistoryTarget({
+                  assetId: activeAssetId || selectedVariant.id,
+                  assetTitle: `${selectedVariant.characterName} / ${selectedVariant.name}`,
+                  anchorVersionId: selectedCommit?.id ?? selectedVersion?.id ?? null,
+                  versions: sourceList,
+                });
+              }}
               onDeleteRef={(kind, name) => void handleDeleteRef(kind, name)}
               onToggleRelease={handleToggleRelease}
               onImportSavePoints={handleImportSavePoints}
@@ -4084,6 +4202,33 @@ export function App() {
         vmdChoices={compatVmdChoices}
         onPreview={handlePreviewCompatibility}
       />
+
+      {pruneHistoryTarget && (
+        <PruneHistoryModal
+          open={Boolean(pruneHistoryTarget)}
+          onClose={() => setPruneHistoryTarget(null)}
+          assetId={pruneHistoryTarget.assetId}
+          assetTitle={pruneHistoryTarget.assetTitle}
+          versions={pruneHistoryTarget.versions}
+          anchorVersionId={pruneHistoryTarget.anchorVersionId}
+          onDeleteVersions={handleDeleteVersions}
+          onCompleted={async (report) => {
+            pushToast(
+              'success',
+              `已删除 ${report.deletedVersionIds.length} 个旧版本`,
+              `实际释放 ${formatBytes(report.reclaimedBytes)}（回收 ${report.removedBlobs} 对象 / ${report.removedChunks} 分块）`,
+            );
+            pruneHistoryTarget.onAfterComplete?.();
+            if (pruneHistoryTarget.isReference) {
+              await loadReferences(false);
+            } else if (selectedVariant) {
+              await loadVariantDetail(selectedVariant);
+            }
+            await loadLibraryAndSettings(true);
+            await loadStorageStats();
+          }}
+        />
+      )}
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </div>

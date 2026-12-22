@@ -343,6 +343,7 @@ export interface CapabilitiesV2 {
   supportsOutfitAssembly?: boolean;
   supportsBlendAssembly?: boolean;
   supportsReferences?: boolean;
+  supportsHistoryPrune?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -818,6 +819,7 @@ export interface StorageStatsResponse {
   compressedPayloadBytes: number;
   dbAndIndexBytes: number;
   cacheBytes: number;
+  exportsBytes?: number;
   workspaceCopiesBytes: number;
   totalFiles: number;
   uniqueFiles: number;
@@ -834,6 +836,80 @@ export interface StorageEstimateResponse {
   logicalBytes: number;
   estimatedNewBytes: number;
   dedupRatio: number;
+}
+
+export interface GcV2Report {
+  dryRun: boolean;
+  rootCommits: number;
+  reachableCommits: number;
+  reachableFiles: number;
+  reachableChunks: number;
+  candidateVersions: number;
+  removedVersions: number;
+  candidateBlobs: number;
+  candidateChunks: number;
+  removedBlobs: number;
+  removedChunks: number;
+  orphanDiskFiles: number;
+  orphanDiskBytes: number;
+  expiredExportFiles: number;
+  expiredExportBytes: number;
+  orphanThumbnailFiles: number;
+  orphanThumbnailBytes: number;
+  reclaimableBytes: number;
+  reclaimedBytes: number;
+  retainedReasons: string[];
+}
+
+export interface DeleteVersionsRequest {
+  versionIds: string[];
+  dryRun?: boolean;
+  skipProtected?: boolean;
+  runGc?: boolean;
+}
+
+export interface VersionDeletionCandidate {
+  versionId: string;
+  versionLabel: string;
+  branchName: string;
+  message: string;
+  createdAt: string;
+  fileCount: number;
+  rawSize: number;
+  exclusiveBytes: number;
+}
+
+export interface ProtectedVersionInfo {
+  versionId: string;
+  versionLabel: string;
+  branchName: string;
+  reasons: string[];
+}
+
+export interface ReparentedCommitInfo {
+  commitId: string;
+  versionLabel: string;
+  oldParents: string[];
+  newParents: string[];
+}
+
+export interface DeleteVersionsReport {
+  assetId: string;
+  dryRun: boolean;
+  requestedCount: number;
+  deletable: VersionDeletionCandidate[];
+  protected: ProtectedVersionInfo[];
+  deletedVersionIds: string[];
+  reparentedCommits: ReparentedCommitInfo[];
+  estimatedReclaimableBytes: number;
+  reclaimableBlobs: number;
+  reclaimableChunks: number;
+  sharedProtectedFiles: number;
+  sharedProtectedChunks: number;
+  removedBlobs: number;
+  removedChunks: number;
+  reclaimedBytes: number;
+  remainingVersions: number;
 }
 
 // =============================================================================

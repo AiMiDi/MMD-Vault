@@ -788,6 +788,115 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
+            # --- v2 history prune, GC, and in-service AI ref resolve ---
+            if method == "POST" and self.path == "/api/v2/vault/gc":
+                dry_run = bool((body or {}).get("dryRun", True))
+                self._send_json(
+                    200,
+                    {
+                        "dryRun": dry_run,
+                        "reachableCommits": 10,
+                        "reachableFiles": 40,
+                        "reachableChunks": 80,
+                        "candidateVersions": 2,
+                        "removedVersions": 0 if dry_run else 2,
+                        "candidateBlobs": 3,
+                        "candidateChunks": 1,
+                        "removedBlobs": 0 if dry_run else 3,
+                        "removedChunks": 0 if dry_run else 1,
+                        "reclaimedBytes": 4_194_304,
+                        "orphanDiskFiles": 1,
+                        "orphanDiskBytes": 1024,
+                        "expiredExportFiles": 1,
+                        "expiredExportBytes": 2048,
+                        "orphanThumbnailFiles": 0,
+                        "orphanThumbnailBytes": 0,
+                    },
+                )
+                return
+
+            if method == "POST" and self.path.startswith("/api/v2/assets/") and self.path.endswith("/versions/delete"):
+                aid = self.path[len("/api/v2/assets/") : -len("/versions/delete")]
+                dry_run = bool((body or {}).get("dryRun", True))
+                vids = list((body or {}).get("versionIds") or [])
+                self._send_json(
+                    200,
+                    {
+                        "assetId": aid,
+                        "dryRun": dry_run,
+                        "requestedCount": len(vids),
+                        "deletable": [
+                            {
+                                "versionId": v,
+                                "versionLabel": "v1.0",
+                                "branchName": "main",
+                                "message": "旧版本",
+                                "createdAt": "2026-12-10T00:00:00Z",
+                                "fileCount": 3,
+                                "rawSize": 2_097_152,
+                                "exclusiveBytes": 1_048_576,
+                            }
+                            for v in vids
+                            if v != "c-head"
+                        ],
+                        "protected": [
+                            {
+                                "versionId": v,
+                                "versionLabel": "v2.0",
+                                "branchName": "main",
+                                "reasons": ["分支头引用: main"],
+                            }
+                            for v in vids
+                            if v == "c-head"
+                        ],
+                        "deletedVersionIds": [] if dry_run else [v for v in vids if v != "c-head"],
+                        "reparentedCommits": [],
+                        "estimatedReclaimableBytes": 1_048_576,
+                        "reclaimableBlobs": 1,
+                        "reclaimableChunks": 0,
+                        "sharedProtectedFiles": 2,
+                        "sharedProtectedChunks": 0,
+                        "removedBlobs": 0 if dry_run else 1,
+                        "removedChunks": 0,
+                        "reclaimedBytes": 0 if dry_run else 1_048_576,
+                        "remainingVersions": 2 if dry_run else 1,
+                    },
+                )
+                return
+
+            if (method == "POST" and self.path == "/api/v2/refs/resolve") or (
+                method == "GET" and self.path.startswith("/api/v2/refs/resolve")
+            ):
+                raw_ref = (body or {}).get("ref", "") if method == "POST" else (
+                    urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("ref", [""])[0]
+                )
+                is_legacy = "mmd-vault://reference/" in raw_ref or "mmd-vault://asset/" in raw_ref
+                self._send_json(
+                    200,
+                    {
+                        "rawRef": raw_ref,
+                        "canonicalShortRef": "mmd-vault://r/ref-1/rf-1",
+                        "legacyUri": "mmd-vault://reference/ref-1/rf-1",
+                        "kind": "reference",
+                        "isLegacyFormat": is_legacy,
+                        "assetId": "ref-1",
+                        "variantId": "var-ref-1",
+                        "versionId": "ref-ver-1",
+                        "versionLabel": "v1.0",
+                        "fileId": "rf-1",
+                        "partId": None,
+                        "blake3Hash": SAMPLE_REF_PNG_HASH,
+                        "relPath": "front.png",
+                        "fileName": "front.png",
+                        "url": f"/api/blobs/{SAMPLE_REF_PNG_HASH}",
+                        "title": "安克雷奇 · 睡衣三视图",
+                        "characterName": "安克雷奇",
+                        "skinName": "睡衣",
+                        "workDir": None,
+                    },
+                )
+                return
+
             # --- Reference Image / Concept & 3-View Library endpoints (#202 + #233) ---
             parsed_url = urllib.parse.urlsplit(self.path)
             route_path = parsed_url.path
@@ -1221,8 +1330,11 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "create_reference_version",
         "update_reference_version",
         "restore_reference_version",
+        "prune_version_history",
+        "run_vault_gc",
+        "resolve_ai_ref",
     }
-    assert len(tools) == 38
+    assert len(tools) == 41
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1361,7 +1473,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 38
+    assert len(json.loads(lines[1])["result"]["tools"]) == 41
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -2625,3 +2737,98 @@ def test_mvault_cli_reference_subcommands_against_mock_api(mock_api, tmp_path: P
     orig_obj = json.loads(p_orig.stdout)
     assert orig_obj["originalReturned"] is True
     assert fetched_orig.read_bytes() == SAMPLE_REF_PNG_BYTES
+
+
+def test_mcp_history_prune_gc_and_ai_ref_resolution(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    # 1. prune_version_history defaults to dryRun=True
+    r_dry = call_raw(
+        901,
+        "prune_version_history",
+        {"assetId": "asset-1", "versionIds": ["c-old-1", "c-head"]},
+    )
+    assert r_dry["result"]["isError"] is False
+    dry_data = json.loads(r_dry["result"]["content"][0]["text"])
+    assert dry_data["dryRun"] is True
+    assert len(dry_data["protected"]) == 1
+
+    # 2. prune_version_history with dryRun=False WITHOUT confirmPermanentDeletion=True MUST be rejected!
+    r_guard = call_raw(
+        902,
+        "prune_version_history",
+        {"assetId": "asset-1", "versionIds": ["c-old-1"], "dryRun": False},
+    )
+    assert r_guard["error"]["code"] == -32602
+
+    # 3. prune_version_history with dryRun=False AND confirmPermanentDeletion=True executes cleanly
+    r_exec = call_raw(
+        903,
+        "prune_version_history",
+        {
+            "assetId": "asset-1",
+            "versionIds": ["c-old-1"],
+            "dryRun": False,
+            "confirmPermanentDeletion": True,
+        },
+    )
+    assert r_exec["result"]["isError"] is False
+    exec_data = json.loads(r_exec["result"]["content"][0]["text"])
+    assert exec_data["dryRun"] is False
+    assert exec_data["deletedVersionIds"] == ["c-old-1"]
+
+    # 4. run_vault_gc dryRun=True + safety guard + execute
+    gc_dry = call_raw(904, "run_vault_gc", {})
+    assert json.loads(gc_dry["result"]["content"][0]["text"])["dryRun"] is True
+    gc_guard = call_raw(905, "run_vault_gc", {"dryRun": False})
+    assert gc_guard["error"]["code"] == -32602
+    gc_exec = call_raw(906, "run_vault_gc", {"dryRun": False, "confirmPermanentDeletion": True})
+    assert json.loads(gc_exec["result"]["content"][0]["text"])["removedBlobs"] == 3
+
+    # 5. resolve_ai_ref resolves both new compact and legacy mmd-vault:// references
+    res_new = call_raw(
+        907,
+        "resolve_ai_ref",
+        {"ref": "mmd-vault://r/ref-1/rf-1 | 安克雷奇三视图/front.png"},
+    )
+    new_obj = json.loads(res_new["result"]["content"][0]["text"])
+    assert new_obj["isLegacyFormat"] is False
+    assert new_obj["assetId"] == "ref-1"
+    assert new_obj["fileId"] == "rf-1"
+
+    res_old = call_raw(
+        908,
+        "resolve_ai_ref",
+        {"ref": "mmd-vault://reference/ref-1/rf-1 | 安克雷奇三视图/front.png [assetId=ref-1, fileId=rf-1]"},
+    )
+    old_obj = json.loads(res_old["result"]["content"][0]["text"])
+    assert old_obj["isLegacyFormat"] is True
+    assert old_obj["assetId"] == "ref-1"
+    assert old_obj["fileId"] == "rf-1"
+
+    # 6. get_reference_image accepts compact & legacy `ref` directly!
+    img_from_compact = call_raw(
+        909,
+        "get_reference_image",
+        {"ref": "mmd-vault://r/ref-1/rf-1 | 安克雷奇三视图/front.png", "maxWidth": 512},
+    )
+    assert img_from_compact["result"]["isError"] is False
+    blocks = img_from_compact["result"]["content"]
+    assert blocks[0]["type"] == "image"
+    meta = json.loads(blocks[1]["text"])
+    assert meta["assetId"] == "ref-1"
+    assert meta["fileId"] == "rf-1"
+    assert ("POST", "/api/v2/refs/resolve") in [(m, p) for m, p, _ in state.requests]

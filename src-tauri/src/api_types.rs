@@ -351,6 +351,12 @@ pub struct DeleteThumbnailResponse {
 pub struct DeleteVariantResponse {
     pub deleted: bool,
     pub variant_id: String,
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    #[serde(default)]
+    pub removed_blobs: u64,
+    #[serde(default)]
+    pub removed_chunks: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -378,6 +384,8 @@ pub struct CapabilitiesV2Response {
     pub supports_outfit_assembly: bool,
     pub supports_blend_assembly: bool,
     pub supports_references: bool,
+    #[serde(default)]
+    pub supports_history_prune: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
@@ -463,6 +471,19 @@ pub struct PutChunkResponse {
 pub struct GcV2HttpRequest {
     #[serde(default = "default_true_gc")]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteVersionsV2HttpRequest {
+    #[serde(default)]
+    pub version_ids: Vec<String>,
+    #[serde(default = "default_true_gc")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub skip_protected: bool,
+    #[serde(default = "default_true_gc")]
+    pub run_gc: bool,
 }
 
 fn default_true_gc() -> bool {

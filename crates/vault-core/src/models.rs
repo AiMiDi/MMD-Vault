@@ -1049,13 +1049,102 @@ pub struct GcV2Report {
     pub reachable_commits: u64,
     pub reachable_files: u64,
     pub reachable_chunks: u64,
+    #[serde(default)]
+    pub candidate_versions: u64,
+    #[serde(default)]
+    pub removed_versions: u64,
     pub candidate_blobs: u64,
     pub candidate_chunks: u64,
     pub removed_blobs: u64,
     pub removed_chunks: u64,
+    #[serde(default)]
+    pub orphan_disk_files: u64,
+    #[serde(default)]
+    pub orphan_disk_bytes: u64,
+    #[serde(default)]
+    pub expired_export_files: u64,
+    #[serde(default)]
+    pub expired_export_bytes: u64,
+    #[serde(default)]
+    pub orphan_thumbnail_files: u64,
+    #[serde(default)]
+    pub orphan_thumbnail_bytes: u64,
     pub reclaimable_bytes: u64,
     pub reclaimed_bytes: u64,
     pub retained_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimSummary {
+    pub removed_blobs: u64,
+    pub removed_chunks: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteVersionsInput {
+    pub asset_id: String,
+    pub version_ids: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub skip_protected: bool,
+    #[serde(default = "default_true_bool")]
+    pub run_gc: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionDeletionCandidate {
+    pub version_id: String,
+    pub version_label: String,
+    pub branch_name: String,
+    pub message: String,
+    pub created_at: String,
+    pub file_count: u64,
+    pub raw_size: u64,
+    pub exclusive_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectedVersionInfo {
+    pub version_id: String,
+    pub version_label: String,
+    pub branch_name: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReparentedCommitInfo {
+    pub commit_id: String,
+    pub version_label: String,
+    pub old_parents: Vec<String>,
+    pub new_parents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteVersionsReport {
+    pub asset_id: String,
+    pub dry_run: bool,
+    pub requested_count: u64,
+    pub deletable: Vec<VersionDeletionCandidate>,
+    pub protected: Vec<ProtectedVersionInfo>,
+    pub deleted_version_ids: Vec<String>,
+    pub reparented_commits: Vec<ReparentedCommitInfo>,
+    pub estimated_reclaimable_bytes: u64,
+    pub reclaimable_blobs: u64,
+    pub reclaimable_chunks: u64,
+    pub shared_protected_files: u64,
+    pub shared_protected_chunks: u64,
+    pub removed_blobs: u64,
+    pub removed_chunks: u64,
+    pub reclaimed_bytes: u64,
+    pub remaining_versions: u64,
 }
 
 // -----------------------------------------------------------------------------

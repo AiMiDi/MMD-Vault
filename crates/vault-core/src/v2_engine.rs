@@ -100,20 +100,46 @@ pub fn create_ref(
 }
 
 /// Deletes a branch or tag pointer only (refuses protected refs; preserves all commits & other refs).
+/// If the deleted branch's tip was the variant's `active_version_id`, retargets `active_version_id`
+/// to the `main` branch tip (or another surviving branch tip, or `None` if no branches remain) so
+/// deleted branches don't stay pinned as dangling active versions in GC.
 pub fn delete_ref(
     db: &VaultDb,
     asset_id_or_variant: &str,
     kind: RefKind,
     name: &str,
 ) -> VaultResult<()> {
-    let (asset_id, _variant_id) = resolve_asset_and_variant(db, asset_id_or_variant)?;
+    let (asset_id, variant_id) = resolve_asset_and_variant(db, asset_id_or_variant)?;
     let clean_name = name.trim();
     if kind == RefKind::Branch && clean_name == DEFAULT_BRANCH {
         return Err(VaultError::ProtectedRef(
             "Default branch 'main' cannot be deleted".to_string(),
         ));
     }
-    db.delete_ref_record(&asset_id, kind, clean_name)
+    let old_target = db
+        .get_ref(&asset_id, kind, clean_name)?
+        .map(|r| r.target_version_id);
+    db.delete_ref_record(&asset_id, kind, clean_name)?;
+
+    if kind == RefKind::Branch {
+        if let (Some(old_tid), Ok(variant)) = (old_target, db.get_variant(&variant_id)) {
+            if variant.active_version_id.as_deref() == Some(old_tid.as_str()) {
+                let remaining_refs = db.list_refs(&asset_id)?;
+                let next_active = remaining_refs
+                    .iter()
+                    .find(|r| r.kind == RefKind::Branch && r.name == DEFAULT_BRANCH)
+                    .or_else(|| remaining_refs.iter().find(|r| r.kind == RefKind::Branch))
+                    .map(|r| r.target_version_id.clone());
+                let _ = db.update_variant_active_version(
+                    &variant_id,
+                    next_active.as_deref(),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns the full asset DAG graph (asset metadata, explicit branch/tag refs, and commits with parents[]).

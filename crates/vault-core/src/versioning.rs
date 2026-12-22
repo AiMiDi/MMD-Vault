@@ -820,21 +820,12 @@ pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyRepo
     Ok(execute_verify_targets(cas, targets))
 }
 
-/// Recomputes ref_counts and deletes unreferenced blobs from CAS and SQLite.
+/// Recomputes ref_counts and safely deletes unreferenced blobs & chunks from CAS and SQLite,
+/// preserving files referenced by any surviving version, local shelf, or active job lease.
 pub fn garbage_collect(db: &VaultDb, cas: &CasStore) -> VaultResult<GcReport> {
-    let unreferenced = db.recompute_blob_ref_counts()?;
-    let mut removed_blobs: u64 = 0;
-    let mut reclaimed_bytes: u64 = 0;
-
-    for blob in unreferenced {
-        let _ = cas.delete_blob_file(&blob.blake3_hash, blob.compression)?;
-        db.delete_blob_record(&blob.blake3_hash)?;
-        removed_blobs += 1;
-        reclaimed_bytes += blob.stored_size;
-    }
-
+    let summary = crate::storage_v2::sweep_unreferenced_storage(db, cas)?;
     Ok(GcReport {
-        removed_blobs,
-        reclaimed_bytes,
+        removed_blobs: summary.removed_blobs,
+        reclaimed_bytes: summary.reclaimed_bytes,
     })
 }

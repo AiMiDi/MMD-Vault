@@ -71,6 +71,7 @@ interface VersionInspectorProps {
   onOpenDownload: (commit: GraphCommitNode) => void;
   onOpenPreview3d?: (commit: GraphCommitNode) => void;
   onOpenMerge: () => void;
+  onOpenPruneHistory?: () => void;
   onDeleteRef?: (kind: RefKind, name: string) => void;
   onToggleRelease: (version: VersionRecord) => void;
   onImportSavePoints: () => void;
@@ -140,6 +141,7 @@ export function VersionInspector({
   onOpenDownload,
   onOpenPreview3d,
   onOpenMerge,
+  onOpenPruneHistory,
   onDeleteRef,
   onToggleRelease,
   onImportSavePoints,
@@ -906,16 +908,30 @@ export function VersionInspector({
           <>
             {/* Branch Graph Section */}
             <div className="p-3.5">
-              <div className="flex items-center justify-between mb-2.5">
+              <div className="flex items-center justify-between mb-2.5 gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6E788C] flex items-center gap-1.5">
                   <span>{v2Enabled ? '分支图 (DAG)' : '版本时间线'}</span>
                   <span className="font-mono-num">({visibleCommits.length})</span>
                 </span>
-                {selectedCommit && (
-                  <span className="text-[11px] font-mono-num text-[#7E899E]">
-                    已选 {selectedCommit.versionLabel}
-                  </span>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {v2Enabled && onOpenPruneHistory && graphCommits.length > 1 && (
+                    <button
+                      type="button"
+                      data-testid="inspector-prune-history-btn"
+                      onClick={onOpenPruneHistory}
+                      title="选择删除不再需要的旧历史版本并释放存储空间（自动保护分支头、标签、正式版及共享引用）"
+                      className="h-6 px-2 rounded-md bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/35 text-[10.5px] font-medium text-rose-200 flex items-center gap-1 transition cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>清理旧版本</span>
+                    </button>
+                  )}
+                  {selectedCommit && (
+                    <span className="text-[11px] font-mono-num text-[#7E899E]">
+                      已选 {selectedCommit.versionLabel}
+                    </span>
+                  )}
+                </div>
               </div>
 
               {visibleCommits.length === 0 ? (

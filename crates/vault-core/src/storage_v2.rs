@@ -5,14 +5,16 @@ use crate::cas::{CasStore, StoredBlobInfo};
 use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    CompressionKind, GcV2Report, LayoutKind, StorageEstimateRequest, StorageEstimateResponse,
-    StorageStatsResponse,
+    CompressionKind, DeleteVersionsInput, DeleteVersionsReport, GcV2Report, LayoutKind,
+    ProtectedVersionInfo, ReclaimSummary, ReparentedCommitInfo, StorageEstimateRequest,
+    StorageEstimateResponse, StorageStatsResponse, VersionDeletionCandidate,
 };
 use crate::versioning::SAFETY_BACKUP_BRANCH;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 use vault_chunks::{chunk_file, ChunkCodec, ChunkStrategy, ChunkingConfig};
 
@@ -488,6 +490,694 @@ pub fn estimate_storage(
     })
 }
 
+/// Grace window for deleting untracked disk-only files AND recently uploaded unreferenced DB
+/// blobs/chunks/thumbnails so GC/sweep never races with an in-flight upload or lock-free staging write.
+pub const ORPHAN_DISK_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// TTL for temporary download archives in `exports/dl-*`, matching `ReadyDownloadArtifact` (2h).
+const EXPIRED_EXPORT_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn is_rfc3339_within_grace(created_at: &str, grace: Duration) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(created_at) else {
+        return false;
+    };
+    let age_secs = chrono::Utc::now()
+        .signed_duration_since(dt.with_timezone(&chrono::Utc))
+        .num_seconds();
+    age_secs < grace.as_secs() as i64
+}
+
+fn is_blob_file_within_grace(cas: &CasStore, hash: &str, now: SystemTime, grace: Duration) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
+    if let Ok(Some((path, _, _))) = cas.locate_existing_blob(hash) {
+        if let Ok(meta) = fs::metadata(path) {
+            return !is_older_than(&meta, now, grace);
+        }
+    }
+    false
+}
+
+fn is_chunk_file_within_grace(
+    cas: &CasStore,
+    hash: &str,
+    now: SystemTime,
+    grace: Duration,
+) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
+    if let Ok(Some((path, _, _))) = cas.locate_existing_chunk(hash) {
+        if let Ok(meta) = fs::metadata(path) {
+            return !is_older_than(&meta, now, grace);
+        }
+    }
+    false
+}
+
+/// Safely reclaims unreferenced blobs and chunks WITHOUT deleting any existing commits/versions.
+/// Protects every file/chunk referenced by ANY surviving `version_files` row (across all assets),
+/// any local `shelves` payload, any active job `leases`, any in-flight `pinned_hashes`, and any
+/// recently uploaded unreferenced blob/chunk within `in_flight_grace` (unless explicitly released
+/// by a version/variant deletion in the same operation and not pinned).
+pub fn sweep_unreferenced_storage(db: &VaultDb, cas: &CasStore) -> VaultResult<ReclaimSummary> {
+    sweep_unreferenced_storage_with_options(db, cas, &HashSet::new(), None, Duration::ZERO)
+}
+
+pub fn sweep_unreferenced_storage_with_options(
+    db: &VaultDb,
+    cas: &CasStore,
+    pinned_hashes: &HashSet<String>,
+    explicitly_released_files: Option<&HashSet<String>>,
+    in_flight_grace: Duration,
+) -> VaultResult<ReclaimSummary> {
+    let mut protected_files: HashSet<String> = HashSet::new();
+    for h in pinned_hashes {
+        protected_files.insert(h.to_ascii_lowercase());
+    }
+
+    // 1. All files referenced by ANY surviving version across ALL assets
+    {
+        let mut stmt = db
+            .connection()
+            .prepare("SELECT DISTINCT blake3_hash FROM version_files")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for r in rows {
+            protected_files.insert(r?);
+        }
+    }
+
+    // 2. All files directly stored in local shelves
+    for sh in db.list_shelves(None)? {
+        for f in sh.files {
+            if !f.blake3_hash.is_empty() {
+                protected_files.insert(f.blake3_hash);
+            }
+        }
+    }
+
+    // 3. All files referenced by active job leases
+    for lease in db.list_active_leases()? {
+        if let Some(fh) = lease.file_hash {
+            if !fh.is_empty() {
+                protected_files.insert(fh);
+            }
+        }
+        if let Some(cid) = lease.commit_id {
+            if let Ok(vfiles) = db.list_version_files(&cid) {
+                for vf in vfiles {
+                    protected_files.insert(vf.blake3_hash);
+                }
+            }
+        }
+    }
+
+    let all_blobs = db.list_blobs()?;
+    let all_layouts = db.list_all_file_layouts()?;
+    // Also protect any `legacy_blob_hash` backing a protected `file_hash`
+    for fl in &all_layouts {
+        if protected_files.contains(&fl.file_hash) {
+            if let Some(ref legacy) = fl.legacy_blob_hash {
+                if !legacy.is_empty() {
+                    protected_files.insert(legacy.clone());
+                }
+            }
+        }
+    }
+    let layout_map: HashMap<String, LayoutKind> = all_layouts
+        .iter()
+        .map(|l| (l.file_hash.clone(), l.layout_kind))
+        .collect();
+
+    let now_sys = SystemTime::now();
+    let mut released_chunk_hashes: HashSet<String> = HashSet::new();
+    let mut removed_blobs: u64 = 0;
+    let mut removed_chunks: u64 = 0;
+    let mut reclaimed_bytes: u64 = 0;
+    let mut removed_hashes: HashSet<String> = HashSet::new();
+
+    for b in all_blobs {
+        if protected_files.contains(&b.blake3_hash) {
+            continue;
+        }
+        let explicitly_released = explicitly_released_files
+            .map(|set| set.contains(&b.blake3_hash))
+            .unwrap_or(false);
+        if !explicitly_released
+            && (is_rfc3339_within_grace(&b.created_at, in_flight_grace)
+                || is_blob_file_within_grace(cas, &b.blake3_hash, now_sys, in_flight_grace))
+        {
+            continue;
+        }
+        let still_used: i64 = db.connection().query_row(
+            "SELECT COUNT(*) FROM version_files WHERE blake3_hash = ?1",
+            rusqlite::params![b.blake3_hash],
+            |row| row.get(0),
+        )?;
+        if still_used > 0 {
+            continue;
+        }
+        let kind = layout_map
+            .get(&b.blake3_hash)
+            .copied()
+            .unwrap_or(LayoutKind::WholeBlob);
+        if kind == LayoutKind::Chunked {
+            if let Ok(chunks) = db.list_file_chunks(&b.blake3_hash) {
+                for cr in chunks {
+                    released_chunk_hashes.insert(cr.chunk_hash);
+                }
+            }
+        } else {
+            let freed = cas.remove_blob_files(&b.blake3_hash)?;
+            reclaimed_bytes += if freed > 0 { freed } else { b.stored_size };
+        }
+        db.delete_file_layout_and_chunks(&b.blake3_hash)?;
+        let _ = db.delete_analysis_and_compat_for_hash(&b.blake3_hash);
+        removed_hashes.insert(b.blake3_hash);
+        removed_blobs += 1;
+    }
+
+    // Also sweep any orphan file_layouts rows missing a blobs row
+    for fl in all_layouts {
+        if !protected_files.contains(&fl.file_hash) && !removed_hashes.contains(&fl.file_hash) {
+            let explicitly_released = explicitly_released_files
+                .map(|set| set.contains(&fl.file_hash))
+                .unwrap_or(false);
+            if !explicitly_released && is_rfc3339_within_grace(&fl.created_at, in_flight_grace) {
+                continue;
+            }
+            let still_used: i64 = db.connection().query_row(
+                "SELECT COUNT(*) FROM version_files WHERE blake3_hash = ?1",
+                rusqlite::params![fl.file_hash],
+                |row| row.get(0),
+            )?;
+            if still_used == 0 {
+                if let Ok(chunks) = db.list_file_chunks(&fl.file_hash) {
+                    for cr in chunks {
+                        released_chunk_hashes.insert(cr.chunk_hash);
+                    }
+                }
+                let _ = db.delete_file_layout_and_chunks(&fl.file_hash);
+                let _ = db.delete_analysis_and_compat_for_hash(&fl.file_hash);
+            }
+        }
+    }
+
+    // Collect all chunks still referenced by any remaining file_chunks row or pinned in-flight
+    let mut live_chunks: HashSet<String> = HashSet::new();
+    for h in pinned_hashes {
+        live_chunks.insert(h.to_ascii_lowercase());
+    }
+    {
+        let mut stmt = db
+            .connection()
+            .prepare("SELECT DISTINCT chunk_hash FROM file_chunks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for r in rows {
+            live_chunks.insert(r?);
+        }
+    }
+
+    for c in db.list_chunks()? {
+        if live_chunks.contains(&c.chunk_hash) {
+            continue;
+        }
+        let explicitly_released = released_chunk_hashes.contains(&c.chunk_hash);
+        if !explicitly_released
+            && (is_rfc3339_within_grace(&c.created_at, in_flight_grace)
+                || is_chunk_file_within_grace(cas, &c.chunk_hash, now_sys, in_flight_grace))
+        {
+            continue;
+        }
+        let still_used: i64 = db.connection().query_row(
+            "SELECT COUNT(*) FROM file_chunks WHERE chunk_hash = ?1",
+            rusqlite::params![c.chunk_hash],
+            |row| row.get(0),
+        )?;
+        if still_used > 0 {
+            continue;
+        }
+        let freed = cas.remove_chunk_file(&c.chunk_hash)?;
+        db.delete_chunk_record(&c.chunk_hash)?;
+        removed_chunks += 1;
+        reclaimed_bytes += if freed > 0 { freed } else { c.stored_size };
+    }
+
+    let _ = db.recompute_blob_ref_counts();
+    let _ = db.recompute_chunk_ref_counts();
+    if removed_blobs > 0 || removed_chunks > 0 {
+        db.checkpoint_wal_truncate();
+    }
+
+    Ok(ReclaimSummary {
+        removed_blobs,
+        removed_chunks,
+        reclaimed_bytes,
+    })
+}
+
+/// Selective historical version deletion with full reference protection, DAG parent splicing,
+/// dry-run storage reclamation preview, and safe unreferenced storage sweep.
+pub fn delete_history_versions(
+    db: &VaultDb,
+    cas: &CasStore,
+    input: &DeleteVersionsInput,
+) -> VaultResult<DeleteVersionsReport> {
+    delete_history_versions_with_pins(db, cas, input, &HashSet::new())
+}
+
+pub fn delete_history_versions_with_pins(
+    db: &VaultDb,
+    cas: &CasStore,
+    input: &DeleteVersionsInput,
+    pinned_hashes: &HashSet<String>,
+) -> VaultResult<DeleteVersionsReport> {
+    let (asset_id, variant_id) = crate::v2_engine::resolve_asset_and_variant(db, &input.asset_id)?;
+    let variant = db.get_variant(&variant_id)?;
+    let all_asset_versions = db.list_versions(&variant_id)?;
+    let version_by_id: HashMap<String, crate::models::Version> = all_asset_versions
+        .iter()
+        .cloned()
+        .map(|v| (v.id.clone(), v))
+        .collect();
+
+    // Deduplicate requested IDs preserving caller order
+    let mut requested_ids: Vec<String> = Vec::new();
+    let mut seen_req: HashSet<String> = HashSet::new();
+    for raw_id in &input.version_ids {
+        let trimmed = raw_id.trim();
+        if !trimmed.is_empty() && seen_req.insert(trimmed.to_string()) {
+            requested_ids.push(trimmed.to_string());
+        }
+    }
+    if requested_ids.is_empty() {
+        return Err(VaultError::InvalidArgument(
+            "请至少选择一个要删除的历史版本".to_string(),
+        ));
+    }
+
+    for vid in &requested_ids {
+        if !version_by_id.contains_key(vid) {
+            return Err(VaultError::NotFound(format!(
+                "Version {vid} does not belong to asset {asset_id}"
+            )));
+        }
+    }
+
+    let mut deletable_versions: Vec<crate::models::Version> = Vec::new();
+    let mut protected: Vec<ProtectedVersionInfo> = Vec::new();
+
+    for vid in &requested_ids {
+        let v = &version_by_id[vid];
+        let reasons = db.list_commit_protection_reasons(&asset_id, &variant, v)?;
+        if reasons.is_empty() {
+            deletable_versions.push(v.clone());
+        } else {
+            protected.push(ProtectedVersionInfo {
+                version_id: v.id.clone(),
+                version_label: v.version_label.clone(),
+                branch_name: v.branch_name.clone(),
+                reasons,
+            });
+        }
+    }
+
+    // Never allow history pruning to wipe every version of an asset; keep at least the newest version.
+    if !deletable_versions.is_empty() && deletable_versions.len() == all_asset_versions.len() {
+        if let Some(newest) = all_asset_versions.first() {
+            if let Some(pos) = deletable_versions.iter().position(|v| v.id == newest.id) {
+                let keep = deletable_versions.remove(pos);
+                protected.push(ProtectedVersionInfo {
+                    version_id: keep.id,
+                    version_label: keep.version_label,
+                    branch_name: keep.branch_name,
+                    reasons: vec![
+                        "资产至少需保留 1 个版本（如需整体移除请使用删除资产功能）".to_string(),
+                    ],
+                });
+            }
+        }
+    }
+
+    let deletable_id_set: HashSet<String> =
+        deletable_versions.iter().map(|v| v.id.clone()).collect();
+
+    // Compute DAG parent splicing for surviving commits whose parent(s) are being deleted
+    let mut parents_map: HashMap<String, Vec<String>> =
+        HashMap::with_capacity(all_asset_versions.len());
+    for v in &all_asset_versions {
+        parents_map.insert(v.id.clone(), db.list_commit_parents(&v.id)?);
+    }
+
+    let mut reparented_commits: Vec<ReparentedCommitInfo> = Vec::new();
+    for v in &all_asset_versions {
+        if deletable_id_set.contains(&v.id) {
+            continue;
+        }
+        let old_parents = parents_map.get(&v.id).cloned().unwrap_or_default();
+        if old_parents.iter().any(|p| deletable_id_set.contains(p)) {
+            let new_parents =
+                resolve_surviving_ancestors(&v.id, &old_parents, &deletable_id_set, &parents_map);
+            reparented_commits.push(ReparentedCommitInfo {
+                commit_id: v.id.clone(),
+                version_label: v.version_label.clone(),
+                old_parents,
+                new_parents,
+            });
+        }
+    }
+
+    // Collect direct non-version file protections (shelves + active leases + in-flight upload pins)
+    let mut direct_protected_files: HashSet<String> = HashSet::new();
+    for h in pinned_hashes {
+        direct_protected_files.insert(h.to_ascii_lowercase());
+    }
+    for sh in db.list_shelves(None)? {
+        for f in sh.files {
+            if !f.blake3_hash.is_empty() {
+                direct_protected_files.insert(f.blake3_hash);
+            }
+        }
+    }
+    for lease in db.list_active_leases()? {
+        if let Some(fh) = lease.file_hash {
+            if !fh.is_empty() {
+                direct_protected_files.insert(fh);
+            }
+        }
+    }
+
+    // Gather file hashes per deletable version
+    let mut files_by_ver: HashMap<String, Vec<crate::models::VersionFile>> =
+        HashMap::with_capacity(deletable_versions.len());
+    let mut candidate_file_hashes: HashSet<String> = HashSet::new();
+    let mut hash_version_freq_in_batch: HashMap<String, usize> = HashMap::new();
+
+    for v in &deletable_versions {
+        let vfiles = db.list_version_files(&v.id)?;
+        let mut uniq_in_v: HashSet<String> = HashSet::new();
+        for vf in &vfiles {
+            if uniq_in_v.insert(vf.blake3_hash.clone()) {
+                candidate_file_hashes.insert(vf.blake3_hash.clone());
+                *hash_version_freq_in_batch
+                    .entry(vf.blake3_hash.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        files_by_ver.insert(v.id.clone(), vfiles);
+    }
+
+    // Classify each candidate file hash: exclusive to deletable set vs shared with surviving versions/shelves/leases
+    let mut exclusive_file_hashes: HashSet<String> = HashSet::new();
+    let mut shared_protected_files: u64 = 0;
+
+    let mut stmt_ver_holders = db
+        .connection()
+        .prepare("SELECT DISTINCT version_id FROM version_files WHERE blake3_hash = ?1")?;
+
+    for fh in &candidate_file_hashes {
+        if direct_protected_files.contains(fh) {
+            shared_protected_files += 1;
+            continue;
+        }
+        let holders: Vec<String> = stmt_ver_holders
+            .query_map(rusqlite::params![fh], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let used_by_survivor = holders.iter().any(|vid| !deletable_id_set.contains(vid));
+        if used_by_survivor {
+            shared_protected_files += 1;
+        } else {
+            exclusive_file_hashes.insert(fh.clone());
+        }
+    }
+    drop(stmt_ver_holders);
+
+    // Load blob + layout metadata for exclusive file hashes to compute exact reclaimable bytes
+    let mut blob_size_by_hash: HashMap<String, u64> = HashMap::new();
+    let mut reclaimable_blobs: u64 = 0;
+    let mut estimated_reclaimable_bytes: u64 = 0;
+    let mut candidate_chunk_hashes: HashSet<String> = HashSet::new();
+
+    for fh in &exclusive_file_hashes {
+        let layout_kind = db
+            .get_file_layout(fh)?
+            .map(|l| l.layout_kind)
+            .unwrap_or(LayoutKind::WholeBlob);
+        if layout_kind == LayoutKind::Chunked {
+            reclaimable_blobs += 1;
+            for cr in db.list_file_chunks(fh)? {
+                candidate_chunk_hashes.insert(cr.chunk_hash);
+            }
+        } else if let Some(b) = db.get_blob(fh)? {
+            reclaimable_blobs += 1;
+            estimated_reclaimable_bytes += b.stored_size;
+            blob_size_by_hash.insert(fh.clone(), b.stored_size);
+        }
+    }
+
+    let mut reclaimable_chunks: u64 = 0;
+    let mut shared_protected_chunks: u64 = 0;
+    let mut exclusive_chunk_sizes: HashMap<String, u64> = HashMap::new();
+
+    if !candidate_chunk_hashes.is_empty() {
+        let mut stmt_chunk_holders = db
+            .connection()
+            .prepare("SELECT DISTINCT file_hash FROM file_chunks WHERE chunk_hash = ?1")?;
+        for ch in &candidate_chunk_hashes {
+            let holders: Vec<String> = stmt_chunk_holders
+                .query_map(rusqlite::params![ch], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let used_by_survivor_file = holders
+                .iter()
+                .any(|fh| !exclusive_file_hashes.contains(fh));
+            if used_by_survivor_file {
+                shared_protected_chunks += 1;
+            } else if let Some(chunk_rec) = db.get_chunk(ch)? {
+                reclaimable_chunks += 1;
+                estimated_reclaimable_bytes += chunk_rec.stored_size;
+                exclusive_chunk_sizes.insert(ch.clone(), chunk_rec.stored_size);
+            }
+        }
+    }
+
+    // Build candidate list with per-version solo exclusive bytes estimate
+    let mut deletable_candidates: Vec<VersionDeletionCandidate> =
+        Vec::with_capacity(deletable_versions.len());
+    for v in &deletable_versions {
+        let vfiles = files_by_ver.get(&v.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut solo_bytes: u64 = 0;
+        let mut counted_hashes: HashSet<&str> = HashSet::new();
+        for vf in vfiles {
+            if !counted_hashes.insert(vf.blake3_hash.as_str()) {
+                continue;
+            }
+            if exclusive_file_hashes.contains(&vf.blake3_hash)
+                && hash_version_freq_in_batch
+                    .get(&vf.blake3_hash)
+                    .copied()
+                    .unwrap_or(0)
+                    == 1
+            {
+                if let Some(&sz) = blob_size_by_hash.get(&vf.blake3_hash) {
+                    solo_bytes += sz;
+                } else {
+                    for cr in db.list_file_chunks(&vf.blake3_hash)? {
+                        if let Some(&csz) = exclusive_chunk_sizes.get(&cr.chunk_hash) {
+                            solo_bytes += csz;
+                        }
+                    }
+                }
+            }
+        }
+        deletable_candidates.push(VersionDeletionCandidate {
+            version_id: v.id.clone(),
+            version_label: v.version_label.clone(),
+            branch_name: v.branch_name.clone(),
+            message: v.message.clone(),
+            created_at: v.created_at.clone(),
+            file_count: v.file_count,
+            raw_size: v.total_raw_size,
+            exclusive_bytes: solo_bytes,
+        });
+    }
+
+    let requested_count = requested_ids.len() as u64;
+    if input.dry_run {
+        return Ok(DeleteVersionsReport {
+            asset_id,
+            dry_run: true,
+            requested_count,
+            deletable: deletable_candidates,
+            protected,
+            deleted_version_ids: Vec::new(),
+            reparented_commits,
+            estimated_reclaimable_bytes,
+            reclaimable_blobs,
+            reclaimable_chunks,
+            shared_protected_files,
+            shared_protected_chunks,
+            removed_blobs: 0,
+            removed_chunks: 0,
+            reclaimed_bytes: 0,
+            remaining_versions: all_asset_versions.len() as u64,
+        });
+    }
+
+    if !protected.is_empty() && !input.skip_protected {
+        let details: Vec<String> = protected
+            .iter()
+            .map(|p| format!("{} ({}): {}", p.version_label, p.version_id, p.reasons.join("、")))
+            .collect();
+        return Err(VaultError::ProtectedVersion { details });
+    }
+
+    if deletable_versions.is_empty() {
+        return Ok(DeleteVersionsReport {
+            asset_id,
+            dry_run: false,
+            requested_count,
+            deletable: Vec::new(),
+            protected,
+            deleted_version_ids: Vec::new(),
+            reparented_commits: Vec::new(),
+            estimated_reclaimable_bytes: 0,
+            reclaimable_blobs: 0,
+            reclaimable_chunks: 0,
+            shared_protected_files,
+            shared_protected_chunks,
+            removed_blobs: 0,
+            removed_chunks: 0,
+            reclaimed_bytes: 0,
+            remaining_versions: all_asset_versions.len() as u64,
+        });
+    }
+
+    // Atomic SQLite transaction: re-verify protection, splice surviving child parents, delete versions!
+    let conn = db.connection();
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let tx_res: VaultResult<Vec<String>> = (|| {
+        let fresh_variant = db.get_variant(&variant_id)?;
+        for v in &deletable_versions {
+            let fresh_v = db.get_version(&v.id)?;
+            let reasons = db.list_commit_protection_reasons(&asset_id, &fresh_variant, &fresh_v)?;
+            if !reasons.is_empty() {
+                return Err(VaultError::ProtectedVersion {
+                    details: vec![format!(
+                        "{} ({}): {}",
+                        fresh_v.version_label,
+                        fresh_v.id,
+                        reasons.join("、")
+                    )],
+                });
+            }
+        }
+
+        for rp in &reparented_commits {
+            db.replace_commit_parents(&rp.commit_id, &rp.new_parents)?;
+        }
+
+        let mut deleted_ids = Vec::with_capacity(deletable_versions.len());
+        for v in &deletable_versions {
+            conn.execute(
+                "DELETE FROM versions WHERE id = ?1",
+                rusqlite::params![v.id],
+            )?;
+            deleted_ids.push(v.id.clone());
+        }
+
+        let _ = db.recompute_blob_ref_counts()?;
+        let _ = db.touch_asset_updated_at(&asset_id);
+        Ok(deleted_ids)
+    })();
+
+    let deleted_version_ids = match tx_res {
+        Ok(ids) => {
+            conn.execute_batch("COMMIT")?;
+            ids
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    };
+
+    let reclaim = if input.run_gc {
+        sweep_unreferenced_storage_with_options(
+            db,
+            cas,
+            pinned_hashes,
+            Some(&candidate_file_hashes),
+            ORPHAN_DISK_GRACE,
+        )?
+    } else {
+        ReclaimSummary::default()
+    };
+
+    let remaining_versions = db.list_versions(&variant_id)?.len() as u64;
+
+    Ok(DeleteVersionsReport {
+        asset_id,
+        dry_run: false,
+        requested_count,
+        deletable: deletable_candidates,
+        protected,
+        deleted_version_ids,
+        reparented_commits,
+        estimated_reclaimable_bytes,
+        reclaimable_blobs,
+        reclaimable_chunks,
+        shared_protected_files,
+        shared_protected_chunks,
+        removed_blobs: reclaim.removed_blobs,
+        removed_chunks: reclaim.removed_chunks,
+        reclaimed_bytes: reclaim.reclaimed_bytes,
+        remaining_versions,
+    })
+}
+
+/// Computes nearest surviving ancestors for a surviving commit when one or more of its parents
+/// are in `deleted_set`, preserving ordinal order and avoiding duplicates or cycles.
+fn resolve_surviving_ancestors(
+    commit_id: &str,
+    old_parents: &[String],
+    deleted_set: &HashSet<String>,
+    parents_map: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_out: HashSet<String> = HashSet::new();
+
+    for p in old_parents {
+        if !deleted_set.contains(p) {
+            if p != commit_id && seen_out.insert(p.clone()) {
+                out.push(p.clone());
+            }
+            continue;
+        }
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(p.clone());
+        queue.push_back(p.clone());
+        while let Some(curr) = queue.pop_front() {
+            if let Some(gps) = parents_map.get(&curr) {
+                for gp in gps {
+                    if !deleted_set.contains(gp) {
+                        if gp != commit_id && seen_out.insert(gp.clone()) {
+                            out.push(gp.clone());
+                        }
+                    } else if visited.insert(gp.clone()) {
+                        queue.push_back(gp.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Full M3G Root-Tracing Garbage Collection (supports `dry_run = true` preview!).
 /// Traces ALL live roots per §9 #6:
 /// 1. Explicit `refs` (branches + tags)
@@ -495,12 +1185,34 @@ pub fn estimate_storage(
 /// 3. Active workspace working copy baselines (`working_copies.base_commit_id`)
 /// 4. Unconfirmed `outbox` commits (`status != 'confirmed'`)
 /// 5. Local `shelves` base commits AND shelved file hashes directly!
+/// 6. Active job leases + locked outfit/assembly/media referenced target commits!
 /// Traverses full `commit_parents` + legacy `parent_version_id` ancestry DAG.
+/// Also detects and cleans untracked stale disk orphans in `objects/`/`chunks/`, expired `exports/dl-*`,
+/// and orphan `cache/thumbnails/` files without risking active concurrent writes.
 /// Deleting character A's branch NEVER reclaims any file or chunk still referenced by character B or any live root!
 pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResult<GcV2Report> {
+    root_tracing_gc_with_options(db, cas, dry_run, &HashSet::new(), ORPHAN_DISK_GRACE)
+}
+
+pub fn root_tracing_gc_with_options(
+    db: &VaultDb,
+    cas: &CasStore,
+    dry_run: bool,
+    pinned_hashes: &HashSet<String>,
+    grace: Duration,
+) -> VaultResult<GcV2Report> {
     let mut root_commits: HashSet<String> = HashSet::new();
     let mut direct_file_roots: HashSet<String> = HashSet::new();
+    let mut pinned_lower: HashSet<String> = HashSet::with_capacity(pinned_hashes.len());
+    for h in pinned_hashes {
+        let lower = h.to_ascii_lowercase();
+        direct_file_roots.insert(lower.clone());
+        pinned_lower.insert(lower);
+    }
     let mut retained_reasons = Vec::new();
+    if !pinned_lower.is_empty() {
+        retained_reasons.push(format!("并发上传保护对象: {} 项", pinned_lower.len()));
+    }
 
     // Root 1: All explicit refs (branches + tags)
     let all_refs = db.list_all_refs_raw()?;
@@ -508,6 +1220,21 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
         root_commits.insert(r.target_version_id.clone());
     }
     retained_reasons.push(format!("显式分支/标签引用: {} 条", all_refs.len()));
+
+    // Root 1b: All variants' current active_version_id (protects detached/unbranched active versions!)
+    let all_variants = db.list_variants()?;
+    let mut active_var_roots = 0usize;
+    for var in &all_variants {
+        if let Some(ref avid) = var.active_version_id {
+            if !avid.trim().is_empty() {
+                root_commits.insert(avid.clone());
+                active_var_roots += 1;
+            }
+        }
+    }
+    if active_var_roots > 0 {
+        retained_reasons.push(format!("资产当前活跃版本: {} 个", active_var_roots));
+    }
 
     // Root 2: Release versions & safety backups
     let all_versions = db.list_all_versions_raw()?;
@@ -609,7 +1336,7 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
         }
     }
 
-    // Collect all reachable file hashes from reachable commits + direct shelf roots
+    // Collect all reachable file hashes from reachable commits + direct shelf/lease roots
     let mut reachable_files: HashSet<String> = direct_file_roots;
     for cid in &reachable_commits {
         for vf in db.list_version_files(cid)? {
@@ -617,27 +1344,68 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
         }
     }
 
-    // Collect all reachable chunk hashes from reachable chunked files
-    let mut reachable_chunks: HashSet<String> = HashSet::new();
+    let all_layouts = db.list_all_file_layouts()?;
+    for l in &all_layouts {
+        if reachable_files.contains(&l.file_hash) {
+            if let Some(ref legacy) = l.legacy_blob_hash {
+                if !legacy.is_empty() {
+                    reachable_files.insert(legacy.clone());
+                }
+            }
+        }
+    }
+
+    // Collect all reachable chunk hashes from reachable chunked files + pinned in-flight uploads
+    let mut reachable_chunks: HashSet<String> = pinned_lower.clone();
     for fh in &reachable_files {
         for cr in db.list_file_chunks(fh)? {
             reachable_chunks.insert(cr.chunk_hash);
         }
     }
 
+    let unreachable_versions: Vec<&crate::models::Version> = all_versions
+        .iter()
+        .filter(|v| !reachable_commits.contains(&v.id))
+        .collect();
+    let candidate_versions = unreachable_versions.len() as u64;
+
+    // Track file/chunk hashes explicitly owned by unreachable versions being purged in this GC run
+    // (as opposed to fresh `ref_count = 0` blobs/chunks from an in-flight upload that must respect `grace`).
+    let mut released_by_unreachable_files: HashSet<String> = HashSet::new();
+    let mut released_by_unreachable_chunks: HashSet<String> = HashSet::new();
+    for v in &unreachable_versions {
+        for vf in db.list_version_files(&v.id)? {
+            if released_by_unreachable_files.insert(vf.blake3_hash.clone()) {
+                for cr in db.list_file_chunks(&vf.blake3_hash)? {
+                    released_by_unreachable_chunks.insert(cr.chunk_hash);
+                }
+            }
+        }
+    }
+
     // Identify unreachable whole blobs & chunked file layouts + unreachable physical chunks
+    let now_sys = SystemTime::now();
     let all_blobs = db.list_blobs()?;
-    let all_layouts = db.list_all_file_layouts()?;
-    let layout_map: std::collections::HashMap<String, LayoutKind> = all_layouts
+    let db_blob_hashes: HashSet<String> = all_blobs.iter().map(|b| b.blake3_hash.clone()).collect();
+    let layout_map: HashMap<String, LayoutKind> = all_layouts
         .into_iter()
         .map(|l| (l.file_hash, l.layout_kind))
         .collect();
 
     let mut unreachable_blobs = Vec::new();
     let mut reclaimable_bytes: u64 = 0;
+    let mut grace_protected_inflight: u64 = 0;
 
     for b in all_blobs {
         if !reachable_files.contains(&b.blake3_hash) {
+            let from_unreachable_ver = released_by_unreachable_files.contains(&b.blake3_hash);
+            if !from_unreachable_ver
+                && (is_rfc3339_within_grace(&b.created_at, grace)
+                    || is_blob_file_within_grace(cas, &b.blake3_hash, now_sys, grace))
+            {
+                grace_protected_inflight += 1;
+                continue;
+            }
             let kind = layout_map
                 .get(&b.blake3_hash)
                 .copied()
@@ -650,25 +1418,75 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
     }
 
     let all_chunks = db.list_chunks()?;
+    let db_chunk_hashes: HashSet<String> =
+        all_chunks.iter().map(|c| c.chunk_hash.clone()).collect();
     let mut unreachable_chunks = Vec::new();
     for c in all_chunks {
         if !reachable_chunks.contains(&c.chunk_hash) {
+            let from_unreachable_ver = released_by_unreachable_chunks.contains(&c.chunk_hash);
+            if !from_unreachable_ver
+                && (is_rfc3339_within_grace(&c.created_at, grace)
+                    || is_chunk_file_within_grace(cas, &c.chunk_hash, now_sys, grace))
+            {
+                grace_protected_inflight += 1;
+                continue;
+            }
             reclaimable_bytes += c.stored_size;
             unreachable_chunks.push(c);
         }
     }
+    if grace_protected_inflight > 0 {
+        retained_reasons.push(format!(
+            "宽限期内未提交上传对象保护(10分钟): {} 项",
+            grace_protected_inflight
+        ));
+    }
+
+    // Scan disk for stale untracked orphans (respecting grace window against concurrent staging),
+    // expired temporary downloads, and orphan variant thumbnails.
+    let orphan_obj_files = scan_stale_orphan_cas_files(
+        &cas.objects_dir(),
+        &reachable_files,
+        &db_blob_hashes,
+        now_sys,
+        grace,
+    );
+    let orphan_chunk_files = scan_stale_orphan_cas_files(
+        &cas.chunks_dir(),
+        &reachable_chunks,
+        &db_chunk_hashes,
+        now_sys,
+        grace,
+    );
+    let orphan_disk_files = (orphan_obj_files.len() + orphan_chunk_files.len()) as u64;
+    let orphan_disk_bytes: u64 = orphan_obj_files
+        .iter()
+        .chain(orphan_chunk_files.iter())
+        .map(|(_, sz)| *sz)
+        .sum();
+
+    let expired_exports = scan_expired_export_files(&cas.exports_dir(), now_sys, EXPIRED_EXPORT_TTL);
+    let expired_export_files = expired_exports.len() as u64;
+    let expired_export_bytes: u64 = expired_exports.iter().map(|(_, sz)| *sz).sum();
+
+    let orphan_thumbs = scan_orphan_thumbnail_files(db, cas, now_sys, grace)?;
+    let orphan_thumbnail_files = orphan_thumbs.len() as u64;
+    let orphan_thumbnail_bytes: u64 = orphan_thumbs.iter().map(|(_, sz)| *sz).sum();
+
+    reclaimable_bytes += orphan_disk_bytes + expired_export_bytes + orphan_thumbnail_bytes;
 
     let candidate_blobs = unreachable_blobs.len() as u64;
     let candidate_chunks = unreachable_chunks.len() as u64;
+    let mut removed_versions: u64 = 0;
     let mut removed_blobs: u64 = 0;
     let mut removed_chunks: u64 = 0;
     let mut reclaimed_bytes: u64 = 0;
 
     if !dry_run {
         // Delete unreachable versions first so version_files FK releases unreachable blobs safely!
-        for v in &all_versions {
-            if !reachable_commits.contains(&v.id) {
-                let _ = db.delete_version(&v.id);
+        for v in &unreachable_versions {
+            if db.delete_version(&v.id).is_ok() {
+                removed_versions += 1;
             }
         }
 
@@ -683,10 +1501,11 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
                 continue;
             }
             if kind == LayoutKind::WholeBlob {
-                let _ = cas.delete_blob_file(&b.blake3_hash, b.compression)?;
-                reclaimed_bytes += b.stored_size;
+                let freed = cas.remove_blob_files(&b.blake3_hash)?;
+                reclaimed_bytes += if freed > 0 { freed } else { b.stored_size };
             }
             db.delete_file_layout_and_chunks(&b.blake3_hash)?;
+            let _ = db.delete_analysis_and_compat_for_hash(&b.blake3_hash);
             removed_blobs += 1;
         }
 
@@ -702,7 +1521,45 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
             let freed = cas.remove_chunk_file(&c.chunk_hash)?;
             db.delete_chunk_record(&c.chunk_hash)?;
             removed_chunks += 1;
-            reclaimed_bytes += freed.max(c.stored_size);
+            reclaimed_bytes += if freed > 0 { freed } else { c.stored_size };
+        }
+
+        for (path, sz) in orphan_obj_files.into_iter().chain(orphan_chunk_files) {
+            if fs::remove_file(&path).is_ok() {
+                reclaimed_bytes += sz;
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                    if let Some(gp) = parent.parent() {
+                        if gp != cas.objects_dir() && gp != cas.chunks_dir() {
+                            let _ = fs::remove_dir(gp);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (path, sz) in expired_exports {
+            if fs::remove_file(&path).is_ok() {
+                reclaimed_bytes += sz;
+            }
+        }
+
+        for (path, sz) in orphan_thumbs {
+            if fs::remove_file(&path).is_ok() {
+                reclaimed_bytes += sz;
+            }
+        }
+
+        let _ = db.recompute_blob_ref_counts();
+        let _ = db.recompute_chunk_ref_counts();
+        if removed_versions > 0
+            || removed_blobs > 0
+            || removed_chunks > 0
+            || orphan_disk_files > 0
+            || expired_export_files > 0
+            || orphan_thumbnail_files > 0
+        {
+            db.checkpoint_wal_truncate();
         }
     }
 
@@ -712,14 +1569,175 @@ pub fn root_tracing_gc(db: &VaultDb, cas: &CasStore, dry_run: bool) -> VaultResu
         reachable_commits: reachable_commits.len() as u64,
         reachable_files: reachable_files.len() as u64,
         reachable_chunks: reachable_chunks.len() as u64,
+        candidate_versions,
+        removed_versions,
         candidate_blobs,
         candidate_chunks,
         removed_blobs,
         removed_chunks,
+        orphan_disk_files,
+        orphan_disk_bytes,
+        expired_export_files,
+        expired_export_bytes,
+        orphan_thumbnail_files,
+        orphan_thumbnail_bytes,
         reclaimable_bytes,
         reclaimed_bytes,
         retained_reasons,
     })
+}
+
+fn is_older_than(meta: &fs::Metadata, now: SystemTime, threshold: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .map(|age| age >= threshold)
+        .unwrap_or(false)
+}
+
+fn scan_stale_orphan_cas_files(
+    dir: &Path,
+    reachable: &HashSet<String>,
+    tracked_in_db: &HashSet<String>,
+    now: SystemTime,
+    grace: Duration,
+) -> Vec<(std::path::PathBuf, u64)> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !is_older_than(&meta, now, grace) {
+            continue;
+        }
+        if fname.starts_with(".tmp-") {
+            out.push((path.to_path_buf(), meta.len()));
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        if (ext == "zst" || ext == "raw")
+            && stem.len() == 64
+            && stem.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let lower = stem.to_ascii_lowercase();
+            // Only collect disk-only orphans (tracked DB orphans are already handled in unreachable_blobs/chunks)
+            if !reachable.contains(&lower) && !tracked_in_db.contains(&lower) {
+                out.push((path.to_path_buf(), meta.len()));
+            }
+        }
+    }
+    out
+}
+
+fn scan_expired_export_files(
+    exports_dir: &Path,
+    now: SystemTime,
+    ttl: Duration,
+) -> Vec<(std::path::PathBuf, u64)> {
+    if !exports_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(exports_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_temp_dl = fname.starts_with("dl-") || fname.starts_with(".tmp-dl-");
+            if is_temp_dl && is_older_than(&meta, now, ttl) {
+                out.push((path, meta.len()));
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_thumb_stem(variant_id: &str) -> String {
+    variant_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn scan_orphan_thumbnail_files(
+    db: &VaultDb,
+    cas: &CasStore,
+    now: SystemTime,
+    grace: Duration,
+) -> VaultResult<Vec<(std::path::PathBuf, u64)>> {
+    let thumbs_dir = cas.thumbnails_dir();
+    if !thumbs_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let variants = db.list_variants()?;
+    let mut valid_stems: HashSet<String> = HashSet::with_capacity(variants.len() * 2);
+    let mut referenced_paths = db.list_all_referenced_thumbnail_paths()?;
+    for v in &variants {
+        let safe = sanitize_thumb_stem(&v.id);
+        valid_stems.insert(safe.clone());
+        valid_stems.insert(format!("{safe}_2"));
+        if let Some(ref p) = v.thumbnail_path {
+            referenced_paths.insert(std::path::PathBuf::from(p));
+        }
+        if let Some(ref p) = v.secondary_thumbnail_path {
+            referenced_paths.insert(std::path::PathBuf::from(p));
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&thumbs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if !is_older_than(&meta, now, grace) {
+                continue;
+            }
+            if referenced_paths.contains(&path) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !valid_stems.contains(stem) {
+                out.push((path, meta.len()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn file_size_if_exists(path: &Path) -> u64 {

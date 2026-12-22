@@ -300,17 +300,21 @@ impl CasStore {
         Ok(out)
     }
 
-    /// Removes a chunk file from disk if present, returning bytes freed.
+    /// Removes a chunk file from disk if present, returning bytes freed and pruning empty shard dirs.
     pub fn remove_chunk_file(&self, hash: &str) -> VaultResult<u64> {
         let mut freed = 0u64;
         for codec in [CompressionKind::Zstd, CompressionKind::None] {
             let path = self.chunk_path(hash, codec)?;
             if let Ok(meta) = fs::metadata(&path) {
                 if meta.is_file() {
-                    freed += meta.len();
-                    let _ = fs::remove_file(&path);
+                    if fs::remove_file(&path).is_ok() {
+                        freed += meta.len();
+                    }
                 }
             }
+        }
+        if let Ok(shard_dir) = self.chunk_shard_dir(hash) {
+            prune_empty_shard_dirs(&shard_dir, &self.chunks_dir());
         }
         Ok(freed)
     }
@@ -755,10 +759,33 @@ impl CasStore {
         let path = self.blob_path(hash, compression)?;
         if path.exists() {
             fs::remove_file(&path)?;
+            if let Ok(shard_dir) = self.shard_dir(hash) {
+                prune_empty_shard_dirs(&shard_dir, &self.objects_dir());
+            }
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Removes any `.zst` and/or `.raw` blob files for `hash` on disk, returning actual bytes freed
+    /// and pruning now-empty shard subdirectories.
+    pub fn remove_blob_files(&self, hash: &str) -> VaultResult<u64> {
+        let mut freed = 0u64;
+        for comp in [CompressionKind::Zstd, CompressionKind::None] {
+            let path = self.blob_path(hash, comp)?;
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() {
+                    if fs::remove_file(&path).is_ok() {
+                        freed += meta.len();
+                    }
+                }
+            }
+        }
+        if let Ok(shard_dir) = self.shard_dir(hash) {
+            prune_empty_shard_dirs(&shard_dir, &self.objects_dir());
+        }
+        Ok(freed)
     }
 
     fn resolve_blob_location(
@@ -845,6 +872,22 @@ fn looks_already_compressed(data: &[u8]) -> bool {
         return true;
     }
     false
+}
+
+fn prune_empty_shard_dirs(shard_dir: &Path, stop_root: &Path) {
+    let mut cur = shard_dir.to_path_buf();
+    for _ in 0..2 {
+        if cur == stop_root || !cur.starts_with(stop_root) {
+            break;
+        }
+        if fs::remove_dir(&cur).is_err() {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p.to_path_buf(),
+            None => break,
+        }
+    }
 }
 
 fn validate_hash(hash: &str) -> VaultResult<()> {

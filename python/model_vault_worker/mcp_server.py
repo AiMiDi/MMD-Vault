@@ -1534,9 +1534,17 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": (
+                        "Optional compact or legacy mmd-vault:// AI reference URI (e.g. "
+                        "'mmd-vault://r/7f8e9a0b/a1b2c3d4' or legacy 'mmd-vault://reference/...'). "
+                        "When provided, resolves assetId, versionId, and fileId automatically inside the vault service."
+                    ),
+                },
                 "assetId": {
                     "type": "string",
-                    "description": "Target reference set assetId returned by list_references.",
+                    "description": "Target reference set assetId returned by list_references (optional when 'ref' is provided).",
                 },
                 "versionId": {
                     "type": "string",
@@ -1585,7 +1593,6 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                 },
             },
-            "required": ["assetId"],
             "additionalProperties": False,
         },
     },
@@ -1725,6 +1732,106 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["assetId", "versionId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "prune_version_history",
+        "description": (
+            "Preview (dryRun=true) or permanently delete selected old historical versions of a model "
+            "asset or reference image set to reclaim unreferenced CAS storage while strictly protecting "
+            "branch heads, tags, formal releases, active versions, workspaces, shelves, dependencies, "
+            "outfits, media tracks, active leases, and all files/chunks shared with surviving versions "
+            "or other assets (POST /api/v2/assets/:id/versions/delete). Does NOT touch local user "
+            "download directories. Always run dryRun=true first and obtain explicit user confirmation "
+            "before setting dryRun=false and confirmPermanentDeletion=true."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Stable asset ID or legacy variant ID (works for both models and reference sets).",
+                },
+                "versionIds": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "minItems": 1,
+                    "description": "Explicit list of historical version/commit IDs to preview or delete.",
+                },
+                "dryRun": {
+                    "type": "boolean",
+                    "description": "When true (default), only previews deletable/protected status and reclaimable bytes without modifying data.",
+                    "default": True,
+                },
+                "skipProtected": {
+                    "type": "boolean",
+                    "description": "When true during execution, skip protected versions and delete only deletable ones (default: false, which rejects the request if any selected version is protected).",
+                    "default": False,
+                },
+                "runGc": {
+                    "type": "boolean",
+                    "description": "Immediately sweep newly unreferenced CAS blobs/chunks after deleting versions (default: true).",
+                    "default": True,
+                },
+                "confirmPermanentDeletion": {
+                    "type": "boolean",
+                    "description": "Must be true when dryRun is false, only after the user explicitly confirms permanent deletion.",
+                    "default": False,
+                },
+            },
+            "required": ["assetId", "versionIds"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_vault_gc",
+        "description": (
+            "Preview (dryRun=true) or execute root-tracing garbage collection to reclaim unreferenced "
+            "CAS objects/chunks, unreachable commits from deleted branches, stale disk orphans, expired "
+            "download archives, and orphan cached thumbnails (POST /api/v2/vault/gc). Protects all live "
+            "branch/tag refs, formal releases, safety backups, workspaces, shelves, outbox, dependencies, "
+            "and active leases. Requires confirmPermanentDeletion=true when dryRun=false."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dryRun": {
+                    "type": "boolean",
+                    "description": "When true (default), only previews reclaimable items and bytes without deleting anything.",
+                    "default": True,
+                },
+                "confirmPermanentDeletion": {
+                    "type": "boolean",
+                    "description": "Must be true when dryRun is false, only after explicit user confirmation.",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "resolve_ai_ref",
+        "description": (
+            "Resolve any compact (mmd-vault://r/..., a/..., v/..., m/..., p/...) or legacy "
+            "(mmd-vault://reference/..., asset/..., version/..., media/..., part/...) AI reference "
+            "URI or full copied reference line directly inside the vault service into exact full "
+            "IDs (assetId, variantId, versionId, fileId, blake3Hash, url) with zero external dependencies "
+            "(POST /api/v2/refs/resolve)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Compact or legacy mmd-vault:// URI (or full copied AI reference string).",
+                },
+            },
+            "required": ["ref"],
             "additionalProperties": False,
         },
     },
@@ -2614,10 +2721,71 @@ class ModelVaultMcpServer:
                 "POST", f"/api/v2/references/{encoded_aid}/versions/{encoded_vid}/restore", payload=body
             )
 
-        if name == "get_reference_image":
+        if name == "prune_version_history":
             asset_id = args.get("assetId")
-            if asset_id is None or str(asset_id).strip() in ("", ".", ".."):
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
                 raise ValueError("Missing required argument: assetId")
+            raw_vids = args.get("versionIds")
+            if not isinstance(raw_vids, list) or not raw_vids:
+                raise ValueError("Argument 'versionIds' must be a non-empty list of version IDs")
+            version_ids = [
+                str(v).strip()
+                for v in raw_vids
+                if isinstance(v, str) and v.strip() not in ("", ".", "..")
+            ]
+            if not version_ids:
+                raise ValueError("Argument 'versionIds' must contain at least one valid version ID")
+            dry_run = bool(args.get("dryRun", True))
+            if not dry_run and args.get("confirmPermanentDeletion") is not True:
+                raise ValueError(
+                    "confirmPermanentDeletion must be true when dryRun is false"
+                )
+            payload = {
+                "versionIds": version_ids,
+                "dryRun": dry_run,
+                "skipProtected": bool(args.get("skipProtected", False)),
+                "runGc": bool(args.get("runGc", True)),
+            }
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            return self.api.request_json(
+                "POST", f"/api/v2/assets/{encoded_aid}/versions/delete", payload=payload
+            )
+
+        if name == "run_vault_gc":
+            dry_run = bool(args.get("dryRun", True))
+            if not dry_run and args.get("confirmPermanentDeletion") is not True:
+                raise ValueError(
+                    "confirmPermanentDeletion must be true when dryRun is false"
+                )
+            return self.api.request_json(
+                "POST", "/api/v2/vault/gc", payload={"dryRun": dry_run}
+            )
+
+        if name == "resolve_ai_ref":
+            raw_ref = args.get("ref")
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                raise ValueError("Missing required argument: ref")
+            return self.api.request_json(
+                "POST", "/api/v2/refs/resolve", payload={"ref": raw_ref.strip()}
+            )
+
+        if name == "get_reference_image":
+            raw_ai_ref = args.get("ref")
+            resolved_ref_obj: Optional[Dict[str, Any]] = None
+            if isinstance(raw_ai_ref, str) and raw_ai_ref.strip():
+                resolved_ref_obj = self.api.request_json(
+                    "POST", "/api/v2/refs/resolve", payload={"ref": raw_ai_ref.strip()}
+                )
+                if not isinstance(resolved_ref_obj, dict) or not resolved_ref_obj.get("assetId"):
+                    raise ApiError(
+                        f"Failed to resolve AI reference: {raw_ai_ref}",
+                        status_code=404,
+                        error_code="NOT_FOUND",
+                    )
+
+            asset_id = args.get("assetId") or (resolved_ref_obj.get("assetId") if resolved_ref_obj else None)
+            if asset_id is None or str(asset_id).strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId (or ref)")
             aid_str = str(asset_id).strip()
 
             out_fmt = str(args.get("format", "jpeg")).strip().lower()
@@ -2634,6 +2802,9 @@ class ModelVaultMcpServer:
             want_original = bool(args.get("original", False))
 
             raw_version_id = args.get("versionId")
+            if (raw_version_id is None or not str(raw_version_id).strip()) and resolved_ref_obj:
+                if "@" in raw_ai_ref.split("|", 1)[0] or "versionId=" in raw_ai_ref:
+                    raw_version_id = resolved_ref_obj.get("versionId")
             version_id_str = (
                 str(raw_version_id).strip()
                 if raw_version_id is not None and str(raw_version_id).strip()
@@ -2685,7 +2856,10 @@ class ModelVaultMcpServer:
                     error_code="NO_IMAGES",
                 )
 
-            file_id = str(args["fileId"]).strip() if args.get("fileId") is not None and str(args["fileId"]).strip() else None
+            raw_file_id = args.get("fileId")
+            if (raw_file_id is None or not str(raw_file_id).strip()) and resolved_ref_obj:
+                raw_file_id = resolved_ref_obj.get("fileId")
+            file_id = str(raw_file_id).strip() if raw_file_id is not None and str(raw_file_id).strip() else None
             file_name = str(args["fileName"]).strip() if args.get("fileName") is not None and str(args["fileName"]).strip() else None
 
             selected_idx = -1

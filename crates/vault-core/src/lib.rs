@@ -19,8 +19,10 @@ pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
 pub use models::*;
 pub use storage_v2::{
-    commit_staged_m3_file, compute_storage_stats_db_part, finalize_storage_stats_disk_usage,
-    stage_file_default_chunked, stage_file_with_chunking, StagedM3File,
+    commit_staged_m3_file, compute_storage_stats_db_part, delete_history_versions,
+    delete_history_versions_with_pins, finalize_storage_stats_disk_usage,
+    stage_file_default_chunked, stage_file_with_chunking, sweep_unreferenced_storage,
+    sweep_unreferenced_storage_with_options, StagedM3File, ORPHAN_DISK_GRACE,
 };
 pub use v2_engine::{
     stage_commit_v2_files, CommitEntrySource, StagedCommitV2File, SynthesizedCommitEntry,
@@ -316,6 +318,54 @@ impl VaultEngine {
 
     pub fn gc_v2(&self, dry_run: bool) -> VaultResult<GcV2Report> {
         storage_v2::root_tracing_gc(&self.db, &self.cas, dry_run)
+    }
+
+    pub fn gc_v2_with_pins(
+        &self,
+        dry_run: bool,
+        pinned_hashes: &std::collections::HashSet<String>,
+    ) -> VaultResult<GcV2Report> {
+        storage_v2::root_tracing_gc_with_options(
+            &self.db,
+            &self.cas,
+            dry_run,
+            pinned_hashes,
+            storage_v2::ORPHAN_DISK_GRACE,
+        )
+    }
+
+    pub fn sweep_unreferenced_storage(&self) -> VaultResult<ReclaimSummary> {
+        storage_v2::sweep_unreferenced_storage(&self.db, &self.cas)
+    }
+
+    pub fn sweep_unreferenced_storage_with_options(
+        &self,
+        pinned_hashes: &std::collections::HashSet<String>,
+        explicitly_released_files: Option<&std::collections::HashSet<String>>,
+        in_flight_grace: std::time::Duration,
+    ) -> VaultResult<ReclaimSummary> {
+        storage_v2::sweep_unreferenced_storage_with_options(
+            &self.db,
+            &self.cas,
+            pinned_hashes,
+            explicitly_released_files,
+            in_flight_grace,
+        )
+    }
+
+    pub fn delete_history_versions(
+        &self,
+        input: &DeleteVersionsInput,
+    ) -> VaultResult<DeleteVersionsReport> {
+        storage_v2::delete_history_versions(&self.db, &self.cas, input)
+    }
+
+    pub fn delete_history_versions_with_pins(
+        &self,
+        input: &DeleteVersionsInput,
+        pinned_hashes: &std::collections::HashSet<String>,
+    ) -> VaultResult<DeleteVersionsReport> {
+        storage_v2::delete_history_versions_with_pins(&self.db, &self.cas, input, pinned_hashes)
     }
 
     // -------------------------------------------------------------------------
@@ -2184,5 +2234,401 @@ mod tests {
         let asset_rec = engine.db().get_asset_record(&legacy_asset_id).unwrap();
         assert_eq!(asset_rec.character_name.as_deref(), Some("安克雷奇"));
         assert_eq!(asset_rec.skin_name.as_deref(), Some("睡衣"));
+    }
+
+    #[test]
+    fn deleted_branch_does_not_resurrect_on_db_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+        write_test_file(&work_dir, "model.pmx", b"MAIN_V1_BYTES_00001");
+
+        let (asset_id, exp_blob_hash, exp_blob_path, main_blob_hash) = {
+            let engine = VaultEngine::open(&vault_dir).unwrap();
+            let ch = engine.db().upsert_character("TestChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "SkinA", None, None).unwrap();
+            let var = engine
+                .db()
+                .upsert_variant(&sk.id, "VarA", &work_dir.to_string_lossy(), None, None, None, None, None)
+                .unwrap();
+
+            let (v_main, main_files) = engine
+                .create_version_from_dir(&var.id, &work_dir, Some("main".to_string()), None, "main init".to_string(), false, None)
+                .unwrap();
+
+            write_test_file(&work_dir, "model.pmx", b"EXP_BRANCH_EXCLUSIVE_BYTES_99999");
+            let (_v_exp, exp_files) = engine
+                .create_version_from_dir(
+                    &var.id,
+                    &work_dir,
+                    Some("exp-hair".to_string()),
+                    None,
+                    "exp branch".to_string(),
+                    false,
+                    None,
+                )
+                .unwrap();
+
+            // Switch active version back to main so exp-hair is only reachable via its branch ref
+            engine
+                .db()
+                .update_variant_active_version(&var.id, Some(&v_main.id), None, None)
+                .unwrap();
+
+            let (aid, _) = engine.db().resolve_asset_ids(&var.id).unwrap();
+            let exp_hash = exp_files[0].blake3_hash.clone();
+            let exp_blob = engine.db().get_blob(&exp_hash).unwrap().unwrap();
+            let exp_path = engine
+                .cas()
+                .blob_path(&exp_blob.blake3_hash, exp_blob.compression)
+                .unwrap();
+            assert!(exp_path.is_file());
+
+            // Delete the experimental branch ref
+            engine.delete_ref(&aid, RefKind::Branch, "exp-hair").unwrap();
+            let refs_after_del = engine.db().list_refs(&aid).unwrap();
+            assert!(!refs_after_del.iter().any(|r| r.kind == RefKind::Branch && r.name == "exp-hair"));
+
+            (aid, exp_hash, exp_path, main_files[0].blake3_hash.clone())
+        };
+
+        // Re-open DB -> run_v2_idempotent_backfills MUST NOT resurrect deleted branch `exp-hair`!
+        let reopened = VaultEngine::open(&vault_dir).unwrap();
+        let refs_reopened = reopened.db().list_refs(&asset_id).unwrap();
+        assert!(
+            !refs_reopened.iter().any(|r| r.kind == RefKind::Branch && r.name == "exp-hair"),
+            "deleted branch must not resurrect after DB reopen"
+        );
+
+        // GC reclaims unreachable exp-hair commit and its exclusive blob from DB & disk
+        let gc = reopened.gc_v2(false).unwrap();
+        assert_eq!(gc.removed_versions, 1);
+        assert!(gc.removed_blobs >= 1);
+        assert!(!exp_blob_path.exists());
+        assert!(reopened.db().get_blob(&exp_blob_hash).unwrap().is_none());
+        assert!(reopened.db().get_blob(&main_blob_hash).unwrap().is_some());
+        assert!(reopened.verify_vault().unwrap().ok);
+    }
+
+    #[test]
+    fn selective_history_deletion_protects_refs_releases_shared_blobs_and_splices_dag() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work1 = tmp.path().join("work1");
+        let work2 = tmp.path().join("work2");
+
+        let shared_tex = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 10, 20, 30, 40, 50, 60];
+        write_test_file(&work1, "tex/shared.png", &shared_tex);
+        write_test_file(&work2, "tex/shared.png", &shared_tex);
+        write_test_file(&work2, "other.pmx", b"OTHER_VARIANT_PMX");
+
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("TestChar", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+        let var1 = engine
+            .db()
+            .upsert_variant(&sk.id, "Var1", &work1.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+        let var2 = engine
+            .db()
+            .upsert_variant(&sk.id, "Var2", &work2.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let (_other_v, other_files) = engine
+            .create_version_from_dir(&var2.id, &work2, None, None, "var2 init".to_string(), false, None)
+            .unwrap();
+        let shared_hash = other_files
+            .iter()
+            .find(|f| f.rel_path == "tex/shared.png")
+            .unwrap()
+            .blake3_hash
+            .clone();
+
+        // Build a 5-commit linear history on var1/main
+        write_test_file(&work1, "model.pmx", &vec![b'0'; 8192]);
+        let (v0, v0_files) = engine
+            .create_version_from_dir(&var1.id, &work1, None, None, "v0".to_string(), false, None)
+            .unwrap();
+        let v0_pmx_hash = v0_files.iter().find(|f| f.rel_path == "model.pmx").unwrap().blake3_hash.clone();
+
+        write_test_file(&work1, "model.pmx", &vec![b'1'; 8192]);
+        let (v1, v1_files) = engine
+            .create_version_from_dir(&var1.id, &work1, None, None, "v1".to_string(), false, None)
+            .unwrap();
+        let v1_pmx_hash = v1_files.iter().find(|f| f.rel_path == "model.pmx").unwrap().blake3_hash.clone();
+
+        write_test_file(&work1, "model.pmx", &vec![b'2'; 8192]);
+        let (v2, _) = engine
+            .create_version_from_dir(&var1.id, &work1, None, None, "v2 tagged".to_string(), false, None)
+            .unwrap();
+
+        write_test_file(&work1, "model.pmx", &vec![b'3'; 8192]);
+        let (v3, _) = engine
+            .create_version_from_dir(&var1.id, &work1, None, None, "v3 release".to_string(), true, None)
+            .unwrap();
+
+        write_test_file(&work1, "model.pmx", &vec![b'4'; 8192]);
+        let (v4, _) = engine
+            .create_version_from_dir(&var1.id, &work1, None, None, "v4 head".to_string(), false, None)
+            .unwrap();
+
+        let (aid1, _) = engine.db().resolve_asset_ids(&var1.id).unwrap();
+        // Pin v2 with a tag
+        engine
+            .create_ref(&aid1, RefKind::Tag, "milestone-v2", &v2.id, true)
+            .unwrap();
+
+        // Dry-run across all 5 versions -> v2 (tag), v3 (release), v4 (HEAD+active) MUST be protected; v0 & v1 deletable
+        let preview = engine
+            .delete_history_versions(&DeleteVersionsInput {
+                asset_id: aid1.clone(),
+                version_ids: vec![v0.id.clone(), v1.id.clone(), v2.id.clone(), v3.id.clone(), v4.id.clone()],
+                dry_run: true,
+                skip_protected: false,
+                run_gc: true,
+            })
+            .unwrap();
+        assert!(preview.dry_run);
+        assert_eq!(preview.deletable.len(), 2);
+        assert_eq!(preview.protected.len(), 3);
+        assert!(preview.shared_protected_files >= 1);
+        assert!(preview.estimated_reclaimable_bytes > 0);
+        assert!(preview.protected.iter().any(|p| p.version_id == v2.id));
+        assert!(preview.protected.iter().any(|p| p.version_id == v3.id));
+        assert!(preview.protected.iter().any(|p| p.version_id == v4.id));
+
+        // Attempting real delete when a protected version (v2) is included MUST return ProtectedVersion error!
+        let blocked = engine
+            .delete_history_versions(&DeleteVersionsInput {
+                asset_id: aid1.clone(),
+                version_ids: vec![v1.id.clone(), v2.id.clone()],
+                dry_run: false,
+                skip_protected: false,
+                run_gc: true,
+            })
+            .unwrap_err();
+        assert!(matches!(blocked, VaultError::ProtectedVersion { .. }));
+        // Verify nothing was deleted on error
+        assert!(engine.db().get_version(&v1.id).is_ok());
+
+        // Real delete of [v1] only -> tests DAG splicing: v2's parent MUST splice from v1 -> v0!
+        let v1_blob = engine.db().get_blob(&v1_pmx_hash).unwrap().unwrap();
+        let v1_blob_path = engine
+            .cas()
+            .blob_path(&v1_blob.blake3_hash, v1_blob.compression)
+            .unwrap();
+        assert!(v1_blob_path.is_file());
+
+        let del_v1 = engine
+            .delete_history_versions(&DeleteVersionsInput {
+                asset_id: aid1.clone(),
+                version_ids: vec![v1.id.clone()],
+                dry_run: false,
+                skip_protected: false,
+                run_gc: true,
+            })
+            .unwrap();
+        assert!(!del_v1.dry_run);
+        assert_eq!(del_v1.deleted_version_ids, vec![v1.id.clone()]);
+        assert!(del_v1.removed_blobs >= 1);
+        assert!(del_v1.reclaimed_bytes > 0);
+        assert_eq!(del_v1.reparented_commits.len(), 1);
+        assert_eq!(del_v1.reparented_commits[0].commit_id, v2.id);
+        assert_eq!(del_v1.reparented_commits[0].new_parents, vec![v0.id.clone()]);
+
+        // Verify v1 & its exclusive blob are gone from DB & disk
+        assert!(engine.db().get_version(&v1.id).is_err());
+        assert!(engine.db().get_blob(&v1_pmx_hash).unwrap().is_none());
+        assert!(!v1_blob_path.exists());
+
+        // Verify v2 parent in DB is now v0, v0 blob still exists, shared texture intact, and vault verifies cleanly
+        let v2_after = engine.db().get_version(&v2.id).unwrap();
+        assert_eq!(v2_after.parent_version_id.as_deref(), Some(v0.id.as_str()));
+        assert!(engine.db().get_blob(&v0_pmx_hash).unwrap().is_some());
+        assert_eq!(engine.read_blob(&shared_hash).unwrap(), shared_tex);
+        assert!(engine.verify_vault().unwrap().ok);
+    }
+
+    #[test]
+    fn delete_variant_reclaims_exclusive_storage_and_protects_shared() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work1 = tmp.path().join("work1");
+        let work2 = tmp.path().join("work2");
+
+        let shared_tex = b"\x89PNG\r\n\x1a\nSHARED_TEX_PAYLOAD_123456";
+        write_test_file(&work1, "tex/shared.png", shared_tex);
+        write_test_file(&work1, "only_v1.pmx", &vec![b'X'; 4096]);
+        write_test_file(&work2, "tex/shared.png", shared_tex);
+        write_test_file(&work2, "only_v2.pmx", &vec![b'Y'; 4096]);
+
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("CharDel", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "SkinDel", None, None).unwrap();
+        let var1 = engine
+            .db()
+            .upsert_variant(&sk.id, "VarDel1", &work1.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+        let var2 = engine
+            .db()
+            .upsert_variant(&sk.id, "VarDel2", &work2.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let (_, f1) = engine
+            .create_version_from_dir(&var1.id, &work1, None, None, "v1".to_string(), false, None)
+            .unwrap();
+        let (_, f2) = engine
+            .create_version_from_dir(&var2.id, &work2, None, None, "v2".to_string(), false, None)
+            .unwrap();
+
+        let excl1_hash = f1.iter().find(|f| f.rel_path == "only_v1.pmx").unwrap().blake3_hash.clone();
+        let shared_hash = f1.iter().find(|f| f.rel_path == "tex/shared.png").unwrap().blake3_hash.clone();
+        let excl2_hash = f2.iter().find(|f| f.rel_path == "only_v2.pmx").unwrap().blake3_hash.clone();
+
+        let excl1_blob = engine.db().get_blob(&excl1_hash).unwrap().unwrap();
+        let excl1_path = engine
+            .cas()
+            .blob_path(&excl1_blob.blake3_hash, excl1_blob.compression)
+            .unwrap();
+        assert!(excl1_path.is_file());
+
+        assert!(engine.db().delete_variant(&var1.id, false).is_err());
+        engine.db().delete_variant(&var1.id, true).unwrap();
+        let sweep = engine.sweep_unreferenced_storage().unwrap();
+        assert_eq!(sweep.removed_blobs, 1);
+        assert!(sweep.reclaimed_bytes > 0);
+        assert!(!excl1_path.exists());
+        assert!(engine.db().get_blob(&excl1_hash).unwrap().is_none());
+        assert!(engine.db().get_blob(&shared_hash).unwrap().is_some());
+        assert!(engine.db().get_blob(&excl2_hash).unwrap().is_some());
+        assert!(engine.verify_vault().unwrap().ok);
+    }
+
+    #[test]
+    fn gc_and_sweep_protect_inflight_uploads_active_version_and_cover_thumbnails() {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+
+        write_test_file(&work_dir, "v1.pmx", &vec![b'A'; 4096]);
+        let engine = VaultEngine::open(&vault_dir).unwrap();
+        let ch = engine.db().upsert_character("SafeChar", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "SafeSkin", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "SafeVar", &work_dir.to_string_lossy(), None, None, None, None, None)
+            .unwrap();
+
+        let (v1, v1_files) = engine
+            .create_version_from_dir(&var.id, &work_dir, None, None, "v1".to_string(), false, None)
+            .unwrap();
+        let v1_hash = v1_files[0].blake3_hash.clone();
+
+        write_test_file(&work_dir, "v1.pmx", &vec![b'B'; 4096]);
+        let (v2, _v2_files) = engine
+            .create_version_from_dir(&var.id, &work_dir, None, None, "v2".to_string(), false, None)
+            .unwrap();
+        let (aid, _) = engine.db().resolve_asset_ids(&var.id).unwrap();
+
+        // 1. Simulate in-flight unreferenced blob + chunk uploaded via PUT /api/blobs & PUT /api/v2/chunks
+        let inflight_blob_bytes = b"INFLIGHT_UPLOAD_BLOB_PAYLOAD_123456";
+        let inflight_blob_hash = CasStore::hash_bytes(inflight_blob_bytes);
+        let stored_blob = engine
+            .cas()
+            .put_bytes_verified(&inflight_blob_hash, inflight_blob_bytes)
+            .unwrap();
+        engine
+            .db()
+            .ensure_blob_present(
+                &stored_blob.blake3_hash,
+                stored_blob.raw_size,
+                stored_blob.stored_size,
+                stored_blob.compression,
+            )
+            .unwrap();
+
+        let inflight_chunk_bytes = b"INFLIGHT_UPLOAD_CHUNK_PAYLOAD_987654";
+        let inflight_chunk_hash = CasStore::hash_bytes(inflight_chunk_bytes);
+        let stored_chunk = engine
+            .cas()
+            .put_chunk_verified(&inflight_chunk_hash, inflight_chunk_bytes, true)
+            .unwrap();
+        engine
+            .db()
+            .ensure_chunk_present(
+                &stored_chunk.chunk_hash,
+                stored_chunk.raw_size,
+                stored_chunk.stored_size,
+                stored_chunk.codec,
+            )
+            .unwrap();
+
+        // 2. Pin v1_hash as if a concurrent check_blobs() saw it, then delete v1 via delete_history_versions_with_pins
+        let mut pins = std::collections::HashSet::new();
+        pins.insert(v1_hash.clone());
+        let del = engine
+            .delete_history_versions_with_pins(
+                &DeleteVersionsInput {
+                    asset_id: aid.clone(),
+                    version_ids: vec![v1.id.clone()],
+                    dry_run: false,
+                    skip_protected: false,
+                    run_gc: true,
+                },
+                &pins,
+            )
+            .unwrap();
+        assert_eq!(del.deleted_version_ids, vec![v1.id.clone()]);
+        assert_eq!(del.removed_blobs, 0, "pinned blob & fresh in-flight uploads must not be swept");
+        assert!(engine.db().get_blob(&v1_hash).unwrap().is_some());
+        assert!(engine.db().get_blob(&inflight_blob_hash).unwrap().is_some());
+        assert!(engine.db().get_chunk(&inflight_chunk_hash).unwrap().is_some());
+
+        // 3. Simulate a detached active_version_id (no branch ref pointing to v2) and add a character cover thumbnail
+        engine
+            .db()
+            .connection()
+            .execute(
+                "DELETE FROM refs WHERE asset_id = ?1",
+                rusqlite::params![aid],
+            )
+            .unwrap();
+        let cover_path = engine.cas().thumbnails_dir().join("custom_char_cover.png");
+        fs::create_dir_all(engine.cas().thumbnails_dir()).unwrap();
+        fs::write(&cover_path, b"\x89PNG\r\n\x1a\nCOVER").unwrap();
+        engine
+            .db()
+            .connection()
+            .execute(
+                "UPDATE characters SET cover_path = ?1 WHERE id = ?2",
+                rusqlite::params![cover_path.to_string_lossy().to_string(), ch.id],
+            )
+            .unwrap();
+        let fresh_thumb = engine.cas().thumbnails_dir().join("fresh_uploading_thumb.png");
+        fs::write(&fresh_thumb, b"\x89PNG\r\n\x1a\nFRESH").unwrap();
+
+        // Run root-tracing GC -> MUST protect: active_version v2, in-flight blob & chunk, cover_path, fresh thumb!
+        let gc = engine.gc_v2_with_pins(false, &pins).unwrap();
+        assert_eq!(gc.removed_versions, 0, "active_version_id must be a live GC root");
+        assert!(engine.db().get_version(&v2.id).is_ok());
+        assert!(engine.db().get_blob(&inflight_blob_hash).unwrap().is_some());
+        assert!(engine.db().get_chunk(&inflight_chunk_hash).unwrap().is_some());
+        assert!(cover_path.is_file(), "characters.cover_path thumbnail must be protected");
+        assert!(fresh_thumb.is_file(), "recent thumbnail within grace window must be protected");
+
+        // 4. Verify SQL LIKE wildcard escaping (`_` must be treated literally, not as any-char wildcard!)
+        let now = chrono::Utc::now().to_rfc3339();
+        engine
+            .db()
+            .connection()
+            .execute(
+                "INSERT INTO assets (id, kind, name, legacy_variant_id, origin, status, created_at, updated_at)
+                 VALUES ('ref_a_0001', 'reference', 'A', NULL, 'test', 'active', ?1, ?1),
+                        ('refXaX0001', 'reference', 'X', NULL, 'test', 'active', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        let (resolved_id, _) = engine.db().resolve_asset_by_id_or_prefix("ref_a").unwrap();
+        assert_eq!(resolved_id, "ref_a_0001");
     }
 }

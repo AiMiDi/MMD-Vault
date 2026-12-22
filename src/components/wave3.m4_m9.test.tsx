@@ -18,11 +18,21 @@ import { OutfitBuilderView } from './OutfitBuilderView';
 import { PartsWardrobeView } from './PartsWardrobeView';
 import { ReferenceGalleryView } from './ReferenceGalleryView';
 import { Sidebar } from './Sidebar';
+import { StorageStatsView } from './StorageStatsView';
 import { TopHeader } from './TopHeader';
 import { VersionInspector } from './VersionInspector';
 import { Preview3DModal } from './modals/Preview3DModal';
+import { PruneHistoryModal } from './modals/PruneHistoryModal';
 import { SettingsModal } from './modals/SettingsModal';
-import type { AppSettings, AssemblySlotInput, JobStatusRecord } from '../types/models';
+import type {
+  AppSettings,
+  AssemblySlotInput,
+  DeleteVersionsReport,
+  DeleteVersionsRequest,
+  GcV2Report,
+  JobStatusRecord,
+  StorageStatsResponse,
+} from '../types/models';
 
 describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
   it('M4 PartsWardrobeView filters parts, saves manual binding edits, and triggers L2 extraction', async () => {
@@ -1019,7 +1029,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(screen.getByTestId(`card-copy-ref-${baseVariant.id}`));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(
-        expect.stringContaining(`mmd-vault://asset/${baseVariant.id} | `),
+        expect.stringContaining(`mmd-vault://a/${baseVariant.id} | `),
       );
     });
     expect(onSelectVariant).not.toHaveBeenCalled();
@@ -1059,7 +1069,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
         expect.stringContaining(
-          `mmd-vault://version/${baseVariant.id}@${detail.versions[0].versionLabel}`,
+          `mmd-vault://v/${baseVariant.id}@${detail.versions[0].id}`,
         ),
       );
     });
@@ -1070,7 +1080,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
       await waitFor(() => {
         expect(writeText).toHaveBeenLastCalledWith(
           expect.stringContaining(
-            `mmd-vault://version/${baseVariant.id}@${secondCommit.versionLabel}`,
+            `mmd-vault://v/${baseVariant.id}@${secondCommit.id}`,
           ),
         );
       });
@@ -1094,7 +1104,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(screen.getByTestId(`part-copy-ref-${demoParts[0].id}`));
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
-        expect.stringContaining(`mmd-vault://part/${demoParts[0].id} | `),
+        expect.stringContaining(`mmd-vault://p/${demoParts[0].id} | `),
       );
     });
 
@@ -1126,7 +1136,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(screen.getByTestId('media-copy-ai-ref'));
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
-        expect.stringContaining(`mmd-vault://media/${demoMedia.assetId}@${demoMedia.versionLabel}`),
+        expect.stringContaining(`mmd-vault://m/${demoMedia.assetId}@${demoMedia.commitId}`),
       );
     });
 
@@ -1155,7 +1165,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(within(refCard).getByTestId('reference-copy-ref-ref-anch-turnaround'));
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
-        expect.stringContaining('mmd-vault://reference/ref-anch-turnaround | '),
+        expect.stringContaining('mmd-vault://r/ref-anch-turnaround | '),
       );
     });
 
@@ -1165,7 +1175,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(within(lightbox).getByTestId('lightbox-copy-image-ref'));
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
-        expect.stringContaining('mmd-vault://reference/ref-anch-turnaround/rf-anch-1 | '),
+        expect.stringContaining('mmd-vault://r/ref-anch-turnaround/rf-anch-1 | '),
       );
     });
 
@@ -1210,7 +1220,7 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     fireEvent.click(within(lightbox).getByTestId('lightbox-dual-copy-secondary'));
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
-        expect.stringContaining('mmd-vault://reference/ref-anch-turnaround/rf-anch-2 | '),
+        expect.stringContaining('mmd-vault://r/ref-anch-turnaround/rf-anch-2 | '),
       );
     });
   });
@@ -1306,18 +1316,15 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     const histBanner = await within(lightbox).findByTestId('reference-historical-banner');
     expect(histBanner).toHaveTextContent('正在回看历史版本 v1.0（只读）');
 
-    // Copy AI image ref while viewing historical v1.0 emits @v1.0 & versionId=...
+    // Copy AI image ref while viewing historical v1.0 emits compact @<versionId>
     fireEvent.click(within(lightbox).getByTestId('lightbox-copy-image-ref'));
     await waitFor(() => {
       expect(writeText).toHaveBeenLastCalledWith(
         expect.stringContaining(
-          `mmd-vault://reference/ref-anch-turnaround@v1.0/rf-anch-1 | `,
+          `mmd-vault://r/ref-anch-turnaround@${histVerSummary.versionId}/rf-anch-1 | `,
         ),
       );
-      expect(writeText).toHaveBeenLastCalledWith(
-        expect.stringContaining(`versionId=${histVerSummary.versionId}`),
-      );
-      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('skin=睡衣'));
+      expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('@v1.0/'));
     });
 
     // 4. Historical vs Current side-by-side compare
@@ -1368,6 +1375,187 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
         message: '三视图定稿',
         isRelease: false,
       });
+    });
+  });
+
+  it('PruneHistoryModal & StorageStatsView GC preview-first cleanup workflow', async () => {
+    const mockReport = (dryRun: boolean, versionIds: string[]): DeleteVersionsReport => ({
+      assetId: 'asset-prune-1',
+      dryRun,
+      requestedCount: versionIds.length,
+      deletable: versionIds
+        .filter((id) => id === 'ver-old-1')
+        .map((id) => ({
+          versionId: id,
+          versionLabel: 'v1.0',
+          branchName: 'main',
+          message: '早期草稿',
+          createdAt: '2026-12-10T00:00:00Z',
+          fileCount: 7,
+          rawSize: 10_485_760,
+          exclusiveBytes: 4_194_304,
+        })),
+      protected: versionIds
+        .filter((id) => id !== 'ver-old-1')
+        .map((id) => ({
+          versionId: id,
+          versionLabel: 'v1.1',
+          branchName: 'main',
+          reasons: ['分支头引用: main', '当前活跃版本'],
+        })),
+      deletedVersionIds: dryRun ? [] : versionIds.filter((id) => id === 'ver-old-1'),
+      reparentedCommits: [],
+      estimatedReclaimableBytes: 4_194_304,
+      reclaimableBlobs: 2,
+      reclaimableChunks: 0,
+      sharedProtectedFiles: 5,
+      sharedProtectedChunks: 0,
+      removedBlobs: dryRun ? 0 : 2,
+      removedChunks: 0,
+      reclaimedBytes: dryRun ? 0 : 4_194_304,
+      remainingVersions: dryRun ? 2 : 1,
+    });
+
+    const onDeleteVersions = vi
+      .fn()
+      .mockImplementation(async (_assetId: string, req: DeleteVersionsRequest) =>
+        mockReport(Boolean(req.dryRun), req.versionIds),
+      );
+    const onCompleted = vi.fn();
+
+    render(
+      <PruneHistoryModal
+        open={true}
+        assetId="asset-prune-1"
+        assetTitle="安克雷奇 · 睡衣"
+        versions={[
+          {
+            id: 'ver-head-2',
+            versionLabel: 'v1.1',
+            branchName: 'main',
+            message: '当前版本',
+            isRelease: false,
+            isCurrent: true,
+            fileCount: 7,
+            rawSize: 10_485_760,
+            createdAt: '2026-12-12T00:00:00Z',
+          },
+          {
+            id: 'ver-old-1',
+            versionLabel: 'v1.0',
+            branchName: 'main',
+            message: '早期草稿',
+            isRelease: false,
+            isCurrent: false,
+            fileCount: 7,
+            rawSize: 10_485_760,
+            createdAt: '2026-12-10T00:00:00Z',
+          },
+        ]}
+        onClose={vi.fn()}
+        onDeleteVersions={onDeleteVersions}
+        onCompleted={onCompleted}
+      />,
+    );
+
+    // Wait for initial server protection scan (dryRun=true)
+    await waitFor(() => {
+      expect(onDeleteVersions).toHaveBeenCalledWith('asset-prune-1', {
+        versionIds: ['ver-head-2', 'ver-old-1'],
+        dryRun: true,
+        runGc: true,
+      });
+    });
+
+    // Protected HEAD checkbox must be disabled; old version checkbox selectable
+    const headRow = screen.getByTestId('prune-ver-row-ver-head-2');
+    const oldRow = screen.getByTestId('prune-ver-row-ver-old-1');
+    const headCb = within(headRow).getByRole('checkbox') as HTMLInputElement;
+    const oldCb = within(oldRow).getByRole('checkbox') as HTMLInputElement;
+    expect(headCb.disabled).toBe(true);
+    expect(oldCb.disabled).toBe(false);
+
+    fireEvent.click(oldCb);
+    await waitFor(() => {
+      expect(screen.getByTestId('prune-history-preview-summary')).toHaveTextContent('5 文件');
+    });
+
+    // Confirm permanent deletion -> calls dryRun=false
+    fireEvent.click(screen.getByTestId('prune-history-confirm-btn'));
+    await waitFor(() => {
+      expect(onDeleteVersions).toHaveBeenCalledWith('asset-prune-1', {
+        versionIds: ['ver-old-1'],
+        dryRun: false,
+        skipProtected: false,
+        runGc: true,
+      });
+    });
+    expect(onCompleted).toHaveBeenCalledTimes(1);
+
+    // StorageStatsView GC preview + execute
+    const mockStats: StorageStatsResponse = {
+      totalLogicalBytes: 100_000_000,
+      perCharacterUniqueSumBytes: 60_000_000,
+      globalUniqueFileBytes: 50_000_000,
+      crossCharacterSavedBytes: 10_000_000,
+      globalUniqueChunkBytes: 30_000_000,
+      compressedPayloadBytes: 25_000_000,
+      dbAndIndexBytes: 1_000_000,
+      cacheBytes: 2_000_000,
+      exportsBytes: 512_000,
+      workspaceCopiesBytes: 0,
+      totalFiles: 120,
+      uniqueFiles: 40,
+      totalChunks: 200,
+      uniqueChunks: 80,
+      wholeBlobFiles: 25,
+      chunkedFiles: 15,
+      perCharacter: [],
+    };
+    const onRunGc = vi.fn().mockImplementation(
+      async (dryRun: boolean): Promise<GcV2Report> => ({
+        dryRun,
+        rootCommits: 4,
+        reachableCommits: 10,
+        reachableFiles: 40,
+        reachableChunks: 80,
+        candidateVersions: 2,
+        removedVersions: dryRun ? 0 : 2,
+        candidateBlobs: 3,
+        candidateChunks: 1,
+        removedBlobs: dryRun ? 0 : 3,
+        removedChunks: dryRun ? 0 : 1,
+        reclaimableBytes: 8_388_608,
+        reclaimedBytes: dryRun ? 0 : 8_388_608,
+        orphanDiskFiles: 1,
+        orphanDiskBytes: 1024,
+        expiredExportFiles: 1,
+        expiredExportBytes: 512_000,
+        orphanThumbnailFiles: 1,
+        orphanThumbnailBytes: 2048,
+        retainedReasons: ['分支引用(4)'],
+      }),
+    );
+
+    render(
+      <StorageStatsView
+        stats={mockStats}
+        loading={false}
+        onRefresh={vi.fn()}
+        onRunGc={onRunGc}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('storage-gc-preview-btn'));
+    await waitFor(() => {
+      expect(onRunGc).toHaveBeenCalledWith(true);
+      expect(screen.getByTestId('storage-gc-preview-card')).toHaveTextContent('GC 预览');
+    });
+
+    fireEvent.click(screen.getByTestId('storage-gc-execute-btn'));
+    await waitFor(() => {
+      expect(onRunGc).toHaveBeenCalledWith(false);
+      expect(screen.getByTestId('storage-gc-done-card')).toHaveTextContent('垃圾回收完成');
     });
   });
 });

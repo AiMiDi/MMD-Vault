@@ -54,6 +54,8 @@ import type {
   CreateReferenceVersionRequest,
   CreateShelfRequest,
   CreateVersionRequest,
+  DeleteVersionsReport,
+  DeleteVersionsRequest,
   DownloadPlanEntry,
   DownloadPlanRequest,
   DownloadPlanResponse,
@@ -67,6 +69,7 @@ import type {
   FileAnalysisResponse,
   FileCounts,
   FileRole,
+  GcV2Report,
   GenerateThumbnailsResponse,
   GraphCommitNode,
   HealthInfo,
@@ -1365,6 +1368,7 @@ export const vaultApi = {
         supportsOutfitAssembly: Boolean(data.supportsOutfitAssembly ?? false),
         supportsBlendAssembly: Boolean(data.supportsBlendAssembly ?? false),
         supportsReferences: Boolean(data.supportsReferences ?? false),
+        supportsHistoryPrune: Boolean(data.supportsHistoryPrune ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1992,6 +1996,7 @@ export const vaultApi = {
       compressedPayloadBytes: Number(data.compressedPayloadBytes ?? 0),
       dbAndIndexBytes: Number(data.dbAndIndexBytes ?? 0),
       cacheBytes: Number(data.cacheBytes ?? 0),
+      exportsBytes: Number(data.exportsBytes ?? 0),
       workspaceCopiesBytes: Number(data.workspaceCopiesBytes ?? 0),
       totalFiles: Number(data.totalFiles ?? 0),
       uniqueFiles: Number(data.uniqueFiles ?? 0),
@@ -2030,6 +2035,104 @@ export const vaultApi = {
       logicalBytes: Number(data.logicalBytes ?? 0),
       estimatedNewBytes: Number(data.estimatedNewBytes ?? 0),
       dedupRatio: Number(data.dedupRatio ?? 0),
+    };
+  },
+
+  async runVaultGc(dryRun = true): Promise<GcV2Report> {
+    const data = await callBackend<Record<string, unknown>>(
+      'gc_vault_v2',
+      { dryRun },
+      'POST',
+      '/api/v2/vault/gc',
+      { dryRun },
+    );
+    return {
+      dryRun: Boolean(data.dryRun ?? dryRun),
+      rootCommits: Number(data.rootCommits ?? 0),
+      reachableCommits: Number(data.reachableCommits ?? 0),
+      reachableFiles: Number(data.reachableFiles ?? 0),
+      reachableChunks: Number(data.reachableChunks ?? 0),
+      candidateVersions: Number(data.candidateVersions ?? 0),
+      removedVersions: Number(data.removedVersions ?? 0),
+      candidateBlobs: Number(data.candidateBlobs ?? 0),
+      candidateChunks: Number(data.candidateChunks ?? 0),
+      removedBlobs: Number(data.removedBlobs ?? 0),
+      removedChunks: Number(data.removedChunks ?? 0),
+      orphanDiskFiles: Number(data.orphanDiskFiles ?? 0),
+      orphanDiskBytes: Number(data.orphanDiskBytes ?? 0),
+      expiredExportFiles: Number(data.expiredExportFiles ?? 0),
+      expiredExportBytes: Number(data.expiredExportBytes ?? 0),
+      orphanThumbnailFiles: Number(data.orphanThumbnailFiles ?? 0),
+      orphanThumbnailBytes: Number(data.orphanThumbnailBytes ?? 0),
+      reclaimableBytes: Number(data.reclaimableBytes ?? 0),
+      reclaimedBytes: Number(data.reclaimedBytes ?? 0),
+      retainedReasons: Array.isArray(data.retainedReasons)
+        ? data.retainedReasons.map(String)
+        : [],
+    };
+  },
+
+  async deleteVersions(
+    assetOrVariantId: string,
+    req: DeleteVersionsRequest,
+  ): Promise<DeleteVersionsReport> {
+    const payload = {
+      versionIds: req.versionIds,
+      dryRun: req.dryRun ?? true,
+      skipProtected: req.skipProtected ?? false,
+      runGc: req.runGc ?? true,
+    };
+    const data = await callBackend<Record<string, unknown>>(
+      'delete_versions_v2',
+      { assetId: assetOrVariantId, request: payload },
+      'POST',
+      `/api/v2/assets/${encodeURIComponent(assetOrVariantId)}/versions/delete`,
+      payload,
+    );
+    return {
+      assetId: String(data.assetId ?? assetOrVariantId),
+      dryRun: Boolean(data.dryRun ?? payload.dryRun),
+      requestedCount: Number(data.requestedCount ?? req.versionIds.length),
+      deletable: Array.isArray(data.deletable)
+        ? (data.deletable as Record<string, unknown>[]).map((d) => ({
+            versionId: String(d.versionId ?? ''),
+            versionLabel: String(d.versionLabel ?? ''),
+            branchName: String(d.branchName ?? 'main'),
+            message: String(d.message ?? ''),
+            createdAt: String(d.createdAt ?? ''),
+            fileCount: Number(d.fileCount ?? 0),
+            rawSize: Number(d.rawSize ?? 0),
+            exclusiveBytes: Number(d.exclusiveBytes ?? 0),
+          }))
+        : [],
+      protected: Array.isArray(data.protected)
+        ? (data.protected as Record<string, unknown>[]).map((p) => ({
+            versionId: String(p.versionId ?? ''),
+            versionLabel: String(p.versionLabel ?? ''),
+            branchName: String(p.branchName ?? 'main'),
+            reasons: Array.isArray(p.reasons) ? p.reasons.map(String) : [],
+          }))
+        : [],
+      deletedVersionIds: Array.isArray(data.deletedVersionIds)
+        ? data.deletedVersionIds.map(String)
+        : [],
+      reparentedCommits: Array.isArray(data.reparentedCommits)
+        ? (data.reparentedCommits as Record<string, unknown>[]).map((r) => ({
+            commitId: String(r.commitId ?? ''),
+            versionLabel: String(r.versionLabel ?? ''),
+            oldParents: Array.isArray(r.oldParents) ? r.oldParents.map(String) : [],
+            newParents: Array.isArray(r.newParents) ? r.newParents.map(String) : [],
+          }))
+        : [],
+      estimatedReclaimableBytes: Number(data.estimatedReclaimableBytes ?? 0),
+      reclaimableBlobs: Number(data.reclaimableBlobs ?? 0),
+      reclaimableChunks: Number(data.reclaimableChunks ?? 0),
+      sharedProtectedFiles: Number(data.sharedProtectedFiles ?? 0),
+      sharedProtectedChunks: Number(data.sharedProtectedChunks ?? 0),
+      removedBlobs: Number(data.removedBlobs ?? 0),
+      removedChunks: Number(data.removedChunks ?? 0),
+      reclaimedBytes: Number(data.reclaimedBytes ?? 0),
+      remainingVersions: Number(data.remainingVersions ?? 0),
     };
   },
 

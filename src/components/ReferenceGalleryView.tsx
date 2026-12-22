@@ -116,6 +116,11 @@ interface ReferenceGalleryViewProps {
     versionId: string,
     req?: RestoreReferenceVersionRequest,
   ) => Promise<ReferenceSetDto | null>;
+  onOpenPruneHistory?: (
+    refSet: ReferenceSetDto,
+    versionList: ReferenceVersionListResponse,
+    onDone?: () => void,
+  ) => void;
   onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
@@ -139,6 +144,7 @@ export function ReferenceGalleryView({
   onCreateVersion,
   onUpdateVersion,
   onRestoreVersion,
+  onOpenPruneHistory,
   onCopiedAiRef,
 }: ReferenceGalleryViewProps) {
   const [filters, setFilters] = useState(allRefs);
@@ -2199,6 +2205,23 @@ export function ReferenceGalleryView({
                     </span>
                   </div>
                   <div className="flex items-center gap-1">
+                    {onOpenPruneHistory && versionList && versionList.versions.length > 1 && (
+                      <button
+                        type="button"
+                        data-testid="ref-prune-history-btn"
+                        onClick={() =>
+                          onOpenPruneHistory(activeSet, versionList, () => {
+                            setViewedVersion(null);
+                            void refreshVersionHistory(activeSet.assetId);
+                          })
+                        }
+                        title="选择删除不再需要的旧历史版本以释放空间（自动保护当前版本、正式版与共享图）"
+                        className="h-6.5 px-2 rounded-md bg-rose-500/14 hover:bg-rose-500/24 border border-rose-500/35 text-[11px] font-medium text-rose-200 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>清理旧版</span>
+                      </button>
+                    )}
                     {onCreateVersion && (
                       <button
                         type="button"

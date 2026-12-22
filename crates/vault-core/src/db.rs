@@ -594,6 +594,26 @@ impl VaultDb {
                 continue;
             }
 
+            // Never resurrect a branch that was explicitly deleted via `delete_ref`!
+            // If the most recent ref_log entry for this (asset, 'branch', name) recorded a deletion
+            // (new_target_version_id IS NULL), skip backfilling it on DB reopen.
+            let was_explicitly_deleted: bool = self
+                .conn
+                .query_row(
+                    "SELECT CASE WHEN new_target_version_id IS NULL THEN 1 ELSE 0 END
+                     FROM ref_log
+                     WHERE asset_id = ?1 AND kind = 'branch' AND name = ?2
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT 1",
+                    params![asset_id, branch_name],
+                    |row| Ok(row.get::<_, i64>(0)? != 0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if was_explicitly_deleted {
+                continue;
+            }
+
             // Pick latest commit on this branch (preferring tip with no child on same branch)
             let target_id: Option<String> = self
                 .conn
@@ -1100,6 +1120,13 @@ impl VaultDb {
                 "Variant {variant_id} has {ver_count} version(s); pass force=true to delete"
             )));
         }
+        let external_blockers = self.list_variant_external_blockers(variant_id)?;
+        if !external_blockers.is_empty() {
+            return Err(VaultError::Conflict(format!(
+                "Variant {variant_id} is referenced by other assets or active jobs: {}",
+                external_blockers.join("; ")
+            )));
+        }
         let transaction = self.conn.unchecked_transaction()?;
         // Remove this asset's refs in the same transaction as its backing variant.
         transaction.execute(
@@ -1110,6 +1137,61 @@ impl VaultDb {
         self.recompute_blob_ref_counts()?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Checks whether any version belonging to `variant_id` is locked by another asset's
+    /// dependencies/assembly_slots/media_tracks or by an active job lease.
+    pub fn list_variant_external_blockers(&self, variant_id: &str) -> VaultResult<Vec<String>> {
+        let mut blockers = Vec::new();
+        let dep_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM dependencies d
+             JOIN versions tv ON tv.id = d.target_commit_id
+             JOIN versions ov ON ov.id = d.owner_commit_id
+             WHERE tv.variant_id = ?1 AND ov.variant_id != ?1",
+            params![variant_id],
+            |row| row.get(0),
+        )?;
+        if dep_cnt > 0 {
+            blockers.push(format!("被其他资产依赖锁定 ({dep_cnt} 处)"));
+        }
+        let asm_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM assembly_slots a
+             JOIN versions tv ON tv.id = a.target_commit_id
+             JOIN versions ov ON ov.id = a.owner_commit_id
+             WHERE tv.variant_id = ?1 AND ov.variant_id != ?1",
+            params![variant_id],
+            |row| row.get(0),
+        )?;
+        if asm_cnt > 0 {
+            blockers.push(format!("被换装搭配槽位锁定 ({asm_cnt} 处)"));
+        }
+        let media_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM media_tracks m
+             JOIN versions tv ON tv.id = m.target_commit_id
+             JOIN versions pv ON pv.id = m.project_commit_id
+             WHERE tv.variant_id = ?1 AND pv.variant_id != ?1",
+            params![variant_id],
+            |row| row.get(0),
+        )?;
+        if media_cnt > 0 {
+            blockers.push(format!("被演出轨道锁定 ({media_cnt} 处)"));
+        }
+        let now = Utc::now().to_rfc3339();
+        let lease_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM leases l
+             JOIN versions v ON v.id = l.commit_id
+             WHERE v.variant_id = ?1 AND l.expires_at > ?2",
+            params![variant_id, now],
+            |row| row.get(0),
+        )?;
+        if lease_cnt > 0 {
+            blockers.push(format!("被活动任务租约锁定 ({lease_cnt} 项)"));
+        }
+        Ok(blockers)
     }
 
     pub fn prune_empty_variants(&self) -> VaultResult<PruneEmptyReport> {
@@ -1952,6 +2034,265 @@ impl VaultDb {
             out.push(self.get_asset_record(&id)?);
         }
         Ok(out)
+    }
+
+    /// Resolves an asset/variant by exact ID or unambiguous ID prefix (min 4 chars) for short AI refs.
+    fn escape_sql_like_prefix(token: &str) -> String {
+        let mut out = String::with_capacity(token.len() + 4);
+        for ch in token.chars() {
+            match ch {
+                '\\' | '%' | '_' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('%');
+        out
+    }
+
+    pub fn resolve_asset_by_id_or_prefix(&self, token: &str) -> VaultResult<(String, Option<String>)> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(VaultError::InvalidArgument("Asset ID cannot be empty".to_string()));
+        }
+        if let Ok(exact) = self.resolve_asset_ids(clean) {
+            return Ok(exact);
+        }
+        if clean.len() < 4 {
+            return Err(VaultError::NotFound(format!("Asset not found: {clean}")));
+        }
+        let like_pat = Self::escape_sql_like_prefix(clean);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, legacy_variant_id FROM assets
+             WHERE id LIKE ?1 ESCAPE '\\' OR legacy_variant_id LIKE ?1 ESCAPE '\\'
+             LIMIT 3",
+        )?;
+        let matches: Vec<(String, Option<String>)> = stmt
+            .query_map(params![like_pat], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        match matches.len() {
+            0 => Err(VaultError::NotFound(format!("Asset not found for prefix: {clean}"))),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => {
+                let ids: Vec<String> = matches.into_iter().map(|(id, _)| id).collect();
+                Err(VaultError::Conflict(format!(
+                    "AMBIGUOUS_REF: prefix '{clean}' matches multiple assets: {}",
+                    ids.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Resolves a version belonging to `variant_id` by exact ID, unambiguous ID prefix (min 4 chars),
+    /// or version label (newest matching label).
+    pub fn resolve_version_by_token(&self, variant_id: &str, token: &str) -> VaultResult<Version> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(VaultError::InvalidArgument("Version token cannot be empty".to_string()));
+        }
+        if let Ok(v) = self.get_version(clean) {
+            if v.variant_id == variant_id {
+                return Ok(v);
+            }
+        }
+        if clean.len() >= 4 {
+            let like_pat = Self::escape_sql_like_prefix(clean);
+            let mut stmt = self.conn.prepare(
+                "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
+                        is_release, source_type, source_ref, thumbnail_path,
+                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                 FROM versions
+                 WHERE variant_id = ?1 AND id LIKE ?2 ESCAPE '\\'
+                 LIMIT 3",
+            )?;
+            let matches: Vec<Version> = stmt
+                .query_map(params![variant_id, like_pat], Self::map_version)?
+                .collect::<Result<_, _>>()?;
+            if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            } else if matches.len() > 1 {
+                let ids: Vec<String> = matches.into_iter().map(|v| v.id).collect();
+                return Err(VaultError::Conflict(format!(
+                    "AMBIGUOUS_REF: version prefix '{clean}' matches multiple versions: {}",
+                    ids.join(", ")
+                )));
+            }
+        }
+        let by_label: Option<Version> = self
+            .conn
+            .query_row(
+                "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
+                        is_release, source_type, source_ref, thumbnail_path,
+                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                 FROM versions
+                 WHERE variant_id = ?1 AND version_label = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![variant_id, clean],
+                Self::map_version,
+            )
+            .optional()?;
+        by_label.ok_or_else(|| {
+            VaultError::NotFound(format!("Version '{clean}' not found for variant {variant_id}"))
+        })
+    }
+
+    /// Resolves a file inside `version_id` by exact `file_id`, unambiguous `file_id` prefix (min 4 chars),
+    /// or exact `rel_path` / filename match.
+    pub fn resolve_version_file_by_token(
+        &self,
+        version_id: &str,
+        token: &str,
+    ) -> VaultResult<VersionFile> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(VaultError::InvalidArgument("File token cannot be empty".to_string()));
+        }
+        let files = self.list_version_files(version_id)?;
+        if let Some(exact) = files.iter().find(|f| f.id == clean) {
+            return Ok(exact.clone());
+        }
+        if clean.len() >= 4 {
+            let prefix_lower = clean.to_ascii_lowercase();
+            let prefix_matches: Vec<&VersionFile> = files
+                .iter()
+                .filter(|f| f.id.to_ascii_lowercase().starts_with(&prefix_lower))
+                .collect();
+            if prefix_matches.len() == 1 {
+                return Ok(prefix_matches[0].clone());
+            } else if prefix_matches.len() > 1 {
+                let ids: Vec<String> = prefix_matches.into_iter().map(|f| f.id.clone()).collect();
+                return Err(VaultError::Conflict(format!(
+                    "AMBIGUOUS_REF: file prefix '{clean}' matches multiple files: {}",
+                    ids.join(", ")
+                )));
+            }
+        }
+        if let Some(by_path) = files.iter().find(|f| {
+            f.rel_path == clean
+                || Path::new(&f.rel_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case(clean))
+                    .unwrap_or(false)
+        }) {
+            return Ok(by_path.clone());
+        }
+        Err(VaultError::NotFound(format!(
+            "File '{clean}' not found in version {version_id}"
+        )))
+    }
+
+    /// Fallback lookup when a reference image ref omits `@version` and the reference set later
+    /// advanced to a newer commit (generating fresh `version_files.id` UUIDs). Searches all
+    /// versions of `variant_id` (newest first) by exact file ID or unambiguous prefix (min 4 chars).
+    pub fn resolve_version_file_across_variant_by_token(
+        &self,
+        variant_id: &str,
+        token: &str,
+    ) -> VaultResult<(Version, VersionFile)> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(VaultError::InvalidArgument("File token cannot be empty".to_string()));
+        }
+        let exact: Option<VersionFile> = self
+            .conn
+            .query_row(
+                "SELECT vf.id, vf.version_id, vf.rel_path, vf.abs_source_path, vf.role,
+                        vf.blake3_hash, vf.raw_size, vf.stored_size, vf.mtime
+                 FROM version_files vf
+                 JOIN versions v ON v.id = vf.version_id
+                 WHERE v.variant_id = ?1 AND vf.id = ?2
+                 ORDER BY v.created_at DESC
+                 LIMIT 1",
+                params![variant_id, clean],
+                Self::map_version_file,
+            )
+            .optional()?;
+        if let Some(vf) = exact {
+            let ver = self.get_version(&vf.version_id)?;
+            return Ok((ver, vf));
+        }
+        if clean.len() >= 4 {
+            let like_pat = Self::escape_sql_like_prefix(clean);
+            let mut stmt = self.conn.prepare(
+                "SELECT vf.id, vf.version_id, vf.rel_path, vf.abs_source_path, vf.role,
+                        vf.blake3_hash, vf.raw_size, vf.stored_size, vf.mtime
+                 FROM version_files vf
+                 JOIN versions v ON v.id = vf.version_id
+                 WHERE v.variant_id = ?1 AND vf.id LIKE ?2 ESCAPE '\\'
+                 ORDER BY v.created_at DESC
+                 LIMIT 3",
+            )?;
+            let matches: Vec<VersionFile> = stmt
+                .query_map(params![variant_id, like_pat], Self::map_version_file)?
+                .collect::<Result<_, _>>()?;
+            match matches.len() {
+                1 => {
+                    let vf = matches.into_iter().next().unwrap();
+                    let ver = self.get_version(&vf.version_id)?;
+                    return Ok((ver, vf));
+                }
+                n if n > 1 => {
+                    let ids: Vec<String> = matches.into_iter().map(|f| f.id).collect();
+                    return Err(VaultError::Conflict(format!(
+                        "AMBIGUOUS_REF: file prefix '{clean}' matches multiple files across versions: {}",
+                        ids.join(", ")
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(VaultError::NotFound(format!(
+            "File '{clean}' not found in variant {variant_id}"
+        )))
+    }
+
+    /// Resolves a part occurrence ID by exact match or unambiguous prefix (min 4 chars).
+    pub fn resolve_part_by_id_or_prefix(
+        &self,
+        token: &str,
+    ) -> VaultResult<(String, String, String, String, String)> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(VaultError::InvalidArgument("Part ID cannot be empty".to_string()));
+        }
+        let exact: Option<(String, String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, asset_id, commit_id, name, slot FROM part_occurrences WHERE id = ?1",
+                params![clean],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        if let Some(row) = exact {
+            return Ok(row);
+        }
+        if clean.len() < 4 {
+            return Err(VaultError::NotFound(format!("Part not found: {clean}")));
+        }
+        let like_pat = Self::escape_sql_like_prefix(clean);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, asset_id, commit_id, name, slot FROM part_occurrences WHERE id LIKE ?1 ESCAPE '\\' LIMIT 3",
+        )?;
+        let matches: Vec<(String, String, String, String, String)> = stmt
+            .query_map(params![like_pat], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        match matches.len() {
+            0 => Err(VaultError::NotFound(format!("Part not found for prefix: {clean}"))),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => {
+                let ids: Vec<String> = matches.into_iter().map(|r| r.0).collect();
+                Err(VaultError::Conflict(format!(
+                    "AMBIGUOUS_REF: part prefix '{clean}' matches multiple parts: {}",
+                    ids.join(", ")
+                )))
+            }
+        }
     }
 
     pub fn upsert_category(
@@ -2997,6 +3338,218 @@ impl VaultDb {
             params![chunk_hash],
         )?;
         Ok(())
+    }
+
+    pub fn recompute_chunk_ref_counts(&self) -> VaultResult<()> {
+        self.conn.execute(
+            "UPDATE chunks
+             SET ref_count = (
+                 SELECT COUNT(*) FROM file_chunks fc WHERE fc.chunk_hash = chunks.chunk_hash
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_analysis_and_compat_for_hash(&self, file_hash: &str) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM analysis_results WHERE file_hash = ?1",
+            params![file_hash],
+        )?;
+        self.conn.execute(
+            "DELETE FROM compatibility_reports WHERE pmx_hash = ?1 OR vmd_hash = ?1",
+            params![file_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_commit_parents(&self, version_id: &str, new_parents: &[String]) -> VaultResult<()> {
+        let primary = new_parents.first().map(|s| s.as_str());
+        self.conn.execute(
+            "UPDATE versions SET parent_version_id = ?1 WHERE id = ?2",
+            params![primary, version_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM commit_parents WHERE version_id = ?1",
+            params![version_id],
+        )?;
+        for (idx, pid) in new_parents.iter().enumerate() {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO commit_parents (version_id, parent_version_id, ordinal)
+                 VALUES (?1, ?2, ?3)",
+                params![version_id, pid, idx as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_all_variant_ids(&self) -> VaultResult<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM variants")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = std::collections::HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Ok(set)
+    }
+
+    pub fn list_variant_file_hashes(
+        &self,
+        variant_id: &str,
+    ) -> VaultResult<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT vf.blake3_hash
+             FROM version_files vf
+             JOIN versions v ON v.id = vf.version_id
+             WHERE v.variant_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![variant_id], |row| row.get::<_, String>(0))?;
+        let mut set = std::collections::HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Ok(set)
+    }
+
+    pub fn list_all_referenced_thumbnail_paths(
+        &self,
+    ) -> VaultResult<std::collections::HashSet<std::path::PathBuf>> {
+        let mut paths = std::collections::HashSet::new();
+        let queries = [
+            "SELECT thumbnail_path FROM variants WHERE thumbnail_path IS NOT NULL AND thumbnail_path != ''",
+            "SELECT secondary_thumbnail_path FROM variants WHERE secondary_thumbnail_path IS NOT NULL AND secondary_thumbnail_path != ''",
+            "SELECT thumbnail_path FROM versions WHERE thumbnail_path IS NOT NULL AND thumbnail_path != ''",
+            "SELECT cover_path FROM characters WHERE cover_path IS NOT NULL AND cover_path != ''",
+        ];
+        for q in queries {
+            let mut stmt = self.conn.prepare(q)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                let p = r?;
+                if !p.trim().is_empty() {
+                    paths.insert(std::path::PathBuf::from(p));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn checkpoint_wal_truncate(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Collects all protection reasons that prevent deleting a specific version commit.
+    pub fn list_commit_protection_reasons(
+        &self,
+        asset_id: &str,
+        variant: &Variant,
+        version: &Version,
+    ) -> VaultResult<Vec<String>> {
+        let mut reasons = Vec::new();
+
+        // 1. Explicit branch/tag refs pointing directly to this commit
+        let mut ref_stmt = self.conn.prepare(
+            "SELECT kind, name, is_protected FROM refs WHERE asset_id = ?1 AND target_version_id = ?2 ORDER BY kind ASC, name ASC",
+        )?;
+        let ref_rows: Vec<(String, String, bool)> = ref_stmt
+            .query_map(params![asset_id, version.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (kind, name, is_prot) in ref_rows {
+            if kind == "branch" {
+                reasons.push(format!("分支头引用: {name}"));
+            } else if is_prot {
+                reasons.push(format!("受保护标签固定: {name}"));
+            } else {
+                reasons.push(format!("标签固定: {name}"));
+            }
+        }
+
+        // 2. Formal release flag
+        if version.is_release {
+            reasons.push("已标记为正式版（请先取消正式版标记再删除）".to_string());
+        }
+
+        // 3. Variant's active_version_id
+        if variant.active_version_id.as_deref() == Some(version.id.as_str()) {
+            reasons.push("当前活跃版本".to_string());
+        }
+
+        // 4. Personal workspace working copy base_commit_id
+        let wc_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM working_copies WHERE base_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if wc_cnt > 0 {
+            reasons.push(format!("工作区基线引用 ({wc_cnt} 个副本)"));
+        }
+
+        // 5. Unconfirmed outbox entries
+        let ob_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE commit_id = ?1 AND status != 'confirmed'",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if ob_cnt > 0 {
+            reasons.push(format!("离线待推队列引用 ({ob_cnt} 条)"));
+        }
+
+        // 6. Shelf base commit references
+        let shelf_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM shelves WHERE base_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if shelf_cnt > 0 {
+            reasons.push(format!("本地暂存基线引用 ({shelf_cnt} 个)"));
+        }
+
+        // 7. Dependencies / assembly_slots / media_tracks target commit locks
+        let dep_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM dependencies WHERE target_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if dep_cnt > 0 {
+            reasons.push(format!("被依赖关系锁定 ({dep_cnt} 处)"));
+        }
+
+        let asm_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM assembly_slots WHERE target_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if asm_cnt > 0 {
+            reasons.push(format!("被换装搭配锁定 ({asm_cnt} 处)"));
+        }
+
+        let media_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM media_tracks WHERE target_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if media_cnt > 0 {
+            reasons.push(format!("被演出轨道锁定 ({media_cnt} 处)"));
+        }
+
+        // 8. Active job leases
+        let now = Utc::now().to_rfc3339();
+        let lease_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM leases WHERE commit_id = ?1 AND expires_at > ?2",
+            params![version.id, now],
+            |row| row.get(0),
+        )?;
+        if lease_cnt > 0 {
+            reasons.push(format!("被活动任务租约锁定 ({lease_cnt} 项)"));
+        }
+
+        Ok(reasons)
     }
 
     pub fn count_total_file_chunks(&self) -> VaultResult<u64> {

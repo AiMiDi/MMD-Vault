@@ -9,9 +9,11 @@ import {
   formatReferenceImageRef,
   formatReferenceSetRef,
   formatVersionRef,
+  parseAiRef,
+  shortenId,
 } from './aiRef';
 
-describe('aiRef formatters & HTTP-LAN-safe clipboard helper (#221)', () => {
+describe('aiRef compact formatters, legacy parser compatibility & HTTP-LAN-safe clipboard helper', () => {
   const originalClipboard = navigator.clipboard;
   const originalExecCommand = document.execCommand;
 
@@ -25,14 +27,21 @@ describe('aiRef formatters & HTTP-LAN-safe clipboard helper (#221)', () => {
     vi.restoreAllMocks();
   });
 
-  it('formats asset & version AI references with character/skin/variant and standalone/dir variants', () => {
+  it('shortens standard 36-char UUIDs to 8 hex chars and preserves non-UUID IDs verbatim', () => {
+    expect(shortenId('A1B2C3D4-1111-4222-8333-1234567890AB')).toBe('a1b2c3d4');
+    expect(shortenId('stage-moon-01')).toBe('stage-moon-01');
+    expect(shortenId('')).toBe('');
+    expect(shortenId(null)).toBe('');
+  });
+
+  it('formats compact asset & version AI references with significant context reduction', () => {
     const variant = DEMO_LIBRARY.characters[0].skins[2].variants[0];
     const detail = buildDemoVariantDetail(variant.id)!;
     const version = detail.versions[0];
 
     const assetRef = formatAssetRef(variant, { assetKind: 'outfit' });
     expect(assetRef).toBe(
-      `mmd-vault://asset/${variant.id} | ${variant.characterName} / ${variant.skinName} / ${variant.name} [kind=outfit, version=${variant.currentVersionLabel}, versionId=${variant.activeVersionId}, dir=${variant.workDir}]`,
+      `mmd-vault://a/${variant.id} | ${variant.characterName}/${variant.skinName}/${variant.name} (outfit, ${variant.currentVersionLabel})`,
     );
 
     const standaloneAssetRef = formatAssetRef({
@@ -46,42 +55,87 @@ describe('aiRef formatters & HTTP-LAN-safe clipboard helper (#221)', () => {
       activeVersionId: 'ver-stage-1',
       workDir: '',
     });
-    expect(standaloneAssetRef).toBe(
-      'mmd-vault://asset/stage-moon-01 | 月光舞台 [kind=scene, version=v1.0, versionId=ver-stage-1]',
-    );
+    expect(standaloneAssetRef).toBe('mmd-vault://a/stage-moon-01 | 月光舞台 (scene, v1.0)');
 
     const verRef = formatVersionRef(variant, version, { assetKind: 'model' });
     expect(verRef).toBe(
-      `mmd-vault://version/${variant.id}@${version.versionLabel} | ${variant.characterName} / ${variant.skinName} / ${variant.name} [variantId=${variant.id}, versionId=${version.id}, kind=model, dir=${variant.workDir}]`,
+      `mmd-vault://v/${variant.id}@${version.id} | ${variant.characterName}/${variant.skinName}/${variant.name}@${version.versionLabel}`,
     );
 
-    const verRefNoDir = formatVersionRef({ ...variant, workDir: '' }, version);
-    expect(verRefNoDir).not.toContain(', dir=');
-    expect(verRefNoDir).toContain(`variantId=${variant.id}, versionId=${version.id}`);
+    // Real UUID scenario: verify dramatic shortening (>55% shorter than legacy format)
+    const uuidVarId = 'f3e2d1c0-4a5b-4c6d-8e9f-0123456789ab';
+    const uuidVerId = '98765432-10ab-4cde-89ab-fedcba987654';
+    const compactUuidVer = formatVersionRef(
+      { ...variant, id: uuidVarId },
+      { id: uuidVerId, versionLabel: 'v1.2' },
+    );
+    const legacyUuidVer = `mmd-vault://version/${uuidVarId}@v1.2 | ${variant.characterName} / ${variant.skinName} / ${variant.name} [variantId=${uuidVarId}, versionId=${uuidVerId}, kind=model, dir=${variant.workDir}]`;
+    expect(compactUuidVer).toContain('mmd-vault://v/f3e2d1c0@98765432 | ');
+    expect(compactUuidVer.length).toBeLessThan(legacyUuidVer.length * 0.45);
   });
 
-  it('formats reference set, reference image (with skin, versionId, assetId, fileId, blake3), media, and part refs deterministically', () => {
+  it('formats compact reference set, reference image, media, and part refs and parses both compact and legacy refs', () => {
     const demoRefs = buildDemoReferences();
     const refSet = demoRefs.references[0];
     const refImg = refSet.images[0];
 
     expect(formatReferenceSetRef(refSet)).toBe(
-      `mmd-vault://reference/${refSet.assetId} | ${refSet.title} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, images=${refSet.imageCount}]`,
-    );
-
-    expect(formatReferenceSetRef({ ...refSet, skinName: '' })).toBe(
-      `mmd-vault://reference/${refSet.assetId} | ${refSet.title} [character=${refSet.characterName}, refType=${refSet.refType}, images=${refSet.imageCount}]`,
+      `mmd-vault://r/${refSet.assetId} | ${refSet.title} (${refSet.refType}, ${refSet.imageCount}图)`,
     );
 
     expect(formatReferenceImageRef(refSet, refImg)).toBe(
-      `mmd-vault://reference/${refSet.assetId}/${refImg.fileId} | ${refSet.title}/${refImg.fileName} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, assetId=${refSet.assetId}, fileId=${refImg.fileId}, blake3=${refImg.blake3Hash}]`,
+      `mmd-vault://r/${refSet.assetId}/${refImg.fileId} | ${refSet.title}/${refImg.fileName}`,
     );
 
-    expect(
-      formatReferenceImageRef(refSet, refImg, { versionId: 'ver-hist-1', versionLabel: 'v1.0' }),
-    ).toBe(
-      `mmd-vault://reference/${refSet.assetId}@v1.0/${refImg.fileId} | ${refSet.title}/${refImg.fileName} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, assetId=${refSet.assetId}, versionId=ver-hist-1, fileId=${refImg.fileId}, blake3=${refImg.blake3Hash}]`,
+    const histImgRef = formatReferenceImageRef(refSet, refImg, {
+      versionId: '11223344-5566-4777-8888-9900aabbccdd',
+      versionLabel: 'v1.0',
+    });
+    expect(histImgRef).toBe(
+      `mmd-vault://r/${refSet.assetId}@11223344/${refImg.fileId} | ${refSet.title}@v1.0/${refImg.fileName}`,
     );
+
+    // Real UUID reference image shortening comparison (>65% shorter than legacy format with blake3 & duplicate IDs)
+    const uuidRefId = 'a1b2c3d4-e5f6-4789-8012-3456789abcde';
+    const uuidFileId = 'deadbeef-1234-4567-89ab-cdef01234567';
+    const blake3 = '0123456789abcdef'.repeat(4);
+    const compactRefImg = formatReferenceImageRef(
+      { ...refSet, assetId: uuidRefId },
+      { ...refImg, fileId: uuidFileId, blake3Hash: blake3 },
+    );
+    const legacyRefImg = `mmd-vault://reference/${uuidRefId}/${uuidFileId} | ${refSet.title}/${refImg.fileName} [character=${refSet.characterName}, skin=${refSet.skinName}, refType=${refSet.refType}, assetId=${uuidRefId}, fileId=${uuidFileId}, blake3=${blake3}]`;
+    expect(compactRefImg).toContain('mmd-vault://r/a1b2c3d4/deadbeef | ');
+    expect(compactRefImg.length).toBeLessThan(legacyRefImg.length * 0.35);
+
+    // parseAiRef supports BOTH compact and legacy references cleanly
+    const parsedCompact = parseAiRef(compactRefImg);
+    expect(parsedCompact).toMatchObject({
+      kind: 'reference',
+      isLegacy: false,
+      primaryId: 'a1b2c3d4',
+      versionToken: null,
+      fileToken: 'deadbeef',
+    });
+    const parsedLegacy = parseAiRef(legacyRefImg);
+    expect(parsedLegacy).toMatchObject({
+      kind: 'reference',
+      isLegacy: true,
+      primaryId: uuidRefId,
+      fileToken: uuidFileId,
+      legacyFileId: uuidFileId,
+    });
+
+    const parsedLegacyHist = parseAiRef(
+      `mmd-vault://reference/${uuidRefId}@v1.0/${uuidFileId} | Title/front.png [assetId=${uuidRefId}, versionId=11223344-5566-4777-8888-9900aabbccdd, fileId=${uuidFileId}]`,
+    );
+    expect(parsedLegacyHist).toMatchObject({
+      kind: 'reference',
+      isLegacy: true,
+      primaryId: uuidRefId,
+      versionToken: 'v1.0',
+      legacyVersionId: '11223344-5566-4777-8888-9900aabbccdd',
+      fileToken: uuidFileId,
+    });
 
     const mediaWithVer = formatMediaRef(
       {
@@ -94,7 +148,7 @@ describe('aiRef formatters & HTTP-LAN-safe clipboard helper (#221)', () => {
       { id: 'c-media-1', versionLabel: 'v1.0' },
     );
     expect(mediaWithVer).toBe(
-      'mmd-vault://media/motion-mei-01@v1.0 | 外部收集·动作姿势 / MEI / MEI_极乐净土 [variantId=motion-mei-01, versionId=c-media-1, kind=motion]',
+      'mmd-vault://m/motion-mei-01@c-media-1 | 外部收集·动作姿势/MEI/MEI_极乐净土@v1.0 (motion)',
     );
 
     const mediaNoVer = formatMediaRef({
@@ -102,16 +156,12 @@ describe('aiRef formatters & HTTP-LAN-safe clipboard helper (#221)', () => {
       name: '港区夜曲',
       kind: 'audio',
     });
-    expect(mediaNoVer).toBe(
-      'mmd-vault://media/audio-ost-01 | 港区夜曲 [variantId=audio-ost-01, kind=audio]',
-    );
+    expect(mediaNoVer).toBe('mmd-vault://m/audio-ost-01 | 港区夜曲 (audio)');
 
     const part = buildDemoParts()[0];
     const partRef = formatPartRef(part);
-    expect(partRef).toContain(`mmd-vault://part/${part.id} | ${part.displayName}`);
-    expect(partRef).toContain(`assetId=${part.assetId}`);
-    expect(partRef).toContain(`commitId=${part.commitId}`);
-    expect(partRef).toContain(`source=${part.assetName} (${part.versionLabel}, PMX:${part.name})`);
+    expect(partRef).toContain(`mmd-vault://p/${part.id} | ${part.displayName}`);
+    expect(partRef).toContain(`${part.slot}·${part.level}`);
     expect(partRef).not.toMatch(/[\r\n]/);
   });
 

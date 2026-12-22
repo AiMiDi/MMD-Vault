@@ -2,10 +2,10 @@ use crate::api_types::{
     BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, ChunkCheckRequest,
     ChunkCheckResponse, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
     CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
-    DeleteThumbnailResponse, DeleteVariantResponse, ExportReleaseHttpRequest,
-    ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto, FileEntryDto, GcV2HttpRequest,
-    GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
-    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
+    DeleteThumbnailResponse, DeleteVariantResponse, DeleteVersionsV2HttpRequest,
+    ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto,
+    FileEntryDto, GcV2HttpRequest, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
+    HealthResponse, ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
     MergePreviewV2Request, PutBlobResponse, PutChunkResponse, RestoreVersionHttpRequest,
     ScanSummaryResponse, ScanWorkspaceRequest, SetAssetCategoriesHttpResponse,
     StorageCharacterBreakdownDto, StorageEstimateHttpRequest, StorageEstimateHttpResponse,
@@ -16,6 +16,7 @@ use crate::defaults::{discover_default_settings, resolve_api_token};
 use crate::image_meta::{content_type_for_path, probe_image_bytes, probe_image_file, sniff_content_type};
 use crate::python_bridge::run_python_thumbnail;
 use crate::security::validate_allowed_file_path;
+use crate::v2_airef::{resolve_ai_ref_v2 as core_resolve_ai_ref_v2, ResolvedAiRefResponse};
 use crate::v2_assemblies::{
     build_assembly_v2, cancel_job_v2, create_adaptation_v2, get_job_v2, list_jobs_v2,
     resolve_assembly_v2, save_assembly_v2, BuildAssemblyRequest, BuildAssemblyResponse,
@@ -82,7 +83,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use vault_core::{
     execute_verify_targets, finalize_storage_stats_disk_usage, normalize_rel_path,
@@ -218,6 +219,9 @@ impl From<VaultError> for ApiError {
     fn from(err: VaultError) -> Self {
         match err {
             VaultError::NotFound(m) => Self::not_found(m),
+            VaultError::BlobMissing { hash, .. } => {
+                Self::not_found(format!("Blob not found: {hash}"))
+            }
             VaultError::InvalidArgument(m) => Self::bad_request(m),
             VaultError::IntegrityMismatch { hash, actual } => {
                 Self::bad_request(format!("BLAKE3 mismatch: expected {hash}, got {actual}"))
@@ -292,6 +296,16 @@ impl From<VaultError> for ApiError {
                     extra: Some(extra),
                 }
             }
+            VaultError::ProtectedVersion { details } => {
+                let mut extra = serde_json::Map::new();
+                extra.insert("protectedDetails".to_string(), serde_json::json!(details));
+                Self {
+                    status: StatusCode::CONFLICT,
+                    message: format!("所选版本包含受保护节点，无法删除：{}", details.join("；")),
+                    error_code: Some("PROTECTED_VERSION"),
+                    extra: Some(extra),
+                }
+            }
             VaultError::PathViolation(m) => Self::forbidden(m),
             other => Self::internal(other.to_string()),
         }
@@ -358,11 +372,20 @@ pub struct V2SyncBundle {
     pub label_by_hash: HashMap<String, String>,
 }
 
+const UPLOAD_PIN_TTL: Duration = Duration::from_secs(10 * 60);
+
 pub struct AppState {
     engine: Mutex<VaultEngine>,
     /// Lock-free / read-mostly handle to the Content-Addressed Store so heavy BLAKE3 hashing,
     /// Zstd compression/decompression, and NAS disk I/O NEVER contend with `engine` SQLite queries!
     cas: RwLock<CasStore>,
+    /// Coordinates lock-free CAS uploads/staging (shared `.read()`) against physical blob/chunk
+    /// reclamation in delete/GC (exclusive `.write()`). Lock order: ALWAYS acquire `storage_io_gate`
+    /// BEFORE `self.engine` to remain strictly deadlock-free.
+    storage_io_gate: RwLock<()>,
+    /// Short-TTL hash pins protecting blobs/chunks across multi-request upload flows
+    /// (`check_blobs`/`check_chunks`/`sync_prepare`/`put_blob`/`put_chunk` -> `receive_version`/`sync_finalize`).
+    recent_upload_pins: Mutex<HashMap<String, Instant>>,
     settings: Mutex<AppSettings>,
     defaults: AppSettings,
     api_token: Option<String>,
@@ -418,6 +441,8 @@ impl AppState {
         Ok(Self {
             engine: Mutex::new(engine),
             cas: RwLock::new(cas),
+            storage_io_gate: RwLock::new(()),
+            recent_upload_pins: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings),
             defaults,
             api_token: clean_token,
@@ -426,6 +451,63 @@ impl AppState {
             workspace_plans: WorkspacePlanRegistry::default(),
             job_cancel: JobCancelRegistry::default(),
         })
+    }
+
+    fn acquire_storage_read(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {
+        self.storage_io_gate
+            .read()
+            .map_err(|_| ApiError::internal("Storage IO gate RwLock poisoned"))
+    }
+
+    fn acquire_storage_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>, ApiError> {
+        self.storage_io_gate
+            .write()
+            .map_err(|_| ApiError::internal("Storage IO gate RwLock poisoned"))
+    }
+
+    fn pin_cas_hashes<I, S>(&self, hashes: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut map) = self.recent_upload_pins.lock() {
+            let now = Instant::now();
+            map.retain(|_, exp| *exp > now);
+            let expires = now + UPLOAD_PIN_TTL;
+            for h in hashes {
+                let clean = h.as_ref().trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    map.insert(clean, expires);
+                }
+            }
+        }
+    }
+
+    fn unpin_cas_hashes<I, S>(&self, hashes: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut map) = self.recent_upload_pins.lock() {
+            let now = Instant::now();
+            map.retain(|_, exp| *exp > now);
+            for h in hashes {
+                let clean = h.as_ref().trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    map.remove(&clean);
+                }
+            }
+        }
+    }
+
+    fn active_pinned_hashes(&self) -> HashSet<String> {
+        if let Ok(mut map) = self.recent_upload_pins.lock() {
+            let now = Instant::now();
+            map.retain(|_, exp| *exp > now);
+            map.keys().cloned().collect()
+        } else {
+            HashSet::new()
+        }
     }
 
     pub fn cas_snapshot(&self) -> Result<CasStore, ApiError> {
@@ -654,6 +736,8 @@ impl AppState {
             .map(|summary| map_pmx_stats(&summary.stats));
 
         // Heavy hashing, Zstd compression & CAS disk writes happen 100% OUTSIDE `self.engine` lock!
+        // Hold shared storage IO read guard from staging through commit so concurrent GC/delete cannot race.
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let staged = stage_version_files(&cas, files)?;
 
@@ -1270,6 +1354,7 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn check_blobs(&self, req: BlobCheckRequest) -> Result<BlobCheckResponse, ApiError> {
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let mut existing_on_disk = Vec::new();
         let mut missing = Vec::new();
@@ -1321,7 +1406,9 @@ impl AppState {
             }
         }
 
-        let existing = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
+        let existing: Vec<String> = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
+        // Pin existing blobs briefly so a concurrent delete/GC cannot remove them before receive-version commits
+        self.pin_cas_hashes(&existing);
         Ok(BlobCheckResponse { existing, missing })
     }
 
@@ -1341,6 +1428,8 @@ impl AppState {
         expected_raw_size: Option<u64>,
     ) -> Result<PutBlobResponse, ApiError> {
         // Phase 1: BLAKE3 verify (+ optional Zstd compress OR streaming Zstd verify) + atomic disk write 100% LOCK-FREE!
+        let _io_read = self.acquire_storage_read()?;
+        self.pin_cas_hashes([expected_hash]);
         let cas = self.cas_snapshot()?;
         let info = match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
             Some("zstd") => {
@@ -1375,6 +1464,7 @@ impl AppState {
             )?
         };
         let existed = info.deduplicated && db_existed;
+        self.pin_cas_hashes([info.blake3_hash.as_str()]);
         Ok(PutBlobResponse {
             blake3_hash: info.blake3_hash,
             raw_size: info.raw_size,
@@ -1423,12 +1513,16 @@ impl AppState {
         }
 
         // Locate all referenced blobs on disk OUTSIDE `self.engine` lock!
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let files = std::mem::take(&mut payload.files);
+        let committed_hashes: Vec<String> = files.iter().map(|f| f.blake3_hash.clone()).collect();
         let resolved = VaultEngine::locate_synced_version_blobs(&cas, files)?;
 
         let engine = self.lock_engine()?;
-        Ok(engine.receive_synced_version_with_resolved(payload, resolved)?)
+        let res = engine.receive_synced_version_with_resolved(payload, resolved)?;
+        self.unpin_cas_hashes(&committed_hashes);
+        Ok(res)
     }
 
     pub fn get_version_bundle(&self, version_id: &str) -> Result<VersionBundleResponse, ApiError> {
@@ -1605,16 +1699,55 @@ impl AppState {
         })
     }
 
+    fn remove_cached_variant_thumbnails(&self, variant_id: &str) {
+        let Ok(cas) = self.cas_snapshot() else {
+            return;
+        };
+        let thumbs_dir = cas.thumbnails_dir();
+        let safe_stem: String = variant_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        for stem in [safe_stem.clone(), format!("{safe_stem}_2")] {
+            for ext in ["png", "jpg", "webp"] {
+                let p = thumbs_dir.join(format!("{stem}.{ext}"));
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+
     pub fn delete_variant(
         &self,
         variant_id: &str,
         force: bool,
     ) -> Result<DeleteVariantResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        engine.db().delete_variant(variant_id, force)?;
+        let _io_write = self.acquire_storage_write()?;
+        let pinned = self.active_pinned_hashes();
+        let reclaim = {
+            let engine = self.lock_engine()?;
+            let released = engine.db().list_variant_file_hashes(variant_id)?;
+            engine.db().delete_variant(variant_id, force)?;
+            engine.sweep_unreferenced_storage_with_options(
+                &pinned,
+                Some(&released),
+                vault_core::ORPHAN_DISK_GRACE,
+            )?
+        };
+        self.remove_cached_variant_thumbnails(variant_id);
         Ok(DeleteVariantResponse {
             deleted: true,
             variant_id: variant_id.to_string(),
+            reclaimed_bytes: reclaim.reclaimed_bytes,
+            removed_blobs: reclaim.removed_blobs,
+            removed_chunks: reclaim.removed_chunks,
         })
     }
 
@@ -1652,6 +1785,7 @@ impl AppState {
             supports_outfit_assembly: true,
             supports_blend_assembly: has_blender,
             supports_references: true,
+            supports_history_prune: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -1802,6 +1936,7 @@ impl AppState {
         }
 
         // Heavy hashing, M3 chunking, Zstd compression & verification happen 100% LOCK-FREE!
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let empty_known = HashSet::new();
         let staged = stage_commit_v2_files(&cas, files, &empty_known)?;
@@ -1974,6 +2109,7 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn check_chunks_v2(&self, req: ChunkCheckRequest) -> Result<ChunkCheckResponse, ApiError> {
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let mut existing_on_disk = Vec::new();
         let mut missing = Vec::new();
@@ -2025,7 +2161,8 @@ impl AppState {
             }
         }
 
-        let existing = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
+        let existing: Vec<String> = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
+        self.pin_cas_hashes(&existing);
         Ok(ChunkCheckResponse { existing, missing })
     }
 
@@ -2047,6 +2184,8 @@ impl AppState {
         expected_raw_size: Option<u64>,
     ) -> Result<PutChunkResponse, ApiError> {
         // Phase 1: BLAKE3 verify (+ optional Zstd compress OR streaming Zstd verify) + atomic disk write 100% LOCK-FREE!
+        let _io_read = self.acquire_storage_read()?;
+        self.pin_cas_hashes([expected_hash]);
         let cas = self.cas_snapshot()?;
         let info = match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
             Some("zstd") => {
@@ -2084,6 +2223,7 @@ impl AppState {
             )?
         };
         let existed = info.deduplicated && db_existed;
+        self.pin_cas_hashes([info.chunk_hash.as_str()]);
         Ok(PutChunkResponse {
             chunk_hash: info.chunk_hash,
             raw_size: info.raw_size,
@@ -2108,6 +2248,7 @@ impl AppState {
     }
 
     pub fn sync_prepare_v2(&self, req: SyncPrepareRequest) -> Result<SyncPrepareResponse, ApiError> {
+        let _io_read = self.acquire_storage_read()?;
         // Phase 1: Pure SQLite metadata snapshot (sub-millisecond, 0 disk I/O)
         let snap = {
             let engine = self.lock_engine()?;
@@ -2127,6 +2268,12 @@ impl AppState {
                     .ensure_chunk_present(&ch, raw_size, stored_size, codec);
             }
         }
+        self.pin_cas_hashes(req.files.iter().map(|f| f.file_hash.as_str()));
+        self.pin_cas_hashes(
+            req.files
+                .iter()
+                .flat_map(|f| f.chunk_hashes.iter().map(String::as_str)),
+        );
         Ok(resp)
     }
 
@@ -2134,6 +2281,7 @@ impl AppState {
         &self,
         req: SyncFinalizeRequest,
     ) -> Result<SyncFinalizeResponse, ApiError> {
+        let _io_read = self.acquire_storage_read()?;
         // Fast idempotency check before streaming & verifying chunks on disk
         {
             let engine = self.lock_engine()?;
@@ -2144,11 +2292,21 @@ impl AppState {
 
         // Phase 1: Locate all blobs/chunks & stream-verify full chunked BLAKE3 100% LOCK-FREE!
         let cas = self.cas_snapshot()?;
+        let committed_hashes: Vec<String> = req
+            .files
+            .iter()
+            .flat_map(|f| {
+                std::iter::once(f.file_hash.clone())
+                    .chain(f.chunks.iter().map(|c| c.chunk_hash.clone()))
+            })
+            .collect();
         let preverified = preverify_sync_finalize_files(&cas, &req)?;
 
         // Phase 2: Commit manifest atomically inside fast SQLite transaction
         let engine = self.lock_engine()?;
-        handle_sync_finalize_preverified(&engine, req, preverified)
+        let res = handle_sync_finalize_preverified(&engine, req, preverified)?;
+        self.unpin_cas_hashes(&committed_hashes);
+        Ok(res)
     }
 
     pub fn storage_stats_v2(&self) -> Result<StorageStatsHttpResponse, ApiError> {
@@ -2288,8 +2446,44 @@ impl AppState {
     }
 
     pub fn gc_v2(&self, req: GcV2HttpRequest) -> Result<vault_core::GcV2Report, ApiError> {
+        let _io_write = if !req.dry_run {
+            Some(self.acquire_storage_write()?)
+        } else {
+            None
+        };
+        let pinned = self.active_pinned_hashes();
         let engine = self.lock_engine()?;
-        Ok(engine.gc_v2(req.dry_run)?)
+        Ok(engine.gc_v2_with_pins(req.dry_run, &pinned)?)
+    }
+
+    pub fn delete_versions_v2(
+        &self,
+        asset_id: &str,
+        req: DeleteVersionsV2HttpRequest,
+    ) -> Result<vault_core::DeleteVersionsReport, ApiError> {
+        let _io_write = if !req.dry_run {
+            Some(self.acquire_storage_write()?)
+        } else {
+            None
+        };
+        let pinned = self.active_pinned_hashes();
+        let engine = self.lock_engine()?;
+        let report = engine.delete_history_versions_with_pins(
+            &vault_core::DeleteVersionsInput {
+                asset_id: asset_id.to_string(),
+                version_ids: req.version_ids,
+                dry_run: req.dry_run,
+                skip_protected: req.skip_protected,
+                run_gc: req.run_gc,
+            },
+            &pinned,
+        )?;
+        Ok(report)
+    }
+
+    pub fn resolve_ai_ref_v2(&self, raw_ref: &str) -> Result<ResolvedAiRefResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        core_resolve_ai_ref_v2(&engine, raw_ref)
     }
 
     // -------------------------------------------------------------------------
@@ -3199,6 +3393,7 @@ impl AppState {
             return Err(ApiError::bad_request("Reference title cannot be empty"));
         }
         // Phase 1: Stage any local sourceDir / sourceFiles images into CAS 100% LOCK-FREE!
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let staged = stage_reference_source_images(
             &cas,
@@ -3236,6 +3431,7 @@ impl AppState {
         })?;
 
         // Phase 1: BLAKE3 hash + atomic CAS write 100% LOCK-FREE!
+        let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let pre_hash = CasStore::hash_bytes(bytes);
         let clean_name = sanitize_upload_image_name(file_name, ext, &pre_hash[..8]);
@@ -3297,22 +3493,37 @@ impl AppState {
     }
 
     pub fn delete_reference_v2(&self, asset_id: &str) -> Result<DeleteVariantResponse, ApiError> {
-        let engine = self.lock_engine()?;
-        let db = engine.db();
-        let asset = db.get_asset_record(asset_id)?;
-        if asset.kind != "reference" {
-            return Err(ApiError::bad_request(format!(
-                "Asset {} is kind '{}', expected 'reference'",
-                asset.id, asset.kind
-            )));
-        }
-        let variant_id = asset.legacy_variant_id.ok_or_else(|| {
-            ApiError::internal(format!("Reference asset {} has no backing variant", asset.id))
-        })?;
-        db.delete_variant(&variant_id, true)?;
+        let _io_write = self.acquire_storage_write()?;
+        let pinned = self.active_pinned_hashes();
+        let (variant_id, reclaim) = {
+            let engine = self.lock_engine()?;
+            let db = engine.db();
+            let asset = db.get_asset_record(asset_id)?;
+            if asset.kind != "reference" {
+                return Err(ApiError::bad_request(format!(
+                    "Asset {} is kind '{}', expected 'reference'",
+                    asset.id, asset.kind
+                )));
+            }
+            let variant_id = asset.legacy_variant_id.ok_or_else(|| {
+                ApiError::internal(format!("Reference asset {} has no backing variant", asset.id))
+            })?;
+            let released = db.list_variant_file_hashes(&variant_id)?;
+            db.delete_variant(&variant_id, true)?;
+            let reclaim = engine.sweep_unreferenced_storage_with_options(
+                &pinned,
+                Some(&released),
+                vault_core::ORPHAN_DISK_GRACE,
+            )?;
+            (variant_id, reclaim)
+        };
+        self.remove_cached_variant_thumbnails(&variant_id);
         Ok(DeleteVariantResponse {
             deleted: true,
             variant_id,
+            reclaimed_bytes: reclaim.reclaimed_bytes,
+            removed_blobs: reclaim.removed_blobs,
+            removed_chunks: reclaim.removed_chunks,
         })
     }
 
