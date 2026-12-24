@@ -12,7 +12,14 @@ use crate::api_types::{
     StorageStatsHttpResponse, TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse,
     VaultVerifyResponse, VersionBundleResponse,
 };
-use crate::defaults::{discover_default_settings, resolve_api_token};
+use crate::auth_http::{
+    AuthChangePasswordRequest, AuthLoginRequest, AuthRateLimiter, AuthRotateApiTokenResponse,
+    AuthSetupRequest, AuthStatusResponse, RequestAuthKind,
+};
+use crate::defaults::{
+    discover_default_settings, resolve_allow_lan_bypass, resolve_api_token,
+    resolve_auth_enabled_override, resolve_bootstrap_auth_credentials,
+};
 use crate::image_meta::{content_type_for_path, probe_image_bytes, probe_image_file, sniff_content_type};
 use crate::python_bridge::run_python_thumbnail;
 use crate::security::validate_allowed_file_path;
@@ -142,6 +149,29 @@ impl ApiError {
             message: msg.into(),
             error_code: Some("UNAUTHORIZED"),
             extra: None,
+        }
+    }
+
+    pub fn auth_setup_required(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: msg.into(),
+            error_code: Some("AUTH_SETUP_REQUIRED"),
+            extra: None,
+        }
+    }
+
+    pub fn too_many_requests(msg: impl Into<String>, retry_after_seconds: u64) -> Self {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "retryAfterSeconds".to_string(),
+            serde_json::json!(retry_after_seconds),
+        );
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.into(),
+            error_code: Some("RATE_LIMITED"),
+            extra: Some(extra),
         }
     }
 
@@ -390,6 +420,9 @@ pub struct AppState {
     settings: Mutex<AppSettings>,
     defaults: AppSettings,
     api_token: Option<String>,
+    enforce_auth: bool,
+    allow_lan_bypass: bool,
+    auth_limiter: AuthRateLimiter,
     runtime_mode: String,
     v2_registry: DownloadAndRestoreRegistry,
     workspace_plans: WorkspacePlanRegistry,
@@ -420,6 +453,45 @@ impl AppState {
         api_token: Option<String>,
         runtime_mode: &str,
     ) -> Result<Self, ApiError> {
+        let enforce_auth = resolve_auth_enabled_override().unwrap_or(false);
+        Self::initialize_with_auth_options(
+            vault_root_override,
+            workspace_root_override,
+            api_token,
+            runtime_mode,
+            enforce_auth,
+            resolve_bootstrap_auth_credentials(),
+        )
+    }
+
+    pub fn initialize_with_auth_options(
+        vault_root_override: Option<&Path>,
+        workspace_root_override: Option<&Path>,
+        api_token: Option<String>,
+        runtime_mode: &str,
+        enforce_auth: bool,
+        bootstrap_admin: Option<(String, String)>,
+    ) -> Result<Self, ApiError> {
+        Self::initialize_with_full_auth_options(
+            vault_root_override,
+            workspace_root_override,
+            api_token,
+            runtime_mode,
+            enforce_auth,
+            resolve_allow_lan_bypass(),
+            bootstrap_admin,
+        )
+    }
+
+    pub fn initialize_with_full_auth_options(
+        vault_root_override: Option<&Path>,
+        workspace_root_override: Option<&Path>,
+        api_token: Option<String>,
+        runtime_mode: &str,
+        enforce_auth: bool,
+        allow_lan_bypass: bool,
+        bootstrap_admin: Option<(String, String)>,
+    ) -> Result<Self, ApiError> {
         let defaults = discover_default_settings(vault_root_override, workspace_root_override);
         let engine = VaultEngine::open(&defaults.vault_root)?;
         let mut settings = engine.db().load_app_settings(&defaults)?;
@@ -434,6 +506,15 @@ impl AppState {
         // Persist seeded defaults on first run so settings DB is immediately populated.
         engine.db().save_app_settings(&settings)?;
 
+        if let Some((user, pass)) = bootstrap_admin {
+            engine.db().set_auth_admin(&user, &pass)?;
+            let _ = engine.db().revoke_all_auth_sessions(None);
+            tracing::info!(
+                "Bootstrapped/reset admin account '{}' from environment credentials",
+                user
+            );
+        }
+
         let clean_token = api_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
@@ -447,11 +528,341 @@ impl AppState {
             settings: Mutex::new(settings),
             defaults,
             api_token: clean_token,
+            enforce_auth,
+            allow_lan_bypass,
+            auth_limiter: AuthRateLimiter::default(),
             runtime_mode: runtime_mode.to_string(),
             v2_registry: DownloadAndRestoreRegistry::default(),
             workspace_plans: WorkspacePlanRegistry::default(),
             job_cancel: JobCancelRegistry::default(),
         })
+    }
+
+    fn verify_any_api_token(
+        &self,
+        db: &vault_core::VaultDb,
+        candidate: &str,
+    ) -> Result<bool, ApiError> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if let Some(env_tok) = self.api_token.as_deref() {
+            if vault_core::constant_time_eq(trimmed.as_bytes(), env_tok.as_bytes()) {
+                return Ok(true);
+            }
+        }
+        Ok(db.verify_db_api_token(trimmed)?)
+    }
+
+    fn compute_auth_status_with_db(
+        &self,
+        db: &vault_core::VaultDb,
+        session_cookie: Option<&str>,
+        api_token: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Result<AuthStatusResponse, ApiError> {
+        let admin = db.get_auth_admin()?;
+        let has_password_account = admin.is_some();
+        let has_env_api_token = self.api_token.is_some();
+        let db_api_token_info = db.get_db_api_token_info()?;
+        let has_db_api_token = db_api_token_info.is_some();
+        let has_api_token = has_env_api_token || has_db_api_token;
+        let auth_required = self.enforce_auth || has_password_account || has_api_token;
+        let needs_setup = self.enforce_auth && !has_password_account;
+        let active_sessions = db.list_active_auth_sessions()?.len();
+        let lan_bypass = self.allow_lan_bypass && is_direct_lan;
+
+        let (authenticated, auth_method, active_username) = if !auth_required {
+            (
+                true,
+                "open".to_string(),
+                admin.as_ref().map(|a| a.username.clone()),
+            )
+        } else if let Some(tok) = api_token {
+            if self.verify_any_api_token(db, tok)? {
+                (
+                    true,
+                    "api_token".to_string(),
+                    admin.as_ref().map(|a| a.username.clone()),
+                )
+            } else if let Some(cookie_tok) = session_cookie {
+                if let Some(sess) = db.verify_auth_session(cookie_tok)? {
+                    (true, "session".to_string(), Some(sess.username))
+                } else if lan_bypass {
+                    (
+                        true,
+                        "lan_bypass".to_string(),
+                        admin.as_ref().map(|a| a.username.clone()),
+                    )
+                } else {
+                    (false, "none".to_string(), None)
+                }
+            } else if lan_bypass {
+                (
+                    true,
+                    "lan_bypass".to_string(),
+                    admin.as_ref().map(|a| a.username.clone()),
+                )
+            } else {
+                (false, "none".to_string(), None)
+            }
+        } else if let Some(cookie_tok) = session_cookie {
+            if let Some(sess) = db.verify_auth_session(cookie_tok)? {
+                (true, "session".to_string(), Some(sess.username))
+            } else if lan_bypass {
+                (
+                    true,
+                    "lan_bypass".to_string(),
+                    admin.as_ref().map(|a| a.username.clone()),
+                )
+            } else {
+                (false, "none".to_string(), None)
+            }
+        } else if lan_bypass {
+            (
+                true,
+                "lan_bypass".to_string(),
+                admin.as_ref().map(|a| a.username.clone()),
+            )
+        } else {
+            (false, "none".to_string(), None)
+        };
+
+        Ok(AuthStatusResponse {
+            auth_required,
+            authenticated,
+            auth_method,
+            lan_bypass,
+            needs_setup,
+            setup_requires_api_token: needs_setup && has_env_api_token,
+            username: if authenticated { active_username } else { None },
+            has_password_account,
+            has_api_token,
+            has_env_api_token,
+            has_db_api_token,
+            db_api_token_prefix: if authenticated {
+                db_api_token_info.map(|r| r.prefix)
+            } else {
+                None
+            },
+            active_sessions: if authenticated { active_sessions } else { 0 },
+            mode: self.runtime_mode.clone(),
+        })
+    }
+
+    pub fn get_auth_status(
+        &self,
+        session_cookie: Option<&str>,
+        api_token: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Result<AuthStatusResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        self.compute_auth_status_with_db(engine.db(), session_cookie, api_token, is_direct_lan)
+    }
+
+    pub fn authorize_request(
+        &self,
+        session_cookie: Option<&str>,
+        api_token: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Result<RequestAuthKind, ApiError> {
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+        let has_password_account = db.has_auth_admin()?;
+        let has_api_token = self.api_token.is_some() || db.get_db_api_token_info()?.is_some();
+        let auth_required = self.enforce_auth || has_password_account || has_api_token;
+        if !auth_required {
+            return Ok(RequestAuthKind::Open);
+        }
+        if let Some(tok) = api_token {
+            if self.verify_any_api_token(db, tok)? {
+                return Ok(RequestAuthKind::ApiToken);
+            }
+        }
+        if let Some(cookie_tok) = session_cookie {
+            if let Some(sess) = db.verify_auth_session(cookie_tok)? {
+                return Ok(RequestAuthKind::Session(sess.username));
+            }
+        }
+        if self.allow_lan_bypass && is_direct_lan {
+            return Ok(RequestAuthKind::LanBypass);
+        }
+        if self.enforce_auth && !has_password_account {
+            return Err(ApiError::auth_setup_required(
+                "服务尚未初始化管理员账号，请先完成首次安全设置",
+            ));
+        }
+        Err(ApiError::unauthorized("请先登录后访问 Model Vault"))
+    }
+
+    pub fn setup_admin_account(
+        &self,
+        req: AuthSetupRequest,
+        user_agent: &str,
+    ) -> Result<(String, AuthStatusResponse), ApiError> {
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+        if db.has_auth_admin()? {
+            return Err(ApiError::conflict(
+                "管理员账号已初始化，无法重复创建；如需修改请先登录",
+            ));
+        }
+        if let Some(env_tok) = self.api_token.as_deref() {
+            let provided = req.api_token.as_deref().unwrap_or("").trim();
+            if !vault_core::constant_time_eq(provided.as_bytes(), env_tok.as_bytes()) {
+                return Err(ApiError::unauthorized(
+                    "当前实例已配置 MODEL_VAULT_API_TOKEN，初始化管理员账号时需填写该 Token 进行核验",
+                ));
+            }
+        }
+        let admin = db.set_auth_admin(&req.username, &req.password)?;
+        let (raw_session, _) = db.create_auth_session(&admin.username, user_agent, req.remember_me)?;
+        let status = self.compute_auth_status_with_db(db, Some(&raw_session), None, false)?;
+        Ok((raw_session, status))
+    }
+
+    pub fn login_with_credentials(
+        &self,
+        req: AuthLoginRequest,
+        client_key: &str,
+        user_agent: &str,
+    ) -> Result<(String, AuthStatusResponse), ApiError> {
+        if let Some(wait_secs) = self.auth_limiter.check_locked(client_key) {
+            return Err(ApiError::too_many_requests(
+                format!("登录失败次数过多，请在 {wait_secs} 秒后重试"),
+                wait_secs,
+            ));
+        }
+
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+
+        if let Some(raw_tok) = req
+            .api_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.verify_any_api_token(db, raw_tok)? {
+                self.auth_limiter.record_success(client_key);
+                let username = db
+                    .get_auth_admin()?
+                    .map(|a| a.username)
+                    .unwrap_or_else(|| "admin".to_string());
+                let (raw_session, _) =
+                    db.create_auth_session(&username, user_agent, req.remember_me)?;
+                let status =
+                    self.compute_auth_status_with_db(db, Some(&raw_session), None, false)?;
+                return Ok((raw_session, status));
+            }
+            if let Some(lock_secs) = self.auth_limiter.record_failure(client_key) {
+                return Err(ApiError::too_many_requests(
+                    format!("API Token 连续校验失败次数过多，已锁定 {lock_secs} 秒"),
+                    lock_secs,
+                ));
+            }
+            return Err(ApiError::unauthorized("API Token 无效"));
+        }
+
+        let username = req.username.as_deref().unwrap_or("").trim();
+        let password = req.password.as_deref().unwrap_or("");
+        if username.is_empty() || password.is_empty() {
+            return Err(ApiError::bad_request("请输入用户名和密码"));
+        }
+
+        if let Some(admin) = db.verify_admin_credentials(username, password)? {
+            self.auth_limiter.record_success(client_key);
+            let (raw_session, _) =
+                db.create_auth_session(&admin.username, user_agent, req.remember_me)?;
+            let status = self.compute_auth_status_with_db(db, Some(&raw_session), None, false)?;
+            return Ok((raw_session, status));
+        }
+
+        if let Some(lock_secs) = self.auth_limiter.record_failure(client_key) {
+            return Err(ApiError::too_many_requests(
+                format!("连续登录失败次数过多，已临时锁定 {lock_secs} 秒"),
+                lock_secs,
+            ));
+        }
+        Err(ApiError::unauthorized("用户名或密码错误"))
+    }
+
+    pub fn logout_session(
+        &self,
+        session_cookie: Option<&str>,
+    ) -> Result<AuthStatusResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+        if let Some(tok) = session_cookie {
+            let _ = db.revoke_auth_session(tok)?;
+        }
+        self.compute_auth_status_with_db(db, None, None, false)
+    }
+
+    pub fn change_admin_password(
+        &self,
+        req: AuthChangePasswordRequest,
+        _session_cookie: Option<&str>,
+        user_agent: &str,
+    ) -> Result<(Option<String>, AuthStatusResponse), ApiError> {
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+        let existing = db.get_auth_admin()?;
+        let target_username = match (&existing, req.new_username.as_deref().map(str::trim)) {
+            (_, Some(u)) if !u.is_empty() => u.to_string(),
+            (Some(admin), _) => admin.username.clone(),
+            (None, _) => "admin".to_string(),
+        };
+
+        if let Some(admin) = existing {
+            let current = req.current_password.as_deref().unwrap_or("");
+            if current.is_empty() {
+                return Err(ApiError::bad_request("请输入当前密码"));
+            }
+            if db.verify_admin_credentials(&admin.username, current)?.is_none() {
+                return Err(ApiError::unauthorized("当前密码不正确"));
+            }
+        }
+
+        let updated = db.set_auth_admin(&target_username, &req.new_password)?;
+        let _ = db.revoke_all_auth_sessions(None)?;
+        let (new_session, _) = db.create_auth_session(&updated.username, user_agent, true)?;
+        let status = self.compute_auth_status_with_db(db, Some(&new_session), None, false)?;
+        Ok((Some(new_session), status))
+    }
+
+    pub fn rotate_db_api_token(&self) -> Result<AuthRotateApiTokenResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        let (raw_token, rec) = engine.db().rotate_db_api_token()?;
+        Ok(AuthRotateApiTokenResponse {
+            token: raw_token,
+            prefix: rec.prefix,
+            created_at: rec.created_at,
+            has_env_api_token: self.api_token.is_some(),
+        })
+    }
+
+    pub fn revoke_db_api_token(
+        &self,
+        session_cookie: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Result<AuthStatusResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        engine.db().revoke_db_api_token()?;
+        self.compute_auth_status_with_db(engine.db(), session_cookie, None, is_direct_lan)
+    }
+
+    pub fn revoke_other_sessions(
+        &self,
+        session_cookie: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Result<(usize, AuthStatusResponse), ApiError> {
+        let engine = self.lock_engine()?;
+        let revoked = engine.db().revoke_all_auth_sessions(session_cookie)?;
+        let status =
+            self.compute_auth_status_with_db(engine.db(), session_cookie, None, is_direct_lan)?;
+        Ok((revoked, status))
     }
 
     fn acquire_storage_read(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {

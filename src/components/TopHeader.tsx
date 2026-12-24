@@ -11,12 +11,13 @@ import {
   RefreshCw,
   Search,
   Server,
+  ShieldCheck,
   Shirt,
   Wand2,
   X,
 } from 'lucide-react';
 import type { DataSourceMode } from '../api/vaultApi';
-import type { QuickFilterKey, VaultStats } from '../types/models';
+import type { AuthStatusResponse, QuickFilterKey, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
 
 export type MainViewKey =
@@ -48,6 +49,8 @@ interface TopHeaderProps {
   onOpenSettings: () => void;
   onOpenSnapshot: () => void;
   canCreateSnapshot: boolean;
+  authStatus?: AuthStatusResponse | null;
+  onOpenAccountSecurity?: () => void;
 }
 
 const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
@@ -79,6 +82,8 @@ export function TopHeader({
   onOpenSettings,
   onOpenSnapshot,
   canCreateSnapshot,
+  authStatus,
+  onOpenAccountSecurity,
 }: TopHeaderProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -397,6 +402,42 @@ export function TopHeader({
         <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
         <span>新建版本</span>
       </button>}
+
+      {/* Account & Public Access Security Button */}
+      {onOpenAccountSecurity && authStatus && (
+        <button
+          type="button"
+          data-testid="header-account-security-btn"
+          onClick={onOpenAccountSecurity}
+          title={
+            authStatus.authMethod === 'lan_bypass'
+              ? authStatus.hasPasswordAccount
+                ? '内网免登中（外网访问已受密码保护），点击管理账号与 Token'
+                : '内网免登中，建议先设置外网管理员密码再开放 IPv6 访问'
+              : authStatus.authRequired
+                ? `账号与公网安全（已登录：${authStatus.username ?? '管理员'}）`
+                : '账号与公网安全设置'
+          }
+          className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+            authStatus.authMethod === 'lan_bypass' && !authStatus.hasPasswordAccount
+              ? 'bg-amber-500/14 hover:bg-amber-500/22 border-amber-400/45 text-amber-200'
+              : authStatus.authRequired
+                ? 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-200'
+                : 'bg-[#171C24] hover:bg-[#1E2531] border-[#283142] text-[#B8C2D4]'
+          }`}
+        >
+          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden xl:inline">
+            {authStatus.authMethod === 'lan_bypass'
+              ? authStatus.hasPasswordAccount
+                ? '内网免登'
+                : '设外网密码'
+              : authStatus.authRequired
+                ? (authStatus.username ?? '已登录')
+                : '安全'}
+          </span>
+        </button>
+      )}
     </header>
   );
 }

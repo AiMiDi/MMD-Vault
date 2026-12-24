@@ -1660,3 +1660,53 @@ export interface GenerateThumbnailsResponse {
 export type QuickFilterKey = 'all' | 'missingCover' | 'hasPmx' | 'hasBlend' | 'releaseOnly' | 'hasSavePoints';
 export type SortKey = 'gallery' | 'updatedAt' | 'name' | 'versionCount';
 export type CardSizeKey = 'compact' | 'medium' | 'large';
+
+export interface AuthStatusResponse {
+  authRequired: boolean;
+  authenticated: boolean;
+  authMethod: 'none' | 'session' | 'api_token' | 'open' | 'lan_bypass' | string;
+  lanBypass?: boolean;
+  needsSetup: boolean;
+  setupRequiresApiToken: boolean;
+  username: string | null;
+  hasPasswordAccount: boolean;
+  hasApiToken: boolean;
+  hasEnvApiToken: boolean;
+  hasDbApiToken: boolean;
+  dbApiTokenPrefix: string | null;
+  activeSessions: number;
+  mode: string;
+}
+
+export interface AuthSetupRequest {
+  username: string;
+  password: string;
+  apiToken?: string;
+  rememberMe?: boolean;
+}
+
+export interface AuthLoginRequest {
+  username?: string;
+  password?: string;
+  apiToken?: string;
+  rememberMe?: boolean;
+}
+
+export interface AuthChangePasswordRequest {
+  currentPassword?: string;
+  newPassword: string;
+  newUsername?: string;
+}
+
+export interface AuthActionResponse {
+  ok: boolean;
+  message: string;
+  status: AuthStatusResponse;
+}
+
+export interface AuthRotateApiTokenResponse {
+  token: string;
+  prefix: string;
+  createdAt: string;
+  hasEnvApiToken: boolean;
+}

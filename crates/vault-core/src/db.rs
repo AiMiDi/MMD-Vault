@@ -3014,6 +3014,22 @@ impl VaultDb {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> VaultResult<()> {
+        self.conn
+            .execute("DELETE FROM vault_settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn is_protected_internal_setting_key(key: &str) -> bool {
+        matches!(
+            key,
+            Self::REFERENCE_TYPE_LABELS_SETTING_KEY
+                | crate::auth::AUTH_ADMIN_CONFIG_KEY
+                | crate::auth::AUTH_SESSIONS_KEY
+                | crate::auth::AUTH_API_TOKEN_KEY
+        )
+    }
+
     pub fn get_all_settings(&self) -> VaultResult<HashMap<String, String>> {
         let mut stmt = self
             .conn
@@ -3064,9 +3080,9 @@ impl VaultDb {
         if let Some(v) = raw.remove("autoPushToNas") {
             settings.auto_push_to_nas = v == "true" || v == "1";
         }
-        // Keep reference type display label overrides managed via dedicated endpoints so saving
-        // general Settings never clobbers custom reference category names.
-        raw.remove(Self::REFERENCE_TYPE_LABELS_SETTING_KEY);
+        // Keep internal managed settings isolated from general AppSettings so saving Settings
+        // never leaks or clobbers custom labels, password hashes, sessions, or DB API tokens.
+        raw.retain(|k, _| !Self::is_protected_internal_setting_key(k));
         settings.extra = raw;
         Ok(settings)
     }
@@ -3105,7 +3121,7 @@ impl VaultDb {
             },
         )?;
         for (k, v) in &settings.extra {
-            if k == Self::REFERENCE_TYPE_LABELS_SETTING_KEY {
+            if Self::is_protected_internal_setting_key(k) {
                 continue;
             }
             self.set_setting(k, v)?;

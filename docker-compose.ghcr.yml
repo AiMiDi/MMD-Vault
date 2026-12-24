@@ -40,6 +40,14 @@ services:
       MODEL_VAULT_PYTHON_PATH: "/usr/bin/python3"
       MODEL_VAULT_PYTHON_DIR: "/app/python"
       MODEL_VAULT_SQLITE_JOURNAL: "WAL"
+      # NAS 容器默认开启网页登录保护；内网直连（无反代头且源 IP 为局域网）默认免登，
+      # 经 Lucky/Caddy/Nginx 反向代理或公网 IP 访问时自动强制要求登录。
+      MODEL_VAULT_AUTH_ENABLED: "${MODEL_VAULT_AUTH_ENABLED:-true}"
+      MODEL_VAULT_ALLOW_LAN_BYPASS: "${MODEL_VAULT_ALLOW_LAN_BYPASS:-true}"
+      # 可选：预设或忘记密码时用于重置管理员账号（重置完成后建议移除明文密码环境变量）
+      # MODEL_VAULT_AUTH_USER: "admin"
+      # MODEL_VAULT_AUTH_PASSWORD: ""
+      # 可选：固定 API Token（供 PC 同步/MCP 使用；也可登录后在网页「账号安全」中动态生成）
       MODEL_VAULT_API_TOKEN: "${MODEL_VAULT_API_TOKEN:-}"
       RUST_LOG: "${RUST_LOG:-info}"
 

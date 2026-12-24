@@ -6,6 +6,11 @@ use crate::api_types::{
     StorageEstimateHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
     UpdateVariantHttpRequest,
 };
+use crate::auth_http::{
+    handle_auth_change_password, handle_auth_login, handle_auth_logout,
+    handle_auth_revoke_api_token, handle_auth_revoke_other_sessions, handle_auth_rotate_api_token,
+    handle_auth_setup, handle_auth_status, vault_auth_middleware,
+};
 use crate::image_meta::content_type_for_path;
 use crate::service::{ApiError, AppState};
 use crate::sync_client;
@@ -34,9 +39,9 @@ use crate::v2_workspace_service::{
     WorkspaceApplyHttpRequest, WorkspaceSubmitHttpRequest,
 };
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -100,71 +105,14 @@ where
         .map_err(|e| ApiError::internal(format!("Worker task join error: {e}")))?
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+pub fn parse_bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn extract_query_token(query: Option<&str>) -> Option<String> {
-    let q = query?;
-    for pair in q.split('&') {
-        if let Some(val) = pair.strip_prefix("token=") {
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
-}
-
-async fn api_token_auth_middleware(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let Some(expected) = state.api_token() else {
-        return next.run(req).await;
-    };
-
-    // Always allow CORS preflight, Docker HEALTHCHECK, and capability probe
-    if req.method() == Method::OPTIONS
-        || req.uri().path() == "/api/health"
-        || req.uri().path() == "/api/v2/capabilities"
-    {
-        return next.run(req).await;
-    }
-
-    // Only protect `/api/*` routes (so static Web UI assets load normally)
-    if !req.uri().path().starts_with("/api/") {
-        return next.run(req).await;
-    }
-
-    let provided = req
-        .headers()
-        .get("x-vault-token")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            req.headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-                .map(|s| s.trim().to_string())
-        })
-        .or_else(|| extract_query_token(req.uri().query()));
-
-    match provided {
-        Some(ref tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => {
-            next.run(req).await
-        }
-        _ => ApiError::unauthorized("Unauthorized: invalid or missing API token").into_response(),
-    }
+    format!("{host}:{port}")
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("Invalid bind address {host}:{port}: {e}"))
 }
 
 pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
@@ -199,6 +147,21 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
 
     let api = Router::new()
         .route("/api/health", get(handle_health))
+        // Web Login, First-Time Admin Setup, Session Cookies & API Token Management
+        .route("/api/auth/status", get(handle_auth_status))
+        .route("/api/auth/setup", post(handle_auth_setup))
+        .route("/api/auth/login", post(handle_auth_login))
+        .route("/api/auth/logout", post(handle_auth_logout))
+        .route("/api/auth/password", post(handle_auth_change_password))
+        .route(
+            "/api/auth/api-token/rotate",
+            post(handle_auth_rotate_api_token),
+        )
+        .route("/api/auth/api-token", delete(handle_auth_revoke_api_token))
+        .route(
+            "/api/auth/sessions/revoke-others",
+            post(handle_auth_revoke_other_sessions),
+        )
         .route("/api/library", get(handle_get_library))
         .route("/api/scan", post(handle_scan_workspace))
         .route("/api/variants/prune-empty", post(handle_prune_empty_variants))
@@ -393,7 +356,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .merge(blob_routes)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
-            api_token_auth_middleware,
+            vault_auth_middleware,
         ))
         .with_state(state)
         .layer(cors);
@@ -415,9 +378,7 @@ pub async fn serve_http_api(
     port: u16,
     static_dir: Option<PathBuf>,
 ) -> Result<(), String> {
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .map_err(|e| format!("Invalid bind address {host}:{port}: {e}"))?;
+    let addr = parse_bind_socket_addr(host, port)?;
 
     let router = build_router(state, static_dir);
     let listener = tokio::net::TcpListener::bind(addr)
@@ -425,9 +386,12 @@ pub async fn serve_http_api(
         .map_err(|e| format!("Failed to bind HTTP API on {addr}: {e}"))?;
 
     tracing::info!("Model Manager HTTP API listening on http://{addr}");
-    axum::serve(listener, router)
-        .await
-        .map_err(|e| format!("HTTP server error: {e}"))
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| format!("HTTP server error: {e}"))
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {

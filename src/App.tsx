@@ -3,6 +3,7 @@ import { HardDrive, RefreshCw, Server, WifiOff } from 'lucide-react';
 import {
   ApiHttpError,
   ApiUnavailableError,
+  AuthRequiredError,
   getActiveDataSource,
   getRemoteSourceConfig,
   HeadMovedError,
@@ -15,6 +16,7 @@ import {
 } from './api/vaultApi';
 import { compareCovers, coverKey, coverPaths, groupCharacters, loadCoverChoices } from './utils/gallery';
 import { legacyTrackIndex, localPairings } from './preview/media';
+import { AuthGate } from './components/AuthGate';
 import { BottomDock } from './components/BottomDock';
 import {
   MediaStudioView,
@@ -31,6 +33,7 @@ import { ToastHost, type ToastMessage } from './components/ToastHost';
 import { TopHeader, type MainViewKey } from './components/TopHeader';
 import { VersionInspector } from './components/VersionInspector';
 import { WorkspacePanel } from './components/WorkspacePanel';
+import { AccountSecurityModal } from './components/modals/AccountSecurityModal';
 import { CompareModal } from './components/modals/CompareModal';
 import {
   buildChoicesFromManifest,
@@ -61,6 +64,11 @@ import type {
   AssemblySlotInput,
   AssetGraphResponse,
   AssetRecord,
+  AuthChangePasswordRequest,
+  AuthLoginRequest,
+  AuthRotateApiTokenResponse,
+  AuthSetupRequest,
+  AuthStatusResponse,
   BuildAssemblyRequest,
   BuildAssemblyResponse,
   CapabilitiesV2,
@@ -263,6 +271,11 @@ export function App() {
   const [refTypeLabels, setRefTypeLabels] = useState<Record<string, string>>({});
   const [referencesLoading, setReferencesLoading] = useState(false);
   const referencesLoadedRef = useRef(false);
+
+  // Web Login, First-Time Setup & Account Security State
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [accountSecurityOpen, setAccountSecurityOpen] = useState(false);
 
   const [parts, setParts] = useState<PartItem[]>([]);
   const [partsLoading, setPartsLoading] = useState(false);
@@ -507,6 +520,17 @@ export function App() {
         }
 
         const activeSource = getActiveDataSource();
+        const probedAuth = await vaultApi.getAuthStatus().catch((err) => {
+          if (err instanceof ApiUnavailableError) throw err;
+          return null;
+        });
+        if (probedAuth) {
+          setAuthStatus(probedAuth);
+          if (probedAuth.authRequired && !probedAuth.authenticated) {
+            setOfflineDemo(false);
+            return;
+          }
+        }
         const [lib, cfg, health, caps, catRes, assetsV2, refRes] = await Promise.all([
           vaultApi.getLibrary(),
           vaultApi.getSettings().catch(() => null),
@@ -600,7 +624,28 @@ export function App() {
           );
         }
       } catch (err) {
-        if (err instanceof ApiUnavailableError) {
+        if (err instanceof AuthRequiredError) {
+          setOfflineDemo(false);
+          setAuthNotice(err.message || '请先登录后访问 Model Vault');
+          const latest = await vaultApi.getAuthStatus().catch(() => null);
+          setAuthStatus(
+            latest ?? {
+              authRequired: true,
+              authenticated: false,
+              authMethod: 'none',
+              needsSetup: err.needsSetup,
+              setupRequiresApiToken: false,
+              username: null,
+              hasPasswordAccount: !err.needsSetup,
+              hasApiToken: false,
+              hasEnvApiToken: false,
+              hasDbApiToken: false,
+              dbApiTokenPrefix: null,
+              activeSessions: 0,
+              mode: 'unknown',
+            },
+          );
+        } else if (err instanceof ApiUnavailableError) {
           setOfflineDemo(true);
           setCapabilities({
             apiVersion: 2,
@@ -3660,6 +3705,110 @@ export function App() {
     });
   };
 
+  const handleAuthSetup = useCallback(
+    async (req: AuthSetupRequest) => {
+      const res = await vaultApi.setupAuth(req);
+      setAuthStatus(res.status);
+      setAuthNotice(null);
+      pushToast('success', '管理员账号初始化完成', '已自动安全登录');
+      await loadLibraryAndSettings(true);
+    },
+    [loadLibraryAndSettings, pushToast],
+  );
+
+  const handleAuthLogin = useCallback(
+    async (req: AuthLoginRequest) => {
+      const res = await vaultApi.loginAuth(req);
+      setAuthStatus(res.status);
+      setAuthNotice(null);
+      pushToast('success', '登录成功');
+      await loadLibraryAndSettings(true);
+    },
+    [loadLibraryAndSettings, pushToast],
+  );
+
+  const handleAuthLogout = useCallback(async () => {
+    try {
+      const res = await vaultApi.logoutAuth();
+      setAuthStatus(res.status);
+    } catch {
+      setAuthStatus((prev) =>
+        prev
+          ? { ...prev, authenticated: false, authMethod: 'none', username: null }
+          : null,
+      );
+    }
+    setReferences([]);
+    setRefTypeLabels({});
+    setParts([]);
+    setMediaData(null);
+    setMediaAssets([]);
+    setVariantDetail(null);
+    setAssetGraph(null);
+    setAuthNotice('您已安全退出登录');
+  }, []);
+
+  const handleAuthChangePassword = useCallback(
+    async (req: AuthChangePasswordRequest): Promise<boolean> => {
+      const res = await vaultApi.changeAuthPassword(req);
+      setAuthStatus(res.status);
+      pushToast('success', '管理员密码已更新', res.message);
+      return true;
+    },
+    [pushToast],
+  );
+
+  const handleRotateAuthApiToken = useCallback(async (): Promise<AuthRotateApiTokenResponse | null> => {
+    try {
+      const res = await vaultApi.rotateAuthApiToken();
+      const latest = await vaultApi.getAuthStatus().catch(() => null);
+      if (latest) setAuthStatus(latest);
+      pushToast('success', '已生成新的 API Token', '请立即复制保存，关闭后不再展示明文');
+      return res;
+    } catch (err) {
+      pushToast('error', '生成 API Token 失败', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }, [pushToast]);
+
+  const handleRevokeAuthApiToken = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await vaultApi.revokeAuthApiToken();
+      setAuthStatus(res.status);
+      pushToast('success', '已撤销动态 API Token');
+      return true;
+    } catch (err) {
+      pushToast('error', '撤销 API Token 失败', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }, [pushToast]);
+
+  const handleRevokeOtherSessions = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await vaultApi.revokeOtherAuthSessions();
+      setAuthStatus(res.status);
+      pushToast('success', res.message);
+      return true;
+    } catch (err) {
+      pushToast('error', '操作失败', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }, [pushToast]);
+
+  if (!offlineDemo && authStatus?.authRequired && !authStatus.authenticated) {
+    return (
+      <>
+        <AuthGate
+          status={authStatus}
+          notice={authNotice}
+          onSetup={handleAuthSetup}
+          onLogin={handleAuthLogin}
+        />
+        <ToastHost toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
   return (
     <div className="h-screen w-screen bg-[#0F1115] text-[#ECEEF2] flex flex-col overflow-hidden">
       {/* Offline Fallback Banner (ONLY shown when backend is unreachable) */}
@@ -3754,6 +3903,8 @@ export function App() {
         onOpenSettings={() => void handleOpenSettings()}
         onOpenSnapshot={() => setSnapshotOpen(true)}
         canCreateSnapshot={Boolean(selectedVariant) && inspectorOpen && activeView === 'library'}
+        authStatus={!offlineDemo ? authStatus : null}
+        onOpenAccountSecurity={!offlineDemo && authStatus ? () => setAccountSecurityOpen(true) : undefined}
       />
 
       {/* 2+3+4. Main Studio Workspace (资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
@@ -4265,6 +4416,17 @@ export function App() {
           }}
         />
       )}
+
+      <AccountSecurityModal
+        open={accountSecurityOpen}
+        onClose={() => setAccountSecurityOpen(false)}
+        status={authStatus}
+        onChangePassword={handleAuthChangePassword}
+        onRotateApiToken={handleRotateAuthApiToken}
+        onRevokeApiToken={handleRevokeAuthApiToken}
+        onRevokeOtherSessions={handleRevokeOtherSessions}
+        onLogout={handleAuthLogout}
+      />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </div>

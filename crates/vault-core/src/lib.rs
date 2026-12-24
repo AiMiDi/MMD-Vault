@@ -1,4 +1,5 @@
 pub mod archive_reader;
+pub mod auth;
 pub mod cas;
 pub mod db;
 pub mod error;
@@ -13,6 +14,10 @@ use std::path::{Path, PathBuf};
 pub use archive_reader::{
     is_archived_file_available, open_archived_file, ArchivedFileHandle, ArchivedStreamReader,
     ResolvedChunkSlice,
+};
+pub use auth::{
+    constant_time_eq, AuthAdminRecord, AuthApiTokenRecord, AuthSessionRecord,
+    AUTH_ADMIN_CONFIG_KEY, AUTH_API_TOKEN_KEY, AUTH_SESSIONS_KEY,
 };
 pub use cas::{CasStore, StoredBlobInfo, StoredChunkInfo};
 pub use db::{resolve_sqlite_journal_mode, VaultDb};

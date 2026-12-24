@@ -147,6 +147,38 @@ pub fn resolve_api_token() -> Option<String> {
     env_first_non_empty(&["MODEL_VAULT_API_TOKEN"])
 }
 
+/// Resolves an explicit `MODEL_VAULT_AUTH_ENABLED` override (`true`/`1`/`yes` or `false`/`0`/`no`).
+pub fn resolve_auth_enabled_override() -> Option<bool> {
+    let raw = env_first_non_empty(&["MODEL_VAULT_AUTH_ENABLED"])?;
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves whether direct private LAN requests (without reverse-proxy headers) may bypass login.
+/// Defaults to `true` so home LAN access works seamlessly while external / reverse-proxied traffic
+/// always requires authentication.
+pub fn resolve_allow_lan_bypass() -> bool {
+    let Some(raw) = env_first_non_empty(&["MODEL_VAULT_ALLOW_LAN_BYPASS"]) else {
+        return true;
+    };
+    !matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Resolves optional bootstrap/reset admin credentials from environment variables:
+/// `MODEL_VAULT_AUTH_USER` (defaults to `"admin"`) and `MODEL_VAULT_AUTH_PASSWORD`.
+pub fn resolve_bootstrap_auth_credentials() -> Option<(String, String)> {
+    let password = env_first_non_empty(&["MODEL_VAULT_AUTH_PASSWORD"])?;
+    let username =
+        env_first_non_empty(&["MODEL_VAULT_AUTH_USER"]).unwrap_or_else(|| "admin".to_string());
+    Some((username, password))
+}
+
 /// Locates the `python` sidecar package directory (`python/model_vault_worker`) relative to env/CWD/exe.
 pub fn discover_python_worker_dir() -> Option<PathBuf> {
     if let Some(env_dir) = env_first_non_empty(&["MODEL_VAULT_PYTHON_DIR"]) {

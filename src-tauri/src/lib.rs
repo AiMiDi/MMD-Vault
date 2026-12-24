@@ -1,4 +1,5 @@
 pub mod api_types;
+pub mod auth_http;
 pub mod defaults;
 pub mod http_server;
 pub mod image_meta;
@@ -4898,5 +4899,562 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(reset_labels["labels"]["outfit"], "服装细节");
+    }
+
+    #[tokio::test]
+    async fn web_auth_setup_cookie_session_csrf_rate_limit_api_token_and_ipv6_bind() {
+        // 1. Verify IPv4 & IPv6 bind address parsing (including dual-stack "::" and "[::]")
+        assert_eq!(
+            http_server::parse_bind_socket_addr("0.0.0.0", 17420)
+                .unwrap()
+                .to_string(),
+            "0.0.0.0:17420"
+        );
+        assert_eq!(
+            http_server::parse_bind_socket_addr("::", 17420)
+                .unwrap()
+                .to_string(),
+            "[::]:17420"
+        );
+        assert_eq!(
+            http_server::parse_bind_socket_addr("[::]", 17420)
+                .unwrap()
+                .to_string(),
+            "[::]:17420"
+        );
+        assert_eq!(
+            http_server::parse_bind_socket_addr("::1", 17420)
+                .unwrap()
+                .to_string(),
+            "[::1]:17420"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let env_token = "env-bootstrap-secret-2026";
+        let state = Arc::new(
+            AppState::initialize_with_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                Some(env_token.to_string()),
+                "docker",
+                true,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // 2. First boot in docker mode requires setup; protected API returns 401 AUTH_SETUP_REQUIRED
+        let (st, auth_st) = json_request(&app, "GET", "/api/auth/status", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(auth_st["authRequired"], true);
+        assert_eq!(auth_st["authenticated"], false);
+        assert_eq!(auth_st["needsSetup"], true);
+        assert_eq!(auth_st["setupRequiresApiToken"], true);
+
+        let (st, unauth_lib) = json_request(&app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth_lib["errorCode"], "AUTH_SETUP_REQUIRED");
+
+        // Health remains accessible for Docker HEALTHCHECK
+        let (st, _) = json_request(&app, "GET", "/api/health", None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 3. Setup rejects wrong env token & short passwords
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/setup",
+            Some(json!({
+                "username": "aimidi",
+                "password": "StrongPassword#1",
+                "apiToken": "wrong-token"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/setup",
+            Some(json!({
+                "username": "aimidi",
+                "password": "short",
+                "apiToken": env_token
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 4. Valid setup over HTTPS reverse proxy issues HttpOnly + SameSite=Lax + Secure cookie
+        let setup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "username": "aimidi",
+                            "password": "StrongPassword#1",
+                            "apiToken": env_token,
+                            "rememberMe": true
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let set_cookie = setup_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("mv_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Secure"));
+        let session_cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Duplicate setup is permanently blocked (409)
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/setup",
+            Some(json!({
+                "username": "hacker",
+                "password": "AnotherPassword#2",
+                "apiToken": env_token
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // 5. Session cookie authenticates API requests
+        let lib_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .header(axum::http::header::COOKIE, &session_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lib_ok.status(), StatusCode::OK);
+
+        // 6. Cross-origin cookie mutation is blocked (CSRF defense)
+        let csrf_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/api-token/rotate")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::COOKIE, &session_cookie_pair)
+                    .header(axum::http::header::HOST, "vault.example.com")
+                    .header(axum::http::header::ORIGIN, "https://evil.example.net")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_blocked.status(), StatusCode::FORBIDDEN);
+
+        // Same-origin cookie mutation succeeds and generates a DB API token
+        let rotate_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/api-token/rotate")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::COOKIE, &session_cookie_pair)
+                    .header(axum::http::header::HOST, "vault.example.com")
+                    .header(axum::http::header::ORIGIN, "https://vault.example.com")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotate_resp.status(), StatusCode::OK);
+        let rotate_body = axum::body::to_bytes(rotate_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rotate_json: serde_json::Value = serde_json::from_slice(&rotate_body).unwrap();
+        let db_api_token = rotate_json["token"].as_str().unwrap().to_string();
+        assert!(db_api_token.starts_with("mv_"));
+
+        // 7. DB API token works via X-Vault-Token, and GET/PUT /api/settings never leaks/clobbers auth secrets
+        let settings_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/settings")
+                    .header("x-vault-token", &db_api_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settings_resp.status(), StatusCode::OK);
+        let settings_bytes = axum::body::to_bytes(settings_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let settings_str = String::from_utf8(settings_bytes.to_vec()).unwrap();
+        assert!(!settings_str.contains("authAdminConfig"));
+        assert!(!settings_str.contains("authSessions"));
+        assert!(!settings_str.contains("authApiToken"));
+
+        let put_settings = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .header("x-vault-token", &db_api_token)
+                    .body(Body::from(settings_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_settings.status(), StatusCode::OK);
+
+        // 8. Password change revokes old session cookie and issues a fresh one
+        let pw_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/password")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::COOKIE, &session_cookie_pair)
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "currentPassword": "StrongPassword#1",
+                            "newPassword": "UpdatedPassword#2"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_resp.status(), StatusCode::OK);
+        let new_cookie_pair = pw_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Old cookie is now rejected
+        let old_cookie_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .header(axum::http::header::COOKIE, &session_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_cookie_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // New cookie works
+        let new_cookie_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .header(axum::http::header::COOKIE, &new_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_cookie_resp.status(), StatusCode::OK);
+
+        // 9. Brute-force rate limiter locks IPv6 client after 5 failed login attempts
+        for attempt in 1..=5 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header("content-type", "application/json")
+                        .header("x-real-ip", "2408:8207:1234::99")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "username": "aimidi",
+                                "password": "WrongPassword999"
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if attempt < 5 {
+                assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+            } else {
+                assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+
+        // 10. Logout revokes active session
+        let logout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::COOKIE, &new_cookie_pair)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        assert!(logout_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+
+        let after_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .header(axum::http::header::COOKIE, &new_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // 11. Restart persistence: new password & DB API token still work after AppState reopen
+        drop(app);
+        drop(state);
+
+        let reopened = Arc::new(
+            AppState::initialize_with_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "docker",
+                true,
+                None,
+            )
+            .unwrap(),
+        );
+        let reopened_app = http_server::build_router(Arc::clone(&reopened), None);
+
+        let (st, relogin) = json_request(
+            &reopened_app,
+            "POST",
+            "/api/auth/login",
+            Some(json!({ "username": "aimidi", "password": "UpdatedPassword#2" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "relogin after restart failed: {relogin}");
+        assert_eq!(relogin["status"]["authenticated"], true);
+        assert_eq!(relogin["status"]["username"], "aimidi");
+
+        let db_tok_after_restart = reopened_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .header("x-vault-token", &db_api_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(db_tok_after_restart.status(), StatusCode::OK);
+
+        // 12. Env emergency password reset works cleanly
+        drop(reopened_app);
+        drop(reopened);
+        let recovered = Arc::new(
+            AppState::initialize_with_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "docker",
+                true,
+                Some(("admin".to_string(), "RecoveredPass#2026".to_string())),
+            )
+            .unwrap(),
+        );
+        let recovered_app = http_server::build_router(recovered, None);
+        let (st, rec_login) = json_request(
+            &recovered_app,
+            "POST",
+            "/api/auth/login",
+            Some(json!({ "username": "admin", "password": "RecoveredPass#2026" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "env recovery login failed: {rec_login}");
+
+        // 13. LAN direct bypass vs reverse-proxy / public IPv6 anti-spoof protection
+        let lan_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [192, 168, 31, 50],
+            54321,
+        )));
+        let mapped_lan_peer = axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            "::ffff:192.168.31.88".parse().unwrap(),
+            54322,
+        ));
+        let public_ipv6_peer = axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            "2408:8207:1234::99".parse().unwrap(),
+            54323,
+        ));
+        let loopback_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            54324,
+        )));
+
+        // Direct LAN (192.168.31.50, no proxy headers) -> bypassed cleanly
+        let lan_ok = recovered_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .extension(lan_peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_ok.status(), StatusCode::OK);
+
+        let lan_status_resp = recovered_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/status")
+                    .extension(lan_peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_status_resp.status(), StatusCode::OK);
+        let lan_status: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(lan_status_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lan_status["authenticated"], true);
+        assert_eq!(lan_status["authMethod"], "lan_bypass");
+        assert_eq!(lan_status["lanBypass"], true);
+
+        // IPv4-mapped IPv6 LAN client on dual-stack socket -> bypassed cleanly
+        let mapped_ok = recovered_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .extension(mapped_lan_peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mapped_ok.status(), StatusCode::OK);
+
+        // Direct public IPv6 client (no proxy headers) -> MUST return 401
+        let pub_v6_blocked = recovered_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .extension(public_ipv6_peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_v6_blocked.status(), StatusCode::UNAUTHORIZED);
+
+        // Localhost reverse proxy (127.0.0.1) WITH X-Forwarded-For (even spoofed 192.168.1.1!) -> MUST return 401
+        let proxy_spoof_blocked = recovered_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .header("x-forwarded-for", "192.168.1.1")
+                    .extension(loopback_peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_spoof_blocked.status(), StatusCode::UNAUTHORIZED);
+
+        // When allow_lan_bypass = false, even direct LAN must authenticate
+        let strict_state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "docker",
+                true,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let strict_app = http_server::build_router(strict_state, None);
+        let strict_lan_blocked = strict_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/library")
+                    .extension(lan_peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(strict_lan_blocked.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -1,4 +1,7 @@
-use model_manager_lib::defaults::{resolve_api_token, resolve_static_dir};
+use model_manager_lib::defaults::{
+    resolve_api_token, resolve_auth_enabled_override, resolve_bootstrap_auth_credentials,
+    resolve_static_dir,
+};
 use model_manager_lib::http_server::{serve_http_api, DEFAULT_API_HOST, DEFAULT_API_PORT};
 use model_manager_lib::service::AppState;
 use std::path::{Path, PathBuf};
@@ -48,12 +51,16 @@ async fn main() {
     } else {
         "server"
     };
+    let enforce_auth = resolve_auth_enabled_override().unwrap_or(mode == "docker");
+    let bootstrap_admin = resolve_bootstrap_auth_credentials();
 
-    let state = match AppState::initialize_with_options(
+    let state = match AppState::initialize_with_auth_options(
         vault_root.as_deref(),
         workspace_root.as_deref(),
         api_token,
         mode,
+        enforce_auth,
+        bootstrap_admin,
     ) {
         Ok(s) => Arc::new(s),
         Err(err) => {
@@ -63,9 +70,13 @@ async fn main() {
     };
 
     if let Ok(settings) = state.get_settings() {
+        let auth_status = state.get_auth_status(None, None, false).ok();
         tracing::info!(
-            "Vault initialized | mode={} | auth={} | vault_root={} | workspace_root={} | static_dir={:?}",
+            "Vault initialized | mode={} | auth_required={} | lan_bypass_enabled={} | needs_setup={} | env_api_token={} | vault_root={} | workspace_root={} | static_dir={:?}",
             mode,
+            auth_status.as_ref().map(|a| a.auth_required).unwrap_or(enforce_auth),
+            model_manager_lib::defaults::resolve_allow_lan_bypass(),
+            auth_status.as_ref().map(|a| a.needs_setup).unwrap_or(false),
             state.api_token().is_some(),
             settings.vault_root,
             settings.workspace_root,

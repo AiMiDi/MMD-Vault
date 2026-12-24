@@ -33,6 +33,12 @@ import type {
   AssetRef,
   AudioInfoResponse,
   AudioPairingCandidate,
+  AuthActionResponse,
+  AuthChangePasswordRequest,
+  AuthLoginRequest,
+  AuthRotateApiTokenResponse,
+  AuthSetupRequest,
+  AuthStatusResponse,
   BatchAssignCategoryRequest,
   BindOrFetchWorkspaceRequest,
   BuildAssemblyRequest,
@@ -191,6 +197,16 @@ export class HeadMovedError extends ApiHttpError {
     this.name = 'HeadMovedError';
     this.expectedHeadId = expectedHeadId;
     this.actualHeadId = actualHeadId;
+  }
+}
+
+export class AuthRequiredError extends ApiHttpError {
+  needsSetup: boolean;
+
+  constructor(message: string, errorCode?: string, payload?: Record<string, unknown>) {
+    super(message, 401, errorCode ?? 'UNAUTHORIZED', payload);
+    this.name = 'AuthRequiredError';
+    this.needsSetup = errorCode === 'AUTH_SETUP_REQUIRED';
   }
 }
 
@@ -415,6 +431,7 @@ async function callBackend<T>(
   try {
     response = await fetch(url, {
       method: httpMethod,
+      credentials: 'same-origin',
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: httpBody !== undefined ? JSON.stringify(httpBody) : undefined,
     });
@@ -460,6 +477,9 @@ async function callBackend<T>(
         message = rawText.trim();
       }
     }
+    if (response.status === 401) {
+      throw new AuthRequiredError(message, errorCode, parsedObj);
+    }
     if (response.status === 409 && (errorCode === 'HEAD_MOVED' || parsedObj?.actualHeadId !== undefined)) {
       throw new HeadMovedError(
         message,
@@ -476,6 +496,25 @@ async function callBackend<T>(
     return undefined as unknown as T;
   }
   return (await response.json()) as T;
+}
+
+function normalizeAuthStatus(raw: Record<string, unknown>): AuthStatusResponse {
+  return {
+    authRequired: Boolean(raw.authRequired),
+    authenticated: Boolean(raw.authenticated),
+    authMethod: String(raw.authMethod ?? 'none'),
+    lanBypass: Boolean(raw.lanBypass),
+    needsSetup: Boolean(raw.needsSetup),
+    setupRequiresApiToken: Boolean(raw.setupRequiresApiToken),
+    username: raw.username ? String(raw.username) : null,
+    hasPasswordAccount: Boolean(raw.hasPasswordAccount),
+    hasApiToken: Boolean(raw.hasApiToken),
+    hasEnvApiToken: Boolean(raw.hasEnvApiToken),
+    hasDbApiToken: Boolean(raw.hasDbApiToken),
+    dbApiTokenPrefix: raw.dbApiTokenPrefix ? String(raw.dbApiTokenPrefix) : null,
+    activeSessions: Number(raw.activeSessions ?? 0),
+    mode: String(raw.mode ?? 'unknown'),
+  };
 }
 
 // ---------- Normalizers (keep UI resilient to subtle backend schema extensions) ----------
@@ -1082,6 +1121,147 @@ export const vaultApi = {
     };
   },
 
+  async getAuthStatus(): Promise<AuthStatusResponse> {
+    const fallbackOpen: AuthStatusResponse = {
+      authRequired: false,
+      authenticated: true,
+      authMethod: 'open',
+      lanBypass: false,
+      needsSetup: false,
+      setupRequiresApiToken: false,
+      username: null,
+      hasPasswordAccount: false,
+      hasApiToken: false,
+      hasEnvApiToken: false,
+      hasDbApiToken: false,
+      dbApiTokenPrefix: null,
+      activeSessions: 0,
+      mode: isTauriRuntime() && !isUsingRemoteNasSource() ? 'desktop' : 'unknown',
+    };
+    if (isTauriRuntime() && !isUsingRemoteNasSource()) {
+      return fallbackOpen;
+    }
+    try {
+      const data = await callBackend<Record<string, unknown>>(
+        '__http_only_auth_status__',
+        undefined,
+        'GET',
+        '/api/auth/status',
+      );
+      return normalizeAuthStatus(data);
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 404) {
+        return fallbackOpen;
+      }
+      throw err;
+    }
+  },
+
+  async setupAuth(req: AuthSetupRequest): Promise<AuthActionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_setup__',
+      undefined,
+      'POST',
+      '/api/auth/setup',
+      req,
+    );
+    return {
+      ok: Boolean(data.ok ?? true),
+      message: String(data.message ?? '初始化完成'),
+      status: normalizeAuthStatus((data.status as Record<string, unknown>) ?? {}),
+    };
+  },
+
+  async loginAuth(req: AuthLoginRequest): Promise<AuthActionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_login__',
+      undefined,
+      'POST',
+      '/api/auth/login',
+      req,
+    );
+    return {
+      ok: Boolean(data.ok ?? true),
+      message: String(data.message ?? '登录成功'),
+      status: normalizeAuthStatus((data.status as Record<string, unknown>) ?? {}),
+    };
+  },
+
+  async logoutAuth(): Promise<AuthActionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_logout__',
+      undefined,
+      'POST',
+      '/api/auth/logout',
+      {},
+    );
+    return {
+      ok: Boolean(data.ok ?? true),
+      message: String(data.message ?? '已退出登录'),
+      status: normalizeAuthStatus((data.status as Record<string, unknown>) ?? {}),
+    };
+  },
+
+  async changeAuthPassword(req: AuthChangePasswordRequest): Promise<AuthActionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_password__',
+      undefined,
+      'POST',
+      '/api/auth/password',
+      req,
+    );
+    return {
+      ok: Boolean(data.ok ?? true),
+      message: String(data.message ?? '密码已更新'),
+      status: normalizeAuthStatus((data.status as Record<string, unknown>) ?? {}),
+    };
+  },
+
+  async rotateAuthApiToken(): Promise<AuthRotateApiTokenResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_rotate_token__',
+      undefined,
+      'POST',
+      '/api/auth/api-token/rotate',
+      {},
+    );
+    return {
+      token: String(data.token ?? ''),
+      prefix: String(data.prefix ?? ''),
+      createdAt: String(data.createdAt ?? ''),
+      hasEnvApiToken: Boolean(data.hasEnvApiToken),
+    };
+  },
+
+  async revokeAuthApiToken(): Promise<AuthActionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_revoke_token__',
+      undefined,
+      'DELETE',
+      '/api/auth/api-token',
+    );
+    return {
+      ok: Boolean(data.ok ?? true),
+      message: String(data.message ?? '已撤销 API Token'),
+      status: normalizeAuthStatus((data.status as Record<string, unknown>) ?? {}),
+    };
+  },
+
+  async revokeOtherAuthSessions(): Promise<AuthActionResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      '__http_only_auth_revoke_sessions__',
+      undefined,
+      'POST',
+      '/api/auth/sessions/revoke-others',
+      {},
+    );
+    return {
+      ok: Boolean(data.ok ?? true),
+      message: String(data.message ?? '已下线其他设备'),
+      status: normalizeAuthStatus((data.status as Record<string, unknown>) ?? {}),
+    };
+  },
+
   async getHealth(): Promise<HealthInfo> {
     const data = await callBackend<Record<string, unknown>>(
       'health',
@@ -1225,6 +1405,7 @@ export const vaultApi = {
     try {
       response = await fetch(url, {
         method: 'PUT',
+        credentials: 'same-origin',
         headers,
         body: file,
       });
@@ -1235,6 +1416,9 @@ export const vaultApi = {
     }
     if (!response.ok) {
       const msg = await response.text().catch(() => '');
+      if (response.status === 401) {
+        throw new AuthRequiredError(msg || '登录状态已失效，请重新登录');
+      }
       throw new ApiHttpError(
         msg || `上传预览图失败 (HTTP ${response.status})`,
         response.status,
@@ -2923,6 +3107,7 @@ export const vaultApi = {
     try {
       response = await fetch(url, {
         method: 'POST',
+        credentials: 'same-origin',
         headers,
         body: file,
       });
@@ -2933,6 +3118,9 @@ export const vaultApi = {
     }
     if (!response.ok) {
       const msg = await response.text().catch(() => '');
+      if (response.status === 401) {
+        throw new AuthRequiredError(msg || '登录状态已失效，请重新登录');
+      }
       throw new ApiHttpError(
         msg || `上传参考图失败 (HTTP ${response.status})`,
         response.status,
