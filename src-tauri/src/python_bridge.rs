@@ -112,12 +112,17 @@ pub fn run_python_index_blend(
     python_exe: &str,
     blend_path: &Path,
     blender_exe: Option<&str>,
+    slot_rules_json: Option<&Path>,
 ) -> Result<Value, String> {
     let mut args = vec![
         "index-blend".to_string(),
         "--blend".to_string(),
         blend_path.to_string_lossy().to_string(),
     ];
+    if let Some(rules_path) = slot_rules_json {
+        args.push("--slot-rules-json".to_string());
+        args.push(rules_path.to_string_lossy().to_string());
+    }
     if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--blender-exe".to_string());
         args.push(b.to_string());
@@ -237,6 +242,7 @@ pub fn run_python_extract_blend_part(
 }
 
 /// M8: Pass-1 assemble + Pass-2 independent Blender re-open & pose sanity verification for L3 `.blend` outfits.
+#[allow(clippy::too_many_arguments)]
 pub fn run_python_assemble_blend(
     python_exe: &str,
     base_blend: &Path,
@@ -244,6 +250,10 @@ pub fn run_python_assemble_blend(
     out_blend: &Path,
     hide_base_objects: &[String],
     blender_exe: Option<&str>,
+    recipe_json: Option<&Path>,
+    hooks_dir: Option<&Path>,
+    armature_merge_policy: Option<&str>,
+    preserve_physics_helpers: bool,
 ) -> Result<Value, String> {
     if let Some(parent) = out_blend.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -263,9 +273,138 @@ pub fn run_python_assemble_blend(
         args.push("--hide-base-objects".to_string());
         args.push(hide_base_objects.join(","));
     }
+    if let Some(rp) = recipe_json {
+        args.push("--recipe-json".to_string());
+        args.push(rp.to_string_lossy().to_string());
+    }
+    if let Some(hd) = hooks_dir {
+        args.push("--hooks-dir".to_string());
+        args.push(hd.to_string_lossy().to_string());
+    }
+    if let Some(policy) = armature_merge_policy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--armature-merge-policy".to_string());
+        args.push(policy.to_string());
+    }
+    if preserve_physics_helpers {
+        args.push("--preserve-physics-helpers".to_string());
+    }
     if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--blender-exe".to_string());
         args.push(b.to_string());
     }
     run_python_worker_json(python_exe, &args)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BlendVerifyOptions {
+    pub expect_objects: Vec<String>,
+    pub pose_bones: Vec<String>,
+    pub recipe_json: Option<std::path::PathBuf>,
+    pub hooks_dir: Option<std::path::PathBuf>,
+    pub reference_blend: Option<std::path::PathBuf>,
+    pub max_vertex_delta: Option<f64>,
+    pub check_drivers: bool,
+    pub check_shape_keys: bool,
+    pub no_pose_check: bool,
+}
+
+/// Pass-2 standalone Blender `.blend` consistency verification (`verify-assembly`).
+pub fn run_python_verify_assembly(
+    python_exe: &str,
+    blend_path: &Path,
+    options: &BlendVerifyOptions,
+    blender_exe: Option<&str>,
+) -> Result<Value, String> {
+    let mut args = vec![
+        "verify-assembly".to_string(),
+        "--blend".to_string(),
+        blend_path.to_string_lossy().to_string(),
+    ];
+    if !options.expect_objects.is_empty() {
+        args.push("--expect-objects".to_string());
+        args.push(options.expect_objects.join(","));
+    }
+    if !options.pose_bones.is_empty() {
+        args.push("--pose-bones".to_string());
+        args.push(options.pose_bones.join(","));
+    }
+    if options.no_pose_check {
+        args.push("--no-pose-check".to_string());
+    }
+    if let Some(ref rp) = options.recipe_json {
+        args.push("--recipe-json".to_string());
+        args.push(rp.to_string_lossy().to_string());
+    }
+    if let Some(ref hd) = options.hooks_dir {
+        args.push("--hooks-dir".to_string());
+        args.push(hd.to_string_lossy().to_string());
+    }
+    if let Some(ref ref_b) = options.reference_blend {
+        args.push("--reference-blend".to_string());
+        args.push(ref_b.to_string_lossy().to_string());
+    }
+    if let Some(tol) = options.max_vertex_delta {
+        args.push("--max-vertex-delta".to_string());
+        args.push(tol.to_string());
+    }
+    if !options.check_drivers {
+        args.push("--no-check-drivers".to_string());
+    }
+    if !options.check_shape_keys {
+        args.push("--no-check-shape-keys".to_string());
+    }
+    if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--blender-exe".to_string());
+        args.push(b.to_string());
+    }
+    run_python_worker_json(python_exe, &args)
+}
+
+/// Parses a `verify-assembly` JSON payload (or `assemble-blend`'s embedded `verification` object)
+/// into `vault_core::AssemblyConsistencyReport`.
+pub fn parse_consistency_report(
+    val: &Value,
+    default_blend_path: &Path,
+) -> Option<vault_core::AssemblyConsistencyReport> {
+    let obj = val.as_object()?;
+    let mut normalized = obj.clone();
+
+    if !normalized.contains_key("meshes") {
+        if let Some(ms) = normalized.get("meshStats").cloned() {
+            normalized.insert("meshes".to_string(), ms);
+        }
+    }
+    if !normalized.contains_key("blendPath") {
+        normalized.insert(
+            "blendPath".to_string(),
+            Value::String(default_blend_path.to_string_lossy().to_string()),
+        );
+    }
+    if !normalized.contains_key("engine") {
+        normalized.insert(
+            "engine".to_string(),
+            Value::String("blender-consistency-v1".to_string()),
+        );
+    }
+    if !normalized.contains_key("passed") {
+        let passed = normalized
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        normalized.insert("passed".to_string(), Value::Bool(passed));
+    }
+    if !normalized.contains_key("schemaVersion") {
+        normalized.insert("schemaVersion".to_string(), Value::from(1u32));
+    }
+    if normalized
+        .get("referenceParity")
+        .is_some_and(Value::is_null)
+    {
+        normalized.remove("referenceParity");
+    }
+
+    serde_json::from_value::<vault_core::AssemblyConsistencyReport>(Value::Object(normalized)).ok()
 }

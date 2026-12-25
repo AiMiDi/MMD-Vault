@@ -11,16 +11,28 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
+import { vaultApi } from '../../api/vaultApi';
 import type {
   BranchComposeMode,
   BranchCompositionSlotInput,
   CreateRefRequest,
   GraphCommitNode,
   PartItem,
+  PartSlotDefinition,
   RefKind,
   UpsertBranchCompositionInput,
 } from '../../types/models';
+import {
+  createDefaultRecipeDraft,
+  draftToRecipe,
+  isRecipeDraftCustomized,
+  mergeSlotOverrides,
+  parseListText,
+  type AssemblyRecipeDraft,
+} from '../../utils/assemblyRecipe';
 import { formatExactTime } from '../../utils/format';
+import { ensurePartSlotRegistry } from '../../utils/partSlots';
+import { AssemblyRecipeEditor } from '../AssemblyRecipeEditor';
 import { slotLabel } from '../PartsWardrobeView';
 import { ModalShell } from './ModalShell';
 
@@ -42,6 +54,7 @@ interface CreateBranchModalProps {
   onLoadSourceBranches?: (sourceAssetId: string) => Promise<string[]>;
   parts?: PartItem[];
   preselectedPart?: PartItem | null;
+  slotDefinitions?: PartSlotDefinition[];
   initialMode?: 'plain' | 'composed' | 'shadow';
   submitting: boolean;
   onSubmit: (req: CreateRefRequest) => Promise<void>;
@@ -51,6 +64,8 @@ interface CreateBranchModalProps {
 interface DraftComposedSlot extends BranchCompositionSlotInput {
   displayName: string;
   levelLabel: string;
+  hideBaseObjectsText?: string;
+  stripBaseMaterialsText?: string;
 }
 
 export function CreateBranchModal({
@@ -65,6 +80,7 @@ export function CreateBranchModal({
   onLoadSourceBranches,
   parts = [],
   preselectedPart = null,
+  slotDefinitions,
   initialMode = 'plain',
   submitting,
   onSubmit,
@@ -84,6 +100,31 @@ export function CreateBranchModal({
   const [runInitialSync, setRunInitialSync] = useState(true);
   const [selectedSlots, setSelectedSlots] = useState<DraftComposedSlot[]>([]);
   const [partQuery, setPartQuery] = useState('');
+  const [recipeDraft, setRecipeDraft] = useState<AssemblyRecipeDraft>(() =>
+    createDefaultRecipeDraft('body'),
+  );
+  const [fetchedSlotDefs, setFetchedSlotDefs] = useState<PartSlotDefinition[] | null>(null);
+
+  useEffect(() => {
+    if (!open || slotDefinitions) return;
+    let active = true;
+    void vaultApi
+      .getPartSlots()
+      .then((res) => {
+        if (active) setFetchedSlotDefs(ensurePartSlotRegistry(res.slots));
+      })
+      .catch(() => {
+        // Fallback silently to DEFAULT_PART_SLOTS
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, slotDefinitions]);
+
+  const effectiveSlotDefs = useMemo(
+    () => ensurePartSlotRegistry(slotDefinitions ?? fetchedSlotDefs),
+    [slotDefinitions, fetchedSlotDefs],
+  );
 
   // Export shadow branch state
   const [shadowBaseAssetId, setShadowBaseAssetId] = useState('');
@@ -151,6 +192,7 @@ export function CreateBranchModal({
     setAutoSync(true);
     setRunInitialSync(true);
     setPartQuery('');
+    setRecipeDraft(createDefaultRecipeDraft('body'));
     setShadowBaseAssetId(assetId ?? '');
     setShadowSourceCommitId(baseCommit.id);
     setFetchedBranchesByAsset({});
@@ -280,7 +322,23 @@ export function CreateBranchModal({
 
     if (branchMode === 'composed' && onSubmitComposed) {
       try {
-        await onSubmitComposed({
+        const slotOverrides = mergeSlotOverrides(
+          selectedSlots.map((s) => ({
+            slot: s.slot,
+            hideBaseObjects: parseListText(s.hideBaseObjectsText ?? ''),
+            stripBaseMaterials: parseListText(s.stripBaseMaterialsText ?? ''),
+            overlayPaths: s.overlayPaths ?? [],
+          })),
+        );
+        const nonEmptySlotOverrides = Object.fromEntries(
+          Object.entries(slotOverrides).filter(
+            ([, v]) =>
+              v.hideBaseObjects.length > 0 ||
+              v.stripBaseMaterials.length > 0 ||
+              v.overlayPaths.length > 0,
+          ),
+        );
+        const payload: UpsertBranchCompositionInput = {
           branchName: trimmedName,
           baseBranchName,
           composeMode,
@@ -300,12 +358,16 @@ export function CreateBranchModal({
             trackingMode: s.trackingMode ?? 'follow_branch',
             partOccurrenceId: s.partOccurrenceId,
             overlayPaths: s.overlayPaths ?? [],
-            stripBaseMaterials: s.stripBaseMaterials ?? [],
+            stripBaseMaterials: parseListText(s.stripBaseMaterialsText ?? ''),
             allowTextureRewrite: s.allowTextureRewrite !== false,
             enabled: true,
             notes: s.notes ?? '',
           })),
-        });
+        };
+        if (isRecipeDraftCustomized(recipeDraft) || Object.keys(nonEmptySlotOverrides).length > 0) {
+          payload.recipe = draftToRecipe(recipeDraft, nonEmptySlotOverrides);
+        }
+        await onSubmitComposed(payload);
       } catch (err) {
         setValidationError(err instanceof Error ? err.message : String(err));
       }
@@ -737,29 +799,63 @@ export function CreateBranchModal({
                 <div className="text-[11.5px] font-medium text-[#CBD5E8]">
                   已挂载部件 ({selectedSlots.length})
                 </div>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="space-y-1.5">
                   {selectedSlots.map((slot, idx) => (
-                    <span
-                      key={`${slot.slot}-${slot.targetAssetId ?? slot.partOccurrenceId ?? idx}`}
-                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#162335] border border-[#2E4870] text-[11.5px] text-[#CFE2FF]"
+                    <div
+                      key={`${slot.slot}-${slot.partOccurrenceId ?? slot.targetAssetId ?? 's'}-${idx}`}
+                      className="p-2 rounded-lg bg-[#162335] border border-[#2E4870] space-y-1.5"
                     >
-                      <span className="text-[10px] text-[#84B2FF]">
-                        {slotLabel(slot.slot as PartItem['slot'])}
-                      </span>
-                      <span className="truncate max-w-[150px]">{slot.displayName}</span>
-                      <span className="text-[10px] font-mono-num opacity-75">
-                        {slot.levelLabel}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSelectedSlots((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="text-[#8DA2C4] hover:text-rose-300 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </span>
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#CFE2FF]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-[10px] text-[#84B2FF] shrink-0">
+                            {slotLabel(slot.slot, effectiveSlotDefs)}
+                          </span>
+                          <span className="truncate max-w-[180px]">{slot.displayName}</span>
+                          <span className="text-[10px] font-mono-num opacity-75 shrink-0">
+                            {slot.levelLabel}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedSlots((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="text-[#8DA2C4] hover:text-rose-300 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                        <input
+                          type="text"
+                          value={slot.stripBaseMaterialsText ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedSlots((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, stripBaseMaterialsText: val } : item,
+                              ),
+                            );
+                          }}
+                          placeholder="可选：剥离基础材质 (逗号分隔)"
+                          className="h-6.5 px-2 rounded bg-[#0E1624] border border-[#263C5E] font-mono-num text-[10.5px] text-[#DCE6F5] placeholder:text-[#667999]"
+                        />
+                        <input
+                          type="text"
+                          value={slot.hideBaseObjectsText ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedSlots((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, hideBaseObjectsText: val } : item,
+                              ),
+                            );
+                          }}
+                          placeholder="可选：隐藏基础对象 (hideBaseObjects)"
+                          className="h-6.5 px-2 rounded bg-[#0E1624] border border-[#263C5E] font-mono-num text-[10.5px] text-[#DCE6F5] placeholder:text-[#667999]"
+                        />
+                      </div>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -800,7 +896,7 @@ export function CreateBranchModal({
                           {part.displayName || part.name}
                         </div>
                         <div className="text-[10px] text-[#7D879B] truncate">
-                          {slotLabel(part.slot)} · {part.level} · {part.assetName}
+                          {slotLabel(part.slot, effectiveSlotDefs)} · {part.level} · {part.assetName}
                         </div>
                       </div>
                       <span className="text-[10.5px] text-[#84B2FF] shrink-0">+</span>
@@ -809,6 +905,15 @@ export function CreateBranchModal({
                 )}
               </div>
             </div>
+
+            {/* Collapsible Assembly Recipe (Advanced) */}
+            <AssemblyRecipeEditor
+              value={recipeDraft}
+              onChange={setRecipeDraft}
+              slotDefinitions={effectiveSlotDefs}
+              compact={true}
+              testId="create-branch-recipe-editor"
+            />
           </div>
         )}
 

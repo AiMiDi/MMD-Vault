@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1802,6 +1802,8 @@ pub struct BranchCompositionRecord {
     pub compose_mode: BranchComposeMode,
     pub auto_sync: bool,
     pub preserve_local_overlays: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<AssemblyRecipeV1>,
     pub last_synced_base_commit_id: Option<String>,
     pub last_synced_branch_commit_id: Option<String>,
     pub last_sync_status: String,
@@ -1896,6 +1898,8 @@ pub struct UpsertBranchCompositionInput {
     pub source_commit_id: Option<String>,
     #[serde(default)]
     pub compose_mode: BranchComposeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<AssemblyRecipeV1>,
     #[serde(default)]
     pub auto_sync: bool,
     #[serde(default = "default_true_bool")]
@@ -1956,6 +1960,8 @@ pub struct BranchCompositionSummary {
     #[serde(default)]
     pub branch_role: BranchRole,
     pub compose_mode: BranchComposeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<AssemblyRecipeV1>,
     pub auto_sync: bool,
     pub preserve_local_overlays: bool,
     pub drift_status: BranchDriftStatus,
@@ -2144,4 +2150,738 @@ pub struct PartWardrobeFilter<'a> {
     pub include_excluded: bool,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+// -----------------------------------------------------------------------------
+// Extensible Part Slot Registry
+// -----------------------------------------------------------------------------
+
+pub const MAX_PART_SLOTS: usize = 64;
+pub const MAX_PART_SLOT_LABEL_CHARS: usize = 64;
+pub const MAX_PART_SLOT_KEYWORDS: usize = 64;
+pub const MAX_PART_SLOT_KEYWORD_CHARS: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartSlotRole {
+    Base,
+    Exclusive,
+    Multi,
+}
+
+impl PartSlotRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PartSlotRole::Base => "base",
+            PartSlotRole::Exclusive => "exclusive",
+            PartSlotRole::Multi => "multi",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base" => PartSlotRole::Base,
+            "exclusive" => PartSlotRole::Exclusive,
+            _ => PartSlotRole::Multi,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartSlotDefinition {
+    pub key: String,
+    pub label: String,
+    pub role: PartSlotRole,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub default_draw_order: i32,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Returns the canonical 11 built-in part slot definitions (`head` split from `body`).
+pub fn default_part_slot_definitions() -> Vec<PartSlotDefinition> {
+    vec![
+        PartSlotDefinition {
+            key: "body".to_string(),
+            label: "素体".to_string(),
+            role: PartSlotRole::Base,
+            keywords: svec(&[
+                "body", "base", "skin", "nail", "hand", "arm", "leg", "foot", "素体", "身体",
+                "体", "肌", "爪", "指甲",
+            ]),
+            default_draw_order: 10,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "head".to_string(),
+            label: "头/脸".to_string(),
+            role: PartSlotRole::Exclusive,
+            keywords: svec(&[
+                "head", "face", "eye", "iris", "pupil", "eyelash", "lash", "brow", "mouth",
+                "tooth", "teeth", "tongue", "blush", "cheek", "原头", "头", "脸", "顔", "目",
+                "眼", "瞳", "睫", "眉", "口", "齿", "歯", "舌", "白目", "ハイライト",
+            ]),
+            default_draw_order: 20,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "top".to_string(),
+            label: "上装".to_string(),
+            role: PartSlotRole::Exclusive,
+            keywords: svec(&[
+                "shirt", "top", "blouse", "coat", "jacket", "sweater", "hoodie", "cardigan",
+                "vest", "sleeve", "bra", "camisole", "shawl", "cape", "cloak", "上衣", "内衣",
+                "睡衣", "毛衣", "卫衣", "衬衫", "外套", "外衫", "马甲", "内搭", "吊带",
+                "披肩", "斗篷", "袖", "胸衣", "衫", "胸",
+            ]),
+            default_draw_order: 30,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "bottom".to_string(),
+            label: "下装".to_string(),
+            role: PartSlotRole::Exclusive,
+            keywords: svec(&[
+                "skirt", "pant", "pants", "short", "shorts", "trouser", "trousers", "jeans",
+                "underwear", "panty", "brief", "sock", "stocking", "tight", "legging", "garter",
+                "下装", "裙", "裤", "安全裤", "内裤", "短裤", "袜", "丝袜", "腿环",
+            ]),
+            default_draw_order: 35,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "outfit".to_string(),
+            label: "整套服装".to_string(),
+            role: PartSlotRole::Exclusive,
+            keywords: svec(&[
+                "dress", "qipao", "cheongsam", "outfit", "costume", "suit", "uniform",
+                "swimsuit", "bodysuit", "pajama", "sleepwear", "racing", "旗袍", "连衣裙",
+                "衣装", "套装", "礼服", "赛车服", "制服", "衣裙", "服",
+            ]),
+            default_draw_order: 40,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "shoes".to_string(),
+            label: "鞋履".to_string(),
+            role: PartSlotRole::Exclusive,
+            keywords: svec(&[
+                "shoe", "boot", "heel", "sandal", "slipper", "footwear", "鞋", "靴", "履",
+                "高跟",
+            ]),
+            default_draw_order: 45,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "hair".to_string(),
+            label: "发型".to_string(),
+            role: PartSlotRole::Exclusive,
+            keywords: svec(&[
+                "hair", "bangs", "ponytail", "braid", "ahoge", "twin", "髪", "发", "辮", "辫",
+                "刘海", "前髪", "後髪", "后发", "鬓", "髻", "ツイン", "ポニテ",
+            ]),
+            default_draw_order: 60,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "accessory".to_string(),
+            label: "配饰".to_string(),
+            role: PartSlotRole::Multi,
+            keywords: svec(&[
+                "eye_mask", "eyemask", "eyepatch", "mask", "lace", "ribbon", "bow", "pin",
+                "clip", "hat", "cap", "crown", "tiara", "glasses", "glove", "collar", "choker",
+                "ear", "earring", "ring", "necklace", "bracelet", "badge", "buckle", "horn",
+                "wing", "tail", "belt", "cuff", "flower", "petal", "bell", "chain", "acc",
+                "眼罩", "蕾丝", "花边", "头饰", "发饰", "饰", "配饰", "飘带", "丝带",
+                "蝴蝶结", "手套", "颈", "项链", "耳环", "挂件", "吊坠", "腰带", "领", "扣",
+                "镶边",
+            ]),
+            default_draw_order: 70,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "material".to_string(),
+            label: "材质方案".to_string(),
+            role: PartSlotRole::Multi,
+            keywords: svec(&[
+                "mat", "material", "shader", "toon", "spa", "sph", "材质", "着色",
+            ]),
+            default_draw_order: 80,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "physics".to_string(),
+            label: "物理预设".to_string(),
+            role: PartSlotRole::Multi,
+            keywords: svec(&["physics", "rigid", "joint", "phys", "物理", "刚体"]),
+            default_draw_order: 90,
+            builtin: true,
+        },
+        PartSlotDefinition {
+            key: "other".to_string(),
+            label: "其他".to_string(),
+            role: PartSlotRole::Multi,
+            keywords: Vec::new(),
+            default_draw_order: 100,
+            builtin: true,
+        },
+    ]
+}
+
+/// Validates a normalized part slot key against `^[a-z0-9][a-z0-9_-]{0,31}$`.
+pub fn is_valid_part_slot_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+    })
+}
+
+/// Validates, normalizes, and guarantees built-in invariants for a part slot registry list.
+///
+/// Rules:
+/// - `key` trimmed + ASCII lowercase, matching `^[a-z0-9][a-z0-9_-]{0,31}$`, unique.
+/// - `label` trimmed non-empty, `<= 64` chars.
+/// - `keywords` trimmed, lowercased, non-empty, deduplicated, `<= 64` items, `<= 48` chars each.
+/// - Built-in slots cannot be removed (omitted built-ins are re-merged from defaults).
+/// - `builtin` is forced `true` for the 11 built-in keys and `false` for custom keys.
+/// - `body` remains `PartSlotRole::Base` unless another slot has `PartSlotRole::Base`.
+/// - Total slots `<= 64`.
+pub fn validate_part_slot_definitions(
+    slots: &[PartSlotDefinition],
+) -> Result<Vec<PartSlotDefinition>, String> {
+    let defaults = default_part_slot_definitions();
+    let builtin_keys: HashSet<&str> = defaults.iter().map(|d| d.key.as_str()).collect();
+
+    let mut seen_keys = HashSet::new();
+    let mut normalized = Vec::with_capacity(slots.len());
+
+    for slot in slots {
+        let key = slot.key.trim().to_ascii_lowercase();
+        if !is_valid_part_slot_key(&key) {
+            return Err(format!("INVALID_SLOT_KEY: invalid part slot key '{key}'"));
+        }
+        if !seen_keys.insert(key.clone()) {
+            return Err(format!("INVALID_SLOT_KEY: duplicate part slot key '{key}'"));
+        }
+
+        let label = slot.label.trim().to_string();
+        if label.is_empty() {
+            return Err(format!("INVALID_SLOT_LABEL: label cannot be empty for slot '{key}'"));
+        }
+        if label.chars().count() > MAX_PART_SLOT_LABEL_CHARS {
+            return Err(format!(
+                "INVALID_SLOT_LABEL: label too long (max {MAX_PART_SLOT_LABEL_CHARS} chars) for slot '{key}'"
+            ));
+        }
+
+        let mut seen_kw = HashSet::new();
+        let mut keywords = Vec::new();
+        for raw_kw in &slot.keywords {
+            let kw = raw_kw.trim().to_lowercase();
+            if kw.is_empty() {
+                continue;
+            }
+            if kw.chars().count() > MAX_PART_SLOT_KEYWORD_CHARS {
+                return Err(format!(
+                    "INVALID_SLOT_KEYWORD: keyword too long (max {MAX_PART_SLOT_KEYWORD_CHARS} chars) in slot '{key}'"
+                ));
+            }
+            if seen_kw.insert(kw.clone()) {
+                keywords.push(kw);
+            }
+        }
+        if keywords.len() > MAX_PART_SLOT_KEYWORDS {
+            return Err(format!(
+                "INVALID_SLOT_KEYWORD: too many keywords (max {MAX_PART_SLOT_KEYWORDS}) in slot '{key}'"
+            ));
+        }
+
+        let is_builtin = builtin_keys.contains(key.as_str());
+        normalized.push(PartSlotDefinition {
+            key,
+            label,
+            role: slot.role,
+            keywords,
+            default_draw_order: slot.default_draw_order,
+            builtin: is_builtin,
+        });
+    }
+
+    for def in defaults {
+        if !seen_keys.contains(&def.key) {
+            seen_keys.insert(def.key.clone());
+            normalized.push(def);
+        }
+    }
+
+    if normalized.len() > MAX_PART_SLOTS {
+        return Err(format!(
+            "INVALID_SLOT_COUNT: total part slots ({}) exceeds maximum ({MAX_PART_SLOTS})",
+            normalized.len()
+        ));
+    }
+
+    let has_other_base = normalized
+        .iter()
+        .any(|s| s.key != "body" && s.role == PartSlotRole::Base);
+    if !has_other_base {
+        if let Some(body) = normalized.iter_mut().find(|s| s.key == "body") {
+            body.role = PartSlotRole::Base;
+        }
+    }
+
+    Ok(normalized)
+}
+
+// -----------------------------------------------------------------------------
+// Declarative Assembly Recipe (`AssemblyRecipeV1`)
+// -----------------------------------------------------------------------------
+
+fn default_recipe_schema_version() -> u32 {
+    1
+}
+
+fn default_base_slot() -> String {
+    "body".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssemblyRecipeMode {
+    #[default]
+    FreeCompose,
+    ExactRestore,
+    FileOverlay,
+}
+
+impl AssemblyRecipeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AssemblyRecipeMode::FreeCompose => "free_compose",
+            AssemblyRecipeMode::ExactRestore => "exact_restore",
+            AssemblyRecipeMode::FileOverlay => "file_overlay",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmatureMergePolicy {
+    #[default]
+    MergeIncrementalBones,
+    RebindOnly,
+    KeepSeparate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PmxTexturePolicy {
+    PreserveAliases,
+    Dedup,
+    #[default]
+    RewriteOnCollision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PmxDisplayFramePolicy {
+    #[default]
+    MergeByName,
+    Prefix,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyRecipeV1 {
+    #[serde(default = "default_recipe_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: AssemblyRecipeMode,
+    #[serde(default = "default_base_slot")]
+    pub base_slot: String,
+    #[serde(default)]
+    pub strict_exact_restore: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blender: Option<BlenderAssemblyRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmx: Option<PmxAssemblyRecipe>,
+    #[serde(default)]
+    pub slots: BTreeMap<String, SlotAssemblyOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<AssemblyHooksRecipe>,
+}
+
+impl Default for AssemblyRecipeV1 {
+    fn default() -> Self {
+        Self {
+            schema_version: default_recipe_schema_version(),
+            mode: AssemblyRecipeMode::default(),
+            base_slot: default_base_slot(),
+            strict_exact_restore: false,
+            blender: None,
+            pmx: None,
+            slots: BTreeMap::new(),
+            hooks: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlenderAssemblyRecipe {
+    #[serde(default)]
+    pub armature_merge_policy: ArmatureMergePolicy,
+    #[serde(default)]
+    pub hide_base_objects: Vec<String>,
+    #[serde(default)]
+    pub bone_remap_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub preserve_physics_helpers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<BlenderVerifyRecipe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlenderVerifyRecipe {
+    #[serde(default = "default_true_bool")]
+    pub check_drivers: bool,
+    #[serde(default = "default_true_bool")]
+    pub check_shape_keys: bool,
+    #[serde(default)]
+    pub pose_test_bones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_blend_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vertex_delta: Option<f64>,
+}
+
+impl Default for BlenderVerifyRecipe {
+    fn default() -> Self {
+        Self {
+            check_drivers: true,
+            check_shape_keys: true,
+            pose_test_bones: Vec::new(),
+            reference_blend_path: None,
+            max_vertex_delta: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxAssemblyRecipe {
+    #[serde(default)]
+    pub material_draw_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_info: Option<PmxModelInfoRecipe>,
+    #[serde(default)]
+    pub texture_policy: PmxTexturePolicy,
+    #[serde(default)]
+    pub display_frame_policy: PmxDisplayFramePolicy,
+    #[serde(default)]
+    pub extra_asset_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxModelInfoRecipe {
+    #[serde(default = "default_true_bool")]
+    pub preserve_from_base: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_jp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_jp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_en: Option<String>,
+}
+
+impl Default for PmxModelInfoRecipe {
+    fn default() -> Self {
+        Self {
+            preserve_from_base: true,
+            name_jp: None,
+            name_en: None,
+            comment_jp: None,
+            comment_en: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotAssemblyOverride {
+    #[serde(default)]
+    pub hide_base_objects: Vec<String>,
+    #[serde(default)]
+    pub strip_base_materials: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armature_merge_policy: Option<ArmatureMergePolicy>,
+    #[serde(default)]
+    pub bone_remap_map: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_texture_rewrite: Option<bool>,
+    #[serde(default)]
+    pub overlay_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyHooksRecipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_merge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_merge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_verify: Option<String>,
+}
+
+impl AssemblyHooksRecipe {
+    pub fn has_any(&self) -> bool {
+        [&self.pre_merge, &self.post_merge, &self.post_verify]
+            .iter()
+            .any(|opt| opt.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()))
+    }
+}
+
+/// Validates a bare hook filename against `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.py$`.
+/// Rejects path separators, `..`, drive letters, NUL bytes, whitespace, and non-`.py` names.
+pub fn is_valid_assembly_hook_filename(name: &str) -> bool {
+    if name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+    {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".py") else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validates all configured hook filenames on an `AssemblyHooksRecipe`.
+pub fn validate_assembly_hooks(hooks: &AssemblyHooksRecipe) -> Result<(), String> {
+    for (stage, opt) in [
+        ("preMerge", &hooks.pre_merge),
+        ("postMerge", &hooks.post_merge),
+        ("postVerify", &hooks.post_verify),
+    ] {
+        if let Some(name) = opt {
+            if !is_valid_assembly_hook_filename(name) {
+                return Err(format!(
+                    "INVALID_HOOK_NAME: hook '{stage}' filename '{name}' must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}\\.py$"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Pass-2 Blender Assembly Consistency Verification DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyConsistencySummary {
+    #[serde(default)]
+    pub mesh_count: u64,
+    #[serde(default)]
+    pub armature_count: u64,
+    #[serde(default)]
+    pub total_vertices: u64,
+    #[serde(default)]
+    pub total_faces: u64,
+    #[serde(default)]
+    pub total_shape_keys: u64,
+    #[serde(default)]
+    pub total_bones: u64,
+    #[serde(default)]
+    pub total_uv_layers: u64,
+    #[serde(default)]
+    pub total_vertex_groups: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyMeshConsistencyItem {
+    pub object_name: String,
+    #[serde(default)]
+    pub vertex_count: u64,
+    #[serde(default)]
+    pub face_count: u64,
+    #[serde(default)]
+    pub uv_layer_count: u64,
+    #[serde(default)]
+    pub uv_layers: Vec<String>,
+    #[serde(default)]
+    pub vertex_group_count: u64,
+    #[serde(default)]
+    pub unmatched_vertex_groups: Vec<String>,
+    #[serde(default)]
+    pub shape_key_count: u64,
+    #[serde(default)]
+    pub material_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armature_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokenDriverItem {
+    pub owner: String,
+    pub data_path: String,
+    #[serde(default)]
+    pub expression: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeKeyErrorItem {
+    pub object_name: String,
+    pub shape_key: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoseCheckResult {
+    pub bone_name: String,
+    #[serde(default)]
+    pub angle_deg: f64,
+    pub passed: bool,
+    #[serde(default)]
+    pub nan_vertices: u64,
+    #[serde(default)]
+    pub rest_radius: f64,
+    #[serde(default)]
+    pub posed_radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceParityReport {
+    pub reference_path: String,
+    pub vertex_count_match: bool,
+    pub topology_match: bool,
+    pub uv_match: bool,
+    pub weight_match: bool,
+    pub shape_key_match: bool,
+    pub driver_match: bool,
+    #[serde(default)]
+    pub max_vertex_delta: f64,
+    #[serde(default)]
+    pub tolerance: f64,
+    #[serde(default)]
+    pub mismatches: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyConsistencyReport {
+    #[serde(default = "default_recipe_schema_version")]
+    pub schema_version: u32,
+    pub passed: bool,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub blender_version: String,
+    #[serde(default)]
+    pub blend_path: String,
+    #[serde(default)]
+    pub summary: AssemblyConsistencySummary,
+    #[serde(default)]
+    pub meshes: Vec<AssemblyMeshConsistencyItem>,
+    #[serde(default)]
+    pub drivers_checked: u64,
+    #[serde(default)]
+    pub broken_drivers: Vec<BrokenDriverItem>,
+    #[serde(default)]
+    pub shape_key_errors: Vec<ShapeKeyErrorItem>,
+    #[serde(default)]
+    pub pose_checks: Vec<PoseCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_parity: Option<ReferenceParityReport>,
+    #[serde(default)]
+    pub missing_objects: Vec<String>,
+    #[serde(default)]
+    pub missing_images: Vec<String>,
+    #[serde(default)]
+    pub missing_libraries: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+// -----------------------------------------------------------------------------
+// Composition Sync Persistence Input
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedBranchCompositionInput {
+    pub asset_id: String,
+    pub branch_name: String,
+    pub base_asset_id: String,
+    pub base_branch_name: String,
+    #[serde(default)]
+    pub branch_role: BranchRole,
+    #[serde(default)]
+    pub compose_mode: BranchComposeMode,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default = "default_true_bool")]
+    pub preserve_local_overlays: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<AssemblyRecipeV1>,
+    #[serde(default)]
+    pub last_synced_base_commit_id: Option<String>,
+    #[serde(default)]
+    pub last_synced_branch_commit_id: Option<String>,
+    #[serde(default)]
+    pub last_sync_status: String,
+    #[serde(default)]
+    pub last_sync_message: String,
+    #[serde(default)]
+    pub last_sync_report: Option<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub slots: Vec<BranchCompositionSlotInput>,
+    #[serde(default)]
+    pub force_overwrite: bool,
 }

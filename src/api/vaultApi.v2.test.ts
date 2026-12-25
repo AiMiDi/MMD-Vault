@@ -768,4 +768,186 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(headers['Authorization']).toBe('Bearer glb-tok');
     expect(headers['X-Vault-Token']).toBe('glb-tok');
   });
+
+  it('supports dynamic part slots registry, assembly recipes, exact restore & verifyCommitAssembly', async () => {
+    // 1. Capabilities parse the 4 new flags
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        apiVersion: 2,
+        storageLayouts: ['whole_blob'],
+        supportsBranchGraph: true,
+        supportsMerge: true,
+        supportsRangeDownload: true,
+        supportsZip64: true,
+        supportsCustomPartSlots: true,
+        supportsAssemblyRecipes: true,
+        supportsExactPmxRestore: true,
+        supportsCompositionSync: true,
+      }),
+    );
+    const caps = await vaultApi.getCapabilities();
+    expect(caps.supportsCustomPartSlots).toBe(true);
+    expect(caps.supportsAssemblyRecipes).toBe(true);
+    expect(caps.supportsExactPmxRestore).toBe(true);
+    expect(caps.supportsCompositionSync).toBe(true);
+
+    // 2. getPartSlots falls back to 11 built-in defaults including head on 404
+    fetchMock.mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
+    const fallbackSlots = await vaultApi.getPartSlots();
+    expect(fallbackSlots.slots).toHaveLength(11);
+    expect(fallbackSlots.slots.find((s) => s.key === 'head')?.label).toBe('头/脸');
+
+    // 3. getPartSlots + savePartSlots hit /api/v2/parts/slots
+    const earsSlot = {
+      key: 'ears',
+      label: '兽耳',
+      role: 'multi' as const,
+      keywords: ['ear', '兽耳'],
+      defaultDrawOrder: 65,
+      builtin: false,
+    };
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        slots: [...fallbackSlots.slots, earsSlot],
+        defaults: fallbackSlots.defaults,
+      }),
+    );
+    const saved = await vaultApi.savePartSlots([...fallbackSlots.slots, earsSlot]);
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v2/parts/slots');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('PUT');
+    expect(saved.slots.find((s) => s.key === 'ears')?.label).toBe('兽耳');
+
+    // 4. buildAssembly sends AssemblyRecipeV1 & normalizes exactRestoreVerified + consistencyReport
+    const recipe = {
+      schemaVersion: 1,
+      mode: 'exact_restore' as const,
+      baseSlot: 'body',
+      strictExactRestore: true,
+      blender: {
+        armatureMergePolicy: 'merge_incremental_bones' as const,
+        hideBaseObjects: ['Base_Underwear'],
+        boneRemapMap: {},
+        preservePhysicsHelpers: true,
+      },
+      pmx: {
+        materialDrawOrder: ['slot:body', 'slot:head', 'slot:hair'],
+        modelInfo: { preserveFromBase: true },
+        texturePolicy: 'preserve_aliases' as const,
+        displayFramePolicy: 'merge_by_name' as const,
+        extraAssetPaths: ['hair_flow.png'],
+      },
+      slots: {},
+    };
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        jobId: 'job-exact-1',
+        status: 'succeeded',
+        targetFormat: 'pmx',
+        verificationReport: {
+          ok: true,
+          engine: 'scanner-pmx-exact-v1',
+          vertexCount: 12000,
+          boneCount: 180,
+          materialCount: 14,
+          exactRestoreAttempted: true,
+          exactRestoreVerified: true,
+          sourceBlake3: 'a'.repeat(64),
+          outputBlake3: 'a'.repeat(64),
+          consistencyReport: {
+            schemaVersion: 1,
+            passed: true,
+            engine: 'blender-consistency-v1',
+            meshes: [],
+            driversChecked: 12,
+            brokenDrivers: [],
+            shapeKeyErrors: [],
+            poseChecks: [],
+            missingObjects: [],
+            missingImages: [],
+            missingLibraries: [],
+            warnings: [],
+            errors: [],
+          },
+        },
+      }),
+    );
+    const built = await vaultApi.buildAssembly({
+      targetFormat: 'pmx',
+      recipe,
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[3][1]?.body)).recipe).toEqual(recipe);
+    expect(built.verificationReport?.exactRestoreVerified).toBe(true);
+    expect(built.verificationReport?.consistencyReport?.driversChecked).toBe(12);
+
+    // 5. verifyCommitAssembly hits POST /api/v2/commits/:id/verify-assembly
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        schemaVersion: 1,
+        passed: true,
+        engine: 'blender-consistency-v1',
+        meshes: [],
+        driversChecked: 8,
+        brokenDrivers: [],
+        shapeKeyErrors: [],
+        poseChecks: [{ boneName: 'Arm_L', angleDeg: 30, passed: true, nanVertices: 0, restRadius: 1, posedRadius: 1.1 }],
+        missingObjects: [],
+        missingImages: [],
+        missingLibraries: [],
+        warnings: [],
+        errors: [],
+      }),
+    );
+    const report = await vaultApi.verifyCommitAssembly('c-asm-1', {
+      checkDrivers: true,
+      poseTestBones: ['Arm_L'],
+    });
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/v2/commits/c-asm-1/verify-assembly');
+    expect(fetchMock.mock.calls[4][1]?.method).toBe('POST');
+    expect(report.passed).toBe(true);
+    expect(report.poseChecks[0].boneName).toBe('Arm_L');
+
+    // 6. upsertBranchComposition & executeBranchSync pass recipe / overrideRecipe through intact
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: 'comp-r1',
+        assetId: 'asset-a',
+        branchName: 'outfit/exact',
+        baseAssetId: 'asset-a',
+        baseBranchName: 'main',
+        composeMode: 'pmx_assemble',
+        autoSync: false,
+        preserveLocalOverlays: true,
+        recipe,
+        driftStatus: 'up_to_date',
+        outdatedSlots: [],
+        lastSyncStatus: 'idle',
+        lastSyncMessage: '',
+        slots: [],
+      }),
+    );
+    const upserted = await vaultApi.upsertBranchComposition('asset-a', {
+      branchName: 'outfit/exact',
+      baseBranchName: 'main',
+      composeMode: 'pmx_assemble',
+      slots: [],
+      recipe,
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[5][1]?.body)).recipe).toEqual(recipe);
+    expect(upserted.recipe?.mode).toBe('exact_restore');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        compositionId: 'comp-r1',
+        branchName: 'outfit/exact',
+        status: 'synced',
+        warnings: [],
+        message: 'ok',
+        exactRestoreAttempted: true,
+        exactRestoreVerified: true,
+      }),
+    );
+    const syncRes = await vaultApi.executeBranchSync('comp-r1', { overrideRecipe: recipe });
+    expect(JSON.parse(String(fetchMock.mock.calls[6][1]?.body)).overrideRecipe).toEqual(recipe);
+    expect(syncRes.exactRestoreVerified).toBe(true);
+  });
 });

@@ -780,6 +780,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read-only Blender part & dependency indexer (collections, meshes, shape keys, armature, images)",
     )
     p_idx.add_argument("--blend", required=True, help="Path to source .blend file (read-only)")
+    p_idx.add_argument(
+        "--slot-rules-json",
+        dest="slot_rules_json",
+        default=None,
+        help="Optional JSON file containing custom/built-in PartSlotDefinition classification rules",
+    )
     p_idx.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
     p_idx.add_argument("--timeout", type=float, default=90.0, help="Blender indexing timeout in seconds")
 
@@ -851,10 +857,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--parts", dest="parts_csv", default=None, help="Optional comma-separated part .blend paths")
     p_asm.add_argument("--out", required=True, help="Output assembled .blend file path")
     p_asm.add_argument("--hide-base-objects", default=None, help="Optional comma-separated base object names to hide")
+    p_asm.add_argument("--recipe-json", dest="recipe_json", default=None, help="Optional AssemblyRecipeV1 JSON path")
+    p_asm.add_argument("--hooks-dir", dest="hooks_dir", default=None, help="Explicit allow-listed hooks directory")
+    p_asm.add_argument(
+        "--armature-merge-policy",
+        dest="armature_merge_policy",
+        choices=("merge_incremental_bones", "rebind_only", "keep_separate"),
+        default=None,
+        help="Armature merge strategy (overrides recipe default)",
+    )
+    p_asm.add_argument(
+        "--preserve-physics-helpers",
+        dest="preserve_physics_helpers",
+        action="store_true",
+        help="Preserve part MMD/Blender rigidbody and joint helper objects in MV_AssembledPhysics",
+    )
     p_asm.add_argument("--no-pack-images", action="store_true", help="Absolutize instead of packing external image textures")
     p_asm.add_argument("--no-verify", action="store_true", help="Skip Pass-2 re-open verification")
     p_asm.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
     p_asm.add_argument("--timeout", type=float, default=180.0, help="Per-pass Blender timeout in seconds")
+
+    # verify-assembly (standalone Pass-2 consistency verification)
+    p_ver = sub.add_parser(
+        "verify-assembly",
+        help="Run standalone read-only Pass-2 consistency verification on a .blend file",
+    )
+    p_ver.add_argument("--blend", required=True, help="Path to .blend file to verify (read-only)")
+    p_ver.add_argument("--expect-objects", dest="expect_objects", default=None, help="Optional comma-separated expected object names")
+    p_ver.add_argument("--object", dest="object_list", action="append", default=[], help="Optional repeatable expected object name")
+    p_ver.add_argument("--pose-bones", dest="pose_bones", default=None, help="Optional comma-separated bones to pose-test")
+    p_ver.add_argument("--pose-bone", dest="pose_bone_list", action="append", default=[], help="Optional repeatable bone name to pose-test")
+    p_ver.add_argument("--no-pose-check", dest="no_pose_check", action="store_true", help="Disable pose deformation check")
+    p_ver.add_argument("--recipe-json", dest="recipe_json", default=None, help="Optional AssemblyRecipeV1 JSON path")
+    p_ver.add_argument("--hooks-dir", dest="hooks_dir", default=None, help="Explicit allow-listed hooks directory")
+    p_ver.add_argument("--reference-blend", dest="reference_blend", default=None, help="Optional reference .blend for parity check")
+    p_ver.add_argument("--max-vertex-delta", dest="max_vertex_delta", type=float, default=None, help="Vertex/UV/weight/shape-key tolerance")
+    p_ver.add_argument("--no-check-drivers", dest="no_check_drivers", action="store_true", help="Skip driver integrity audit")
+    p_ver.add_argument("--no-check-shape-keys", dest="no_check_shape_keys", action="store_true", help="Skip shape key evaluation audit")
+    p_ver.add_argument("--strict-images", dest="strict_images", action="store_true", help="Fail if external images are missing")
+    p_ver.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
+    p_ver.add_argument("--timeout", type=float, default=90.0, help="Blender verification timeout in seconds")
 
     # health
     p_health = sub.add_parser("health", help="Check Python, Pillow, Zstandard, and Blender availability")
@@ -926,6 +968,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = index_blend_parts(
             blend_path=args.blend,
             blender_exe=args.blender_exe,
+            slot_rules_json=args.slot_rules_json,
             timeout=args.timeout,
         )
         print(json.dumps(result, ensure_ascii=False))
@@ -980,11 +1023,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hide_base_objects=hide_base or None,
             pack_images=not bool(args.no_pack_images),
             verify=not bool(args.no_verify),
+            recipe_json=args.recipe_json,
+            hooks_dir=args.hooks_dir,
+            armature_merge_policy=args.armature_merge_policy,
+            preserve_physics_helpers=bool(args.preserve_physics_helpers),
             blender_exe=args.blender_exe,
             timeout=args.timeout,
         )
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 1
+
+    if args.command == "verify-assembly":
+        from .blend_assembly import verify_blend_reopen
+
+        expect_objs = _collect_csv_and_list(args.expect_objects, args.object_list)
+        pose_bones = _collect_csv_and_list(args.pose_bones, args.pose_bone_list)
+        result = verify_blend_reopen(
+            blend_path=args.blend,
+            expect_objects=expect_objs or None,
+            pose_check=not bool(args.no_pose_check),
+            pose_bones=pose_bones or None,
+            strict_images=bool(args.strict_images),
+            recipe_json=args.recipe_json,
+            hooks_dir=args.hooks_dir,
+            reference_blend=args.reference_blend,
+            max_vertex_delta=args.max_vertex_delta,
+            check_drivers=not bool(args.no_check_drivers),
+            check_shape_keys=not bool(args.no_check_shape_keys),
+            blender_exe=args.blender_exe,
+            timeout=args.timeout,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("passed") else 1
 
     if args.command == "health":
         result = run_health_check(blender_exe=args.blender_exe)

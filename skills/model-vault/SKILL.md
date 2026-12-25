@@ -5,7 +5,7 @@ description: 管理本地与极空间 ARM64 NAS（http://192.168.31.77:17420）�
 
 # 3D 模型版本管理器（Model Vault · 本地 + ARM64 NAS）
 
-通过工作区 MCP 插件 `model-vault`（**52 个工具**）或零依赖 CLI `scripts/mvault.py`（纯 Python 3 标准库，Windows PowerShell 5.1 UTF-8 安全）管理 `F:\blender` 与极空间 ARM64 NAS 历史仓库。
+通过工作区 MCP 插件 `model-vault`（**54 个工具**）或零依赖 CLI `scripts/mvault.py`（纯 Python 3 标准库，Windows PowerShell 5.1 UTF-8 安全）管理 `F:\blender` 与极空间 ARM64 NAS 历史仓库。
 
 ## 端点与路径映射
 
@@ -22,9 +22,9 @@ description: 管理本地与极空间 ARM64 NAS（http://192.168.31.77:17420）�
 | 任务领域 | 参考文档 | 涵盖内容 |
 | --- | --- | --- |
 | 版本快照、对比、推拉、离线下载、工作区提交、哈希校验、发布与 GC | [versions-sync-verify.md](references/versions-sync-verify.md) | `scan` / `snapshot` / `compare` / `push` / `pull` / `download` / `ws-*` / `verify-commit` / `export` / `organize` / `storage-stats` / `prune-empty` / GC |
-| 分支图、部件衣柜、搭配装配、派生分支传播与 PMX 导出影子 | [branches-shadows-parts.md](references/branches-shadows-parts.md) | `graph` / `branch` / `tag` / `parts-*` / `outfit-*` / `branch-bind` / `branch-sync` / `branch-propagate` / `export_shadow` / `mark-shadow-synced` / 分组 |
+| 分支图、可扩展槽位、装配配方（`exact_restore`/`free_compose`）、一致性验收与 PMX 导出影子 | [branches-shadows-parts.md](references/branches-shadows-parts.md) | `graph` / `branch` / `tag` / `part-slots` / `parts-*` / `part-bind` / `outfit-*` / `verify-assembly` / `branch-bind` / `branch-sync` / `branch-propagate` / `export_shadow` / NAS 组合元数据同步 |
 | 跨设备 `.blend` CAS `.glb` 3D 预览侧车与无头 NAS 预览 | [preview-3d-glb.md](references/preview-3d-glb.md) | `preview-sources` / `generate-preview-glb` / `--generate-glb-preview` / 桌面端生成参数 / 无头 NAS 回源与自动同步 |
-| 参考图库、版本回滚、AI 引用与完整 52 工具 MCP 清单 | [reference-library-mcp.md](references/reference-library-mcp.md) | `refs` / `ref-*` / 两步多模态读图 / `mmd-vault://` 解析 / 52 个 MCP 工具速查与客户端配置 |
+| 参考图库、版本回滚、AI 引用与完整 54 工具 MCP 清单 | [reference-library-mcp.md](references/reference-library-mcp.md) | `refs` / `ref-*` / 两步多模态读图 / `mmd-vault://` 解析 / 54 个 MCP 工具速查与客户端配置 |
 
 ## 高频 CLI 速查（`scripts/mvault.py`）
 
@@ -46,7 +46,9 @@ python $mv compare <from_version_id> <to_version_id>
 # 3. 服务端按提交哈希校验（零回拉带宽）
 python $mv verify-commit <nas_commit_id> --compare-local <local_commit_id>
 
-# 4. PMX 导出影子对齐与 3D 预览源检查
+# 4. 槽位注册表、装配一致性验收、PMX 导出影子与 3D 预览源
+python $mv part-slots list
+python $mv --local verify-assembly <commit_id> --pose-bones "頭,上半身"
 python $mv mark-shadow-synced <comp_id> --source-commit-id <src_cid> -m "已重导 PMX"
 python $mv preview-sources <commit_id>
 ```

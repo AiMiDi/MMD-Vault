@@ -6,11 +6,12 @@ use crate::api_types::{
     GenerateCommitPreviewGlbRequest, GeneratePreviewGlbResponse, GenerateThumbnailsRequest,
     GenerateThumbnailsResponse, ImportSavePointsResponse, LaunchExternalRequest,
     LaunchExternalResponse, MarkShadowSyncedRequest, MergePreviewV2Request,
-    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
+    PartSlotRegistryResponse, RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
     SetAssetCategoriesHttpResponse, StartAsyncPushResponse, StorageEstimateHttpRequest,
     StorageEstimateHttpResponse, StorageStatsHttpResponse, SyncPullRequest, SyncPullResponse,
     SyncPushRequest, SyncPushResponse, SyncTestRequest, SyncTestResponse, TextureItemDto,
-    UpdateVariantHttpRequest, VaultVerifyResponse,
+    UpdatePartSlotsRequest, UpdateVariantHttpRequest, VaultVerifyResponse,
+    VerifyCommitAssemblyRequest,
 };
 use crate::service::{AppState, VariantDetailResponse, VersionCompareResponse};
 use crate::sync_client;
@@ -20,8 +21,9 @@ use crate::v2_assemblies::{
     SaveAssemblyResponse,
 };
 use crate::v2_branch_compose::{
-    BranchCompositionsListResponse, DeleteBranchCompositionResponse, ExecuteBranchSyncRequest,
-    PreviewBranchSyncRequest, PropagateBranchSyncRequest, UpsertBranchCompositionResponse,
+    BranchCompositionsListResponse, BranchSyncPreviewHttpResponse, BranchSyncResultHttpResponse,
+    DeleteBranchCompositionResponse, ExecuteBranchSyncRequest, PreviewBranchSyncRequest,
+    PropagateBranchSyncRequest, UpsertBranchCompositionResponse,
 };
 use crate::v2_downloads::{
     DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest, ExecuteDownloadResponse,
@@ -977,11 +979,38 @@ pub async fn delete_branch_composition_v2(
 }
 
 #[tauri::command]
+pub async fn get_part_slots_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<PartSlotRegistryResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_part_slots_v2()).await
+}
+
+#[tauri::command]
+pub async fn save_part_slots_v2(
+    state: State<'_, Arc<AppState>>,
+    request: UpdatePartSlotsRequest,
+) -> Result<PartSlotRegistryResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.save_part_slots_v2(request)).await
+}
+
+#[tauri::command]
+pub async fn verify_commit_assembly_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+    request: Option<VerifyCommitAssemblyRequest>,
+) -> Result<vault_core::AssemblyConsistencyReport, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.verify_commit_assembly_v2(&commit_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
 pub async fn preview_branch_sync_v2(
     state: State<'_, Arc<AppState>>,
     comp_id: String,
     request: Option<PreviewBranchSyncRequest>,
-) -> Result<vault_core::BranchSyncPreviewResponse, String> {
+) -> Result<BranchSyncPreviewHttpResponse, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.preview_branch_sync_v2(&comp_id, request.unwrap_or_default())).await
 }
@@ -991,7 +1020,7 @@ pub async fn execute_branch_sync_v2(
     state: State<'_, Arc<AppState>>,
     comp_id: String,
     request: Option<ExecuteBranchSyncRequest>,
-) -> Result<vault_core::BranchSyncResult, String> {
+) -> Result<BranchSyncResultHttpResponse, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.execute_branch_sync_v2(&comp_id, request.unwrap_or_default())).await
 }

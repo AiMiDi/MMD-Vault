@@ -404,6 +404,14 @@ pub struct CapabilitiesV2Response {
     pub supports_export_shadow: bool,
     #[serde(default)]
     pub supports_glb_preview_sidecar: bool,
+    #[serde(default)]
+    pub supports_custom_part_slots: bool,
+    #[serde(default)]
+    pub supports_assembly_recipes: bool,
+    #[serde(default)]
+    pub supports_exact_pmx_restore: bool,
+    #[serde(default)]
+    pub supports_composition_sync: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
@@ -749,4 +757,187 @@ pub struct BlobPreviewGlbDto {
     pub generator: String,
     pub created_at: String,
     pub existed: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Extensible Part Slot Registry DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartSlotRegistryResponse {
+    pub slots: Vec<vault_core::PartSlotDefinition>,
+    pub defaults: Vec<vault_core::PartSlotDefinition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePartSlotsRequest {
+    pub slots: Vec<vault_core::PartSlotDefinition>,
+}
+
+// -----------------------------------------------------------------------------
+// Pass-2 Assembly Consistency Verification DTO
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyCommitAssemblyRequest {
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub expect_objects: Vec<String>,
+    #[serde(default)]
+    pub pose_test_bones: Vec<String>,
+    #[serde(default)]
+    pub check_drivers: Option<bool>,
+    #[serde(default)]
+    pub check_shape_keys: Option<bool>,
+    #[serde(default)]
+    pub reference_commit_id: Option<String>,
+    #[serde(default)]
+    pub reference_file_id: Option<String>,
+    #[serde(default)]
+    pub reference_blend_path: Option<String>,
+    #[serde(default)]
+    pub max_vertex_delta: Option<f64>,
+}
+
+// -----------------------------------------------------------------------------
+// NAS Sync of Branch Compositions, Assembly Slots & Dependencies DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetSyncRef {
+    pub asset_id: String,
+    pub asset_name: String,
+    pub asset_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint_commit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBranchCompositionSlotItem {
+    pub slot: String,
+    pub ordinal: i64,
+    pub source_kind: vault_core::BranchSlotSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_asset: Option<AssetSyncRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_commit_id: Option<String>,
+    pub tracking_mode: vault_core::BranchSlotTrackingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_occurrence_id: Option<String>,
+    #[serde(default)]
+    pub overlay_paths: Vec<String>,
+    #[serde(default)]
+    pub strip_base_materials: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub allow_texture_rewrite: bool,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBranchCompositionItem {
+    pub asset: AssetSyncRef,
+    pub branch_name: String,
+    pub base_asset: AssetSyncRef,
+    pub base_branch_name: String,
+    #[serde(default)]
+    pub branch_role: vault_core::BranchRole,
+    #[serde(default)]
+    pub compose_mode: vault_core::BranchComposeMode,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default = "default_true_bool")]
+    pub preserve_local_overlays: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<vault_core::AssemblyRecipeV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_base_commit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_branch_commit_id: Option<String>,
+    #[serde(default)]
+    pub last_sync_status: String,
+    #[serde(default)]
+    pub last_sync_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_report: Option<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub slots: Vec<SyncBranchCompositionSlotItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAssemblySlotItem {
+    pub owner_commit_id: String,
+    pub slot: String,
+    pub ordinal: i64,
+    pub target_asset: AssetSyncRef,
+    pub target_commit_id: String,
+    #[serde(default)]
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDependencyItem {
+    pub owner_commit_id: String,
+    pub target_asset: AssetSyncRef,
+    pub target_commit_id: String,
+    pub role: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path_override: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCompositionsRequest {
+    #[serde(default)]
+    pub compositions: Vec<SyncBranchCompositionItem>,
+    #[serde(default)]
+    pub assembly_slots: Vec<SyncAssemblySlotItem>,
+    #[serde(default)]
+    pub dependencies: Vec<SyncDependencyItem>,
+    #[serde(default)]
+    pub force_overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCompositionsResponse {
+    pub synced_compositions: u64,
+    pub synced_assembly_slots: u64,
+    pub synced_dependencies: u64,
+    pub skipped_items: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCompositionsBundleResponse {
+    pub asset_id: String,
+    pub compositions: Vec<SyncBranchCompositionItem>,
+    pub assembly_slots: Vec<SyncAssemblySlotItem>,
+    pub dependencies: Vec<SyncDependencyItem>,
 }

@@ -348,6 +348,10 @@ export interface CapabilitiesV2 {
   supportsBranchCompose?: boolean;
   supportsExportShadow?: boolean;
   supportsGlbPreviewSidecar?: boolean;
+  supportsCustomPartSlots?: boolean;
+  supportsAssemblyRecipes?: boolean;
+  supportsExactPmxRestore?: boolean;
+  supportsCompositionSync?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -993,20 +997,30 @@ export interface FileAnalysisResponse {
 }
 
 // =============================================================================
-// M4: Parts Wardrobe Index & L2 Part Extraction
+// M4: Parts Wardrobe Index, Dynamic Slot Registry & L2 Part Extraction
 // =============================================================================
 
-export type PartSlot =
-  | 'body'
-  | 'hair'
-  | 'top'
-  | 'bottom'
-  | 'outfit'
-  | 'shoes'
-  | 'accessory'
-  | 'material'
-  | 'physics'
-  | 'other';
+export type PartSlotRole = 'base' | 'exclusive' | 'multi';
+
+export interface PartSlotDefinition {
+  key: string;
+  label: string;
+  role: PartSlotRole;
+  keywords: string[];
+  defaultDrawOrder: number;
+  builtin: boolean;
+}
+
+export interface PartSlotRegistryResponse {
+  slots: PartSlotDefinition[];
+  defaults: PartSlotDefinition[];
+}
+
+export interface UpdatePartSlotsRequest {
+  slots: PartSlotDefinition[];
+}
+
+export type PartSlot = string;
 
 export type PartCapabilityLevel = 'L1' | 'L2' | 'L3';
 export type PartReviewState = 'auto' | 'confirmed' | 'excluded' | 'needs_rebind';
@@ -1348,10 +1362,169 @@ export interface GeneratePreviewGlbResponse {
 }
 
 // =============================================================================
-// M7 + M8 + M9: Outfit Combiner, L3 Verified Assembly, Adaptations & Jobs
+// M7 + M8 + M9: Outfit Combiner, Assembly Recipes, L3 Verification & Jobs
 // =============================================================================
 
 export type CompatStatusLevel = 'compatible' | 'needs_adaptation' | 'incompatible' | 'unverified';
+
+export type AssemblyRecipeMode = 'free_compose' | 'exact_restore' | 'file_overlay';
+
+export type ArmatureMergePolicy = 'merge_incremental_bones' | 'rebind_only' | 'keep_separate';
+
+export type PmxTexturePolicy = 'preserve_aliases' | 'dedup' | 'rewrite_on_collision';
+
+export type PmxDisplayFramePolicy = 'merge_by_name' | 'prefix';
+
+export interface BlenderVerifyRecipe {
+  checkDrivers: boolean;
+  checkShapeKeys: boolean;
+  poseTestBones: string[];
+  referenceBlendPath?: string | null;
+  maxVertexDelta?: number | null;
+}
+
+export interface BlenderAssemblyRecipe {
+  armatureMergePolicy: ArmatureMergePolicy;
+  hideBaseObjects: string[];
+  boneRemapMap: Record<string, string>;
+  preservePhysicsHelpers: boolean;
+  verify?: BlenderVerifyRecipe | null;
+}
+
+export interface PmxModelInfoRecipe {
+  preserveFromBase: boolean;
+  nameJp?: string | null;
+  nameEn?: string | null;
+  commentJp?: string | null;
+  commentEn?: string | null;
+}
+
+export interface PmxAssemblyRecipe {
+  materialDrawOrder: string[];
+  modelInfo?: PmxModelInfoRecipe | null;
+  texturePolicy: PmxTexturePolicy;
+  displayFramePolicy: PmxDisplayFramePolicy;
+  extraAssetPaths: string[];
+}
+
+export interface SlotAssemblyOverride {
+  hideBaseObjects: string[];
+  stripBaseMaterials: string[];
+  armatureMergePolicy?: ArmatureMergePolicy | null;
+  boneRemapMap: Record<string, string>;
+  allowTextureRewrite?: boolean | null;
+  overlayPaths: string[];
+  extraOptions: Record<string, unknown>;
+}
+
+export interface AssemblyHooksRecipe {
+  preMerge?: string | null;
+  postMerge?: string | null;
+  postVerify?: string | null;
+}
+
+export interface AssemblyRecipeV1 {
+  schemaVersion: number;
+  mode: AssemblyRecipeMode;
+  baseSlot: string;
+  strictExactRestore: boolean;
+  blender?: BlenderAssemblyRecipe | null;
+  pmx?: PmxAssemblyRecipe | null;
+  slots: Record<string, SlotAssemblyOverride>;
+  hooks?: AssemblyHooksRecipe | null;
+}
+
+export interface AssemblyConsistencySummary {
+  meshCount: number;
+  armatureCount: number;
+  totalVertices: number;
+  totalFaces: number;
+  totalShapeKeys: number;
+  totalBones: number;
+  totalUvLayers: number;
+  totalVertexGroups: number;
+}
+
+export interface AssemblyConsistencyMeshItem {
+  objectName: string;
+  vertexCount: number;
+  faceCount: number;
+  uvLayerCount: number;
+  uvLayers: string[];
+  vertexGroupCount: number;
+  unmatchedVertexGroups: string[];
+  shapeKeyCount: number;
+  materialCount: number;
+  armatureName?: string | null;
+}
+
+export interface AssemblyConsistencyBrokenDriver {
+  owner: string;
+  dataPath: string;
+  expression: string;
+  reason: string;
+}
+
+export interface AssemblyConsistencyShapeKeyError {
+  objectName: string;
+  shapeKey: string;
+  reason: string;
+}
+
+export interface AssemblyConsistencyPoseCheck {
+  boneName: string;
+  angleDeg: number;
+  passed: boolean;
+  nanVertices: number;
+  restRadius: number;
+  posedRadius: number;
+  error?: string | null;
+}
+
+export interface AssemblyConsistencyReferenceParity {
+  referencePath: string;
+  vertexCountMatch: boolean;
+  topologyMatch: boolean;
+  uvMatch: boolean;
+  weightMatch: boolean;
+  shapeKeyMatch: boolean;
+  driverMatch: boolean;
+  maxVertexDelta: number;
+  tolerance: number;
+  mismatches: string[];
+}
+
+export interface AssemblyConsistencyReport {
+  schemaVersion: number;
+  passed: boolean;
+  engine: string;
+  blenderVersion?: string | null;
+  blendPath?: string | null;
+  summary?: AssemblyConsistencySummary | null;
+  meshes: AssemblyConsistencyMeshItem[];
+  driversChecked: number;
+  brokenDrivers: AssemblyConsistencyBrokenDriver[];
+  shapeKeyErrors: AssemblyConsistencyShapeKeyError[];
+  poseChecks: AssemblyConsistencyPoseCheck[];
+  referenceParity?: AssemblyConsistencyReferenceParity | null;
+  missingObjects: string[];
+  missingImages: string[];
+  missingLibraries: string[];
+  warnings: string[];
+  errors: string[];
+}
+
+export interface VerifyAssemblyRequest {
+  fileId?: string;
+  expectObjects?: string[];
+  poseTestBones?: string[];
+  checkDrivers?: boolean;
+  checkShapeKeys?: boolean;
+  referenceCommitId?: string;
+  referenceFileId?: string;
+  referenceBlendPath?: string;
+  maxVertexDelta?: number;
+}
 
 export interface AssemblySlotInput {
   slot: PartSlot;
@@ -1388,6 +1561,7 @@ export interface ResolveAssemblyRequest {
   name: string;
   slots: AssemblySlotInput[];
   requestedOutputs: Array<'sources' | 'pmx' | 'blend'>;
+  recipe?: AssemblyRecipeV1 | null;
 }
 
 export interface ResolveAssemblyResponse {
@@ -1415,6 +1589,7 @@ export interface SaveAssemblyRequest {
   tracks?: MediaTrackItem[];
   audioCommitId?: string | null;
   audioFileId?: string | null;
+  recipe?: AssemblyRecipeV1 | null;
 }
 
 export interface SaveAssemblyResponse {
@@ -1431,6 +1606,7 @@ export interface BuildAssemblyRequest {
   targetFormat: 'sources' | 'pmx' | 'blend';
   runTestMotionCommitId?: string;
   saveAsAssetName?: string;
+  recipe?: AssemblyRecipeV1 | null;
 }
 
 export interface JobStatusRecord {
@@ -1466,6 +1642,12 @@ export interface BuildAssemblyResponse {
     warnings?: string[];
     errors?: string[];
     physicsVerified?: boolean;
+    exactRestoreAttempted?: boolean;
+    exactRestoreVerified?: boolean;
+    sourceBlake3?: string | null;
+    outputBlake3?: string | null;
+    fallbackReason?: string | null;
+    consistencyReport?: AssemblyConsistencyReport | null;
   } | null;
 }
 
@@ -1770,6 +1952,7 @@ export interface UpsertBranchCompositionInput {
   fromCommitId?: string | null;
   autoExtractL1?: boolean;
   runInitialSync?: boolean;
+  recipe?: AssemblyRecipeV1 | null;
 }
 
 export interface MarkShadowSyncedRequest {
@@ -1788,6 +1971,7 @@ export interface BranchCompositionRecord {
   branchRole?: BranchRole;
   autoSync: boolean;
   preserveLocalOverlays: boolean;
+  recipe?: AssemblyRecipeV1 | null;
   lastSyncedBaseCommitId?: string | null;
   lastSyncedBranchCommitId?: string | null;
   lastSyncStatus: string;
@@ -1837,6 +2021,7 @@ export interface BranchCompositionSummary {
   branchRole?: BranchRole;
   autoSync: boolean;
   preserveLocalOverlays: boolean;
+  recipe?: AssemblyRecipeV1 | null;
   driftStatus: BranchDriftStatus;
   outdatedSlots: string[];
   lastSyncStatus: string;
@@ -1918,6 +2103,7 @@ export interface BranchSyncSlotUpdate {
 export interface BranchSyncPreviewRequest {
   overrideComposeMode?: BranchComposeMode;
   allowTextureRewrite?: boolean;
+  overrideRecipe?: AssemblyRecipeV1 | null;
 }
 
 export interface BranchSyncPreviewResponse {
@@ -1931,6 +2117,8 @@ export interface BranchSyncPreviewResponse {
   newBaseCommitId?: string | null;
   newBaseLabel?: string | null;
   effectiveComposeMode: BranchComposeMode;
+  effectiveRecipe?: AssemblyRecipeV1 | null;
+  exactRestoreEligible?: boolean;
   canSync: boolean;
   requiresDesktopRebuild: boolean;
   driftStatus?: BranchDriftStatus;
@@ -1945,6 +2133,7 @@ export interface BranchSyncPreviewResponse {
 export interface BranchSyncExecuteRequest {
   resolutions?: Record<string, 'base' | 'branch'>;
   overrideComposeMode?: BranchComposeMode;
+  overrideRecipe?: AssemblyRecipeV1 | null;
   message?: string;
   allowTextureRewrite?: boolean;
   cascadeAutoSync?: boolean;
@@ -1963,6 +2152,12 @@ export interface BranchSyncResult {
   warnings: string[];
   message: string;
   cascadedOutcomes?: PropagateSyncItemOutcome[];
+  exactRestoreAttempted?: boolean;
+  exactRestoreVerified?: boolean;
+  sourceBlake3?: string | null;
+  outputBlake3?: string | null;
+  fallbackReason?: string | null;
+  consistencyReport?: AssemblyConsistencyReport | null;
 }
 
 export interface PropagateSyncRequest {

@@ -1,9 +1,13 @@
 use crate::api_types::MarkShadowSyncedRequest;
-use crate::python_bridge::run_python_assemble_blend;
+use crate::python_bridge::{parse_consistency_report, run_python_assemble_blend};
 use crate::service::ApiError;
 use crate::v2_assemblies::{
-    assemble_pmx_from_slot_docs, blender_available_on_host, collect_slot_textures,
-    resolve_assembly_v2, sanitize_zip_segment, AssemblySlotInput, LoadedPmxSlotForCompose,
+    assemble_pmx_from_slot_docs_with_recipe, blender_available_on_host,
+    build_effective_blender_recipe, check_exact_restore_eligible, collect_slot_textures,
+    extract_slot_override_from_params_and_recipe, load_pmx_exact_restore_manifest,
+    resolve_assembly_v2, resolve_strip_base_materials_for_doc, sanitize_zip_segment,
+    validate_and_resolve_hooks_dir, validate_recipe_hooks_only,
+    validate_recipe_reference_blend_path, AssemblySlotInput, LoadedPmxSlotForCompose,
     ResolveAssemblyRequest,
 };
 use crate::v2_parts::{extract_part_v2, ExtractPartRequest};
@@ -14,17 +18,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    v2_engine::build_commit_graph_node, AppSettings, AssemblySlotRecord, BranchComposeMode,
-    BranchCompositionRecord, BranchCompositionSlotInput, BranchCompositionSlotRecord,
-    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus, BranchRole,
-    BranchSlotSourceKind, BranchSlotTrackingMode, BranchSyncConflictItem, BranchSyncFileChange,
+    v2_engine::build_commit_graph_node, AppSettings, AssemblyConsistencyReport,
+    AssemblyRecipeV1, AssemblySlotRecord, BranchComposeMode, BranchCompositionRecord,
+    BranchCompositionSlotInput, BranchCompositionSlotRecord, BranchCompositionSlotSummary,
+    BranchCompositionSummary, BranchDriftStatus, BranchRole, BranchSlotSourceKind,
+    BranchSlotTrackingMode, BranchSyncConflictItem, BranchSyncFileChange,
     BranchSyncPreviewResponse, BranchSyncResult, CommitEntrySource, DependencyRecord,
     DependentBranchSummary, FileRole, PmxQuickStats, PropagateSyncItemOutcome,
-    PropagateSyncResponse, RefKind, SynthesizedCommitEntry, UpsertBranchCompositionInput,
-    VaultEngine, VersionFile,
+    PropagateSyncResponse, RefKind, SlotAssemblyOverride, SynthesizedCommitEntry,
+    UpsertBranchCompositionInput, VaultEngine, VersionFile,
 };
 
 const MAX_CASCADE_DEPTH: usize = 8;
@@ -71,6 +77,8 @@ pub struct DeleteBranchCompositionResponse {
 #[serde(rename_all = "camelCase")]
 pub struct PreviewBranchSyncRequest {
     pub override_compose_mode: Option<BranchComposeMode>,
+    #[serde(default)]
+    pub override_recipe: Option<AssemblyRecipeV1>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +87,8 @@ pub struct ExecuteBranchSyncRequest {
     #[serde(default)]
     pub resolutions: HashMap<String, String>,
     pub override_compose_mode: Option<BranchComposeMode>,
+    #[serde(default)]
+    pub override_recipe: Option<AssemblyRecipeV1>,
     pub message: Option<String>,
     pub version_label: Option<String>,
     pub allow_texture_rewrite: Option<bool>,
@@ -91,10 +101,61 @@ impl Default for ExecuteBranchSyncRequest {
         Self {
             resolutions: HashMap::new(),
             override_compose_mode: None,
+            override_recipe: None,
             message: None,
             version_label: None,
             allow_texture_rewrite: None,
             cascade_auto_sync: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSyncPreviewHttpResponse {
+    #[serde(flatten)]
+    pub inner: BranchSyncPreviewResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_recipe: Option<AssemblyRecipeV1>,
+    #[serde(default)]
+    pub exact_restore_eligible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSyncResultHttpResponse {
+    #[serde(flatten)]
+    pub inner: BranchSyncResult,
+    #[serde(default)]
+    pub exact_restore_attempted: bool,
+    #[serde(default)]
+    pub exact_restore_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_blake3: Option<String>,
+    #[serde(default)]
+    pub fallback_to_free_compose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub preserved_extra_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency_report: Option<AssemblyConsistencyReport>,
+}
+
+impl BranchSyncResultHttpResponse {
+    fn plain(inner: BranchSyncResult) -> Self {
+        Self {
+            inner,
+            exact_restore_attempted: false,
+            exact_restore_verified: false,
+            source_blake3: None,
+            output_blake3: None,
+            fallback_to_free_compose: false,
+            fallback_reason: None,
+            preserved_extra_assets: Vec::new(),
+            consistency_report: None,
         }
     }
 }
@@ -154,12 +215,39 @@ struct SyncContext {
     file_changes: Vec<BranchSyncFileChange>,
     unchanged_count: u64,
     effective_compose_mode: BranchComposeMode,
+    effective_recipe: Option<AssemblyRecipeV1>,
+    exact_restore_eligible: bool,
     can_sync: bool,
     requires_desktop_rebuild: bool,
     blend_needs_desktop_warning: bool,
     drift_status: BranchDriftStatus,
     warnings: Vec<String>,
     pmx_compatibility: Option<Value>,
+}
+
+fn collect_all_files_ci(files: &[VersionFile], pmx_rel: &str) -> HashMap<String, VersionFile> {
+    let pmx_parent = Path::new(pmx_rel)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty() && s != ".")
+        .unwrap_or_default();
+    let mut map = HashMap::new();
+    for f in files {
+        let norm = normalize_pmx_rel_path(&f.rel_path);
+        map.insert(norm.to_ascii_lowercase(), f.clone());
+        if !pmx_parent.is_empty() {
+            let prefix = format!("{pmx_parent}/");
+            if let Some(stripped) = norm.strip_prefix(&prefix) {
+                map.insert(stripped.to_ascii_lowercase(), f.clone());
+            }
+        }
+    }
+    map
+}
+
+fn is_slot_internal_manifest(rel_path: &str) -> bool {
+    rel_path.eq_ignore_ascii_case("part_manifest.json")
+        || rel_path.eq_ignore_ascii_case("pmx_exact_restore_manifest.json")
 }
 
 fn norm_rel_ci(rel: &str) -> String {
@@ -256,29 +344,7 @@ fn resolve_strip_base_materials(
     base_doc: &scanner_pmx::pmx_codec::FullPmxDocument,
     specs: &[String],
 ) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in specs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(idx) = trimmed.parse::<usize>() {
-            if idx < base_doc.materials.len() && seen.insert(idx) {
-                out.push(idx);
-            }
-            continue;
-        }
-        let target_ci = trimmed.to_ascii_lowercase();
-        for (idx, mat) in base_doc.materials.iter().enumerate() {
-            let jp = mat.name_jp.trim().to_ascii_lowercase();
-            let en = mat.name_en.trim().to_ascii_lowercase();
-            if (jp == target_ci || en == target_ci) && seen.insert(idx) {
-                out.push(idx);
-            }
-        }
-    }
-    out
+    resolve_strip_base_materials_for_doc(base_doc, specs)
 }
 
 fn select_primary_pmx<'a>(files: &'a [VersionFile]) -> Option<&'a VersionFile> {
@@ -334,10 +400,13 @@ fn build_sync_context(
     settings: &AppSettings,
     comp_id: &str,
     override_compose_mode: Option<BranchComposeMode>,
+    override_recipe: Option<&AssemblyRecipeV1>,
 ) -> Result<SyncContext, ApiError> {
     let (comp, slot_records) = engine
         .get_branch_composition(comp_id)?
         .ok_or_else(|| ApiError::not_found(format!("Branch composition not found: {comp_id}")))?;
+    let effective_recipe: Option<AssemblyRecipeV1> =
+        override_recipe.cloned().or_else(|| comp.recipe.clone());
 
     let mut warnings = Vec::new();
     let branch_head_id = engine
@@ -605,6 +674,8 @@ fn build_sync_context(
             file_changes: Vec::new(),
             unchanged_count: 0,
             effective_compose_mode,
+            effective_recipe: effective_recipe.clone(),
+            exact_restore_eligible: false,
             can_sync: false,
             requires_desktop_rebuild: false,
             blend_needs_desktop_warning: false,
@@ -615,7 +686,16 @@ fn build_sync_context(
     }
 
     // Determine effective compose mode + PMX compatibility check
-    let requested_mode = override_compose_mode.unwrap_or(comp.compose_mode);
+    let requested_mode = if let Some(m) = override_compose_mode {
+        m
+    } else if effective_recipe
+        .as_ref()
+        .is_some_and(|r| r.mode == vault_core::AssemblyRecipeMode::FileOverlay)
+    {
+        BranchComposeMode::FileOverlay
+    } else {
+        comp.compose_mode
+    };
     let mut pmx_compatibility: Option<Value> = None;
     let mut requires_desktop_rebuild = false;
     let mut blend_needs_desktop_warning = false;
@@ -656,6 +736,7 @@ fn build_sync_context(
                             name: format!("{}:{}", comp.asset_id, comp.branch_name),
                             slots: resolve_slots,
                             requested_outputs: vec!["pmx".to_string()],
+                            recipe: effective_recipe.clone(),
                         },
                     ) {
                         if !resolved.allowed_outputs.iter().any(|o| o == "pmx") {
@@ -696,6 +777,7 @@ fn build_sync_context(
                             name: format!("{}:{}", comp.asset_id, comp.branch_name),
                             slots: resolve_slots,
                             requested_outputs: vec!["pmx".to_string()],
+                            recipe: effective_recipe.clone(),
                         },
                     ) {
                         Ok(resolved) => {
@@ -852,7 +934,7 @@ fn build_sync_context(
             continue;
         }
         for vf in &rs.files {
-            if vf.rel_path.eq_ignore_ascii_case("part_manifest.json") {
+            if is_slot_internal_manifest(&vf.rel_path) {
                 continue;
             }
             planned.insert(
@@ -940,6 +1022,49 @@ fn build_sync_context(
         BranchDriftStatus::UpToDate
     };
 
+    // Determine exact PMX restore eligibility for preview cards
+    let exact_restore_eligible = if base_has_pmx {
+        let base_files_vec: Vec<VersionFile> = new_base_map.values().cloned().collect();
+        if let Some(base_pmx_vf) = select_primary_pmx(&base_files_vec) {
+            let base_mf = load_pmx_exact_restore_manifest(engine, &base_files_vec);
+            let mut slot_mfs: Vec<(Option<scanner_pmx::pmx_codec::PmxExactRestoreManifest>, String)> =
+                Vec::new();
+            let mut strip_active = false;
+            for rs in &resolved_slots {
+                if !rs.record.enabled || rs.record.source_kind == BranchSlotSourceKind::BranchOverlay {
+                    continue;
+                }
+                let ov = extract_slot_override_from_params_and_recipe(
+                    &rs.record.slot,
+                    None,
+                    effective_recipe.as_ref(),
+                );
+                if !rs.record.strip_base_materials.is_empty() || !ov.strip_base_materials.is_empty() {
+                    strip_active = true;
+                }
+                if let Some(spmx) = select_primary_pmx(&rs.files) {
+                    let smf = load_pmx_exact_restore_manifest(engine, &rs.files);
+                    slot_mfs.push((smf, spmx.blake3_hash.clone()));
+                }
+            }
+            if slot_mfs.is_empty() {
+                false
+            } else {
+                let mut refs: Vec<(Option<&scanner_pmx::pmx_codec::PmxExactRestoreManifest>, &str)> =
+                    Vec::with_capacity(1 + slot_mfs.len());
+                refs.push((base_mf.as_ref(), base_pmx_vf.blake3_hash.as_str()));
+                for (mf, h) in &slot_mfs {
+                    refs.push((mf.as_ref(), h.as_str()));
+                }
+                check_exact_restore_eligible(&refs, strip_active)
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     Ok(SyncContext {
         comp,
         branch_head_id,
@@ -954,6 +1079,8 @@ fn build_sync_context(
         file_changes,
         unchanged_count,
         effective_compose_mode,
+        effective_recipe,
+        exact_restore_eligible,
         can_sync,
         requires_desktop_rebuild,
         blend_needs_desktop_warning,
@@ -982,11 +1109,13 @@ pub fn list_branch_compositions_v2(
 pub fn upsert_branch_composition_v2(
     engine: &VaultEngine,
     settings: &AppSettings,
+    runtime_mode: &str,
     asset_id_or_variant: &str,
     input: UpsertBranchCompositionInput,
 ) -> Result<UpsertBranchCompositionResponse, ApiError> {
     let (asset_id, opt_variant_id) = engine.db().resolve_asset_ids(asset_id_or_variant)?;
     let branch_name = vault_core::v2_engine::validate_ref_name(&input.branch_name)?;
+    validate_recipe_hooks_only(input.recipe.as_ref())?;
 
     let base_asset_id = match input
         .base_asset_id
@@ -1159,7 +1288,7 @@ pub fn upsert_branch_composition_v2(
         input.auto_sync
     };
 
-    let (comp, _) = engine.upsert_branch_composition_with_role(
+    let (comp, _) = engine.db().upsert_branch_composition_with_recipe(
         &asset_id,
         &branch_name,
         &base_asset_id,
@@ -1168,6 +1297,7 @@ pub fn upsert_branch_composition_v2(
         input.compose_mode,
         effective_auto_sync,
         input.preserve_local_overlays,
+        input.recipe.as_ref(),
         &final_slots,
     )?;
 
@@ -1250,12 +1380,16 @@ pub fn upsert_branch_composition_v2(
     }
 
     let initial_sync = if !is_export_shadow && input.run_initial_sync {
-        Some(execute_branch_sync_v2(
-            engine,
-            settings,
-            &comp.id,
-            ExecuteBranchSyncRequest::default(),
-        )?)
+        Some(
+            execute_branch_sync_v2(
+                engine,
+                settings,
+                runtime_mode,
+                &comp.id,
+                ExecuteBranchSyncRequest::default(),
+            )?
+            .inner,
+        )
     } else {
         None
     };
@@ -1295,9 +1429,17 @@ pub fn preview_branch_sync_v2(
     settings: &AppSettings,
     comp_id: &str,
     req: PreviewBranchSyncRequest,
-) -> Result<BranchSyncPreviewResponse, ApiError> {
-    let ctx = build_sync_context(engine, settings, comp_id, req.override_compose_mode)?;
-    Ok(BranchSyncPreviewResponse {
+) -> Result<BranchSyncPreviewHttpResponse, ApiError> {
+    validate_recipe_hooks_only(req.override_recipe.as_ref())?;
+    let ctx = build_sync_context(
+        engine,
+        settings,
+        comp_id,
+        req.override_compose_mode,
+        req.override_recipe.as_ref(),
+    )?;
+    validate_recipe_hooks_only(ctx.effective_recipe.as_ref())?;
+    let inner = BranchSyncPreviewResponse {
         composition_id: ctx.comp.id,
         asset_id: ctx.comp.asset_id,
         branch_name: ctx.comp.branch_name,
@@ -1317,29 +1459,44 @@ pub fn preview_branch_sync_v2(
         unchanged_count: ctx.unchanged_count,
         warnings: ctx.warnings,
         pmx_compatibility: ctx.pmx_compatibility,
+    };
+    Ok(BranchSyncPreviewHttpResponse {
+        inner,
+        effective_recipe: ctx.effective_recipe,
+        exact_restore_eligible: ctx.exact_restore_eligible,
     })
 }
 
 pub fn execute_branch_sync_v2(
     engine: &VaultEngine,
     settings: &AppSettings,
+    runtime_mode: &str,
     comp_id: &str,
     req: ExecuteBranchSyncRequest,
-) -> Result<BranchSyncResult, ApiError> {
+) -> Result<BranchSyncResultHttpResponse, ApiError> {
     let mut visited = HashSet::new();
     visited.insert(comp_id.to_string());
-    execute_branch_sync_inner(engine, settings, comp_id, req, &mut visited, 0)
+    execute_branch_sync_inner(engine, settings, runtime_mode, comp_id, req, &mut visited, 0)
 }
 
 fn execute_branch_sync_inner(
     engine: &VaultEngine,
     settings: &AppSettings,
+    runtime_mode: &str,
     comp_id: &str,
     req: ExecuteBranchSyncRequest,
     visited: &mut HashSet<String>,
     depth: usize,
-) -> Result<BranchSyncResult, ApiError> {
-    let ctx = build_sync_context(engine, settings, comp_id, req.override_compose_mode)?;
+) -> Result<BranchSyncResultHttpResponse, ApiError> {
+    validate_recipe_hooks_only(req.override_recipe.as_ref())?;
+    let ctx = build_sync_context(
+        engine,
+        settings,
+        comp_id,
+        req.override_compose_mode,
+        req.override_recipe.as_ref(),
+    )?;
+    validate_recipe_hooks_only(ctx.effective_recipe.as_ref())?;
     if ctx.comp.branch_role == BranchRole::ExportShadow {
         return Err(ApiError::bad_request_code(
             "EXPORT_SHADOW_MANUAL_ONLY",
@@ -1361,7 +1518,7 @@ fn execute_branch_sync_inner(
             &msg,
             None,
         );
-        return Ok(BranchSyncResult {
+        return Ok(BranchSyncResultHttpResponse::plain(BranchSyncResult {
             composition_id: ctx.comp.id,
             asset_id: ctx.comp.asset_id,
             branch_name: ctx.comp.branch_name,
@@ -1374,7 +1531,7 @@ fn execute_branch_sync_inner(
             warnings,
             message: msg,
             cascaded_outcomes: Vec::new(),
-        });
+        }));
     };
 
     if ctx.effective_compose_mode == BranchComposeMode::BlendAssemble && ctx.requires_desktop_rebuild
@@ -1394,7 +1551,7 @@ fn execute_branch_sync_inner(
             &msg,
             Some(&report),
         );
-        return Ok(BranchSyncResult {
+        return Ok(BranchSyncResultHttpResponse::plain(BranchSyncResult {
             composition_id: ctx.comp.id,
             asset_id: ctx.comp.asset_id,
             branch_name: ctx.comp.branch_name,
@@ -1407,7 +1564,7 @@ fn execute_branch_sync_inner(
             warnings,
             message: msg,
             cascaded_outcomes: Vec::new(),
-        });
+        }));
     }
 
     // Check missing enabled slots
@@ -1427,7 +1584,7 @@ fn execute_branch_sync_inner(
             &msg,
             Some(&json!({ "missingSlots": missing_slots, "warnings": warnings })),
         );
-        return Ok(BranchSyncResult {
+        return Ok(BranchSyncResultHttpResponse::plain(BranchSyncResult {
             composition_id: ctx.comp.id,
             asset_id: ctx.comp.asset_id,
             branch_name: ctx.comp.branch_name,
@@ -1440,7 +1597,7 @@ fn execute_branch_sync_inner(
             warnings,
             message: msg,
             cascaded_outcomes: Vec::new(),
-        });
+        }));
     }
 
     // Validate conflict resolutions (`"base"` or `"branch"`)
@@ -1489,7 +1646,7 @@ fn execute_branch_sync_inner(
             &msg,
             Some(&report),
         );
-        return Ok(BranchSyncResult {
+        return Ok(BranchSyncResultHttpResponse::plain(BranchSyncResult {
             composition_id: ctx.comp.id,
             asset_id: ctx.comp.asset_id,
             branch_name: ctx.comp.branch_name,
@@ -1502,7 +1659,7 @@ fn execute_branch_sync_inner(
             warnings,
             message: msg,
             cascaded_outcomes: Vec::new(),
-        });
+        }));
     }
 
     let conflict_ci: HashSet<String> = ctx
@@ -1515,6 +1672,14 @@ fn execute_branch_sync_inner(
     let mut entry_map: BTreeMap<String, SynthesizedCommitEntry> = BTreeMap::new();
     let mut generated_paths: Vec<String> = Vec::new();
     let mut pmx_stats_to_store: Option<PmxQuickStats> = None;
+    let mut exact_restore_attempted = false;
+    let mut exact_restore_verified = false;
+    let mut source_blake3: Option<String> = None;
+    let mut output_blake3: Option<String> = None;
+    let mut fallback_to_free_compose = false;
+    let mut fallback_reason: Option<String> = None;
+    let mut preserved_extra_assets: Vec<String> = Vec::new();
+    let mut consistency_report: Option<AssemblyConsistencyReport> = None;
 
     let enabled_part_slots: Vec<&ResolvedSlot> = ctx
         .resolved_slots
@@ -1539,7 +1704,7 @@ fn execute_branch_sync_inner(
             }
             for rs in &enabled_part_slots {
                 for vf in &rs.files {
-                    if vf.rel_path.eq_ignore_ascii_case("part_manifest.json") {
+                    if is_slot_internal_manifest(&vf.rel_path) {
                         continue;
                     }
                     upsert_entry_ci(
@@ -1576,13 +1741,26 @@ fn execute_branch_sync_inner(
                 .map_err(|e| ApiError::bad_request(format!("基础素体 PMX 解析失败: {e}")))?;
             let (base_tex_hashes, base_tex_files_ci) =
                 collect_slot_textures(&base_files, &base_pmx_vf.rel_path);
+            let base_all_files_ci = collect_all_files_ci(&base_files, &base_pmx_vf.rel_path);
+            let base_manifest = load_pmx_exact_restore_manifest(engine, &base_files);
 
             let mut addons_loaded: Vec<LoadedPmxSlotForCompose> = Vec::new();
             let mut allow_tex_rewrite = req.allow_texture_rewrite.unwrap_or(true);
             for (idx, rs) in enabled_part_slots.iter().enumerate() {
                 if let Some(slot_pmx_vf) = select_primary_pmx(&rs.files) {
-                    if req.allow_texture_rewrite.is_none() && !rs.record.allow_texture_rewrite {
-                        allow_tex_rewrite = false;
+                    let slot_ov = extract_slot_override_from_params_and_recipe(
+                        &rs.record.slot,
+                        None,
+                        ctx.effective_recipe.as_ref(),
+                    );
+                    if req.allow_texture_rewrite.is_none() {
+                        if let Some(flag) = slot_ov.allow_texture_rewrite {
+                            if !flag {
+                                allow_tex_rewrite = false;
+                            }
+                        } else if !rs.record.allow_texture_rewrite {
+                            allow_tex_rewrite = false;
+                        }
                     }
                     let slot_bytes = engine.read_blob(&slot_pmx_vf.blake3_hash)?;
                     let slot_doc = parse_full_pmx_bytes(&slot_bytes).map_err(|e| {
@@ -1593,14 +1771,26 @@ fn execute_branch_sync_inner(
                     })?;
                     let (t_hashes, t_files_ci) =
                         collect_slot_textures(&rs.files, &slot_pmx_vf.rel_path);
+                    let all_ci = collect_all_files_ci(&rs.files, &slot_pmx_vf.rel_path);
+                    let slot_manifest = load_pmx_exact_restore_manifest(engine, &rs.files);
+                    let mut strip_specs = rs.record.strip_base_materials.clone();
+                    for s in slot_ov.strip_base_materials {
+                        if !strip_specs.contains(&s) {
+                            strip_specs.push(s);
+                        }
+                    }
                     let strip_indices =
-                        resolve_strip_base_materials(&base_doc, &rs.record.strip_base_materials);
+                        resolve_strip_base_materials(&base_doc, &strip_specs);
                     addons_loaded.push(LoadedPmxSlotForCompose {
                         label: format!("{}_{}", sanitize_zip_segment(&rs.record.slot), idx + 1),
+                        slot_key: Some(rs.record.slot.clone()),
                         doc: slot_doc,
+                        pmx_blake3: Some(slot_pmx_vf.blake3_hash.clone()),
                         tex_hashes: t_hashes,
                         tex_files_ci: t_files_ci,
+                        all_files_ci: all_ci,
                         strip_base_materials: strip_indices,
+                        exact_restore_manifest: slot_manifest,
                     });
                 }
             }
@@ -1611,14 +1801,33 @@ fn execute_branch_sync_inner(
             }
 
             let assembly_name = format!("{}_{}", ctx.comp.branch_name, ctx.comp.base_branch_name);
-            let assembled = assemble_pmx_from_slot_docs(
+            let base_slot_key = ctx
+                .effective_recipe
+                .as_ref()
+                .map(|r| r.base_slot.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some("body".to_string()));
+            let assembled = assemble_pmx_from_slot_docs_with_recipe(
                 &base_doc,
                 &base_tex_hashes,
                 &base_tex_files_ci,
+                &base_all_files_ci,
+                base_manifest.as_ref(),
+                Some(&base_pmx_vf.blake3_hash),
+                base_slot_key,
                 addons_loaded,
                 &assembly_name,
                 allow_tex_rewrite,
+                ctx.effective_recipe.as_ref(),
             )?;
+
+            exact_restore_attempted = assembled.verification.exact_restore_attempted;
+            exact_restore_verified = assembled.verification.exact_restore_verified;
+            source_blake3 = assembled.verification.source_blake3.clone();
+            output_blake3 = assembled.verification.output_blake3.clone();
+            fallback_to_free_compose = assembled.verification.fallback_to_free_compose;
+            fallback_reason = assembled.verification.fallback_reason.clone();
+            preserved_extra_assets = assembled.preserved_extra_assets.clone();
 
             warnings.extend(assembled.warnings.clone());
             if !assembled.missing_textures.is_empty() {
@@ -1638,6 +1847,13 @@ fn execute_branch_sync_inner(
                     "errors": assembled.errors,
                     "warnings": warnings,
                     "verification": assembled.verification,
+                    "exactRestoreAttempted": exact_restore_attempted,
+                    "exactRestoreVerified": exact_restore_verified,
+                    "sourceBlake3": source_blake3,
+                    "outputBlake3": output_blake3,
+                    "fallbackToFreeCompose": fallback_to_free_compose,
+                    "fallbackReason": fallback_reason,
+                    "preservedExtraAssets": preserved_extra_assets,
                     "checkedAt": Utc::now().to_rfc3339(),
                 });
                 let _ = engine.update_branch_composition_sync_state(
@@ -1648,19 +1864,29 @@ fn execute_branch_sync_inner(
                     &err_msg,
                     Some(&report),
                 );
-                return Ok(BranchSyncResult {
-                    composition_id: ctx.comp.id,
-                    asset_id: ctx.comp.asset_id,
-                    branch_name: ctx.comp.branch_name,
-                    status: "error".to_string(),
-                    effective_compose_mode: BranchComposeMode::PmxAssemble,
-                    commit: None,
-                    branch_ref: None,
-                    requires_desktop_rebuild: false,
-                    conflict_count: 0,
-                    warnings,
-                    message: err_msg,
-                    cascaded_outcomes: Vec::new(),
+                return Ok(BranchSyncResultHttpResponse {
+                    inner: BranchSyncResult {
+                        composition_id: ctx.comp.id,
+                        asset_id: ctx.comp.asset_id,
+                        branch_name: ctx.comp.branch_name,
+                        status: "error".to_string(),
+                        effective_compose_mode: BranchComposeMode::PmxAssemble,
+                        commit: None,
+                        branch_ref: None,
+                        requires_desktop_rebuild: false,
+                        conflict_count: 0,
+                        warnings,
+                        message: err_msg,
+                        cascaded_outcomes: Vec::new(),
+                    },
+                    exact_restore_attempted,
+                    exact_restore_verified,
+                    source_blake3,
+                    output_blake3,
+                    fallback_to_free_compose,
+                    fallback_reason,
+                    preserved_extra_assets,
+                    consistency_report: None,
                 });
             }
 
@@ -1730,12 +1956,12 @@ fn execute_branch_sync_inner(
                 record_generated(prefix_pmx_parent(&pmx_parent, p));
             }
 
-            // Also include non-PMX / non-texture helper files from part slots (excluding `part_manifest.json`)
+            // Also include non-PMX / non-texture helper files from part slots (excluding slot manifests)
             for rs in &enabled_part_slots {
                 for vf in &rs.files {
                     if vf.role == FileRole::Pmx
                         || vf.role == FileRole::Texture
-                        || vf.rel_path.eq_ignore_ascii_case("part_manifest.json")
+                        || is_slot_internal_manifest(&vf.rel_path)
                     {
                         continue;
                     }
@@ -1789,7 +2015,13 @@ fn execute_branch_sync_inner(
                 .map_err(|e| ApiError::internal(e.to_string()))?;
 
             let mut part_blend_paths = Vec::new();
+            let mut slot_overrides: Vec<SlotAssemblyOverride> = Vec::new();
             for (idx, rs) in enabled_part_slots.iter().enumerate() {
+                slot_overrides.push(extract_slot_override_from_params_and_recipe(
+                    &rs.record.slot,
+                    None,
+                    ctx.effective_recipe.as_ref(),
+                ));
                 if let Some(pvf) = select_primary_blend(&rs.files) {
                     let dst = tmp
                         .path()
@@ -1804,16 +2036,40 @@ fn execute_branch_sync_inner(
                     "启用部件槽位中未找到可合装的 .blend 文件",
                 ));
             }
+            let hooks_dir_opt = validate_and_resolve_hooks_dir(
+                engine,
+                runtime_mode,
+                ctx.effective_recipe.as_ref(),
+            )?;
+            validate_recipe_reference_blend_path(
+                engine,
+                settings,
+                ctx.effective_recipe.as_ref(),
+            )?;
+            let (eff_recipe, hide_base_objects, policy_str, preserve_physics) =
+                build_effective_blender_recipe(ctx.effective_recipe.as_ref(), &slot_overrides);
+            let recipe_path = tmp.path().join("recipe.json");
+            let recipe_bytes = serde_json::to_vec_pretty(&eff_recipe)
+                .map_err(|e| ApiError::internal(format!("Serialize recipe.json failed: {e}")))?;
+            fs::write(&recipe_path, recipe_bytes).map_err(|e| ApiError::internal(e.to_string()))?;
+
             let out_blend = tmp.path().join("assembled.blend");
             let py_res = run_python_assemble_blend(
                 &settings.python_path,
                 &base_blend_path,
                 &part_blend_paths,
                 &out_blend,
-                &[],
+                &hide_base_objects,
                 Some(settings.blender_path.trim()),
+                Some(&recipe_path),
+                hooks_dir_opt.as_deref(),
+                Some(&policy_str),
+                preserve_physics,
             )
             .map_err(ApiError::bad_request)?;
+            consistency_report = py_res
+                .get("verification")
+                .and_then(|v| parse_consistency_report(v, &out_blend));
             let ok = py_res.get("ok").and_then(Value::as_bool).unwrap_or(false)
                 && py_res.get("verified").and_then(Value::as_bool).unwrap_or(false)
                 && out_blend.is_file();
@@ -1831,19 +2087,29 @@ fn execute_branch_sync_inner(
                     &err_msg,
                     Some(&py_res),
                 );
-                return Ok(BranchSyncResult {
-                    composition_id: ctx.comp.id,
-                    asset_id: ctx.comp.asset_id,
-                    branch_name: ctx.comp.branch_name,
-                    status: "error".to_string(),
-                    effective_compose_mode: BranchComposeMode::BlendAssemble,
-                    commit: None,
-                    branch_ref: None,
-                    requires_desktop_rebuild: false,
-                    conflict_count: 0,
-                    warnings,
-                    message: err_msg,
-                    cascaded_outcomes: Vec::new(),
+                return Ok(BranchSyncResultHttpResponse {
+                    inner: BranchSyncResult {
+                        composition_id: ctx.comp.id,
+                        asset_id: ctx.comp.asset_id,
+                        branch_name: ctx.comp.branch_name,
+                        status: "error".to_string(),
+                        effective_compose_mode: BranchComposeMode::BlendAssemble,
+                        commit: None,
+                        branch_ref: None,
+                        requires_desktop_rebuild: false,
+                        conflict_count: 0,
+                        warnings,
+                        message: err_msg,
+                        cascaded_outcomes: Vec::new(),
+                    },
+                    exact_restore_attempted: false,
+                    exact_restore_verified: false,
+                    source_blake3: None,
+                    output_blake3: None,
+                    fallback_to_free_compose: false,
+                    fallback_reason: None,
+                    preserved_extra_assets: Vec::new(),
+                    consistency_report,
                 });
             }
             let assembled_bytes =
@@ -2006,6 +2272,14 @@ fn execute_branch_sync_inner(
         "generatedPaths": generated_paths,
         "resolvedConflicts": resolved_choices,
         "blendNeedsDesktopRebuild": ctx.blend_needs_desktop_warning,
+        "exactRestoreAttempted": exact_restore_attempted,
+        "exactRestoreVerified": exact_restore_verified,
+        "sourceBlake3": source_blake3,
+        "outputBlake3": output_blake3,
+        "fallbackToFreeCompose": fallback_to_free_compose,
+        "fallbackReason": fallback_reason,
+        "preservedExtraAssets": preserved_extra_assets,
+        "consistencyReport": consistency_report,
         "warnings": warnings,
         "syncedAt": Utc::now().to_rfc3339(),
     });
@@ -2024,6 +2298,7 @@ fn execute_branch_sync_inner(
         let prop = propagate_branch_sync_inner(
             engine,
             settings,
+            runtime_mode,
             &ctx.comp.asset_id,
             &ctx.comp.branch_name,
             PropagateBranchSyncRequest {
@@ -2039,19 +2314,29 @@ fn execute_branch_sync_inner(
         cascaded_outcomes = prop.outcomes;
     }
 
-    Ok(BranchSyncResult {
-        composition_id: ctx.comp.id,
-        asset_id: ctx.comp.asset_id,
-        branch_name: ctx.comp.branch_name,
-        status: "synced".to_string(),
-        effective_compose_mode: ctx.effective_compose_mode,
-        commit: Some(final_commit),
-        branch_ref: Some(commit_res.branch_ref),
-        requires_desktop_rebuild: false,
-        conflict_count: 0,
-        warnings,
-        message: sync_msg,
-        cascaded_outcomes,
+    Ok(BranchSyncResultHttpResponse {
+        inner: BranchSyncResult {
+            composition_id: ctx.comp.id,
+            asset_id: ctx.comp.asset_id,
+            branch_name: ctx.comp.branch_name,
+            status: "synced".to_string(),
+            effective_compose_mode: ctx.effective_compose_mode,
+            commit: Some(final_commit),
+            branch_ref: Some(commit_res.branch_ref),
+            requires_desktop_rebuild: false,
+            conflict_count: 0,
+            warnings,
+            message: sync_msg,
+            cascaded_outcomes,
+        },
+        exact_restore_attempted,
+        exact_restore_verified,
+        source_blake3,
+        output_blake3,
+        fallback_to_free_compose,
+        fallback_reason,
+        preserved_extra_assets,
+        consistency_report,
     })
 }
 
@@ -2085,6 +2370,7 @@ fn apply_local_overlays(
 pub fn propagate_branch_sync_v2(
     engine: &VaultEngine,
     settings: &AppSettings,
+    runtime_mode: &str,
     base_asset_id_or_variant: &str,
     req: PropagateBranchSyncRequest,
 ) -> Result<PropagateSyncResponse, ApiError> {
@@ -2092,6 +2378,7 @@ pub fn propagate_branch_sync_v2(
     propagate_branch_sync_inner(
         engine,
         settings,
+        runtime_mode,
         base_asset_id_or_variant,
         &req.base_branch_name.clone(),
         req,
@@ -2100,9 +2387,11 @@ pub fn propagate_branch_sync_v2(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propagate_branch_sync_inner(
     engine: &VaultEngine,
     settings: &AppSettings,
+    runtime_mode: &str,
     base_asset_id_or_variant: &str,
     base_branch_name: &str,
     req: PropagateBranchSyncRequest,
@@ -2202,10 +2491,12 @@ fn propagate_branch_sync_inner(
             let sync_res = execute_branch_sync_inner(
                 engine,
                 settings,
+                runtime_mode,
                 &dep.composition_id,
                 ExecuteBranchSyncRequest {
                     resolutions: HashMap::new(),
                     override_compose_mode: None,
+                    override_recipe: None,
                     message: req.message.clone(),
                     version_label: None,
                     allow_texture_rewrite: Some(req.allow_texture_rewrite),
@@ -2216,7 +2507,8 @@ fn propagate_branch_sync_inner(
             );
 
             match sync_res {
-                Ok(res) => {
+                Ok(res_wrap) => {
+                    let res = res_wrap.inner;
                     let (new_cid, new_lbl) = res
                         .commit
                         .as_ref()
@@ -2307,6 +2599,7 @@ pub fn try_auto_propagate_after_commit(
     match propagate_branch_sync_v2(
         engine,
         settings,
+        "headless",
         base_asset_id,
         PropagateBranchSyncRequest {
             base_branch_name: base_branch_name.to_string(),

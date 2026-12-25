@@ -5,8 +5,9 @@ use crate::api_types::{
     ExportReleaseHttpRequest, GcV2HttpRequest, GenerateCommitPreviewGlbRequest,
     GenerateThumbnailsRequest, LaunchExternalRequest, MarkShadowSyncedRequest,
     MergePreviewV2Request, RestoreVersionHttpRequest, ScanWorkspaceRequest, SetReleaseHttpRequest,
-    StorageEstimateHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
-    UpdateVariantHttpRequest,
+    StorageEstimateHttpRequest, SyncCompositionsRequest, SyncPullRequest, SyncPushRequest,
+    SyncTestRequest, UpdatePartSlotsRequest, UpdateVariantHttpRequest,
+    VerifyCommitAssemblyRequest,
 };
 use crate::auth_http::{
     handle_auth_change_password, handle_auth_login, handle_auth_logout,
@@ -273,6 +274,10 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/v2/commits/:id/manifest", get(handle_v2_commit_manifest))
         .route("/api/v2/commits/:id/verify", post(handle_v2_verify_commit))
         .route(
+            "/api/v2/commits/:id/verify-assembly",
+            post(handle_v2_verify_commit_assembly),
+        )
+        .route(
             "/api/v2/commits/:id/files/:file_id/content",
             get(handle_v2_commit_file_content),
         )
@@ -288,6 +293,14 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/v2/chunks/check", post(handle_v2_check_chunks))
         .route("/api/v2/sync/prepare", post(handle_v2_sync_prepare))
         .route("/api/v2/sync/finalize", post(handle_v2_sync_finalize))
+        .route(
+            "/api/v2/sync/compositions",
+            post(handle_v2_sync_post_compositions),
+        )
+        .route(
+            "/api/v2/sync/compositions/:asset_id",
+            get(handle_v2_sync_get_compositions),
+        )
         .route("/api/v2/storage/stats", get(handle_v2_storage_stats))
         .route("/api/v2/storage/estimate", post(handle_v2_storage_estimate))
         .route("/api/v2/vault/gc", post(handle_v2_gc))
@@ -332,7 +345,11 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             "/api/v2/compatibility/preview",
             post(handle_v2_compatibility_preview),
         )
-        // Wave 3: M4 Parts Wardrobe Index, Bindings & L2 Extraction
+        // Wave 3: M4 Parts Wardrobe Index, Slot Registry, Bindings & L2 Extraction
+        .route(
+            "/api/v2/parts/slots",
+            get(handle_v2_get_part_slots).put(handle_v2_save_part_slots),
+        )
         .route("/api/v2/parts/index", post(handle_v2_index_parts))
         .route("/api/v2/parts", get(handle_v2_search_parts))
         .route("/api/v2/parts/:id/binding", patch(handle_v2_update_part_binding))
@@ -2001,6 +2018,57 @@ async fn handle_v2_mark_shadow_synced(
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let res = run_blocking(move || state.mark_shadow_synced_v2(&comp_id, req)).await?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncCompositionsQuery {
+    commit_id: Option<String>,
+}
+
+async fn handle_v2_get_part_slots(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_part_slots_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_save_part_slots(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdatePartSlotsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.save_part_slots_v2(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_verify_commit_assembly(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<VerifyCommitAssemblyRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.verify_commit_assembly_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_sync_post_compositions(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SyncCompositionsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.import_synced_compositions(req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_sync_get_compositions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(asset_id): AxumPath<String>,
+    Query(query): Query<SyncCompositionsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || {
+        state.get_sync_compositions_bundle(&asset_id, query.commit_id.as_deref())
+    })
+    .await?;
     Ok(Json(res))
 }
 

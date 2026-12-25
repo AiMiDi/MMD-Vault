@@ -9,21 +9,37 @@ import {
   Layers,
   Loader2,
   PackagePlus,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings2,
   Shirt,
   Sparkles,
   Tag,
+  Trash2,
+  X,
 } from 'lucide-react';
+import { vaultApi } from '../api/vaultApi';
 import type {
   PartCapabilityLevel,
   PartItem,
   PartSlot,
+  PartSlotDefinition,
+  PartSlotRole,
   UpdatePartBindingRequest,
 } from '../types/models';
 import { copyTextToClipboard, formatPartRef } from '../utils/aiRef';
 import { formatCompactCount } from '../utils/format';
+import {
+  DEFAULT_PART_SLOTS,
+  ensurePartSlotRegistry,
+  getSlotLabel,
+  normalizePartSlotKey,
+  SLOT_KEY_REGEX,
+  sortPartSlots,
+  validatePartSlotDraft,
+} from '../utils/partSlots';
 
 export interface IndexableCommitOption {
   assetId: string;
@@ -39,6 +55,8 @@ interface PartsWardrobeViewProps {
   canIndexCurrent: boolean;
   currentCommitLabel?: string;
   indexableOptions?: IndexableCommitOption[];
+  slotDefinitions?: PartSlotDefinition[];
+  onSavePartSlots?: (slots: PartSlotDefinition[]) => Promise<PartSlotDefinition[] | void>;
   onIndexSpecificCommit?: (commitId: string, label: string) => void;
   onRefresh: () => void;
   onIndexCurrentCommit: () => void;
@@ -51,22 +69,18 @@ interface PartsWardrobeViewProps {
 
 export const SLOT_OPTIONS: Array<{ key: PartSlot | 'all'; label: string }> = [
   { key: 'all', label: '全部槽位' },
-  { key: 'body', label: '素体' },
-  { key: 'hair', label: '发型' },
-  { key: 'top', label: '上衣' },
-  { key: 'bottom', label: '下装' },
-  { key: 'outfit', label: '套装' },
-  { key: 'shoes', label: '鞋' },
-  { key: 'accessory', label: '饰品' },
+  ...DEFAULT_PART_SLOTS.map((s) => ({ key: s.key, label: s.label })),
 ];
 
-export function slotLabel(slot: PartSlot): string {
-  const found = SLOT_OPTIONS.find((s) => s.key === slot);
-  if (found) return found.label;
-  if (slot === 'material') return '材质';
-  if (slot === 'physics') return '物理配置';
-  return '其他';
+export function slotLabel(slot: PartSlot, registry?: PartSlotDefinition[]): string {
+  return getSlotLabel(slot, registry);
 }
+
+const ROLE_LABELS: Record<PartSlotRole, string> = {
+  base: '基础素体',
+  exclusive: '互斥单选',
+  multi: '可叠加多选',
+};
 
 export function PartsWardrobeView({
   parts,
@@ -75,6 +89,8 @@ export function PartsWardrobeView({
   canIndexCurrent,
   currentCommitLabel,
   indexableOptions = [],
+  slotDefinitions,
+  onSavePartSlots,
   onIndexSpecificCommit,
   onRefresh,
   onIndexCurrentCommit,
@@ -84,6 +100,9 @@ export function PartsWardrobeView({
   onCreateDerivedBranchFromPart,
   onCopiedAiRef,
 }: PartsWardrobeViewProps) {
+  const [slotRegistry, setSlotRegistry] = useState<PartSlotDefinition[]>(() =>
+    ensurePartSlotRegistry(slotDefinitions),
+  );
   const [slotFilter, setSlotFilter] = useState<PartSlot | 'all'>('all');
   const [formatFilter, setFormatFilter] = useState<'all' | 'pmx' | 'blend'>('all');
   const [levelFilter, setLevelFilter] = useState<'all' | PartCapabilityLevel>('all');
@@ -94,16 +113,85 @@ export function PartsWardrobeView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editSlot, setEditSlot] = useState<PartSlot>('top');
+  const [editCustomSlot, setEditCustomSlot] = useState('');
+  const [editSlotError, setEditSlotError] = useState<string | null>(null);
   const [editGroup, setEditGroup] = useState('');
   const [busyPartId, setBusyPartId] = useState<string | null>(null);
   const [copiedPartId, setCopiedPartId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  // Slot Registry Manager modal state
+  const [showSlotManager, setShowSlotManager] = useState(false);
+  const [draftSlots, setDraftSlots] = useState<PartSlotDefinition[]>([]);
+  const [draftKeywordTexts, setDraftKeywordTexts] = useState<Record<string, string>>({});
+  const [newSlotKey, setNewSlotKey] = useState('');
+  const [newSlotLabel, setNewSlotLabel] = useState('');
+  const [newSlotRole, setNewSlotRole] = useState<PartSlotRole>('multi');
+  const [newSlotKeywords, setNewSlotKeywords] = useState('');
+  const [newSlotOrder, setNewSlotOrder] = useState('75');
+  const [slotError, setSlotError] = useState<string | null>(null);
+  const [savingSlots, setSavingSlots] = useState(false);
+
+  // Sync external registry prop when provided
+  useEffect(() => {
+    if (slotDefinitions) {
+      setSlotRegistry(ensurePartSlotRegistry(slotDefinitions));
+    }
+  }, [slotDefinitions]);
+
+  // Otherwise load from backend API (falling back silently to 11 built-ins)
+  useEffect(() => {
+    if (slotDefinitions) return;
+    let active = true;
+    void vaultApi
+      .getPartSlots()
+      .then((res) => {
+        if (!active) return;
+        setSlotRegistry(ensurePartSlotRegistry(res.slots));
+      })
+      .catch(() => {
+        // Keep built-in defaults in offline/unmocked environments
+      });
+    return () => {
+      active = false;
+    };
+  }, [slotDefinitions]);
 
   useEffect(
     () => () => {
       if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current);
     },
     [],
+  );
+
+  // Include any custom slot keys already present on parts even if not yet registered
+  const effectiveSlots = useMemo(() => {
+    const map = new Map<string, PartSlotDefinition>();
+    for (const def of slotRegistry) {
+      map.set(def.key, def);
+    }
+    for (const part of parts) {
+      const key = normalizePartSlotKey(part.slot);
+      if (key && !map.has(key)) {
+        map.set(key, {
+          key,
+          label: part.slot,
+          role: 'multi',
+          keywords: [],
+          defaultDrawOrder: 110,
+          builtin: false,
+        });
+      }
+    }
+    return sortPartSlots(Array.from(map.values()));
+  }, [slotRegistry, parts]);
+
+  const filterSlotOptions = useMemo(
+    () => [
+      { key: 'all', label: '全部槽位' },
+      ...effectiveSlots.map((s) => ({ key: s.key, label: s.label })),
+    ],
+    [effectiveSlots],
   );
 
   const handleCopyPartRef = async (part: PartItem) => {
@@ -130,6 +218,8 @@ export function PartsWardrobeView({
           p.name,
           p.assetName,
           p.characterName ?? '',
+          p.slot,
+          slotLabel(p.slot, effectiveSlots),
           p.groupKey ?? '',
           ...p.materials,
           ...p.tags,
@@ -141,25 +231,37 @@ export function PartsWardrobeView({
       }
       return true;
     });
-  }, [parts, showExcluded, slotFilter, formatFilter, levelFilter, query]);
+  }, [parts, showExcluded, slotFilter, formatFilter, levelFilter, query, effectiveSlots]);
 
   const startEdit = (part: PartItem) => {
     setEditingId(part.id);
     setEditName(part.displayName || part.name);
     setEditSlot(part.slot);
+    setEditCustomSlot('');
+    setEditSlotError(null);
     setEditGroup(part.groupKey ?? '');
   };
 
   const handleSaveEdit = async (part: PartItem) => {
+    const customTrimmed = editCustomSlot.trim();
+    const normalizedCustom = normalizePartSlotKey(customTrimmed);
+    if (customTrimmed && !SLOT_KEY_REGEX.test(normalizedCustom)) {
+      setEditSlotError('自定义槽位键须为 1–32 位小写字母/数字开头，仅允许小写字母、数字、_、-');
+      return;
+    }
+    setEditSlotError(null);
+    const chosenSlot = customTrimmed ? normalizedCustom : editSlot;
     setBusyPartId(part.id);
     try {
       await onUpdateBinding(part.id, {
         displayName: editName.trim() || part.name,
-        slot: editSlot,
+        slot: chosenSlot,
         groupKey: editGroup.trim() || null,
         reviewState: 'confirmed',
       });
       setEditingId(null);
+      setEditCustomSlot('');
+      setEditSlotError(null);
     } finally {
       setBusyPartId(null);
     }
@@ -183,6 +285,104 @@ export function PartsWardrobeView({
       await onExtractPart(part);
     } finally {
       setBusyPartId(null);
+    }
+  };
+
+  const parseKeywordsText = (text: string): string[] =>
+    Array.from(
+      new Set(
+        text
+          .split(/[,，\n]+/)
+          .map((k) => k.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+
+  const openSlotManager = () => {
+    const nextSlots = slotRegistry.map((s) => ({ ...s, keywords: [...s.keywords] }));
+    const nextTexts: Record<string, string> = {};
+    for (const s of nextSlots) {
+      nextTexts[s.key] = s.keywords.join(', ');
+    }
+    setDraftSlots(nextSlots);
+    setDraftKeywordTexts(nextTexts);
+    setNewSlotKey('');
+    setNewSlotLabel('');
+    setNewSlotRole('multi');
+    setNewSlotKeywords('');
+    setNewSlotOrder('75');
+    setSlotError(null);
+    setShowSlotManager(true);
+  };
+
+  const handleAddDraftSlot = () => {
+    const key = normalizePartSlotKey(newSlotKey);
+    const label = newSlotLabel.trim();
+    const keywords = parseKeywordsText(newSlotKeywords);
+    const err = validatePartSlotDraft(
+      { key, label, keywords },
+      draftSlots.map((s) => s.key),
+    );
+    if (err) {
+      setSlotError(err);
+      return;
+    }
+    if (draftSlots.length >= 64) {
+      setSlotError('最多支持 64 个槽位');
+      return;
+    }
+    const orderNum = Number.parseInt(newSlotOrder, 10);
+    setDraftSlots((prev) =>
+      sortPartSlots([
+        ...prev,
+        {
+          key,
+          label,
+          role: newSlotRole,
+          keywords,
+          defaultDrawOrder: Number.isFinite(orderNum) ? orderNum : 75,
+          builtin: false,
+        },
+      ]),
+    );
+    setDraftKeywordTexts((prev) => ({ ...prev, [key]: keywords.join(', ') }));
+    setNewSlotKey('');
+    setNewSlotLabel('');
+    setNewSlotRole('multi');
+    setNewSlotKeywords('');
+    setSlotError(null);
+  };
+
+  const handleSaveSlotRegistry = async () => {
+    const finalizedSlots = draftSlots.map((s) => {
+      const rawText = draftKeywordTexts[s.key];
+      const keywords = rawText !== undefined ? parseKeywordsText(rawText) : s.keywords;
+      return { ...s, keywords };
+    });
+    for (const s of finalizedSlots) {
+      const err = validatePartSlotDraft(s, [], true);
+      if (err) {
+        setSlotError(`[${s.key}] ${err}`);
+        return;
+      }
+    }
+    setSavingSlots(true);
+    setSlotError(null);
+    try {
+      let saved: PartSlotDefinition[];
+      if (onSavePartSlots) {
+        const res = await onSavePartSlots(finalizedSlots);
+        saved = ensurePartSlotRegistry(res ?? finalizedSlots);
+      } else {
+        const res = await vaultApi.savePartSlots(finalizedSlots);
+        saved = ensurePartSlotRegistry(res.slots);
+      }
+      setSlotRegistry(saved);
+      setShowSlotManager(false);
+    } catch (err) {
+      setSlotError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingSlots(false);
     }
   };
 
@@ -236,6 +436,15 @@ export function PartsWardrobeView({
 
             <button
               type="button"
+              onClick={openSlotManager}
+              className="h-7.5 px-2.5 rounded-lg bg-[#1A202B] hover:bg-[#232B3A] border border-[#2C3547] text-[12px] text-[#DCE2EE] flex items-center gap-1 cursor-pointer"
+            >
+              <Settings2 className="w-3.5 h-3.5 text-[#9EC3FF]" />
+              <span>槽位管理</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 if (selectedIndexCommitId && onIndexSpecificCommit) {
                   const chosen = indexableOptions.find((o) => o.commitId === selectedIndexCommitId);
@@ -278,7 +487,7 @@ export function PartsWardrobeView({
         {/* Slot + Format + Level Chips */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1">
-            {SLOT_OPTIONS.map((opt) => (
+            {filterSlotOptions.map((opt) => (
               <button
                 key={opt.key}
                 type="button"
@@ -342,6 +551,235 @@ export function PartsWardrobeView({
         </div>
       </div>
 
+      {/* Inline Slot Registry Manager Drawer */}
+      {showSlotManager && (
+        <div
+          data-testid="part-slot-manager"
+          className="px-4 py-3 bg-[#10141C] border-b border-[#2B374E] space-y-3 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Settings2 className="w-4 h-4 text-[#5E9BFF]" />
+              <h3 className="text-[13px] font-semibold text-[#F1F5FC]">
+                自定义部件槽位管理 ({draftSlots.length})
+              </h3>
+              <span className="text-[11px] text-[#7D879B]">
+                内置 11 项受保护不可删，可改名与关键词；可新增 ears、tail、cape 等自定义槽位
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const defaults = DEFAULT_PART_SLOTS.map((s) => ({
+                    ...s,
+                    keywords: [...s.keywords],
+                  }));
+                  const nextTexts: Record<string, string> = {};
+                  for (const s of defaults) {
+                    nextTexts[s.key] = s.keywords.join(', ');
+                  }
+                  setDraftSlots(defaults);
+                  setDraftKeywordTexts(nextTexts);
+                }}
+                className="h-7 px-2.5 rounded-lg bg-[#1A202B] hover:bg-[#232B3A] border border-[#2C3547] text-[11px] text-[#C5D0E4] cursor-pointer"
+              >
+                恢复内置默认
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSlotManager(false)}
+                aria-label="关闭槽位管理"
+                className="p-1 rounded-lg hover:bg-[#1E2534] text-[#909BB0] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {slotError && (
+            <div
+              role="alert"
+              className="px-3 py-1.5 rounded-lg bg-rose-500/12 border border-rose-500/35 text-[11.5px] text-rose-200"
+            >
+              {slotError}
+            </div>
+          )}
+
+          {/* Add new custom slot row */}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2 p-2.5 rounded-xl bg-[#0C0F15] border border-[#232A38]">
+            <input
+              type="text"
+              aria-label="新槽位键"
+              value={newSlotKey}
+              onChange={(e) => setNewSlotKey(e.target.value)}
+              placeholder="槽位键 (如 ears)"
+              className="md:col-span-2 h-7.5 px-2.5 rounded-lg bg-[#151922] border border-[#283142] font-mono-num text-[11.5px] text-white"
+            />
+            <input
+              type="text"
+              aria-label="新槽位名称"
+              value={newSlotLabel}
+              onChange={(e) => setNewSlotLabel(e.target.value)}
+              placeholder="显示名称 (如 兽耳)"
+              className="md:col-span-2 h-7.5 px-2.5 rounded-lg bg-[#151922] border border-[#283142] text-[11.5px] text-white"
+            />
+            <select
+              aria-label="新槽位角色"
+              value={newSlotRole}
+              onChange={(e) => setNewSlotRole(e.target.value as PartSlotRole)}
+              className="md:col-span-2 h-7.5 px-2 rounded-lg bg-[#151922] border border-[#283142] text-[11.5px] text-white"
+            >
+              <option value="multi">可叠加多选 (multi)</option>
+              <option value="exclusive">互斥单选 (exclusive)</option>
+              <option value="base">基础素体 (base)</option>
+            </select>
+            <input
+              type="text"
+              aria-label="新槽位关键词"
+              value={newSlotKeywords}
+              onChange={(e) => setNewSlotKeywords(e.target.value)}
+              placeholder="关键词逗号分隔 (如 ear,猫耳,狐耳)"
+              className="md:col-span-3 h-7.5 px-2.5 rounded-lg bg-[#151922] border border-[#283142] text-[11.5px] text-white"
+            />
+            <input
+              type="number"
+              aria-label="默认绘制顺序"
+              value={newSlotOrder}
+              onChange={(e) => setNewSlotOrder(e.target.value)}
+              placeholder="排序"
+              className="md:col-span-1 h-7.5 px-2 rounded-lg bg-[#151922] border border-[#283142] font-mono-num text-[11.5px] text-white"
+            />
+            <button
+              type="button"
+              onClick={handleAddDraftSlot}
+              className="md:col-span-2 h-7.5 px-2.5 rounded-lg bg-[#1E3150] hover:bg-[#274069] border border-[#3B5E99] text-[11.5px] font-medium text-[#B8D4FF] flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>添加槽位</span>
+            </button>
+          </div>
+
+          {/* Existing slots table */}
+          <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+            {draftSlots.map((slot, idx) => (
+              <div
+                key={slot.key}
+                className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center px-2.5 py-1.5 rounded-lg bg-[#141923] border border-[#222938]"
+              >
+                <div className="md:col-span-2 flex items-center gap-1.5 min-w-0">
+                  <span className="font-mono-num text-[11.5px] text-[#9AC0FF] truncate">
+                    {slot.key}
+                  </span>
+                  {slot.builtin && (
+                    <span className="px-1 py-0.2 rounded bg-[#1E2635] text-[9.5px] text-[#8E9BB0] shrink-0">
+                      内置
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  aria-label={`槽位名称 ${slot.key}`}
+                  value={slot.label}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraftSlots((prev) =>
+                      prev.map((s, i) => (i === idx ? { ...s, label: val } : s)),
+                    );
+                  }}
+                  className="md:col-span-2 h-7 px-2 rounded bg-[#0E1218] border border-[#263042] text-[11.5px] text-white"
+                />
+                <select
+                  aria-label={`槽位角色 ${slot.key}`}
+                  value={slot.role}
+                  disabled={slot.key === 'body'}
+                  onChange={(e) => {
+                    const val = e.target.value as PartSlotRole;
+                    setDraftSlots((prev) =>
+                      prev.map((s, i) => (i === idx ? { ...s, role: val } : s)),
+                    );
+                  }}
+                  className="md:col-span-2 h-7 px-1.5 rounded bg-[#0E1218] border border-[#263042] text-[11px] text-white disabled:opacity-60"
+                >
+                  <option value="base">{ROLE_LABELS.base}</option>
+                  <option value="exclusive">{ROLE_LABELS.exclusive}</option>
+                  <option value="multi">{ROLE_LABELS.multi}</option>
+                </select>
+                <input
+                  type="text"
+                  aria-label={`槽位关键词 ${slot.key}`}
+                  value={draftKeywordTexts[slot.key] ?? slot.keywords.join(', ')}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraftKeywordTexts((prev) => ({ ...prev, [slot.key]: val }));
+                  }}
+                  onBlur={(e) => {
+                    const parsed = parseKeywordsText(e.target.value);
+                    setDraftSlots((prev) =>
+                      prev.map((s, i) => (i === idx ? { ...s, keywords: parsed } : s)),
+                    );
+                    setDraftKeywordTexts((prev) => ({ ...prev, [slot.key]: parsed.join(', ') }));
+                  }}
+                  placeholder="无关键词"
+                  className="md:col-span-4 h-7 px-2 rounded bg-[#0E1218] border border-[#263042] text-[11px] text-[#C8D2E3]"
+                />
+                <input
+                  type="number"
+                  aria-label={`绘制顺序 ${slot.key}`}
+                  value={slot.defaultDrawOrder}
+                  onChange={(e) => {
+                    const num = Number.parseInt(e.target.value, 10);
+                    setDraftSlots((prev) =>
+                      prev.map((s, i) =>
+                        i === idx ? { ...s, defaultDrawOrder: Number.isFinite(num) ? num : 100 } : s,
+                      ),
+                    );
+                  }}
+                  className="md:col-span-1 h-7 px-2 rounded bg-[#0E1218] border border-[#263042] font-mono-num text-[11px] text-white"
+                />
+                <div className="md:col-span-1 flex justify-end">
+                  {!slot.builtin ? (
+                    <button
+                      type="button"
+                      aria-label={`删除槽位 ${slot.key}`}
+                      onClick={() => setDraftSlots((prev) => prev.filter((_, i) => i !== idx))}
+                      className="p-1 rounded hover:bg-rose-500/15 text-[#8A95AA] hover:text-rose-300 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  ) : (
+                    <span className="text-[10px] text-[#606B80]">锁定</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSlotManager(false)}
+              className="h-7.5 px-3 rounded-lg bg-[#1A202B] text-[11.5px] text-[#C2CCE0] cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={savingSlots}
+              onClick={() => void handleSaveSlotRegistry()}
+              className="h-7.5 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-45 text-[11.5px] font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              {savingSlots ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Check className="w-3.5 h-3.5" />
+              )}
+              <span>保存槽位配置</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Parts Grid */}
       <div className="flex-1 overflow-y-auto p-4">
         {loading && parts.length === 0 ? (
@@ -398,8 +836,11 @@ export function PartsWardrobeView({
                         >
                           {part.sourceFormat.toUpperCase()}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded bg-[#1B2230] text-[#9EB2D8] text-[10px]">
-                          {slotLabel(part.slot)}
+                        <span
+                          data-testid={`part-slot-badge-${part.id}`}
+                          className="px-1.5 py-0.5 rounded bg-[#1B2230] text-[#9EB2D8] text-[10px]"
+                        >
+                          {slotLabel(part.slot, effectiveSlots)}
                         </span>
                         {part.needsReview && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[10px] font-medium">
@@ -471,11 +912,12 @@ export function PartsWardrobeView({
                       />
                       <div className="grid grid-cols-2 gap-2">
                         <select
+                          aria-label="选择槽位"
                           value={editSlot}
-                          onChange={(e) => setEditSlot(e.target.value as PartSlot)}
+                          onChange={(e) => setEditSlot(e.target.value)}
                           className="h-7.5 px-2 rounded bg-[#161B24] border border-[#2B3446] text-[11.5px] text-white"
                         >
-                          {SLOT_OPTIONS.filter((o) => o.key !== 'all').map((o) => (
+                          {effectiveSlots.map((o) => (
                             <option key={o.key} value={o.key} className="bg-[#161B24]">
                               {o.label}
                             </option>
@@ -489,6 +931,22 @@ export function PartsWardrobeView({
                           className="h-7.5 px-2 rounded bg-[#161B24] border border-[#2B3446] font-mono-num text-[11.5px] text-white"
                         />
                       </div>
+                      <input
+                        type="text"
+                        aria-label="自定义槽位键"
+                        value={editCustomSlot}
+                        onChange={(e) => {
+                          setEditCustomSlot(e.target.value);
+                          if (editSlotError) setEditSlotError(null);
+                        }}
+                        placeholder="或直接输入自定义槽位键 (如 ears, tail)"
+                        className="w-full h-7 px-2.5 rounded bg-[#161B24] border border-[#2B3446] font-mono-num text-[11px] text-[#B8CAE8] placeholder:text-[#636E82]"
+                      />
+                      {editSlotError && (
+                        <div role="alert" className="text-[11px] text-rose-300">
+                          {editSlotError}
+                        </div>
+                      )}
                       <div className="flex justify-end gap-1.5">
                         <button
                           type="button"

@@ -719,8 +719,30 @@ async fn execute_push_version_to_nas(
             )));
         }
 
+        let remote_asset_id = fin_resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("assetId")
+                    .and_then(|s| s.as_str())
+                    .map(ToOwned::to_owned)
+            });
+
         // Non-fatal: sync CAS-backed .blend GLB preview sidecars after version commit
         sync_push_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &bundle.version.id).await;
+
+        // Non-fatal: sync branch compositions, assembly slots & dependencies for this asset/commit
+        sync_push_compositions(
+            &state,
+            &client,
+            &base_url,
+            token.as_deref(),
+            &bundle.variant.id,
+            &bundle.version.id,
+            remote_asset_id.as_deref(),
+        )
+        .await;
 
         let push_res = SyncPushResponse {
             version_id: bundle.version.id,
@@ -938,13 +960,25 @@ async fn execute_push_version_to_nas(
         )));
     }
 
-    let _res: SyncReceiveVersionResult = recv_resp
+    let recv_result: SyncReceiveVersionResult = recv_resp
         .json()
         .await
         .map_err(|e| ApiError::internal(format!("Invalid receive-version response: {e}")))?;
 
     // Non-fatal: sync CAS-backed .blend GLB preview sidecars after version commit
     sync_push_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &bundle.version.id).await;
+
+    // Non-fatal: sync branch compositions, assembly slots & dependencies for this asset/commit
+    sync_push_compositions(
+        &state,
+        &client,
+        &base_url,
+        token.as_deref(),
+        &bundle.variant.id,
+        &bundle.version.id,
+        Some(recv_result.variant_id.as_str()),
+    )
+    .await;
 
     let push_res = SyncPushResponse {
         version_id: bundle.version.id,
@@ -1168,6 +1202,17 @@ pub async fn pull_version_from_nas(
 
     // Step 4b (non-fatal): pull CAS-backed GLB preview sidecars for any `.blend` files in this version
     sync_pull_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &blend_hashes).await;
+
+    // Step 4c (non-fatal): pull branch compositions, assembly slots & dependencies
+    sync_pull_compositions(
+        &state,
+        &client,
+        &base_url,
+        token.as_deref(),
+        &bundle.variant.id,
+        &bundle.version.id,
+    )
+    .await;
 
     // Step 5: Optionally restore files to `targetDir` with safety backup
     let mut restored_files: u64 = 0;
@@ -1449,5 +1494,157 @@ async fn sync_pull_blend_preview_glbs(
                 e.message
             );
         }
+    }
+}
+
+async fn sync_push_compositions(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    local_asset_id: &str,
+    version_id: &str,
+    remote_asset_id_hint: Option<&str>,
+) {
+    let st = Arc::clone(state);
+    let aid = local_asset_id.to_string();
+    let vid = version_id.to_string();
+    let req_payload = match tokio::task::spawn_blocking(move || {
+        st.build_sync_compositions_push_request(&aid, &vid)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "Non-fatal: failed building composition sync payload for {local_asset_id}/{version_id}: {}",
+                e.message
+            );
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("Non-fatal: composition sync build join error: {e}");
+            return;
+        }
+    };
+
+    if req_payload.compositions.is_empty()
+        && req_payload.assembly_slots.is_empty()
+        && req_payload.dependencies.is_empty()
+    {
+        return;
+    }
+
+    let mut payload = req_payload;
+    if let Some(rem_aid) = remote_asset_id_hint.filter(|s| !s.trim().is_empty()) {
+        for c in &mut payload.compositions {
+            if c.asset.asset_id == local_asset_id {
+                c.asset.asset_id = rem_aid.to_string();
+            }
+            if c.base_asset.asset_id == local_asset_id {
+                c.base_asset.asset_id = rem_aid.to_string();
+            }
+        }
+    }
+
+    match apply_auth(
+        client
+            .post(format!("{base_url}/api/v2/sync/compositions"))
+            .timeout(Duration::from_secs(30))
+            .json(&payload),
+        token,
+    )
+    .send()
+    .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if matches!(code, 404 | 405 | 501) {
+                tracing::warn!(
+                    "Non-fatal: remote NAS does not support /api/v2/sync/compositions (HTTP {code}); skipping composition sync"
+                );
+            } else {
+                tracing::warn!(
+                    "Non-fatal: NAS POST /api/v2/sync/compositions returned HTTP {code}"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Non-fatal: failed pushing compositions for {local_asset_id}/{version_id} to NAS: {e}"
+            );
+        }
+    }
+}
+
+async fn sync_pull_compositions(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    remote_asset_id: &str,
+    version_id: &str,
+) {
+    let url = format!("{base_url}/api/v2/sync/compositions/{remote_asset_id}?commitId={version_id}");
+    let resp = match apply_auth(client.get(url).timeout(Duration::from_secs(30)), token)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            let code = r.status().as_u16();
+            if !matches!(code, 404 | 405 | 501) {
+                tracing::warn!(
+                    "Non-fatal: NAS GET /api/v2/sync/compositions/{remote_asset_id} returned HTTP {code}"
+                );
+            }
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Non-fatal: failed pulling compositions for {remote_asset_id}/{version_id}: {e}"
+            );
+            return;
+        }
+    };
+
+    let bundle = match resp
+        .json::<crate::api_types::SyncCompositionsBundleResponse>()
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(
+                "Non-fatal: invalid composition sync bundle JSON for {remote_asset_id}: {e}"
+            );
+            return;
+        }
+    };
+
+    if bundle.compositions.is_empty()
+        && bundle.assembly_slots.is_empty()
+        && bundle.dependencies.is_empty()
+    {
+        return;
+    }
+
+    let req = crate::api_types::SyncCompositionsRequest {
+        compositions: bundle.compositions,
+        assembly_slots: bundle.assembly_slots,
+        dependencies: bundle.dependencies,
+        force_overwrite: false,
+    };
+
+    let st = Arc::clone(state);
+    if let Err(e) = tokio::task::spawn_blocking(move || st.import_synced_compositions(req))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+        .and_then(|r| r)
+    {
+        tracing::warn!(
+            "Non-fatal: failed importing pulled compositions for {remote_asset_id}/{version_id}: {}",
+            e.message
+        );
     }
 }

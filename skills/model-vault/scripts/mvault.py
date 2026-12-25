@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -1610,6 +1611,12 @@ def _cmd_outfit_build(client: ApiClient, args: argparse.Namespace) -> int:
         body["runTestMotionCommitId"] = args.vmd_commit
     if args.save_as_asset:
         body["saveAsAssetName"] = args.save_as_asset
+    recipe = _load_recipe_arg(
+        getattr(args, "recipe_json", None),
+        getattr(args, "assembly_mode", None),
+    )
+    if recipe is not None:
+        body["recipe"] = recipe
     data = client.request("POST", "/api/v2/assemblies/build", payload=body)
     if args.json:
         _print_json(data)
@@ -1638,6 +1645,258 @@ DRIFT_STATUS_LABELS = {
 }
 
 VALID_COMPOSE_MODES = ("auto", "file_overlay", "pmx_assemble", "blend_assemble")
+VALID_PART_SLOT_ROLES = ("base", "exclusive", "multi")
+VALID_ASSEMBLY_MODES = ("free_compose", "exact_restore", "file_overlay")
+_SLOT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _load_json_arg(raw_value: str, label: str = "JSON") -> Any:
+    text = str(raw_value or "").strip()
+    if not text:
+        raise RuntimeError(f"{label} 不能为空")
+    candidate = Path(text)
+    if candidate.is_file():
+        try:
+            content = candidate.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            raise RuntimeError(f"无法读取 {label} 文件 ({text}): {exc}") from exc
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{label} 文件不是合法 JSON ({text}): {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{label} 不是合法 JSON 字符串或存在的文件路径: {exc}") from exc
+
+
+def _load_recipe_arg(
+    recipe_json: Optional[str],
+    assembly_mode: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    if not recipe_json and not assembly_mode:
+        return None
+    recipe: Dict[str, Any] = {}
+    if recipe_json:
+        parsed = _load_json_arg(recipe_json, "--recipe-json")
+        if not isinstance(parsed, dict):
+            raise RuntimeError("--recipe-json 必须是 JSON 对象 (AssemblyRecipeV1)")
+        recipe = dict(parsed)
+    if assembly_mode:
+        mode = str(assembly_mode).strip().lower()
+        if mode not in VALID_ASSEMBLY_MODES:
+            raise RuntimeError(f"无效的 --assembly-mode: {mode}（仅支持 {'/'.join(VALID_ASSEMBLY_MODES)}）")
+        recipe["mode"] = mode
+    elif recipe.get("mode") is not None:
+        mode = str(recipe["mode"]).strip().lower()
+        if mode not in VALID_ASSEMBLY_MODES:
+            raise RuntimeError(f"recipe.mode 无效: {mode}（仅支持 {'/'.join(VALID_ASSEMBLY_MODES)}）")
+        recipe["mode"] = mode
+    return recipe
+
+
+def _validate_slot_key(raw_key: str) -> str:
+    key = str(raw_key or "").strip().lower()
+    if not _SLOT_KEY_RE.match(key):
+        raise RuntimeError(
+            f"无效的槽位键 '{raw_key}'（需匹配 ^[a-z0-9][a-z0-9_-]{{0,31}}$，如 head、ears、tail）"
+        )
+    return key
+
+
+def _cmd_part_slots(client: ApiClient, args: argparse.Namespace) -> int:
+    action = getattr(args, "slot_action", "list") or "list"
+    if action == "list":
+        data = client.request("GET", "/api/v2/parts/slots")
+        if args.json:
+            _print_json(data)
+            return 0
+        slots = data.get("slots") or [] if isinstance(data, dict) else []
+        print(f"# 部件槽位注册表 ({len(slots)})")
+        for s in slots:
+            kind_lbl = "内置" if s.get("builtin") else "自定义"
+            kws = ", ".join(str(k) for k in (s.get("keywords") or [])[:8])
+            if len(s.get("keywords") or []) > 8:
+                kws += f" 等{len(s['keywords'])}个"
+            print(
+                f"  - `{s.get('key', '-')}` ({s.get('label', '-')}) "
+                f"[role={s.get('role', '-')}, order={s.get('defaultDrawOrder', 0)}, {kind_lbl}]"
+                + (f" | 关键词: {kws}" if kws else "")
+            )
+        return 0
+
+    if action == "add":
+        if not args.key or not args.label or not args.role:
+            raise RuntimeError("part-slots add 需要提供 --key、--label 与 --role")
+        key = _validate_slot_key(args.key)
+        label = str(args.label).strip()
+        if not label or len(label) > 64:
+            raise RuntimeError("--label 需非空且不超过 64 字符")
+        role = str(args.role).strip().lower()
+        if role not in VALID_PART_SLOT_ROLES:
+            raise RuntimeError(f"无效的 --role: {role}（仅支持 {'/'.join(VALID_PART_SLOT_ROLES)}）")
+        keywords: List[str] = []
+        if args.keywords:
+            seen_kw: set[str] = set()
+            for raw_kw in str(args.keywords).split(","):
+                k = raw_kw.strip().lower()
+                if k and k not in seen_kw:
+                    seen_kw.add(k)
+                    keywords.append(k)
+        current = client.request("GET", "/api/v2/parts/slots")
+        existing = list(current.get("slots") or []) if isinstance(current, dict) else []
+        new_entry: Dict[str, Any] = {
+            "key": key,
+            "label": label,
+            "role": role,
+            "keywords": keywords,
+        }
+        if args.draw_order is not None:
+            new_entry["defaultDrawOrder"] = int(args.draw_order)
+        else:
+            new_entry["defaultDrawOrder"] = 65
+        replaced = False
+        updated: List[Dict[str, Any]] = []
+        for item in existing:
+            if isinstance(item, dict) and str(item.get("key", "")).strip().lower() == key:
+                merged = dict(item)
+                merged.update(new_entry)
+                if args.keywords is None:
+                    merged["keywords"] = list(item.get("keywords") or [])
+                if args.draw_order is None and item.get("defaultDrawOrder") is not None:
+                    merged["defaultDrawOrder"] = item["defaultDrawOrder"]
+                updated.append(merged)
+                replaced = True
+            else:
+                updated.append(item)
+        if not replaced:
+            updated.append(new_entry)
+        res = client.request("PUT", "/api/v2/parts/slots", payload={"slots": updated})
+        if args.json:
+            _print_json(res)
+            return 0
+        op_lbl = "已更新" if replaced else "已新增"
+        print(f"部件槽位{op_lbl}: `{key}` ({label}, role={role}) | 当前共 {len(res.get('slots') or updated)} 个槽位")
+        return 0
+
+    if action == "set-json":
+        if not args.slots_json:
+            raise RuntimeError("part-slots set-json 需要提供 JSON 字符串或文件路径")
+        parsed = _load_json_arg(args.slots_json, "set-json")
+        if isinstance(parsed, dict) and isinstance(parsed.get("slots"), list):
+            slots_list = parsed["slots"]
+        elif isinstance(parsed, list):
+            slots_list = parsed
+        else:
+            raise RuntimeError("set-json 必须是槽位数组 [...] 或 {\"slots\": [...]} 对象")
+        res = client.request("PUT", "/api/v2/parts/slots", payload={"slots": slots_list})
+        if args.json:
+            _print_json(res)
+            return 0
+        print(f"部件槽位注册表已保存: 共 {len(res.get('slots') or slots_list)} 个槽位")
+        return 0
+
+    raise RuntimeError(f"未知的 part-slots 操作: {action}")
+
+
+def _cmd_part_bind(client: ApiClient, args: argparse.Namespace) -> int:
+    pid = urllib.parse.quote(args.part_id.strip(), safe="")
+    body: Dict[str, Any] = {}
+    if args.part_asset_id is not None:
+        body["partAssetId"] = args.part_asset_id.strip()
+    if args.display_name is not None:
+        body["displayName"] = args.display_name.strip()
+    if args.slot is not None:
+        body["slot"] = args.slot.strip().lower()
+    if args.group_key is not None:
+        body["groupKey"] = args.group_key.strip()
+    if args.review_state is not None:
+        body["reviewState"] = args.review_state
+    if args.notes is not None:
+        body["notes"] = args.notes
+    if args.excluded:
+        body["excluded"] = True
+    elif args.include:
+        body["excluded"] = False
+    if args.compatible_chars is not None:
+        body["compatibleChars"] = [c.strip() for c in args.compatible_chars.split(",") if c.strip()]
+    if args.tags is not None:
+        body["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+    if not body:
+        raise RuntimeError("请至少指定一个更新字段（如 --slot / --display-name / --review-state / --tags / --notes）")
+    data = client.request("PATCH", f"/api/v2/parts/{pid}/binding", payload=body)
+    if args.json:
+        _print_json(data)
+        return 0
+    print(
+        f"部件绑定已更新: `{data.get('id', args.part_id)}` "
+        f"[slot={data.get('slot', '-')}, review={data.get('reviewState', '-')}] "
+        f"{data.get('displayName') or data.get('name', '-')}"
+    )
+    return 0
+
+
+def _cmd_verify_assembly(client: ApiClient, args: argparse.Namespace) -> int:
+    cid = urllib.parse.quote(args.commit_id.strip(), safe="")
+    body: Dict[str, Any] = {
+        "checkDrivers": not bool(args.no_check_drivers),
+        "checkShapeKeys": not bool(args.no_check_shape_keys),
+    }
+    if args.file_id:
+        body["fileId"] = args.file_id.strip()
+    if args.expect_objects:
+        body["expectObjects"] = list(args.expect_objects)
+    if args.reference_commit:
+        body["referenceCommitId"] = args.reference_commit.strip()
+    if args.reference_file:
+        body["referenceFileId"] = args.reference_file.strip()
+    if args.reference_blend:
+        body["referenceBlendPath"] = args.reference_blend.strip()
+    pose_bones: List[str] = []
+    if args.pose_bones:
+        pose_bones.extend(b.strip() for b in str(args.pose_bones).split(",") if b.strip())
+    for b in args.pose_bone_list or []:
+        if b and b.strip() and b.strip() not in pose_bones:
+            pose_bones.append(b.strip())
+    if pose_bones:
+        body["poseTestBones"] = pose_bones
+    if args.max_vertex_delta is not None:
+        if float(args.max_vertex_delta) < 0.0:
+            raise RuntimeError("--max-vertex-delta 必须 >= 0")
+        body["maxVertexDelta"] = float(args.max_vertex_delta)
+
+    data = client.request("POST", f"/api/v2/commits/{cid}/verify-assembly", payload=body)
+    if args.json:
+        _print_json(data)
+        return 0 if data.get("passed", data.get("ok", False)) else 1
+
+    passed = bool(data.get("passed", data.get("ok", False)))
+    ok_mark = "PASS" if passed else "FAIL"
+    summary = data.get("summary") or {}
+    broken_drivers = data.get("brokenDrivers") or []
+    sk_errors = data.get("shapeKeyErrors") or []
+    pose_checks = data.get("poseChecks") or []
+    print(
+        f"[{ok_mark}] 装配一致性验收 @ {client.base_url} | `{args.commit_id}` "
+        f"({data.get('engine', '-')}, blender={data.get('blenderVersion', '-')})\n"
+        f"  网格: {summary.get('meshCount', '-')} | 骨架: {summary.get('armatureCount', '-')} | "
+        f"顶点: {_fmt_int(summary.get('totalVertices'))} | 骨骼: {_fmt_int(summary.get('totalBones'))} | "
+        f"形态键: {_fmt_int(summary.get('totalShapeKeys'))}\n"
+        f"  驱动检查: {data.get('driversChecked', 0)} (损坏 {len(broken_drivers)}) | "
+        f"形态键错误: {len(sk_errors)} | 姿态测试: {len(pose_checks)}"
+    )
+    parity = data.get("referenceParity")
+    if isinstance(parity, dict):
+        print(
+            f"  参考比对: vertexMatch={parity.get('vertexCountMatch')} topologyMatch={parity.get('topologyMatch')} "
+            f"uvMatch={parity.get('uvMatch')} weightMatch={parity.get('weightMatch')} "
+            f"maxVertexDelta={parity.get('maxVertexDelta')} (tol={parity.get('tolerance')})"
+        )
+    for err in (data.get("errors") or [])[:10]:
+        print(f"  [ERROR] {err}")
+    for w in (data.get("warnings") or [])[:10]:
+        print(f"  [WARN] {w}")
+    return 0 if passed else 1
 
 
 def _parse_branch_slot_specs(
@@ -1821,6 +2080,12 @@ def _cmd_branch_bind(client: ApiClient, args: argparse.Namespace) -> int:
             body["autoSync"] = False
     if getattr(args, "source_commit_id", None):
         body["sourceCommitId"] = args.source_commit_id.strip()
+    recipe = _load_recipe_arg(
+        getattr(args, "recipe_json", None),
+        getattr(args, "assembly_mode", None),
+    )
+    if recipe is not None:
+        body["recipe"] = recipe
 
     data = client.request("PUT", f"/api/v2/assets/{aid}/branch-compositions", payload=body)
     if args.json:
@@ -1997,6 +2262,12 @@ def _cmd_branch_sync(client: ApiClient, args: argparse.Namespace) -> int:
                 raise RuntimeError(f"无效的冲突解决选项 '{v}'（仅支持 base 或 branch）")
             res_map[k.strip()] = choice
         body["resolutions"] = res_map
+    recipe = _load_recipe_arg(
+        getattr(args, "recipe_json", None),
+        getattr(args, "assembly_mode", None),
+    )
+    if recipe is not None:
+        body["overrideRecipe"] = recipe
 
     data = client.request("POST", f"/api/v2/branch-compositions/{comp_id}/sync", payload=body)
     if args.json:
@@ -2903,14 +3174,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_pi.set_defaults(func=_cmd_parts_index)
 
     # parts-search (v2 M4)
-    p_ps = sub.add_parser("parts-search", parents=[sub_common], help="检索 M4 部件衣柜（按槽位/关键词/格式/角色）")
+    p_ps = sub.add_parser(
+        "parts-search",
+        aliases=["part-search"],
+        parents=[sub_common],
+        help="检索 M4 部件衣柜（支持自定义槽位如 head/ears/tail、关键词/格式/角色）",
+    )
     p_ps.add_argument("--q", "--query", dest="query", default=None, help="关键词筛选")
-    p_ps.add_argument("--slot", choices=("body", "hair", "top", "bottom", "outfit", "shoes", "accessory", "other"), default=None)
+    p_ps.add_argument("--slot", default=None, help="槽位键筛选（支持内置与自定义槽位，如 head、body、hair、ears、tail）")
     p_ps.add_argument("--character", default=None, help="按角色名筛选")
     p_ps.add_argument("--format", choices=("pmx", "blend"), default=None, help="来源格式筛选")
     p_ps.add_argument("--level", choices=("L1", "L2", "L3"), default=None, help="提取成熟度筛选")
     p_ps.add_argument("--include-excluded", dest="include_excluded", action="store_true", help="包含已排除项")
     p_ps.set_defaults(func=_cmd_parts_search)
+
+    # part-bind (v2 M4 manual curation / custom slot reassignment)
+    p_pbind = sub.add_parser("part-bind", parents=[sub_common], help="更新部件绑定与槽位分类（支持自定义槽位如 head/ears/tail）")
+    p_pbind.add_argument("part_id", help="部件 ID")
+    p_pbind.add_argument("--slot", default=None, help="目标槽位键（如 head、body、hair、ears、tail）")
+    p_pbind.add_argument("--display-name", dest="display_name", default=None, help="显示名称覆盖")
+    p_pbind.add_argument("--part-asset-id", dest="part_asset_id", default=None, help="关联的 L2 部件资产 ID")
+    p_pbind.add_argument("--group-key", dest="group_key", default=None, help="分组键")
+    p_pbind.add_argument("--review-state", dest="review_state", choices=("auto", "confirmed", "excluded", "needs_rebind"), default=None)
+    p_pbind.add_argument("--compatible-chars", dest="compatible_chars", default=None, help="逗号分隔兼容角色名")
+    p_pbind.add_argument("--tags", default=None, help="逗号分隔标签")
+    p_pbind.add_argument("--notes", default=None, help="备注说明")
+    p_pbind.add_argument("--excluded", action="store_true", help="标记为已排除")
+    p_pbind.add_argument("--include", action="store_true", help="取消排除")
+    p_pbind.set_defaults(func=_cmd_part_bind)
+
+    # part-slots (v2 custom part slot registry)
+    p_slots = sub.add_parser("part-slots", parents=[sub_common], help="查看或配置可扩展部件槽位注册表（含内置 head 与自定义槽位）")
+    p_slots.add_argument("slot_action", nargs="?", default="list", choices=("list", "add", "set-json"), help="操作：list / add / set-json")
+    p_slots.add_argument("slots_json", nargs="?", default=None, help="set-json 时的 JSON 字符串或文件路径")
+    p_slots.add_argument("--key", default=None, help="add 时的槽位键（如 ears、tail）")
+    p_slots.add_argument("--label", default=None, help="add 时的中文显示名（如 兽耳）")
+    p_slots.add_argument("--role", choices=VALID_PART_SLOT_ROLES, default=None, help="add 时的槽位角色：base / exclusive / multi")
+    p_slots.add_argument("--keywords", default=None, help="add 时逗号分隔的分类关键词")
+    p_slots.add_argument("--draw-order", dest="draw_order", type=int, default=None, help="add 时的默认绘制顺序")
+    p_slots.set_defaults(func=_cmd_part_slots)
 
     # part-extract (v2 M7)
     p_pe = sub.add_parser("part-extract", parents=[sub_common], help="将已索引 L1 部件提取为独立 L2 部件资产")
@@ -2942,7 +3244,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_ob.add_argument("--vmd-commit", dest="vmd_commit", default=None, help="可选联测 VMD 提交 ID")
     p_ob.add_argument("--save-as-asset", dest="save_as_asset", default=None, help="可选归档新搭配资产名称")
     p_ob.add_argument("--allow-texture-rewrite", dest="allow_texture_rewrite", action="store_true", help="允许自动重命名冲突贴图路径")
+    p_ob.add_argument("--recipe-json", dest="recipe_json", default=None, help="AssemblyRecipeV1 JSON 字符串或文件路径")
+    p_ob.add_argument("--assembly-mode", dest="assembly_mode", choices=VALID_ASSEMBLY_MODES, default=None, help="覆盖配方模式：free_compose / exact_restore / file_overlay")
     p_ob.set_defaults(func=_cmd_outfit_build)
+
+    # verify-assembly (v2 Pass-2 Blender consistency / PMX integrity verification)
+    p_va = sub.add_parser(
+        "verify-assembly",
+        parents=[sub_common],
+        help="执行提交装配一致性二遍验收（驱动/形态键/姿态测试/参考 .blend 对比或 PMX 完整性校验）",
+    )
+    p_va.add_argument("commit_id", help="待验收的提交 / 版本 ID")
+    p_va.add_argument("--file-id", dest="file_id", default=None, help="可选指定文件 ID")
+    p_va.add_argument("--expect-object", dest="expect_objects", action="append", default=None, help="期望存在的对象名（可重复）")
+    p_va.add_argument("--reference-commit", dest="reference_commit", default=None, help="参考对比提交 ID")
+    p_va.add_argument("--reference-file", dest="reference_file", default=None, help="参考对比文件 ID")
+    p_va.add_argument("--reference-blend", dest="reference_blend", default=None, help="本地参考 .blend 文件路径")
+    p_va.add_argument("--pose-bones", dest="pose_bones", default=None, help="逗号分隔的姿态测试骨骼名")
+    p_va.add_argument("--pose-bone", dest="pose_bone_list", action="append", default=None, help="姿态测试骨骼名（可重复）")
+    p_va.add_argument("--max-vertex-delta", dest="max_vertex_delta", type=float, default=None, help="参考比对最大顶点 L2 误差容限（默认 1e-4）")
+    p_va.add_argument("--no-check-drivers", dest="no_check_drivers", action="store_true", help="跳过驱动器完整性检查")
+    p_va.add_argument("--no-check-shape-keys", dest="no_check_shape_keys", action="store_true", help="跳过形态键检查")
+    p_va.set_defaults(func=_cmd_verify_assembly)
 
     # outfits (v2 Saved Assemblies)
     p_out = sub.add_parser("outfits", parents=[sub_common], help="列出已保存的搭配与演出工程及其槽位清单")
@@ -2988,6 +3311,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="导出影子分支关联的上游 BL/MD 源提交 ID（写入 exported_from 依赖）",
     )
+    p_bb.add_argument("--recipe-json", dest="recipe_json", default=None, help="AssemblyRecipeV1 JSON 字符串或文件路径")
+    p_bb.add_argument("--assembly-mode", dest="assembly_mode", choices=VALID_ASSEMBLY_MODES, default=None, help="覆盖配方模式：free_compose / exact_restore / file_overlay")
     p_bb.add_argument("--unbind", default=None, help="解绑指定 compositionId（保留分支与提交历史）")
     p_bb.set_defaults(func=_cmd_branch_bind)
 
@@ -3040,6 +3365,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bs.add_argument("--resolve", dest="resolutions", action="append", default=None, help="冲突裁决 relPath=base|branch（可重复）")
     p_bs.add_argument("--allow-texture-rewrite", dest="allow_texture_rewrite", action="store_true", help="允许 PMX 装配时重命名冲突贴图路径")
     p_bs.add_argument("--no-cascade", dest="no_cascade", action="store_true", help="不级联同步下游 autoSync 子分支")
+    p_bs.add_argument("--recipe-json", dest="recipe_json", default=None, help="AssemblyRecipeV1 JSON 字符串或文件路径（作为 overrideRecipe 传递）")
+    p_bs.add_argument("--assembly-mode", dest="assembly_mode", choices=VALID_ASSEMBLY_MODES, default=None, help="覆盖配方模式：free_compose / exact_restore / file_overlay")
     p_bs.set_defaults(func=_cmd_branch_sync)
 
     # branch-propagate (v2 Composable Branches)

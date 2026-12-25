@@ -147,6 +147,9 @@ pub fn run_tauri_desktop(
             tauri_commands::resolve_ai_ref_v2,
             tauri_commands::preview_compatibility_v2,
             tauri_commands::get_file_analysis_v2,
+            tauri_commands::get_part_slots_v2,
+            tauri_commands::save_part_slots_v2,
+            tauri_commands::verify_commit_assembly_v2,
             tauri_commands::index_parts_v2,
             tauri_commands::search_parts_v2,
             tauri_commands::update_part_binding_v2,
@@ -7344,5 +7347,979 @@ mod tests {
             0,
             "cross-asset export_shadow must NOT clone upstream .blend files as a commit: {pmx_graph}"
         );
+    }
+
+    /// Builds a valid 2-material minimal PMX 2.0 binary file for part extraction & exact_restore tests.
+    fn build_two_material_pmx(tex_body: &str, tex_hair: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PMX ");
+        buf.extend_from_slice(&2.0f32.to_le_bytes());
+        buf.push(8);
+        // UTF-8, 0 add_uv, vert_idx=2, tex_idx=1, mat_idx=1, bone_idx=1, morph_idx=1, rb_idx=1
+        buf.extend_from_slice(&[1, 0, 2, 1, 1, 1, 1, 1]);
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            b.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+
+        write_str(&mut buf, "OrigModelJP");
+        write_str(&mut buf, "OrigModelEN");
+        write_str(&mut buf, "OrigCommentJP");
+        write_str(&mut buf, "OrigCommentEN");
+
+        // 6 vertices (3 for BodyMat, 3 for HairMat)
+        buf.extend_from_slice(&6i32.to_le_bytes());
+        for i in 0..6 {
+            let x = (i % 3) as f32;
+            let y = if i >= 3 { 1.5f32 } else { 0.0f32 };
+            buf.extend_from_slice(&x.to_le_bytes());
+            buf.extend_from_slice(&y.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.push(0); // BDEF1
+            buf.push(0); // bone 0
+            buf.extend_from_slice(&1.0f32.to_le_bytes()); // edge scale
+        }
+
+        // 6 indices (2 triangles)
+        buf.extend_from_slice(&6i32.to_le_bytes());
+        for idx in [0u16, 1, 2, 3, 4, 5] {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        // 2 textures
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        write_str(&mut buf, tex_body);
+        write_str(&mut buf, tex_hair);
+
+        // 2 materials
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        for (mi, name) in [(0u8, "BodyMat"), (1u8, "HairMat")] {
+            write_str(&mut buf, name);
+            write_str(&mut buf, name);
+            for _ in 0..4 {
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.5f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&5.0f32.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.2f32.to_le_bytes());
+            }
+            buf.push(0);
+            for _ in 0..4 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.push(mi); // tex idx
+            buf.push(0xFF); // sphere idx
+            buf.push(0); // sphere mode
+            buf.push(1); // shared toon flag
+            buf.push(0); // shared toon idx
+            write_str(&mut buf, ""); // memo
+            buf.extend_from_slice(&3i32.to_le_bytes()); // surface count
+        }
+
+        // 1 bone
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        write_str(&mut buf, "センター");
+        write_str(&mut buf, "Center");
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        buf.push(0xFF); // parent none
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+
+        // 0 morphs, 0 display frames, 0 rigid bodies, 0 joints
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf
+    }
+
+    #[tokio::test]
+    async fn part_slot_registry_validation_custom_slot_and_protected_settings() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let state = AppState::initialize_with_options(Some(&vault_root), Some(&ws), None, "desktop")
+            .unwrap();
+        let app = http_server::build_router(Arc::new(state), None);
+
+        // 1. Capabilities advertise all 4 new flags
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(caps["supportsCustomPartSlots"], true);
+        assert_eq!(caps["supportsAssemblyRecipes"], true);
+        assert_eq!(caps["supportsExactPmxRestore"], true);
+        assert_eq!(caps["supportsCompositionSync"], true);
+
+        // 2. Default registry contains 11 built-ins including `head`
+        let (st, reg) = json_request(&app, "GET", "/api/v2/parts/slots", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let slots = reg["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 11);
+        assert!(slots.iter().any(|s| s["key"] == "head" && s["builtin"] == true));
+
+        // 3. Invalid slot key rejected with 400 INVALID_SLOT_KEY
+        let (st, err) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/parts/slots",
+            Some(json!({
+                "slots": [{
+                    "key": "../bad!",
+                    "label": "Bad",
+                    "role": "multi",
+                    "keywords": ["bad"],
+                    "defaultDrawOrder": 95,
+                    "builtin": false
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {err}");
+        assert_eq!(err["errorCode"], "INVALID_SLOT_KEY");
+
+        // 4. Add custom `ears` slot and verify persistence
+        let mut custom_slots = slots.clone();
+        custom_slots.push(json!({
+            "key": "ears",
+            "label": "兽耳",
+            "role": "multi",
+            "keywords": ["neko_ear", "兽耳"],
+            "defaultDrawOrder": 75,
+            "builtin": false
+        }));
+        let (st, saved) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/parts/slots",
+            Some(json!({ "slots": custom_slots })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "save slots failed: {saved}");
+        assert!(saved["slots"].as_array().unwrap().iter().any(|s| s["key"] == "ears" && s["builtin"] == false));
+
+        // 5. Protected setting guard prevents generic settings overwrite
+        assert!(vault_core::VaultDb::is_protected_internal_setting_key(
+            vault_core::VaultDb::PART_SLOT_REGISTRY_SETTING_KEY
+        ));
+        let (st, cur_settings) = json_request(&app, "GET", "/api/settings", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = json_request(&app, "PUT", "/api/settings", Some(cur_settings)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, reg_after) = json_request(&app, "GET", "/api/v2/parts/slots", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(reg_after["slots"].as_array().unwrap().iter().any(|s| s["key"] == "ears"));
+    }
+
+    #[tokio::test]
+    async fn pmx_extract_exact_restore_and_free_compose_recipe() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let ws = tmp.path().join("ws");
+        let model_dir = ws.join("TestChar_Base_PMX");
+        fs::create_dir_all(&model_dir).unwrap();
+
+        let src_pmx = build_two_material_pmx("body.png", "hair.png");
+        let src_pmx_blake3 = vault_core::CasStore::hash_bytes(&src_pmx);
+        fs::write(model_dir.join("model.pmx"), &src_pmx).unwrap();
+        fs::write(model_dir.join("body.png"), minimal_png_bytes(4, 4)).unwrap();
+        fs::write(model_dir.join("hair.png"), minimal_png_bytes(4, 4)).unwrap();
+        fs::write(model_dir.join("hair_flow.png"), minimal_png_bytes(2, 2)).unwrap();
+
+        let state = AppState::initialize_with_options(Some(&vault_root), Some(&ws), None, "desktop")
+            .unwrap();
+        let app = http_server::build_router(Arc::new(state), None);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, lib) = json_request(&app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let var_id = lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st, snap) = json_request(
+            &app,
+            "POST",
+            &format!("/api/variants/{var_id}/versions"),
+            Some(json!({ "message": "source v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let src_commit_id = snap["id"].as_str().unwrap().to_string();
+
+        // Index parts
+        let (st, idx_res) = json_request(
+            &app,
+            "POST",
+            "/api/v2/parts/index",
+            Some(json!({ "commitId": src_commit_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "index failed: {idx_res}");
+        let parts = idx_res["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "expected 2 parts: {parts:?}");
+
+        let mut extracted_slots = Vec::new();
+        for p in parts {
+            let pid = p["id"].as_str().unwrap();
+            let slot_name = p["slot"].as_str().unwrap().to_string();
+            let (st, ext) = json_request(
+                &app,
+                "POST",
+                &format!("/api/v2/parts/{pid}/extract"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "extract failed: {ext}");
+            let part_cid = ext["commitId"].as_str().unwrap().to_string();
+            let part_aid = ext["partAssetId"].as_str().unwrap().to_string();
+
+            // Verify pmx_exact_restore_manifest.json was emitted alongside part_manifest.json
+            let (st, manifest) = json_request(
+                &app,
+                "GET",
+                &format!("/api/v2/commits/{part_cid}/manifest"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let files = manifest["files"].as_array().unwrap();
+            assert!(
+                files.iter().any(|f| f["relPath"] == "pmx_exact_restore_manifest.json"),
+                "missing pmx_exact_restore_manifest.json in {files:?}"
+            );
+
+            extracted_slots.push(json!({
+                "slot": slot_name,
+                "assetId": part_aid,
+                "commitId": part_cid,
+            }));
+        }
+
+        // Exact restore assembly -> byte-identical BLAKE3!
+        let (st, exact_build) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/build",
+            Some(json!({
+                "resolveRequest": {
+                    "name": "ExactOut",
+                    "slots": extracted_slots,
+                    "requestedOutputs": ["pmx"]
+                },
+                "targetFormat": "pmx",
+                "saveAsAssetName": "ExactOutSaved",
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "exact_restore",
+                    "baseSlot": "body",
+                    "strictExactRestore": true,
+                    "pmx": {
+                        "extraAssetPaths": ["hair_flow.png"]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "exact build failed: {exact_build}");
+        assert_eq!(exact_build["status"], "succeeded", "{exact_build}");
+        assert_eq!(exact_build["exactRestoreAttempted"], true);
+        assert_eq!(exact_build["exactRestoreVerified"], true, "{exact_build}");
+        assert_eq!(exact_build["sourceBlake3"].as_str(), Some(src_pmx_blake3.as_str()));
+        assert_eq!(exact_build["outputBlake3"].as_str(), Some(src_pmx_blake3.as_str()));
+        assert!(exact_build["preservedExtraAssets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "hair_flow.png"));
+
+        // Free compose assembly with custom materialDrawOrder, modelInfo & extraAssetPaths
+        let (st, free_build) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/build",
+            Some(json!({
+                "resolveRequest": {
+                    "name": "FreeOut",
+                    "slots": extracted_slots,
+                    "requestedOutputs": ["pmx"]
+                },
+                "targetFormat": "pmx",
+                "saveAsAssetName": "FreeOutSaved",
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "free_compose",
+                    "baseSlot": "body",
+                    "pmx": {
+                        "materialDrawOrder": ["HairMat", "BodyMat"],
+                        "modelInfo": {
+                            "preserveFromBase": false,
+                            "nameJp": "CustomJP",
+                            "nameEn": "CustomEN"
+                        },
+                        "extraAssetPaths": ["hair_flow.png"]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "free build failed: {free_build}");
+        assert_eq!(free_build["status"], "succeeded", "{free_build}");
+        let free_cid = free_build["outputCommitId"].as_str().unwrap().to_string();
+
+        let eng = vault_core::VaultEngine::open(&vault_root).unwrap();
+        let free_files = eng.db().list_version_files(&free_cid).unwrap();
+        assert!(
+            free_files.iter().any(|f| f.rel_path.eq_ignore_ascii_case("hair_flow.png")),
+            "hair_flow.png must be bundled zero-copy in free_compose output"
+        );
+        let pmx_vf = free_files
+            .iter()
+            .find(|f| f.role == vault_core::FileRole::Pmx)
+            .unwrap();
+        let doc = scanner_pmx::pmx_codec::parse_full_pmx_bytes(
+            &eng.read_blob(&pmx_vf.blake3_hash).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc.model_info.name_jp, "CustomJP");
+        assert_eq!(doc.model_info.name_en, "CustomEN");
+        assert_eq!(doc.materials[0].name_jp, "HairMat");
+        assert_eq!(doc.materials[1].name_jp, "BodyMat");
+    }
+
+    #[tokio::test]
+    async fn sync_compositions_idempotent_push_pull_and_drift_status() {
+        let tmp = TempDir::new().unwrap();
+        let pc_vault = tmp.path().join("pc_vault");
+        let pc_ws = tmp.path().join("pc_ws");
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        let model_dir = pc_ws.join("CharA_Outfit_PMX");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&nas_ws).unwrap();
+        fs::write(model_dir.join("base.pmx"), build_synthetic_pmx("tex.png", 1.0, false)).unwrap();
+        fs::write(model_dir.join("tex.png"), minimal_png_bytes(4, 4)).unwrap();
+
+        let pc_state = Arc::new(
+            AppState::initialize_with_options(Some(&pc_vault), Some(&pc_ws), None, "desktop")
+                .unwrap(),
+        );
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(Some(&nas_vault), Some(&nas_ws), None, "nas")
+                .unwrap(),
+        );
+        let pc_app = http_server::build_router(Arc::clone(&pc_state), None);
+        let nas_app = http_server::build_router(Arc::clone(&nas_state), None);
+
+        // Scan & commit c1 on PC
+        let (st, _) = json_request(&pc_app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, lib) = json_request(&pc_app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let var_id = lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, c1) = json_request(
+            &pc_app,
+            "POST",
+            &format!("/api/variants/{var_id}/versions"),
+            Some(json!({ "message": "base c1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let c1_id = c1["id"].as_str().unwrap().to_string();
+
+        // Create derived branch + composition with recipe on PC
+        let (st, comp) = json_request(
+            &pc_app,
+            "PUT",
+            &format!("/api/v2/assets/{var_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "variant-a",
+                "baseAssetId": var_id,
+                "baseBranchName": "main",
+                "branchRole": "source",
+                "composeMode": "file_overlay",
+                "createBranchFromBase": true,
+                "fromCommitId": c1_id,
+                "runInitialSync": true,
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "file_overlay",
+                    "baseSlot": "body",
+                    "strictExactRestore": false
+                },
+                "slots": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pc upsert comp failed: {comp}");
+        let bc1_id = comp["initialSync"]["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Seed c1 and bc1 blobs & manifests onto NAS (mirroring a completed push)
+        let mut nas_var_id = String::new();
+        for cid in [&c1_id, &bc1_id] {
+            let bundle = pc_state.get_version_bundle(cid).unwrap();
+            for f in &bundle.files {
+                let bytes = pc_state.read_blob_bytes(&f.blake3_hash).unwrap();
+                nas_state.put_verified_blob(&f.blake3_hash, &bytes).unwrap();
+            }
+            let payload = vault_core::SyncReceiveVersionPayload {
+                character_name: bundle.character.name,
+                character_notes: bundle.character.notes,
+                skin_name: bundle.skin.name,
+                skin_description: bundle.skin.description,
+                variant_name: bundle.variant.name,
+                variant_work_dir: bundle.variant.work_dir,
+                variant_tags: bundle.variant.tags,
+                thumbnail_path: bundle.version.thumbnail_path.or(bundle.variant.thumbnail_path),
+                version_id: bundle.version.id.clone(),
+                parent_version_id: bundle.version.parent_version_id,
+                branch_name: bundle.version.branch_name,
+                version_label: bundle.version.version_label,
+                message: bundle.version.message,
+                is_release: bundle.version.is_release,
+                source_type: bundle.version.source_type,
+                source_ref: bundle.version.source_ref,
+                pmx_stats: bundle.version.pmx_stats,
+                created_at: Some(bundle.version.created_at),
+                files: bundle
+                    .files
+                    .into_iter()
+                    .map(|f| vault_core::SyncVersionFilePayload {
+                        rel_path: f.rel_path,
+                        abs_source_path: f.abs_source_path,
+                        role: f.role,
+                        blake3_hash: f.blake3_hash,
+                        raw_size: f.raw_size,
+                        mtime: f.mtime,
+                    })
+                    .collect(),
+            };
+            nas_var_id = nas_state.receive_synced_version(payload).unwrap().variant_id;
+        }
+        assert_ne!(
+            nas_var_id, var_id,
+            "verifies AssetSyncRef resolves across divergent PC/NAS variant UUIDs"
+        );
+
+        // Push compositions twice to NAS to verify idempotency
+        let push_req = pc_state
+            .build_sync_compositions_push_request(&var_id, &bc1_id)
+            .unwrap();
+        let push_json = serde_json::to_value(&push_req).unwrap();
+        for _ in 0..2 {
+            let (st, resp) =
+                json_request(&nas_app, "POST", "/api/v2/sync/compositions", Some(push_json.clone()))
+                    .await;
+            assert_eq!(st, StatusCode::OK, "sync compositions failed: {resp}");
+            assert_eq!(resp["syncedCompositions"], 1, "{resp}");
+            assert!(resp["syncedDependencies"].as_u64().unwrap() >= 1, "{resp}");
+        }
+
+        // Verify NAS reports `up_to_date` (NOT stale "base_updated"!) and preserves recipe
+        let (st, nas_list) = json_request(
+            &nas_app,
+            "GET",
+            &format!("/api/v2/assets/{nas_var_id}/branch-compositions"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{nas_list}");
+        let nas_comps = nas_list["compositions"].as_array().unwrap();
+        assert_eq!(nas_comps.len(), 1);
+        assert_eq!(nas_comps[0]["driftStatus"], "up_to_date", "{nas_comps:?}");
+        assert_eq!(nas_comps[0]["lastSyncedBaseCommitId"].as_str(), Some(c1_id.as_str()));
+        assert_eq!(nas_comps[0]["lastSyncedBranchCommitId"].as_str(), Some(bc1_id.as_str()));
+        assert_eq!(nas_comps[0]["recipe"]["mode"], "file_overlay");
+
+        // Verify GET /api/v2/sync/compositions/:asset_id returns the full bundle
+        let (st, pulled) = json_request(
+            &nas_app,
+            "GET",
+            &format!("/api/v2/sync/compositions/{nas_var_id}?commitId={bc1_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pulled}");
+        assert_eq!(pulled["compositions"].as_array().unwrap().len(), 1);
+        assert!(pulled["dependencies"].as_array().unwrap().len() >= 1);
+    }
+
+    #[tokio::test]
+    async fn verify_assembly_headless_guard_and_hook_traversal_rejection() {
+        let tmp = TempDir::new().unwrap();
+        let nas_root = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        let desk_root = tmp.path().join("desk_vault");
+        let desk_ws = tmp.path().join("desk_ws");
+        fs::create_dir_all(&nas_ws).unwrap();
+        fs::create_dir_all(&desk_ws).unwrap();
+
+        let nas_state =
+            AppState::initialize_with_options(Some(&nas_root), Some(&nas_ws), None, "nas").unwrap();
+        let desk_state =
+            AppState::initialize_with_options(Some(&desk_root), Some(&desk_ws), None, "desktop")
+                .unwrap();
+        let nas_app = http_server::build_router(Arc::new(nas_state), None);
+        let desk_app = http_server::build_router(Arc::new(desk_state), None);
+
+        // 1. Headless NAS rejects verify-assembly with 403 Forbidden
+        let (st, _) = json_request(
+            &nas_app,
+            "POST",
+            "/api/v2/commits/missing/verify-assembly",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 2. Headless NAS rejects custom hooks on build_assembly with 400 HOOKS_DESKTOP_ONLY
+        let (st, err) = json_request(
+            &nas_app,
+            "POST",
+            "/api/v2/assemblies/build",
+            Some(json!({
+                "resolveRequest": {
+                    "name": "TestHook",
+                    "slots": [{ "slot": "body", "assetId": "a1", "commitId": "c1" }],
+                    "requestedOutputs": ["blend"]
+                },
+                "targetFormat": "blend",
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "free_compose",
+                    "baseSlot": "body",
+                    "hooks": { "preMerge": "safe.py" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["errorCode"], "HOOKS_DESKTOP_ONLY");
+
+        // 3. Desktop mode rejects path-traversal hook filenames with 400 INVALID_HOOK_NAME
+        for bad_hook in ["../evil.py", "sub/evil.py", "C:\\evil.py", "evil.sh"] {
+            let (st, err) = json_request(
+                &desk_app,
+                "POST",
+                "/api/v2/assemblies/build",
+                Some(json!({
+                    "resolveRequest": {
+                        "name": "BadHook",
+                        "slots": [{ "slot": "body", "assetId": "a1", "commitId": "c1" }],
+                        "requestedOutputs": ["blend"]
+                    },
+                    "targetFormat": "blend",
+                    "recipe": {
+                        "schemaVersion": 1,
+                        "mode": "free_compose",
+                        "baseSlot": "body",
+                        "hooks": { "preMerge": bad_hook }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "hook {bad_hook}: {err}");
+            assert_eq!(err["errorCode"], "INVALID_HOOK_NAME", "hook {bad_hook}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wave_b_review_regressions_hooks_ref_path_multifolder_overlay_and_settings() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let ws = tmp.path().join("ws");
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_blend = outside_dir.join("secret.blend");
+        fs::write(&outside_blend, b"BLENDER").unwrap();
+
+        // Multi-folder PMX variant: PMX inside `01_PMX/04_Sleep/`, sibling texture in `02_Other/`
+        let model_dir = ws.join("MultiFolder_Sleep_PMX");
+        let pmx_sub = model_dir.join("01_PMX").join("04_Sleep");
+        let sibling_sub = model_dir.join("02_Other");
+        fs::create_dir_all(&pmx_sub).unwrap();
+        fs::create_dir_all(&sibling_sub).unwrap();
+        let src_pmx = build_two_material_pmx("body.png", "hair.png");
+        fs::write(pmx_sub.join("AC_Sleep.pmx"), &src_pmx).unwrap();
+        fs::write(pmx_sub.join("body.png"), minimal_png_bytes(4, 4)).unwrap();
+        fs::write(pmx_sub.join("hair.png"), minimal_png_bytes(4, 4)).unwrap();
+        fs::write(pmx_sub.join("local_sidecar.png"), minimal_png_bytes(2, 2)).unwrap();
+        fs::write(sibling_sub.join("sibling_unrelated.png"), minimal_png_bytes(2, 2)).unwrap();
+        let valid_ws_blend = model_dir.join("valid_ref.blend");
+        fs::write(&valid_ws_blend, b"BLENDER").unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&ws), None, "desktop")
+                .unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // 1. Scan & create a true multi-folder commit containing BOTH `01_PMX/04_Sleep/*` AND `02_Other/sibling_unrelated.png`
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, lib) = json_request(&app, "GET", "/api/library", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let var_id = lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let src_cid = {
+            let eng = vault_core::VaultEngine::open(&vault_root).unwrap();
+            let png4 = minimal_png_bytes(4, 4);
+            let png2 = minimal_png_bytes(2, 2);
+            let cres = eng
+                .create_commit_from_entries(
+                    &var_id,
+                    "main",
+                    &[],
+                    None,
+                    "multi v1",
+                    false,
+                    Some("test"),
+                    vec![
+                        vault_core::SynthesizedCommitEntry {
+                            rel_path: "01_PMX/04_Sleep/AC_Sleep.pmx".to_string(),
+                            role: vault_core::FileRole::Pmx,
+                            source: vault_core::CommitEntrySource::RawBytes { bytes: src_pmx.clone() },
+                        },
+                        vault_core::SynthesizedCommitEntry {
+                            rel_path: "01_PMX/04_Sleep/body.png".to_string(),
+                            role: vault_core::FileRole::Texture,
+                            source: vault_core::CommitEntrySource::RawBytes { bytes: png4.clone() },
+                        },
+                        vault_core::SynthesizedCommitEntry {
+                            rel_path: "01_PMX/04_Sleep/hair.png".to_string(),
+                            role: vault_core::FileRole::Texture,
+                            source: vault_core::CommitEntrySource::RawBytes { bytes: png4 },
+                        },
+                        vault_core::SynthesizedCommitEntry {
+                            rel_path: "01_PMX/04_Sleep/local_sidecar.png".to_string(),
+                            role: vault_core::FileRole::Texture,
+                            source: vault_core::CommitEntrySource::RawBytes { bytes: png2.clone() },
+                        },
+                        vault_core::SynthesizedCommitEntry {
+                            rel_path: "02_Other/sibling_unrelated.png".to_string(),
+                            role: vault_core::FileRole::Texture,
+                            source: vault_core::CommitEntrySource::RawBytes { bytes: png2 },
+                        },
+                    ],
+                )
+                .unwrap();
+            cres.commit.id
+        };
+
+        // 2. PUT /api/settings must strip protected internal keys from returned & cached extra
+        let (st, mut cur_settings) = json_request(&app, "GET", "/api/settings", None).await;
+        assert_eq!(st, StatusCode::OK);
+        cur_settings["extra"] = json!({
+            "part_slot_registry": "[]",
+            "userNote": "keep"
+        });
+        let (st, updated_settings) =
+            json_request(&app, "PUT", "/api/settings", Some(cur_settings)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(updated_settings["extra"].get("part_slot_registry").is_none());
+        assert_eq!(updated_settings["extra"]["userNote"], "keep");
+
+        // 3. Invalid hook rejected with 400 INVALID_HOOK_NAME on upsert/save/build(sources)/sync
+        let (st, err) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{var_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "bad-hook-br",
+                "baseAssetId": var_id,
+                "baseBranchName": "main",
+                "branchRole": "source",
+                "composeMode": "auto",
+                "runInitialSync": false,
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "free_compose",
+                    "baseSlot": "body",
+                    "hooks": { "preMerge": "../evil.py" }
+                },
+                "slots": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["errorCode"], "INVALID_HOOK_NAME");
+
+        let (st, err) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/save",
+            Some(json!({
+                "kind": "outfit",
+                "name": "BadHookOutfit",
+                "slots": [{ "slot": "body", "assetId": var_id, "commitId": src_cid }],
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "free_compose",
+                    "baseSlot": "body",
+                    "hooks": { "postMerge": "../evil.py" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["errorCode"], "INVALID_HOOK_NAME");
+
+        let (st, err) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/build",
+            Some(json!({
+                "resolveRequest": {
+                    "name": "BadSourcesHook",
+                    "slots": [{ "slot": "body", "assetId": var_id, "commitId": src_cid }],
+                    "requestedOutputs": ["sources"]
+                },
+                "targetFormat": "sources",
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "free_compose",
+                    "baseSlot": "body",
+                    "hooks": { "postVerify": "../evil.py" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["errorCode"], "INVALID_HOOK_NAME");
+
+        let (st, err) = json_request(
+            &app,
+            "POST",
+            "/api/v2/sync/compositions",
+            Some(json!({
+                "compositions": [{
+                    "asset": { "assetId": var_id, "assetName": "A", "assetKind": "model" },
+                    "branchName": "sync-bad-hook",
+                    "baseAsset": { "assetId": var_id, "assetName": "A", "assetKind": "model" },
+                    "baseBranchName": "main",
+                    "branchRole": "source",
+                    "composeMode": "auto",
+                    "recipe": {
+                        "schemaVersion": 1,
+                        "mode": "free_compose",
+                        "baseSlot": "body",
+                        "hooks": { "preMerge": "sub/evil.py" }
+                    },
+                    "slots": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["errorCode"], "INVALID_HOOK_NAME");
+
+        // 4. referenceBlendPath security validation (outside-root / UNC rejected, valid workspace path accepted)
+        {
+            let eng = vault_core::VaultEngine::open(&vault_root).unwrap();
+            let s = state.get_settings().unwrap();
+            assert!(crate::v2_assemblies::validate_allowed_reference_blend_path(
+                &eng,
+                &s,
+                &outside_blend.to_string_lossy()
+            )
+            .is_err());
+            assert!(crate::v2_assemblies::validate_allowed_reference_blend_path(
+                &eng,
+                &s,
+                "\\\\evil-host\\share\\ref.blend"
+            )
+            .is_err());
+            assert!(crate::v2_assemblies::validate_allowed_reference_blend_path(
+                &eng,
+                &s,
+                &valid_ws_blend.to_string_lossy()
+            )
+            .is_ok());
+        }
+        let parsed_req: crate::api_types::VerifyCommitAssemblyRequest = serde_json::from_value(
+            json!({ "referenceBlendPath": valid_ws_blend.to_string_lossy() }),
+        )
+        .unwrap();
+        assert!(parsed_req.reference_blend_path.is_some());
+
+        // 5. Multi-folder PMX extract excludes sibling_unrelated.png while retaining local_sidecar.png
+        let (st, idx) = json_request(
+            &app,
+            "POST",
+            "/api/v2/parts/index",
+            Some(json!({ "commitId": src_cid })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{idx}");
+        let parts = idx["parts"].as_array().unwrap();
+        let first_pid = parts[0]["id"].as_str().unwrap().to_string();
+
+        // Invalid slot key rejected on PATCH /api/v2/parts/:id/binding
+        let (st, err) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v2/parts/{first_pid}/binding"),
+            Some(json!({ "slot": "../bad!" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["errorCode"], "INVALID_SLOT_KEY");
+
+        let (st, ext) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/parts/{first_pid}/extract"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{ext}");
+        let part_aid = ext["partAssetId"].as_str().unwrap().to_string();
+        let part_cid = ext["commitId"].as_str().unwrap().to_string();
+        let (st, pman) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{part_cid}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pfiles = pman["files"].as_array().unwrap();
+        assert!(pfiles.iter().any(|f| f["relPath"] == "local_sidecar.png"));
+        assert!(
+            !pfiles
+                .iter()
+                .any(|f| f["relPath"].as_str().unwrap_or("").contains("sibling_unrelated")),
+            "sibling-folder texture leaked into L2 part commit: {pfiles:?}"
+        );
+
+        // 6. Branch sync with pmx_assemble MUST exclude pmx_exact_restore_manifest.json from derived commit
+        let (st, comp_pmx) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{var_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "sync-no-manifest",
+                "baseAssetId": var_id,
+                "baseBranchName": "main",
+                "branchRole": "source",
+                "composeMode": "pmx_assemble",
+                "createBranchFromBase": true,
+                "fromCommitId": src_cid,
+                "runInitialSync": true,
+                "slots": [{
+                    "slot": "hair",
+                    "ordinal": 0,
+                    "sourceKind": "part_asset",
+                    "targetAssetId": part_aid,
+                    "targetBranchName": "main",
+                    "trackingMode": "follow_branch",
+                    "enabled": true
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{comp_pmx}");
+        let synced_cid = comp_pmx["initialSync"]["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, sman) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{synced_cid}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sfiles = sman["files"].as_array().unwrap();
+        assert!(
+            !sfiles
+                .iter()
+                .any(|f| f["relPath"] == "pmx_exact_restore_manifest.json"),
+            "pmx_exact_restore_manifest.json leaked into assembled branch commit: {sfiles:?}"
+        );
+
+        // 7. recipe.mode == "file_overlay" resolves effectiveComposeMode == "file_overlay" when composeMode is auto
+        let (st, comp_ov) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{var_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "ov-recipe",
+                "baseAssetId": var_id,
+                "baseBranchName": "main",
+                "branchRole": "source",
+                "composeMode": "auto",
+                "createBranchFromBase": true,
+                "fromCommitId": src_cid,
+                "runInitialSync": false,
+                "recipe": {
+                    "schemaVersion": 1,
+                    "mode": "file_overlay",
+                    "baseSlot": "body"
+                },
+                "slots": [{
+                    "slot": "hair",
+                    "ordinal": 0,
+                    "sourceKind": "part_asset",
+                    "targetAssetId": part_aid,
+                    "targetBranchName": "main",
+                    "trackingMode": "follow_branch",
+                    "enabled": true
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{comp_ov}");
+        let ov_comp_id = comp_ov["id"].as_str().unwrap().to_string();
+        let (st, prev_ov) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{ov_comp_id}/preview-sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{prev_ov}");
+        assert_eq!(prev_ov["effectiveComposeMode"], "file_overlay", "{prev_ov}");
+
+        // 8. Desktop verify-assembly on PMX-only commit succeeds via pure-Rust pmx-consistency-v1 fallback
+        let (st, pmx_verify) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/commits/{src_cid}/verify-assembly"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pmx_verify}");
+        assert_eq!(pmx_verify["engine"], "pmx-consistency-v1");
+        assert_eq!(pmx_verify["passed"], true);
     }
 }

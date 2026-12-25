@@ -481,6 +481,7 @@ pub fn build_branch_composition_summary(
         last_synced_branch_commit_id: comp.last_synced_branch_commit_id.clone(),
         branch_role: comp.branch_role,
         compose_mode: comp.compose_mode,
+        recipe: comp.recipe.clone(),
         auto_sync: effective_auto_sync,
         preserve_local_overlays: comp.preserve_local_overlays,
         drift_status,

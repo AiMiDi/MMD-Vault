@@ -619,6 +619,27 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
+            if method == "GET" and self.path == "/api/v2/parts/slots":
+                default_slots = [
+                    {"key": "body", "label": "素体", "role": "base", "keywords": ["body"], "defaultDrawOrder": 10, "builtin": True},
+                    {"key": "head", "label": "头/脸", "role": "exclusive", "keywords": ["head", "face"], "defaultDrawOrder": 20, "builtin": True},
+                    {"key": "hair", "label": "发型", "role": "exclusive", "keywords": ["hair"], "defaultDrawOrder": 60, "builtin": True},
+                ]
+                stored = getattr(state, "part_slots", None) or list(default_slots)
+                self._send_json(200, {"slots": stored, "defaults": default_slots})
+                return
+
+            if method == "PUT" and self.path == "/api/v2/parts/slots":
+                saved_slots = list((body or {}).get("slots") or [])
+                state.part_slots = saved_slots
+                default_slots = [
+                    {"key": "body", "label": "素体", "role": "base", "keywords": ["body"], "defaultDrawOrder": 10, "builtin": True},
+                    {"key": "head", "label": "头/脸", "role": "exclusive", "keywords": ["head", "face"], "defaultDrawOrder": 20, "builtin": True},
+                    {"key": "hair", "label": "发型", "role": "exclusive", "keywords": ["hair"], "defaultDrawOrder": 60, "builtin": True},
+                ]
+                self._send_json(200, {"slots": saved_slots, "defaults": default_slots})
+                return
+
             if method == "GET" and self.path.startswith("/api/v2/parts"):
                 self._send_json(
                     200,
@@ -708,26 +729,73 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
             if method == "POST" and self.path == "/api/v2/assemblies/build":
                 assert body.get("targetFormat") in ("sources", "pmx", "blend")
                 assert body.get("outfitCommitId") or body.get("resolveRequest")
+                asm_resp: Dict[str, Any] = {
+                    "jobId": "job-asm-1",
+                    "status": "succeeded",
+                    "targetFormat": body["targetFormat"],
+                    "downloadUrl": "/api/v2/downloads/dl-asm-1/content",
+                    "outputAssetId": None,
+                    "outputCommitId": None,
+                    "verificationReport": {
+                        "ok": True,
+                        "engine": "blender-5.3.1",
+                        "vertexCount": 78850,
+                        "boneCount": 267,
+                        "materialCount": 27,
+                        "missingTextures": [],
+                        "warnings": [],
+                        "errors": [],
+                        "physicsVerified": False,
+                    },
+                }
+                if "recipe" in body:
+                    asm_resp["recipe"] = body["recipe"]
+                self._send_json(200, asm_resp)
+                return
+
+            if method == "POST" and self.path == "/api/v2/commits/c-2/verify-assembly":
                 self._send_json(
                     200,
                     {
-                        "jobId": "job-asm-1",
-                        "status": "succeeded",
-                        "targetFormat": body["targetFormat"],
-                        "downloadUrl": "/api/v2/downloads/dl-asm-1/content",
-                        "outputAssetId": None,
-                        "outputCommitId": None,
-                        "verificationReport": {
-                            "ok": True,
-                            "engine": "blender-5.3.1",
-                            "vertexCount": 78850,
-                            "boneCount": 267,
-                            "materialCount": 27,
-                            "missingTextures": [],
-                            "warnings": [],
-                            "errors": [],
-                            "physicsVerified": False,
+                        "schemaVersion": 1,
+                        "passed": True,
+                        "ok": True,
+                        "engine": "blender-consistency-v1",
+                        "blenderVersion": "5.0.1",
+                        "blendPath": "source/model.blend",
+                        "summary": {
+                            "meshCount": 3,
+                            "armatureCount": 1,
+                            "totalVertices": 42000,
+                            "totalFaces": 38000,
+                            "totalShapeKeys": 24,
+                            "totalBones": 180,
+                            "totalUvLayers": 3,
+                            "totalVertexGroups": 96,
                         },
+                        "driversChecked": 12,
+                        "brokenDrivers": [],
+                        "shapeKeyErrors": [],
+                        "poseChecks": [
+                            {"boneName": b, "angleDeg": 25.0, "passed": True, "nanVertices": 0}
+                            for b in ((body or {}).get("poseTestBones") or ["頭"])
+                        ],
+                        "referenceParity": {
+                            "referencePath": (body or {}).get("referenceBlendPath") or "ref.blend",
+                            "vertexCountMatch": True,
+                            "topologyMatch": True,
+                            "uvMatch": True,
+                            "weightMatch": True,
+                            "shapeKeyMatch": True,
+                            "driverMatch": True,
+                            "maxVertexDelta": 1e-6,
+                            "tolerance": (body or {}).get("maxVertexDelta", 1e-4),
+                            "mismatches": [],
+                        }
+                        if (body or {}).get("referenceBlendPath") or (body or {}).get("referenceCommitId")
+                        else None,
+                        "warnings": [],
+                        "errors": [],
                     },
                 )
                 return
@@ -1354,6 +1422,7 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                         "driftStatus": "up_to_date",
                         "outdatedSlots": [],
                         "slots": body.get("slots", []),
+                        **({"recipe": body["recipe"]} if "recipe" in body else {}),
                     },
                 )
                 return
@@ -1517,6 +1586,7 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                         ]
                         if (body or {}).get("cascadeAutoSync", True)
                         else [],
+                        **({"overrideRecipe": body["overrideRecipe"]} if "overrideRecipe" in (body or {}) else {}),
                     },
                 )
                 return
@@ -1704,8 +1774,10 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "generate_commit_preview_glb",
         "list_saved_assemblies",
         "update_part_binding",
+        "manage_part_slots",
+        "verify_assembly_consistency",
     }
-    assert len(tools) == 52
+    assert len(tools) == 54
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1844,7 +1916,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 52
+    assert len(json.loads(lines[1])["result"]["tools"]) == 54
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -3749,3 +3821,333 @@ def test_mvault_cli_shadow_and_glb_preview_subcommands(mock_api):
     assert ("POST", "/api/v2/branch-compositions/comp-shadow/mark-synced") in seen
     assert ("GET", "/api/v2/commits/c-2/preview-sources") in seen
     assert ("POST", "/api/v2/commits/c-2/preview-glb") in seen
+
+
+def test_mcp_custom_slots_manage_slots_verify_assembly_and_recipes(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    def call_tool(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = call_raw(req_id, name, args)
+        assert "result" in resp, resp
+        assert resp["result"]["isError"] is False, resp["result"]["content"][0]["text"]
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. Verify search_parts & update_part_binding schemas have NO hardcoded slot enum
+    tools = mcp.handle_message({"jsonrpc": "2.0", "id": 1200, "method": "tools/list"})["result"]["tools"]
+    tools_by_name = {t["name"]: t for t in tools}
+    assert "enum" not in tools_by_name["search_parts"]["inputSchema"]["properties"]["slot"]
+    assert "enum" not in tools_by_name["update_part_binding"]["inputSchema"]["properties"]["slot"]
+
+    # 2. manage_part_slots list + save + validation
+    listed = call_tool(1201, "manage_part_slots", {"action": "list"})
+    assert any(s["key"] == "head" for s in listed["slots"])
+
+    saved = call_tool(
+        1202,
+        "manage_part_slots",
+        {
+            "action": "save",
+            "slots": [
+                {"key": "body", "label": "素体", "role": "base", "keywords": ["Body", "body"]},
+                {"key": "head", "label": "头/脸", "role": "exclusive", "keywords": ["head", "face"]},
+                {"key": "ears", "label": "兽耳", "role": "exclusive", "keywords": ["Ears", "兽耳"], "defaultDrawOrder": 65},
+            ],
+        },
+    )
+    assert any(s["key"] == "ears" for s in saved["slots"])
+    put_slots_body = next(b for m, p, b in reversed(state.requests) if m == "PUT" and p == "/api/v2/parts/slots")
+    assert put_slots_body["slots"][0]["keywords"] == ["body"]  # lowercased & deduplicated
+    assert put_slots_body["slots"][2]["key"] == "ears"
+
+    # Invalid key / duplicate key rejected with -32602
+    assert call_raw(
+        1203,
+        "manage_part_slots",
+        {"action": "save", "slots": [{"key": "BAD KEY!", "label": "Bad", "role": "multi"}]},
+    )["error"]["code"] == -32602
+    assert call_raw(
+        1204,
+        "manage_part_slots",
+        {
+            "action": "save",
+            "slots": [
+                {"key": "ears", "label": "兽耳", "role": "multi"},
+                {"key": "ears", "label": "兽耳2", "role": "multi"},
+            ],
+        },
+    )["error"]["code"] == -32602
+
+    # 3. search_parts & update_part_binding accept custom slot strings ('head', 'ears')
+    call_tool(1205, "search_parts", {"slot": "head", "q": "eye"})
+    call_tool(1206, "search_parts", {"slot": "ears"})
+    seen_paths = [p for m, p, _ in state.requests if m == "GET"]
+    assert any(p.startswith("/api/v2/parts?") and "slot=head" in p for p in seen_paths)
+    assert "/api/v2/parts?slot=ears" in seen_paths
+
+    bound_head = call_tool(1207, "update_part_binding", {"partId": "part-occ-1", "slot": "head"})
+    assert bound_head["slot"] == "head"
+    bound_ears = call_tool(1208, "update_part_binding", {"partId": "part-occ-1", "slot": "ears"})
+    assert bound_ears["slot"] == "ears"
+
+    # 4. verify_assembly_consistency (camelCase + snake_case aliases)
+    v_res = call_tool(
+        1209,
+        "verify_assembly_consistency",
+        {
+            "commitId": "c-2",
+            "referenceBlendPath": r"D:\refs\orig.blend",
+            "poseTestBones": ["頭", "腕.L"],
+            "maxVertexDelta": 0.0002,
+            "checkDrivers": True,
+            "checkShapeKeys": False,
+        },
+    )
+    assert v_res["passed"] is True
+    assert v_res["engine"] == "blender-consistency-v1"
+    assert v_res["referenceParity"]["vertexCountMatch"] is True
+    va_body = next(b for m, p, b in reversed(state.requests) if m == "POST" and p == "/api/v2/commits/c-2/verify-assembly")
+    assert va_body == {
+        "referenceBlendPath": r"D:\refs\orig.blend",
+        "poseTestBones": ["頭", "腕.L"],
+        "maxVertexDelta": 0.0002,
+        "checkDrivers": True,
+        "checkShapeKeys": False,
+    }
+    assert call_raw(1210, "verify_assembly_consistency", {"commitId": "c-2", "maxVertexDelta": -1})["error"]["code"] == -32602
+
+    # 5. Recipe forwarding on configure_branch_composition, build_outfit_assembly, sync_branch_composition
+    sample_recipe = {
+        "schemaVersion": 1,
+        "mode": "exact_restore",
+        "baseSlot": "body",
+        "strictExactRestore": True,
+        "blender": {"armatureMergePolicy": "merge_incremental_bones", "preservePhysicsHelpers": True},
+        "pmx": {"texturePolicy": "preserve_aliases", "displayFramePolicy": "merge_by_name"},
+        "slots": {"ears": {"hideBaseObjects": ["Base_Ear_Dummy"]}},
+    }
+    cfg = call_tool(
+        1211,
+        "configure_branch_composition",
+        {
+            "assetId": "asset-1",
+            "branchName": "custom/ears",
+            "recipe": sample_recipe,
+        },
+    )
+    assert cfg["recipe"]["mode"] == "exact_restore"
+
+    built = call_tool(
+        1212,
+        "build_outfit_assembly",
+        {
+            "name": "Exact Restore Test",
+            "targetFormat": "pmx",
+            "slots": [{"slot": "body", "assetId": "a1", "commitId": "c1"}],
+            "recipe": sample_recipe,
+        },
+    )
+    assert built["recipe"]["mode"] == "exact_restore"
+    assert built["recipe"]["pmx"]["texturePolicy"] == "preserve_aliases"
+
+    synced = call_tool(
+        1213,
+        "sync_branch_composition",
+        {
+            "compositionId": "comp-1",
+            "recipe": {**sample_recipe, "mode": "free_compose"},
+        },
+    )
+    assert synced["overrideRecipe"]["mode"] == "free_compose"
+    sync_body = next(b for m, p, b in reversed(state.requests) if m == "POST" and p == "/api/v2/branch-compositions/comp-1/sync")
+    assert sync_body["overrideRecipe"]["mode"] == "free_compose"
+
+    # Invalid recipe mode rejected with -32602
+    assert call_raw(
+        1214,
+        "build_outfit_assembly",
+        {
+            "name": "Bad",
+            "slots": [{"slot": "body", "assetId": "a1", "commitId": "c1"}],
+            "recipe": {"mode": "invalid_mode"},
+        },
+    )["error"]["code"] == -32602
+
+    # 6. BLOCKING #2 regression: invalid hook filenames rejected on all recipe routes
+    for bad_hook in ("../evil.py", "sub/evil.py", r"C:\evil.py", "evil.sh"):
+        assert call_raw(
+            1215,
+            "configure_branch_composition",
+            {
+                "assetId": "asset-1",
+                "branchName": "custom/bad-hook",
+                "recipe": {"mode": "free_compose", "hooks": {"preMerge": bad_hook}},
+            },
+        )["error"]["code"] == -32602
+        assert call_raw(
+            1216,
+            "build_outfit_assembly",
+            {
+                "name": "Bad Hook",
+                "slots": [{"slot": "body", "assetId": "a1", "commitId": "c1"}],
+                "recipe": {"mode": "free_compose", "hooks": {"postMerge": bad_hook}},
+            },
+        )["error"]["code"] == -32602
+        assert call_raw(
+            1217,
+            "sync_branch_composition",
+            {
+                "compositionId": "comp-1",
+                "recipe": {"mode": "free_compose", "hooks": {"postVerify": bad_hook}},
+            },
+        )["error"]["code"] == -32602
+
+    valid_hook_cfg = call_tool(
+        1218,
+        "configure_branch_composition",
+        {
+            "assetId": "asset-1",
+            "branchName": "custom/ok-hook",
+            "recipe": {"mode": "free_compose", "hooks": {"preMerge": "fix_bones_v1.py"}},
+        },
+    )
+    assert valid_hook_cfg["recipe"]["hooks"]["preMerge"] == "fix_bones_v1.py"
+
+    # 7. NON-BLOCKING #3 regression: update_part_binding normalizes & validates slot keys
+    norm_slot = call_tool(1219, "update_part_binding", {"partId": "part-occ-1", "slot": "  Ears  "})
+    assert norm_slot["slot"] == "ears"
+    for bad_slot in ("BAD KEY!", "../head", "", "a" * 33):
+        assert call_raw(
+            1220,
+            "update_part_binding",
+            {"partId": "part-occ-1", "slot": bad_slot},
+        )["error"]["code"] == -32602
+
+
+def test_mvault_cli_custom_slots_verify_assembly_and_recipes(mock_api, tmp_path: Path):
+    url, state = mock_api
+    mv_script = Path(r"f:\blender\.agents\skills\model-vault\scripts\mvault.py")
+    if not mv_script.is_file():
+        pytest.skip("Workspace skill mvault.py not present")
+
+    def run_mv(*mv_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(mv_script), "--url", url, *mv_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=True,
+        )
+
+    # 1. part-slots list / add / set-json
+    p_list = run_mv("part-slots", "list")
+    assert "head" in p_list.stdout
+    assert "头/脸" in p_list.stdout
+
+    p_add = run_mv(
+        "part-slots",
+        "add",
+        "--key",
+        "ears",
+        "--label",
+        "兽耳",
+        "--role",
+        "exclusive",
+        "--keywords",
+        "ear,ears,兽耳",
+        "--draw-order",
+        "65",
+        "--json",
+    )
+    add_obj = json.loads(p_add.stdout)
+    assert any(s["key"] == "ears" for s in add_obj["slots"])
+
+    slots_file = tmp_path / "slots.json"
+    slots_file.write_text(
+        json.dumps(
+            [{"key": "body", "label": "素体", "role": "base"}, {"key": "tail", "label": "尾巴", "role": "multi"}],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    p_set = run_mv("part-slots", "set-json", str(slots_file), "--json")
+    assert any(s["key"] == "tail" for s in json.loads(p_set.stdout)["slots"])
+
+    # 2. parts-search / part-search / part-bind accept arbitrary custom slot strings
+    run_mv("parts-search", "--slot", "head", "--json")
+    run_mv("part-search", "--slot", "ears", "--json")
+    p_pb = run_mv("part-bind", "part-occ-1", "--slot", "head", "--review-state", "confirmed", "--json")
+    assert json.loads(p_pb.stdout)["slot"] == "head"
+
+    # 3. verify-assembly
+    p_va = run_mv(
+        "verify-assembly",
+        "c-2",
+        "--reference-blend",
+        r"D:\refs\orig.blend",
+        "--pose-bones",
+        "頭,腕.L",
+        "--max-vertex-delta",
+        "0.0005",
+    )
+    assert "[PASS] 装配一致性验收" in p_va.stdout
+    assert "blender-consistency-v1" in p_va.stdout
+    assert "vertexMatch=True" in p_va.stdout
+
+    # 4. --recipe-json / --assembly-mode on branch-bind, branch-sync, outfit-build
+    recipe_file = tmp_path / "recipe.json"
+    recipe_file.write_text(
+        json.dumps({"schemaVersion": 1, "mode": "exact_restore", "baseSlot": "body"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    p_bb = run_mv(
+        "branch-bind",
+        "asset-1",
+        "custom/exact",
+        "--recipe-json",
+        str(recipe_file),
+        "--json",
+    )
+    assert json.loads(p_bb.stdout)["recipe"]["mode"] == "exact_restore"
+
+    p_bs = run_mv(
+        "branch-sync",
+        "comp-1",
+        "--assembly-mode",
+        "free_compose",
+        "--json",
+    )
+    assert json.loads(p_bs.stdout)["overrideRecipe"]["mode"] == "free_compose"
+
+    p_ob = run_mv(
+        "outfit-build",
+        "--name",
+        "Exact Build",
+        "--slot",
+        "body:a1:c1",
+        "--format",
+        "pmx",
+        "--recipe-json",
+        str(recipe_file),
+        "--json",
+    )
+    assert json.loads(p_ob.stdout)["recipe"]["mode"] == "exact_restore"
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("GET", "/api/v2/parts/slots") in seen
+    assert ("PUT", "/api/v2/parts/slots") in seen
+    assert ("POST", "/api/v2/commits/c-2/verify-assembly") in seen
+    assert ("PATCH", "/api/v2/parts/part-occ-1/binding") in seen

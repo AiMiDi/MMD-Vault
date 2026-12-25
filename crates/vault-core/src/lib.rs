@@ -391,6 +391,120 @@ impl VaultEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_branch_composition_with_recipe(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        branch_role: BranchRole,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        recipe: Option<&AssemblyRecipeV1>,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        self.db.upsert_branch_composition_with_recipe(
+            asset_id,
+            branch_name,
+            base_asset_id,
+            base_branch_name,
+            branch_role,
+            compose_mode,
+            auto_sync,
+            preserve_local_overlays,
+            recipe,
+            slots,
+        )
+    }
+
+    pub fn update_branch_composition_recipe(
+        &self,
+        composition_id: &str,
+        recipe: Option<&AssemblyRecipeV1>,
+    ) -> VaultResult<BranchCompositionRecord> {
+        self.db
+            .update_branch_composition_recipe(composition_id, recipe)
+    }
+
+    pub fn upsert_synced_branch_composition(
+        &self,
+        input: &SyncedBranchCompositionInput,
+    ) -> VaultResult<(
+        BranchCompositionRecord,
+        Vec<BranchCompositionSlotRecord>,
+        Vec<String>,
+    )> {
+        self.db.upsert_synced_branch_composition(input)
+    }
+
+    pub fn get_part_slot_registry(&self) -> VaultResult<Vec<PartSlotDefinition>> {
+        self.db.get_part_slot_registry()
+    }
+
+    pub fn save_part_slot_registry(
+        &self,
+        slots: &[PartSlotDefinition],
+    ) -> VaultResult<Vec<PartSlotDefinition>> {
+        self.db.save_part_slot_registry(slots)
+    }
+
+    pub fn list_assembly_slots_for_commit(
+        &self,
+        owner_commit_id: &str,
+    ) -> VaultResult<Vec<AssemblySlotRecord>> {
+        self.db.list_assembly_slots_for_commit(owner_commit_id)
+    }
+
+    pub fn replace_assembly_slots_for_commit(
+        &self,
+        owner_commit_id: &str,
+        slots: &[AssemblySlotRecord],
+    ) -> VaultResult<()> {
+        self.db
+            .replace_assembly_slots_for_commit(owner_commit_id, slots)
+    }
+
+    pub fn replace_commit_dependencies_for_commit(
+        &self,
+        owner_commit_id: &str,
+        deps: &[DependencyRecord],
+    ) -> VaultResult<()> {
+        self.db
+            .replace_commit_dependencies_for_commit(owner_commit_id, deps)
+    }
+
+    pub fn part_occurrence_exists(&self, occurrence_id: &str) -> VaultResult<bool> {
+        self.db.part_occurrence_exists(occurrence_id)
+    }
+
+    pub fn commit_exists(&self, commit_id: &str) -> VaultResult<bool> {
+        self.db.commit_exists(commit_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_asset_id_by_commit_or_names(
+        &self,
+        preferred_id: &str,
+        asset_kind: &str,
+        asset_name: &str,
+        character_name: Option<&str>,
+        skin_name: Option<&str>,
+        variant_name: Option<&str>,
+        hint_commit_id: Option<&str>,
+    ) -> VaultResult<Option<String>> {
+        self.db.resolve_asset_id_by_commit_or_names(
+            preferred_id,
+            asset_kind,
+            asset_name,
+            character_name,
+            skin_name,
+            variant_name,
+            hint_commit_id,
+        )
+    }
+
     pub fn get_branch_composition(
         &self,
         composition_id: &str,
@@ -4457,5 +4571,587 @@ mod tests {
         assert!(!engine.delete_blob_preview_glb(&live_blend_hash).unwrap());
         assert!(engine.list_all_blob_preview_glbs().unwrap().is_empty());
         let _ = v_dead;
+    }
+
+    #[test]
+    fn part_slot_registry_defaults_validation_and_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = VaultEngine::open(tmp.path()).unwrap();
+
+        // Key must be protected from generic AppSettings read/write
+        assert!(VaultDb::is_protected_internal_setting_key(
+            VaultDb::PART_SLOT_REGISTRY_SETTING_KEY
+        ));
+
+        let defaults = engine.get_part_slot_registry().unwrap();
+        assert_eq!(defaults.len(), 11);
+        let body = defaults.iter().find(|s| s.key == "body").unwrap();
+        let head = defaults.iter().find(|s| s.key == "head").unwrap();
+        let other = defaults.iter().find(|s| s.key == "other").unwrap();
+        assert_eq!(body.role, PartSlotRole::Base);
+        assert_eq!(head.role, PartSlotRole::Exclusive);
+        assert_eq!(other.role, PartSlotRole::Multi);
+        assert!(body.builtin && head.builtin && other.builtin);
+        assert!(!body.keywords.iter().any(|k| k == "face" || k == "eye"));
+        assert!(head.keywords.iter().any(|k| k == "face"));
+        assert!(head.keywords.iter().any(|k| k == "eye"));
+
+        // Custom slot + trying to drop built-ins & change body role without another base
+        let custom = vec![
+            PartSlotDefinition {
+                key: "  Ears ".to_string(),
+                label: " 兽耳 ".to_string(),
+                role: PartSlotRole::Multi,
+                keywords: vec!["Ear".to_string(), "ear".to_string(), "".to_string(), "兽耳".to_string()],
+                default_draw_order: 65,
+                builtin: true, // must be forced false
+            },
+            PartSlotDefinition {
+                key: "body".to_string(),
+                label: "基础素体".to_string(),
+                role: PartSlotRole::Exclusive, // must revert to Base since no other base exists
+                keywords: vec!["body".to_string()],
+                default_draw_order: 10,
+                builtin: false, // must be forced true
+            },
+        ];
+        let saved = engine.save_part_slot_registry(&custom).unwrap();
+        assert_eq!(saved.len(), 12); // custom + 11 built-ins re-merged
+        let ears = saved.iter().find(|s| s.key == "ears").unwrap();
+        assert!(!ears.builtin);
+        assert_eq!(ears.label, "兽耳");
+        assert_eq!(ears.keywords, vec!["ear".to_string(), "兽耳".to_string()]);
+        let saved_body = saved.iter().find(|s| s.key == "body").unwrap();
+        assert!(saved_body.builtin);
+        assert_eq!(saved_body.role, PartSlotRole::Base);
+        assert!(saved.iter().any(|s| s.key == "other"));
+
+        // Verify generic AppSettings ignores part_slot_registry
+        let mut settings = AppSettings::default();
+        settings.extra.insert(
+            VaultDb::PART_SLOT_REGISTRY_SETTING_KEY.to_string(),
+            "[]".to_string(),
+        );
+        engine.db().save_app_settings(&settings).unwrap();
+        let loaded = engine.db().load_app_settings(&AppSettings::default()).unwrap();
+        assert!(!loaded
+            .extra
+            .contains_key(VaultDb::PART_SLOT_REGISTRY_SETTING_KEY));
+        assert_eq!(engine.get_part_slot_registry().unwrap().len(), 12);
+
+        // Reject invalid keys and duplicate keys
+        assert!(engine
+            .save_part_slot_registry(&[PartSlotDefinition {
+                key: "../bad".to_string(),
+                label: "Bad".to_string(),
+                role: PartSlotRole::Multi,
+                keywords: vec![],
+                default_draw_order: 1,
+                builtin: false,
+            }])
+            .is_err());
+        assert!(engine
+            .save_part_slot_registry(&[
+                PartSlotDefinition {
+                    key: "dup".to_string(),
+                    label: "A".to_string(),
+                    role: PartSlotRole::Multi,
+                    keywords: vec![],
+                    default_draw_order: 1,
+                    builtin: false,
+                },
+                PartSlotDefinition {
+                    key: "DUP".to_string(),
+                    label: "B".to_string(),
+                    role: PartSlotRole::Multi,
+                    keywords: vec![],
+                    default_draw_order: 2,
+                    builtin: false,
+                },
+            ])
+            .is_err());
+    }
+
+    #[test]
+    fn assembly_recipe_hook_validation_and_composition_round_trip() {
+        // Hook filename validation
+        assert!(is_valid_assembly_hook_filename("fix_rig.py"));
+        assert!(is_valid_assembly_hook_filename("A0-hook_1.py"));
+        assert!(!is_valid_assembly_hook_filename("../evil.py"));
+        assert!(!is_valid_assembly_hook_filename("sub/hook.py"));
+        assert!(!is_valid_assembly_hook_filename("sub\\hook.py"));
+        assert!(!is_valid_assembly_hook_filename("C:hook.py"));
+        assert!(!is_valid_assembly_hook_filename("hook.txt"));
+        assert!(!is_valid_assembly_hook_filename("_leading.py"));
+        assert!(!is_valid_assembly_hook_filename("bad hook.py"));
+        let mut bad_hooks = AssemblyHooksRecipe::default();
+        bad_hooks.post_merge = Some("../escape.py".to_string());
+        assert!(validate_assembly_hooks(&bad_hooks).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = VaultEngine::open(tmp.path()).unwrap();
+        let ch = engine
+            .db()
+            .upsert_character("TestChar", None, None, None)
+            .unwrap();
+        let skin = engine
+            .db()
+            .upsert_skin(&ch.id, "Base", None, None)
+            .unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(
+                &skin.id,
+                "Default",
+                &tmp.path().to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (v1, _) = engine
+            .create_version(CreateVersionInput {
+                variant_id: var.id.clone(),
+                parent_version_id: None,
+                branch_name: Some("main".to_string()),
+                version_label: Some("v1".to_string()),
+                message: "init".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![],
+            })
+            .unwrap();
+
+        let mut bone_remap = std::collections::BTreeMap::new();
+        bone_remap.insert("OldBone".to_string(), "NewBone".to_string());
+        let mut slot_overrides = std::collections::BTreeMap::new();
+        slot_overrides.insert(
+            "hair".to_string(),
+            SlotAssemblyOverride {
+                hide_base_objects: vec!["BaseHair".to_string()],
+                strip_base_materials: vec!["Mat_Hair".to_string()],
+                armature_merge_policy: Some(ArmatureMergePolicy::RebindOnly),
+                bone_remap_map: bone_remap.clone(),
+                allow_texture_rewrite: Some(false),
+                overlay_paths: vec!["hair_flow.png".to_string()],
+                extra_options: std::collections::BTreeMap::new(),
+            },
+        );
+        let recipe = AssemblyRecipeV1 {
+            schema_version: 1,
+            mode: AssemblyRecipeMode::ExactRestore,
+            base_slot: "body".to_string(),
+            strict_exact_restore: true,
+            blender: Some(BlenderAssemblyRecipe {
+                armature_merge_policy: ArmatureMergePolicy::MergeIncrementalBones,
+                hide_base_objects: vec!["OldTop".to_string()],
+                bone_remap_map: bone_remap,
+                preserve_physics_helpers: true,
+                verify: Some(BlenderVerifyRecipe {
+                    check_drivers: true,
+                    check_shape_keys: true,
+                    pose_test_bones: vec!["arm_L".to_string()],
+                    reference_blend_path: Some("ref.blend".to_string()),
+                    max_vertex_delta: Some(1e-4),
+                }),
+            }),
+            pmx: Some(PmxAssemblyRecipe {
+                material_draw_order: vec!["slot:body".to_string(), "slot:hair".to_string()],
+                model_info: Some(PmxModelInfoRecipe {
+                    preserve_from_base: true,
+                    name_jp: Some("测试模型".to_string()),
+                    ..Default::default()
+                }),
+                texture_policy: PmxTexturePolicy::PreserveAliases,
+                display_frame_policy: PmxDisplayFramePolicy::MergeByName,
+                extra_asset_paths: vec!["hair_flow.png".to_string()],
+            }),
+            slots: slot_overrides,
+            hooks: Some(AssemblyHooksRecipe {
+                pre_merge: Some("prep.py".to_string()),
+                post_merge: None,
+                post_verify: Some("verify_hook.py".to_string()),
+            }),
+        };
+
+        let (comp, _) = engine
+            .upsert_branch_composition_with_recipe(
+                &var.id,
+                "exact-exp",
+                &var.id,
+                "main",
+                BranchRole::Source,
+                BranchComposeMode::PmxAssemble,
+                false,
+                true,
+                Some(&recipe),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(comp.recipe.as_ref(), Some(&recipe));
+
+        // Legacy upsert without recipe parameter must preserve existing recipe_json
+        let (comp_after_legacy, _) = engine
+            .upsert_branch_composition_with_role(
+                &var.id,
+                "exact-exp",
+                &var.id,
+                "main",
+                BranchRole::Source,
+                BranchComposeMode::PmxAssemble,
+                true,
+                true,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(comp_after_legacy.recipe.as_ref(), Some(&recipe));
+        assert!(comp_after_legacy.auto_sync);
+
+        // Summary also exposes recipe
+        let summary = engine.get_branch_composition_summary(&comp.id).unwrap();
+        assert_eq!(summary.recipe.as_ref(), Some(&recipe));
+
+        // Verify JSON casing is camelCase / snake_case as frozen in #98
+        let val = serde_json::to_value(&recipe).unwrap();
+        assert_eq!(val["schemaVersion"], 1);
+        assert_eq!(val["mode"], "exact_restore");
+        assert_eq!(val["baseSlot"], "body");
+        assert_eq!(val["strictExactRestore"], true);
+        assert_eq!(val["pmx"]["texturePolicy"], "preserve_aliases");
+        assert_eq!(val["pmx"]["displayFramePolicy"], "merge_by_name");
+        assert_eq!(val["blender"]["armatureMergePolicy"], "merge_incremental_bones");
+
+        // Consistency report DTO serde round-trip
+        let report = AssemblyConsistencyReport {
+            schema_version: 1,
+            passed: true,
+            engine: "blender-consistency-v1".to_string(),
+            blender_version: "4.2.0".to_string(),
+            blend_path: "out.blend".to_string(),
+            summary: AssemblyConsistencySummary {
+                mesh_count: 2,
+                total_vertices: 1000,
+                ..Default::default()
+            },
+            meshes: vec![AssemblyMeshConsistencyItem {
+                object_name: "Body".to_string(),
+                vertex_count: 600,
+                ..Default::default()
+            }],
+            drivers_checked: 3,
+            broken_drivers: vec![BrokenDriverItem {
+                owner: "Face".to_string(),
+                data_path: "key_blocks[\"Blink\"].value".to_string(),
+                expression: "var".to_string(),
+                reason: "missing target".to_string(),
+            }],
+            shape_key_errors: vec![],
+            pose_checks: vec![PoseCheckResult {
+                bone_name: "arm_L".to_string(),
+                angle_deg: 45.0,
+                passed: true,
+                nan_vertices: 0,
+                rest_radius: 1.0,
+                posed_radius: 1.2,
+                error: None,
+            }],
+            reference_parity: Some(ReferenceParityReport {
+                reference_path: "ref.blend".to_string(),
+                vertex_count_match: true,
+                topology_match: true,
+                uv_match: true,
+                weight_match: true,
+                shape_key_match: true,
+                driver_match: true,
+                max_vertex_delta: 0.0,
+                tolerance: 1e-4,
+                mismatches: vec![],
+            }),
+            missing_objects: vec![],
+            missing_images: vec![],
+            missing_libraries: vec![],
+            warnings: vec![],
+            errors: vec![],
+        };
+        let rjson = serde_json::to_string(&report).unwrap();
+        let reparsed: AssemblyConsistencyReport = serde_json::from_str(&rjson).unwrap();
+        assert_eq!(reparsed, report);
+
+        // Keep v1 alive/used
+        assert!(engine.commit_exists(&v1.id).unwrap());
+    }
+
+    #[test]
+    fn composition_sync_db_helpers_fk_safety_and_stale_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = VaultEngine::open(tmp.path()).unwrap();
+        let ch = engine
+            .db()
+            .upsert_character("SyncChar", None, None, None)
+            .unwrap();
+        let skin = engine
+            .db()
+            .upsert_skin(&ch.id, "SkinA", None, None)
+            .unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(
+                &skin.id,
+                "VarA",
+                &tmp.path().to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (v1, _) = engine
+            .create_version(CreateVersionInput {
+                variant_id: var.id.clone(),
+                parent_version_id: None,
+                branch_name: Some("main".to_string()),
+                version_label: Some("v1".to_string()),
+                message: "base".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![],
+            })
+            .unwrap();
+
+        // Asset resolution via hint_commit_id and model names
+        let resolved_by_hint = engine
+            .resolve_asset_id_by_commit_or_names(
+                "non-existent-id",
+                "model",
+                "ignored",
+                None,
+                None,
+                None,
+                Some(&v1.id),
+            )
+            .unwrap();
+        assert_eq!(resolved_by_hint.as_deref(), Some(var.id.as_str()));
+
+        let resolved_by_names = engine
+            .resolve_asset_id_by_commit_or_names(
+                "non-existent-id",
+                "model",
+                "ignored",
+                Some("SyncChar"),
+                Some("SkinA"),
+                Some("VarA"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(resolved_by_names.as_deref(), Some(var.id.as_str()));
+
+        assert!(!engine.part_occurrence_exists("missing-occ").unwrap());
+        assert!(!engine.commit_exists("missing-commit").unwrap());
+
+        // First sync with missing commit/occurrence refs stores NULL + warnings (no FK failure)
+        let sync_in = SyncedBranchCompositionInput {
+            asset_id: var.id.clone(),
+            branch_name: "alt-outfit".to_string(),
+            base_asset_id: var.id.clone(),
+            base_branch_name: "main".to_string(),
+            branch_role: BranchRole::Source,
+            compose_mode: BranchComposeMode::Auto,
+            auto_sync: false,
+            preserve_local_overlays: true,
+            recipe: Some(AssemblyRecipeV1::default()),
+            last_synced_base_commit_id: Some(v1.id.clone()),
+            last_synced_branch_commit_id: Some(v1.id.clone()),
+            last_sync_status: "synced".to_string(),
+            last_sync_message: "ok".to_string(),
+            last_sync_report: None,
+            updated_at: None,
+            slots: vec![BranchCompositionSlotInput {
+                slot: "hair".to_string(),
+                ordinal: 0,
+                source_kind: BranchSlotSourceKind::PartOccurrence,
+                target_asset_id: Some("missing-asset".to_string()),
+                pinned_commit_id: Some("missing-commit".to_string()),
+                part_occurrence_id: Some("missing-occ".to_string()),
+                ..Default::default()
+            }],
+            force_overwrite: false,
+        };
+        let (c1, s1, w1) = engine.upsert_synced_branch_composition(&sync_in).unwrap();
+        assert_eq!(c1.last_synced_base_commit_id.as_deref(), Some(v1.id.as_str()));
+        assert_eq!(c1.last_synced_branch_commit_id.as_deref(), Some(v1.id.as_str()));
+        assert_eq!(s1.len(), 1);
+        assert!(s1[0].target_asset_id.is_none());
+        assert!(s1[0].pinned_commit_id.is_none());
+        assert!(s1[0].part_occurrence_id.is_none());
+        assert!(w1.len() >= 3);
+
+        // Second sync with NULL branch commit and force_overwrite=false preserves receiver pointers
+        let stale_in = SyncedBranchCompositionInput {
+            last_synced_base_commit_id: None,
+            last_synced_branch_commit_id: None,
+            last_sync_status: "idle".to_string(),
+            last_sync_message: "".to_string(),
+            force_overwrite: false,
+            ..sync_in.clone()
+        };
+        let (c2, _, w2) = engine.upsert_synced_branch_composition(&stale_in).unwrap();
+        assert_eq!(c2.id, c1.id); // natural key upsert preserves UUID!
+        assert_eq!(c2.last_synced_branch_commit_id.as_deref(), Some(v1.id.as_str()));
+        assert_eq!(c2.last_sync_status, "synced");
+        assert!(w2.iter().any(|w| w.contains("preserved receiver sync pointers")));
+
+        // Third sync with force_overwrite=true clears pointers
+        let force_in = SyncedBranchCompositionInput {
+            force_overwrite: true,
+            ..stale_in
+        };
+        let (c3, _, _) = engine.upsert_synced_branch_composition(&force_in).unwrap();
+        assert_eq!(c3.id, c1.id);
+        assert!(c3.last_synced_branch_commit_id.is_none());
+
+        // Transactional assembly slot + dependency replacement helpers
+        let asm_slot = AssemblySlotRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner_commit_id: v1.id.clone(),
+            slot: "body".to_string(),
+            ordinal: 0,
+            target_asset_id: var.id.clone(),
+            target_commit_id: v1.id.clone(),
+            parameters: serde_json::json!({"hideBaseObjects": []}),
+        };
+        engine
+            .replace_assembly_slots_for_commit(&v1.id, &[asm_slot])
+            .unwrap();
+        let listed_slots = engine.list_assembly_slots_for_commit(&v1.id).unwrap();
+        assert_eq!(listed_slots.len(), 1);
+        assert_eq!(listed_slots[0].slot, "body");
+
+        let dep = DependencyRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner_commit_id: v1.id.clone(),
+            target_asset_id: var.id.clone(),
+            target_commit_id: v1.id.clone(),
+            role: "base".to_string(),
+            required: true,
+            rel_path_override: None,
+            notes: "synced".to_string(),
+        };
+        engine
+            .replace_commit_dependencies_for_commit(&v1.id, &[dep])
+            .unwrap();
+        assert_eq!(engine.db().list_commit_dependencies(&v1.id).unwrap().len(), 1);
+
+        // Older updated_at must preserve newer receiver sync pointers (unless force_overwrite=true)
+        let (v2, _) = engine
+            .create_version(CreateVersionInput {
+                variant_id: var.id.clone(),
+                parent_version_id: Some(v1.id.clone()),
+                branch_name: Some("main".to_string()),
+                version_label: Some("v2".to_string()),
+                message: "newer".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![],
+            })
+            .unwrap();
+        let newer_in = SyncedBranchCompositionInput {
+            last_synced_base_commit_id: Some(v2.id.clone()),
+            last_synced_branch_commit_id: Some(v2.id.clone()),
+            last_sync_status: "synced".to_string(),
+            last_sync_message: "newer-ok".to_string(),
+            updated_at: Some("2026-12-25T10:00:00Z".to_string()),
+            force_overwrite: false,
+            ..sync_in.clone()
+        };
+        let (c_new, _, _) = engine.upsert_synced_branch_composition(&newer_in).unwrap();
+        assert_eq!(c_new.last_synced_branch_commit_id.as_deref(), Some(v2.id.as_str()));
+        assert_eq!(c_new.updated_at, "2026-12-25T10:00:00Z");
+
+        let older_in = SyncedBranchCompositionInput {
+            last_synced_base_commit_id: Some(v1.id.clone()),
+            last_synced_branch_commit_id: Some(v1.id.clone()),
+            last_sync_status: "conflict".to_string(),
+            last_sync_message: "older-msg".to_string(),
+            updated_at: Some("2026-12-25T09:00:00Z".to_string()),
+            force_overwrite: false,
+            ..sync_in.clone()
+        };
+        let (c_kept, _, w_older) = engine.upsert_synced_branch_composition(&older_in).unwrap();
+        assert_eq!(c_kept.last_synced_base_commit_id.as_deref(), Some(v2.id.as_str()));
+        assert_eq!(c_kept.last_synced_branch_commit_id.as_deref(), Some(v2.id.as_str()));
+        assert_eq!(c_kept.last_sync_status, "synced");
+        assert_eq!(c_kept.last_sync_message, "newer-ok");
+        assert_eq!(c_kept.updated_at, "2026-12-25T10:00:00Z");
+        assert!(w_older.iter().any(|w| w.contains("older than existing updatedAt")));
+
+        let older_forced = SyncedBranchCompositionInput {
+            force_overwrite: true,
+            ..older_in
+        };
+        let (c_forced, _, _) = engine.upsert_synced_branch_composition(&older_forced).unwrap();
+        assert_eq!(c_forced.last_synced_branch_commit_id.as_deref(), Some(v1.id.as_str()));
+        assert_eq!(c_forced.last_sync_status, "conflict");
+
+        // update_part_binding normalizes & validates slot key
+        let occ = PartOccurrenceRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            asset_id: var.id.clone(),
+            commit_id: v1.id.clone(),
+            file_id: "f1".to_string(),
+            file_hash: "h1".to_string(),
+            source_format: "pmx".to_string(),
+            name: "FoxEars".to_string(),
+            slot: "other".to_string(),
+            locator_json: "{}".to_string(),
+            fingerprint: "fp1".to_string(),
+            vertex_count: 10,
+            face_count: 5,
+            materials: vec![],
+            textures: vec![],
+            bones: vec![],
+            dependencies: vec![],
+            confidence: 0.9,
+            needs_review: false,
+            warnings: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        engine
+            .db()
+            .upsert_part_occurrence_preserving_bindings(&occ)
+            .unwrap();
+        let err = engine
+            .db()
+            .update_part_binding(
+                &occ.id,
+                UpdatePartBindingInput {
+                    slot: Some("../Bad!".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("INVALID_SLOT_KEY"), "unexpected err: {err}");
+        let updated = engine
+            .db()
+            .update_part_binding(
+                &occ.id,
+                UpdatePartBindingInput {
+                    slot: Some("  Ears_01 ".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.slot, "ears_01");
     }
 }

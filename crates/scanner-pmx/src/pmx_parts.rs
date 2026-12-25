@@ -11,12 +11,15 @@ use crate::pmx_codec::{parse_full_pmx_bytes, parse_full_pmx_file, FullPmxDocumen
 #[serde(rename_all = "camelCase")]
 pub enum PartSlot {
     Body,
+    Head,
     Hair,
     Top,
     Bottom,
     Outfit,
     Shoes,
     Accessory,
+    Material,
+    Physics,
     Other,
 }
 
@@ -24,15 +27,146 @@ impl PartSlot {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Body => "body",
+            Self::Head => "head",
             Self::Hair => "hair",
             Self::Top => "top",
             Self::Bottom => "bottom",
             Self::Outfit => "outfit",
             Self::Shoes => "shoes",
             Self::Accessory => "accessory",
+            Self::Material => "material",
+            Self::Physics => "physics",
             Self::Other => "other",
         }
     }
+
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "body" => Self::Body,
+            "head" => Self::Head,
+            "hair" => Self::Hair,
+            "top" => Self::Top,
+            "bottom" => Self::Bottom,
+            "outfit" => Self::Outfit,
+            "shoes" => Self::Shoes,
+            "accessory" => Self::Accessory,
+            "material" => Self::Material,
+            "physics" => Self::Physics,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotClassificationRule {
+    pub key: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+const BUILTIN_SPECIFICITY_ORDER: &[&str] = &[
+    "hair",
+    "shoes",
+    "accessory",
+    "outfit",
+    "top",
+    "bottom",
+    "head",
+    "body",
+    "material",
+    "physics",
+];
+
+/// Returns the default 11 built-in PMX slot classification rules (`head` cleanly split from `body`).
+pub fn default_pmx_slot_rules() -> Vec<SlotClassificationRule> {
+    fn rule(key: &str, keywords: &[&str]) -> SlotClassificationRule {
+        SlotClassificationRule {
+            key: key.to_string(),
+            keywords: keywords.iter().map(|s| (*s).to_string()).collect(),
+            builtin: true,
+        }
+    }
+
+    vec![
+        rule(
+            "body",
+            &[
+                "body", "base", "skin", "nail", "hand", "arm", "leg", "foot", "素体", "身体",
+                "体", "肌", "爪", "指甲",
+            ],
+        ),
+        rule(
+            "head",
+            &[
+                "head", "face", "eye", "iris", "pupil", "eyelash", "lash", "brow", "mouth",
+                "tooth", "teeth", "tongue", "blush", "cheek", "原头", "头", "脸", "顔", "目",
+                "眼", "瞳", "睫", "眉", "口", "齿", "歯", "舌", "白目", "ハイライト",
+            ],
+        ),
+        rule(
+            "top",
+            &[
+                "shirt", "top", "blouse", "coat", "jacket", "sweater", "hoodie", "cardigan",
+                "vest", "sleeve", "bra", "camisole", "shawl", "cape", "cloak", "上衣", "内衣",
+                "睡衣", "毛衣", "卫衣", "衬衫", "外套", "外衫", "马甲", "内搭", "吊带",
+                "披肩", "斗篷", "袖", "胸衣", "衫", "胸",
+            ],
+        ),
+        rule(
+            "bottom",
+            &[
+                "skirt", "pant", "pants", "short", "shorts", "trouser", "trousers", "jeans",
+                "underwear", "panty", "brief", "sock", "stocking", "tight", "legging", "garter",
+                "下装", "裙", "裤", "安全裤", "内裤", "短裤", "袜", "丝袜", "腿环",
+            ],
+        ),
+        rule(
+            "outfit",
+            &[
+                "dress", "qipao", "cheongsam", "outfit", "costume", "suit", "uniform",
+                "swimsuit", "bodysuit", "pajama", "sleepwear", "racing", "旗袍", "连衣裙",
+                "衣装", "套装", "礼服", "赛车服", "制服", "衣裙", "服",
+            ],
+        ),
+        rule(
+            "shoes",
+            &[
+                "shoe", "boot", "heel", "sandal", "slipper", "footwear", "鞋", "靴", "履",
+                "高跟",
+            ],
+        ),
+        rule(
+            "hair",
+            &[
+                "hair", "bangs", "ponytail", "braid", "ahoge", "twin", "髪", "发", "辮",
+                "辫", "刘海", "前髪", "後髪", "后发", "鬓", "髻", "ツイン", "ポニテ",
+            ],
+        ),
+        rule(
+            "accessory",
+            &[
+                "eye_mask", "eyemask", "eyepatch", "mask", "lace", "ribbon", "bow", "pin",
+                "clip", "hat", "cap", "crown", "tiara", "glasses", "glove", "collar", "choker",
+                "ear", "earring", "ring", "necklace", "bracelet", "badge", "buckle", "horn",
+                "wing", "tail", "belt", "cuff", "flower", "petal", "bell", "chain", "acc",
+                "眼罩", "蕾丝", "花边", "头饰", "发饰", "饰", "配饰", "飘带", "丝带",
+                "蝴蝶结", "手套", "颈", "项链", "耳环", "挂件", "吊坠", "腰带", "领", "扣",
+                "镶边",
+            ],
+        ),
+        rule(
+            "material",
+            &["mat", "material", "shader", "toon", "spa", "sph", "材质", "着色"],
+        ),
+        rule(
+            "physics",
+            &["physics", "rigid", "joint", "phys", "物理", "刚体"],
+        ),
+        rule("other", &[]),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +175,8 @@ pub struct PmxPartCandidate {
     pub id_hint: String,
     pub name: String,
     pub slot_guess: PartSlot,
+    #[serde(default)]
+    pub slot_key: String,
     pub confidence: f64,
     pub material_indices: Vec<usize>,
     pub material_names: Vec<String>,
@@ -54,23 +190,70 @@ pub struct PmxPartCandidate {
     pub warnings: Vec<String>,
 }
 
-/// Convenience helper: parses a PMX file read-only and extracts L1 part candidates.
+/// Convenience helper: parses a PMX file read-only and extracts L1 part candidates using default rules.
 pub fn analyze_pmx_parts_file(path: &Path) -> Result<Vec<PmxPartCandidate>> {
     let doc = parse_full_pmx_file(path)?;
     Ok(analyze_pmx_parts(&doc))
 }
 
-/// Convenience helper: parses PMX bytes and extracts L1 part candidates.
+/// Convenience helper: parses a PMX file read-only and extracts L1 part candidates using custom rules.
+pub fn analyze_pmx_parts_file_with_rules(
+    path: &Path,
+    rules: &[SlotClassificationRule],
+) -> Result<Vec<PmxPartCandidate>> {
+    let doc = parse_full_pmx_file(path)?;
+    Ok(analyze_pmx_parts_with_rules(&doc, rules))
+}
+
+/// Convenience helper: parses PMX bytes and extracts L1 part candidates using default rules.
 pub fn analyze_pmx_parts_bytes(data: &[u8]) -> Result<Vec<PmxPartCandidate>> {
     let doc = parse_full_pmx_bytes(data)?;
     Ok(analyze_pmx_parts(&doc))
 }
 
-/// M4 L1 PMX Part Candidate Analyzer.
+/// Convenience helper: parses PMX bytes and extracts L1 part candidates using custom rules.
+pub fn analyze_pmx_parts_bytes_with_rules(
+    data: &[u8],
+    rules: &[SlotClassificationRule],
+) -> Result<Vec<PmxPartCandidate>> {
+    let doc = parse_full_pmx_bytes(data)?;
+    Ok(analyze_pmx_parts_with_rules(&doc, rules))
+}
+
+/// Classifies a single material name against dynamic slot rules.
+/// Evaluation order: custom slots (`builtin == false`) in declared order, then built-ins in
+/// specificity order (`hair`, `shoes`, `accessory`, `outfit`, `top`, `bottom`, `head`, `body`,
+/// `material`, `physics`), falling back to `"other"`.
+pub fn classify_material_slot_with_rules(
+    name: &str,
+    rules: &[SlotClassificationRule],
+) -> String {
+    let lower = name.to_lowercase();
+    let (slot_key, _slot, _conf) = classify_by_rules_name(&lower, rules).unwrap_or_else(|| {
+        ("other".to_string(), PartSlot::Other, 0.45)
+    });
+    slot_key
+}
+
+/// M4 L1 PMX Part Candidate Analyzer using the default built-in slot rules.
+pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
+    let defaults = default_pmx_slot_rules();
+    analyze_pmx_parts_with_rules(doc, &defaults)
+}
+
+/// M4 L1 PMX Part Candidate Analyzer with caller-provided dynamic slot classification rules.
 /// Inspects material face ranges, exact vertex sharing across materials, dominant bone bindings,
 /// shared texture atlases, and JP/CN/EN names. Excludes helper/collider proxies and flags
 /// merged multi-material meshes or shared-vertex boundaries as `needsReview = true`.
-pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
+pub fn analyze_pmx_parts_with_rules(
+    doc: &FullPmxDocument,
+    rules: &[SlotClassificationRule],
+) -> Vec<PmxPartCandidate> {
+    let effective_rules: Vec<SlotClassificationRule> = if rules.is_empty() {
+        default_pmx_slot_rules()
+    } else {
+        rules.to_vec()
+    };
     if doc.materials.is_empty() {
         return Vec::new();
     }
@@ -84,6 +267,7 @@ pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
         index: usize,
         name: String,
         slot: PartSlot,
+        slot_key: String,
         slot_confidence: f64,
         verts: HashSet<u32>,
         face_count: usize,
@@ -174,7 +358,8 @@ pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
             }
         }
 
-        let (slot, slot_confidence) = classify_material_slot(&name, &textures, &top_bones);
+        let (slot_key, slot, slot_confidence) =
+            classify_material_slot_internal(&name, &textures, &top_bones, &effective_rules);
         valid_mats.push(MatMeta {
             index: mi,
             name: if name.is_empty() {
@@ -183,6 +368,7 @@ pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
                 name
             },
             slot,
+            slot_key,
             slot_confidence,
             verts,
             face_count,
@@ -214,21 +400,22 @@ pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
     // Detect if the entire PMX is a heavy merged multi-material mesh (e.g. Anchorage_Full_v1.pmx: 25 mats)
     let is_merged_multi_material_model = valid_mats.len() >= 15;
 
-    // Group materials cleanly by `(slot, group_stem)` so sub-materials of the same part
-    // (e.g. 旗袍_主体 + 旗袍_镶边, or 素体_颜 + 素体_体) form intuitive wardrobe candidates,
-    // while keeping distinct outfits/accessories/hair separate.
-    let mut groups: BTreeMap<(PartSlot, String), Vec<usize>> = BTreeMap::new();
+    // Group materials cleanly by `(slot_key, group_stem)` so sub-materials of the same part
+    // (e.g. 旗袍_主体 + 旗袍_镶边, or 脸 + 眼) form intuitive wardrobe candidates,
+    // while keeping distinct custom slots (e.g. "ears", "tail"), outfits, accessories, and hair separate.
+    let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (idx_in_valid, m) in valid_mats.iter().enumerate() {
-        let group_key = derive_part_group_name(m.slot, &m.name);
+        let group_key = derive_part_group_name(&m.slot_key, m.slot, &m.name);
         groups
-            .entry((m.slot, group_key))
+            .entry((m.slot_key.clone(), group_key))
             .or_default()
             .push(idx_in_valid);
     }
 
     let mut candidates = Vec::with_capacity(groups.len());
 
-    for ((slot, group_name), member_indices) in groups {
+    for ((slot_key, group_name), member_indices) in groups {
+        let slot = valid_mats[member_indices[0]].slot;
         let mut mat_indices: Vec<usize> = Vec::with_capacity(member_indices.len());
         let mut mat_names: Vec<String> = Vec::with_capacity(member_indices.len());
         let mut mat_set: HashSet<usize> = HashSet::new();
@@ -306,7 +493,7 @@ pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
                 mat_indices.len()
             ));
         }
-        if slot == PartSlot::Other {
+        if slot_key == "other" {
             needs_review = true;
             warnings.push("ambiguous_slot: could not infer wardrobe slot with high confidence".to_string());
         }
@@ -327,19 +514,20 @@ pub fn analyze_pmx_parts(doc: &FullPmxDocument) -> Vec<PmxPartCandidate> {
         };
 
         let fingerprint = compute_part_fingerprint(
-            slot,
+            &slot_key,
             &mat_names,
             union_verts.len(),
             total_faces,
             &referenced_textures,
             &bound_bones,
         );
-        let id_hint = format!("{}_{}", slot.as_str(), &fingerprint[..12]);
+        let id_hint = format!("{}_{}", slot_key, &fingerprint[..12]);
 
         candidates.push(PmxPartCandidate {
             id_hint,
             name: group_name,
             slot_guess: slot,
+            slot_key,
             confidence,
             material_indices: mat_indices,
             material_names: mat_names,
@@ -377,134 +565,131 @@ fn is_proxy_or_helper_material(name: &str) -> bool {
     skip_tokens.iter().any(|t| lower.contains(t))
 }
 
-fn classify_material_slot(
+fn classify_by_rules_name(
+    lower_name: &str,
+    rules: &[SlotClassificationRule],
+) -> Option<(String, PartSlot, f64)> {
+    // 1. Custom slots (`builtin == false`) evaluated first in declared order.
+    for rule in rules {
+        if rule.builtin {
+            continue;
+        }
+        let key = rule.key.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "other" {
+            continue;
+        }
+        if rule_matches(lower_name, &rule.keywords) {
+            let slot = PartSlot::from_key(&key);
+            return Some((key, slot, 0.93));
+        }
+    }
+
+    // 2. Built-in slots evaluated in strict specificity order from architecture spec.
+    let mut builtin_by_key: HashMap<String, &SlotClassificationRule> = HashMap::new();
+    for rule in rules {
+        if rule.builtin {
+            let key = rule.key.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                builtin_by_key.entry(key).or_insert(rule);
+            }
+        }
+    }
+
+    for &spec_key in BUILTIN_SPECIFICITY_ORDER {
+        if let Some(rule) = builtin_by_key.get(spec_key) {
+            if rule_matches(lower_name, &rule.keywords) {
+                let conf = match spec_key {
+                    "hair" | "shoes" => 0.92,
+                    "head" | "body" => 0.90,
+                    _ => 0.88,
+                };
+                return Some((spec_key.to_string(), PartSlot::from_key(spec_key), conf));
+            }
+        }
+    }
+
+    // Any built-in rule not listed in BUILTIN_SPECIFICITY_ORDER (future-proofing).
+    for rule in rules {
+        if !rule.builtin {
+            continue;
+        }
+        let key = rule.key.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "other" || BUILTIN_SPECIFICITY_ORDER.contains(&key.as_str()) {
+            continue;
+        }
+        if rule_matches(lower_name, &rule.keywords) {
+            return Some((key.clone(), PartSlot::from_key(&key), 0.86));
+        }
+    }
+
+    None
+}
+
+fn rule_matches(haystack_lower: &str, keywords: &[String]) -> bool {
+    keywords.iter().any(|kw| {
+        let trimmed = kw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        haystack_lower.contains(&trimmed.to_lowercase())
+    })
+}
+
+fn classify_material_slot_internal(
     name: &str,
     textures: &[String],
     top_bones: &[String],
-) -> (PartSlot, f64) {
+    rules: &[SlotClassificationRule],
+) -> (String, PartSlot, f64) {
     let lower = name.to_lowercase();
+    if let Some(hit) = classify_by_rules_name(&lower, rules) {
+        return hit;
+    }
+
     let tex_joined = textures.join(" ").to_lowercase();
-
-    // Check explicit hair keywords first
-    if contains_any(
-        &lower,
-        &[
-            "hair", "髪", "发", "辮", "辫", "刘海", "前髪", "後髪", "后发", "鬓", "ツイン",
-            "ポニテ", "bangs", "ahoge", "braid",
-        ],
-    ) {
-        return (PartSlot::Hair, 0.92);
-    }
-
-    // Check shoes/footwear before body (so "足" in shoes doesn't trigger body)
-    if contains_any(
-        &lower,
-        &[
-            "shoe", "boot", "heel", "sandal", "slipper", "footwear", "鞋", "靴", "履", "高跟",
-        ],
-    ) {
-        return (PartSlot::Shoes, 0.92);
-    }
-
-    // Accessories / trims / lace / headwear / eyepatch
-    if contains_any(
-        &lower,
-        &[
-            "lace", "ribbon", "bow", "hat", "cap", "crown", "tiara", "glasses", "eyepatch",
-            "mask", "ring", "earring", "necklace", "choker", "bracelet", "badge", "buckle",
-            "pin", "clip", "flower", "petal", "bell", "chain", "acc", "饰", "蕾丝", "花边",
-            "眼罩", "头饰", "发饰", "蝴蝶结", "丝带", "项链", "耳环", "挂件", "吊坠",
-            "配饰", "腰带", "belt", "collar", "cuff", "扣", "镶边",
-        ],
-    ) {
-        return (PartSlot::Accessory, 0.88);
-    }
-
-    // Full outfit / dress / qipao / sleepwear / racing suit
-    if contains_any(
-        &lower,
-        &[
-            "dress", "qipao", "cheongsam", "outfit", "suit", "uniform", "swimsuit", "bodysuit",
-            "pajama", "sleepwear", "racing", "旗袍", "连衣裙", "套装", "赛车服", "睡衣",
-            "制服", "礼服", "衣裙", "衣装", "服",
-        ],
-    ) {
-        return (PartSlot::Outfit, 0.88);
-    }
-
-    // Top / shirt / jacket / coat / bra / innerwear
-    if contains_any(
-        &lower,
-        &[
-            "shirt", "top", "blouse", "jacket", "coat", "sweater", "hoodie", "cardigan", "vest",
-            "sleeve", "bra", "camisole", "shawl", "cape", "cloak", "上衣", "外衫", "外套",
-            "衬衫", "内搭", "吊带", "披肩", "斗篷", "袖", "胸衣",
-        ],
-    ) {
-        return (PartSlot::Top, 0.88);
-    }
-
-    // Bottom / skirt / pants / socks / stockings / legwear
-    if contains_any(
-        &lower,
-        &[
-            "skirt", "pants", "shorts", "trousers", "jeans", "sock", "stocking", "tight",
-            "legging", "panty", "underwear", "garter", "裙", "裤", "下装", "袜", "丝袜",
-            "腿环", "内裤", "短裤",
-        ],
-    ) {
-        return (PartSlot::Bottom, 0.88);
-    }
-
-    // Body / face / skin / eyes / mouth / nails
-    if contains_any(
-        &lower,
-        &[
-            "body", "skin", "face", "head", "eye", "iris", "pupil", "lash", "brow", "mouth",
-            "tooth", "teeth", "tongue", "nail", "hand", "arm", "leg", "foot", "blush", "cheek",
-            "体", "素体", "肌", "顔", "脸", "目", "眼", "瞳", "睫", "眉", "口", "齿", "歯",
-            "舌", "爪", "指甲", "白目", "ハイライト",
-        ],
-    ) {
-        return (PartSlot::Body, 0.90);
-    }
 
     // Fallback: inspect texture names and dominant bones
     if contains_any(&tex_joined, &["hair", "髪", "发"]) {
-        return (PartSlot::Hair, 0.72);
+        return ("hair".to_string(), PartSlot::Hair, 0.72);
     }
-    if contains_any(&tex_joined, &["body", "face", "skin", "eye", "肌", "顔"]) {
-        return (PartSlot::Body, 0.72);
+    if contains_any(
+        &tex_joined,
+        &["head", "face", "eye", "iris", "lash", "brow", "顔", "脸", "眼", "瞳"],
+    ) {
+        return ("head".to_string(), PartSlot::Head, 0.72);
+    }
+    if contains_any(&tex_joined, &["body", "skin", "肌", "素体"]) {
+        return ("body".to_string(), PartSlot::Body, 0.72);
     }
     if contains_any(&tex_joined, &["cloth", "dress", "shirt", "outfit", "服", "裙"]) {
-        return (PartSlot::Outfit, 0.70);
+        return ("outfit".to_string(), PartSlot::Outfit, 0.70);
     }
     if top_bones
         .iter()
         .any(|b| b.contains("髪") || b.contains("发") || b.to_lowercase().contains("hair"))
     {
-        return (PartSlot::Hair, 0.65);
+        return ("hair".to_string(), PartSlot::Hair, 0.65);
     }
     if top_bones
         .iter()
         .any(|b| b.contains("スカート") || b.contains("裙") || b.to_lowercase().contains("skirt"))
     {
-        return (PartSlot::Bottom, 0.65);
+        return ("bottom".to_string(), PartSlot::Bottom, 0.65);
     }
 
-    (PartSlot::Other, 0.45)
+    ("other".to_string(), PartSlot::Other, 0.45)
 }
 
-fn derive_part_group_name(slot: PartSlot, mat_name: &str) -> String {
+fn derive_part_group_name(slot_key: &str, slot: PartSlot, mat_name: &str) -> String {
     match slot {
-        PartSlot::Body => "素体与面部 (Body)".to_string(),
+        PartSlot::Body => "素体 (Body)".to_string(),
+        PartSlot::Head => "头/脸 (Head)".to_string(),
         PartSlot::Hair => "发型 (Hair)".to_string(),
         PartSlot::Shoes => "鞋履 (Shoes)".to_string(),
         _ => {
-            // Preserve clean prefix before trailing numeric/subpart suffix if recognizable, else keep material name
             let cleaned = mat_name.trim();
             if cleaned.is_empty() {
-                slot.as_str().to_string()
+                slot_key.to_string()
             } else {
                 cleaned.to_string()
             }
@@ -526,7 +711,7 @@ fn display_name(jp: &str, en: &str) -> String {
 }
 
 fn compute_part_fingerprint(
-    slot: PartSlot,
+    slot_key: &str,
     mat_names: &[String],
     verts: usize,
     faces: usize,
@@ -534,7 +719,7 @@ fn compute_part_fingerprint(
     bones: &[String],
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(slot.as_str().as_bytes());
+    h.update(slot_key.as_bytes());
     h.update(&[0]);
     for m in mat_names {
         h.update(m.as_bytes());
@@ -558,6 +743,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn head_and_body_split_and_custom_slot_rules() {
+        let defaults = default_pmx_slot_rules();
+        assert_eq!(defaults.len(), 11);
+
+        // Head/face/eye materials must classify into `head`, NOT `body`.
+        for mat in [
+            "head",
+            "Face_Skin",
+            "eye_iris",
+            "原头",
+            "脸",
+            "头",
+            "眼",
+            "瞳",
+            "睫毛",
+            "眉毛",
+            "口腔",
+            "齿",
+            "舌",
+            "白目",
+            "ハイライト",
+        ] {
+            assert_eq!(
+                classify_material_slot_with_rules(mat, &defaults),
+                "head",
+                "Expected '{mat}' to classify as 'head'"
+            );
+        }
+
+        // Body/skin/nail materials stay in `body`.
+        for mat in ["body", "素体", "身体", "肌", "nail", "指甲"] {
+            assert_eq!(
+                classify_material_slot_with_rules(mat, &defaults),
+                "body",
+                "Expected '{mat}' to classify as 'body'"
+            );
+        }
+
+        // Specificity guard: `eyepatch` matches `accessory` before `head`.
+        assert_eq!(
+            classify_material_slot_with_rules("eyepatch_L", &defaults),
+            "accessory"
+        );
+        assert_eq!(
+            classify_material_slot_with_rules("眼罩", &defaults),
+            "accessory"
+        );
+
+        // Custom slots (`builtin: false`) take priority over built-ins.
+        let mut custom = defaults.clone();
+        custom.push(SlotClassificationRule {
+            key: "ears".to_string(),
+            keywords: vec!["nekomimi".to_string(), "猫耳".to_string(), "ear".to_string()],
+            builtin: false,
+        });
+        custom.push(SlotClassificationRule {
+            key: "tail".to_string(),
+            keywords: vec!["tail".to_string(), "尾巴".to_string()],
+            builtin: false,
+        });
+        assert_eq!(
+            classify_material_slot_with_rules("猫耳_左", &custom),
+            "ears"
+        );
+        assert_eq!(
+            classify_material_slot_with_rules("fox_ear", &custom),
+            "ears"
+        );
+        assert_eq!(
+            classify_material_slot_with_rules("狐狸尾巴", &custom),
+            "tail"
+        );
+        // Unknown key maps to PartSlot::Other while slot_key preserves exact string.
+        assert_eq!(PartSlot::from_key("ears"), PartSlot::Other);
+        assert_eq!(PartSlot::from_key("head"), PartSlot::Head);
+        assert_eq!(PartSlot::from_key("material"), PartSlot::Material);
+        assert_eq!(PartSlot::from_key("physics"), PartSlot::Physics);
+    }
+
+    #[test]
     fn real_workspace_part_analysis_on_sleep_and_merged_full_models() {
         let full_path = Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\02_Full\Anchorage_Full_v1.pmx");
         let sleep_path = Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\04_Sleep\AC_Sleep_v1.pmx");
@@ -572,13 +837,14 @@ mod tests {
             full_parts.iter().all(|p| p.needs_review && !p.auto_extractable),
             "Merged 25-material Anchorage_Full_v1.pmx candidates must require manual review"
         );
-        assert!(full_parts.iter().any(|p| p.slot_guess == PartSlot::Body));
+        assert!(full_parts.iter().any(|p| p.slot_guess == PartSlot::Body && p.slot_key == "body"));
+        assert!(full_parts.iter().any(|p| p.slot_guess == PartSlot::Head && p.slot_key == "head"));
 
-        // AC_Sleep_v1.pmx should find body, hair, and clothing/accessory candidates
+        // AC_Sleep_v1.pmx should find body, head, hair, and clothing/accessory candidates
         let sleep_parts = analyze_pmx_parts_file(sleep_path).unwrap();
         assert!(sleep_parts.len() >= 3);
-        assert!(sleep_parts.iter().any(|p| p.slot_guess == PartSlot::Body));
-        assert!(sleep_parts.iter().any(|p| p.slot_guess == PartSlot::Hair));
-        assert!(sleep_parts.iter().all(|p| p.vertex_count > 0 && p.face_count > 0));
+        assert!(sleep_parts.iter().any(|p| p.slot_guess == PartSlot::Body && p.slot_key == "body"));
+        assert!(sleep_parts.iter().any(|p| p.slot_guess == PartSlot::Hair && p.slot_key == "hair"));
+        assert!(sleep_parts.iter().all(|p| p.vertex_count > 0 && p.face_count > 0 && !p.slot_key.is_empty()));
     }
 }

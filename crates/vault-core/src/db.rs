@@ -1,17 +1,19 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, AssemblySlotRecord, AssetRecord, BlobImageMetaRecord, BlobPreviewGlbRecord,
+    default_part_slot_definitions, validate_part_slot_definitions, AppSettings, AssemblyRecipeV1,
+    AssemblySlotRecord, AssetRecord, BlobImageMetaRecord, BlobPreviewGlbRecord,
     BlobRecord, BranchComposeMode, BranchCompositionRecord, BranchCompositionSlotInput,
-    BranchCompositionSlotRecord, BranchRole, BranchSlotSourceKind, BranchSlotTrackingMode, CachedAnalysisRecord, CachedCompatibilityRecord,
-    CategoriesListResponse, CategoryRecord, Character, CharacterNode, CharacterStorageBreakdown,
-    ChunkRecord, CompressionKind, CreateCategoryInput, DependencyRecord, FileChunkRef,
-    FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord, LibraryTree,
-    MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord, PartWardrobeFilter,
+    BranchCompositionSlotRecord, BranchRole, BranchSlotSourceKind, BranchSlotTrackingMode,
+    CachedAnalysisRecord, CachedCompatibilityRecord, CategoriesListResponse, CategoryRecord,
+    Character, CharacterNode, CharacterStorageBreakdown, ChunkRecord, CompressionKind,
+    CreateCategoryInput, DependencyRecord, FileChunkRef, FileLayoutRecord, FileRole,
+    FileRoleCounts, JobRecord, LayoutKind, LeaseRecord, LibraryTree, MediaTrackRecord,
+    OutboxRecord, PartBindingRecord, PartOccurrenceRecord, PartSlotDefinition, PartWardrobeFilter,
     PartWardrobeItem, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
     ReferenceMetaRecord, SavedAssemblySummary, ShelfFileEntry, ShelfRecord, Skin, SkinNode,
-    SourceType, TestRun, UpdateCategoryInput, UpdatePartBindingInput, UpdateVariantInput, Variant,
-    VariantSummary, VaultStats, Version, VersionFile, WorkingCopyRecord, WorkspaceFileRecord,
-    WorkspaceRecord,
+    SourceType, SyncedBranchCompositionInput, TestRun, UpdateCategoryInput, UpdatePartBindingInput,
+    UpdateVariantInput, Variant, VariantSummary, VaultStats, Version, VersionFile,
+    WorkingCopyRecord, WorkspaceFileRecord, WorkspaceRecord,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -528,6 +530,7 @@ impl VaultDb {
                 last_sync_status TEXT NOT NULL DEFAULT 'idle',
                 last_sync_message TEXT NOT NULL DEFAULT '',
                 last_sync_report_json TEXT,
+                recipe_json TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(asset_id, branch_name)
@@ -591,6 +594,7 @@ impl VaultDb {
             "branch_role",
             "TEXT NOT NULL DEFAULT 'source'",
         )?;
+        self.ensure_column("branch_compositions", "recipe_json", "TEXT")?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reference_meta_char_skin ON reference_meta(character_name, skin_name)",
             [],
@@ -3879,6 +3883,7 @@ impl VaultDb {
         matches!(
             key,
             Self::REFERENCE_TYPE_LABELS_SETTING_KEY
+                | Self::PART_SLOT_REGISTRY_SETTING_KEY
                 | crate::auth::AUTH_ADMIN_CONFIG_KEY
                 | crate::auth::AUTH_SESSIONS_KEY
                 | crate::auth::AUTH_API_TOKEN_KEY
@@ -5202,6 +5207,33 @@ impl VaultDb {
         Ok((var.id.clone(), var.id))
     }
 
+    pub const PART_SLOT_REGISTRY_SETTING_KEY: &'static str = "part_slot_registry";
+
+    /// Returns the effective part slot registry from `vault_settings['part_slot_registry']`,
+    /// re-merging any missing built-ins and falling back to the 11 canonical defaults if absent or invalid.
+    pub fn get_part_slot_registry(&self) -> VaultResult<Vec<PartSlotDefinition>> {
+        if let Some(raw_json) = self.get_setting(Self::PART_SLOT_REGISTRY_SETTING_KEY)? {
+            if let Ok(parsed) = serde_json::from_str::<Vec<PartSlotDefinition>>(&raw_json) {
+                if let Ok(validated) = validate_part_slot_definitions(&parsed) {
+                    return Ok(validated);
+                }
+            }
+        }
+        Ok(default_part_slot_definitions())
+    }
+
+    /// Validates, normalizes, and persists the part slot registry in `vault_settings`.
+    pub fn save_part_slot_registry(
+        &self,
+        slots: &[PartSlotDefinition],
+    ) -> VaultResult<Vec<PartSlotDefinition>> {
+        let validated =
+            validate_part_slot_definitions(slots).map_err(VaultError::InvalidArgument)?;
+        let json = serde_json::to_string(&validated)?;
+        self.set_setting(Self::PART_SLOT_REGISTRY_SETTING_KEY, &json)?;
+        Ok(validated)
+    }
+
     pub const REFERENCE_TYPE_LABELS_SETTING_KEY: &'static str = "referenceTypeLabels";
 
     pub const CANONICAL_REFERENCE_TYPE_DEFAULTS: &'static [(&'static str, &'static str)] = &[
@@ -5834,7 +5866,18 @@ impl VaultDb {
 
         let part_asset_id = input.part_asset_id.or(existing.part_asset_id);
         let display_name = input.display_name.or(existing.display_name);
-        let slot = input.slot.or(existing.slot);
+        let slot = match input.slot {
+            Some(raw) => {
+                let norm = raw.trim().to_ascii_lowercase();
+                if !crate::models::is_valid_part_slot_key(&norm) {
+                    return Err(VaultError::InvalidArgument(format!(
+                        "INVALID_SLOT_KEY: invalid part slot key '{norm}'"
+                    )));
+                }
+                Some(norm)
+            }
+            None => existing.slot,
+        };
         let group_key = input.group_key.or(existing.group_key);
         let excluded = input.excluded.unwrap_or(existing.excluded);
         let review_state = input.review_state.unwrap_or_else(|| {
@@ -6368,6 +6411,150 @@ impl VaultDb {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
+    pub fn list_assembly_slots_for_commit(
+        &self,
+        owner_commit_id: &str,
+    ) -> VaultResult<Vec<AssemblySlotRecord>> {
+        self.list_assembly_slots(owner_commit_id)
+    }
+
+    /// Transactionally replaces `assembly_slots` for `owner_commit_id` (used by NAS composition sync).
+    pub fn replace_assembly_slots_for_commit(
+        &self,
+        owner_commit_id: &str,
+        slots: &[AssemblySlotRecord],
+    ) -> VaultResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = self.replace_assembly_slots(owner_commit_id, slots);
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// Transactionally replaces `dependencies` for `owner_commit_id` (used by NAS composition sync).
+    pub fn replace_commit_dependencies_for_commit(
+        &self,
+        owner_commit_id: &str,
+        deps: &[DependencyRecord],
+    ) -> VaultResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = self.replace_commit_dependencies(owner_commit_id, deps);
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn commit_exists(&self, commit_id: &str) -> VaultResult<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM versions WHERE id = ?1",
+                params![commit_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Resolves a synced asset reference using strict priority:
+    /// 1. Direct `preferred_id` (`resolve_asset_ids`)
+    /// 2. `hint_commit_id` (`versions.id` -> `variant_id` -> `asset_id`)
+    /// 3. Name matching: `(character_name, skin_name, variant_name)` for `model`,
+    ///    or `(asset_kind, asset_name)` for non-model assets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_asset_id_by_commit_or_names(
+        &self,
+        preferred_id: &str,
+        asset_kind: &str,
+        asset_name: &str,
+        character_name: Option<&str>,
+        skin_name: Option<&str>,
+        variant_name: Option<&str>,
+        hint_commit_id: Option<&str>,
+    ) -> VaultResult<Option<String>> {
+        let clean_pref = preferred_id.trim();
+        if !clean_pref.is_empty() {
+            if let Ok((aid, _)) = self.resolve_asset_ids(clean_pref) {
+                return Ok(Some(aid));
+            }
+        }
+
+        if let Some(cid) = hint_commit_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let var_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT variant_id FROM versions WHERE id = ?1",
+                    params![cid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(vid) = var_id {
+                if let Ok((aid, _)) = self.resolve_asset_ids(&vid) {
+                    return Ok(Some(aid));
+                }
+            }
+        }
+
+        let clean_kind = asset_kind.trim().to_ascii_lowercase();
+        if clean_kind == "model" {
+            if let (Some(cn), Some(sn), Some(vn)) = (
+                character_name.map(str::trim).filter(|s| !s.is_empty()),
+                skin_name.map(str::trim).filter(|s| !s.is_empty()),
+                variant_name.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                let matched_vid: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT v.id
+                         FROM variants v
+                         JOIN skins s ON s.id = v.skin_id
+                         JOIN characters c ON c.id = s.character_id
+                         WHERE c.name = ?1 AND s.name = ?2 AND v.name = ?3
+                         LIMIT 1",
+                        params![cn, sn, vn],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(vid) = matched_vid {
+                    if let Ok((aid, _)) = self.resolve_asset_ids(&vid) {
+                        return Ok(Some(aid));
+                    }
+                }
+            }
+        }
+
+        let clean_name = asset_name.trim();
+        if !clean_kind.is_empty() && !clean_name.is_empty() {
+            let matched_aid: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM assets WHERE kind = ?1 AND name = ?2 ORDER BY updated_at DESC LIMIT 1",
+                    params![clean_kind, clean_name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if matched_aid.is_some() {
+                return Ok(matched_aid);
+            }
+        }
+
+        Ok(None)
+    }
+
     pub fn replace_media_tracks(
         &self,
         project_commit_id: &str,
@@ -6637,7 +6824,7 @@ impl VaultDb {
         preserve_local_overlays: bool,
         slots: &[BranchCompositionSlotInput],
     ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
-        self.upsert_branch_composition_with_role(
+        self.upsert_branch_composition_inner(
             asset_id,
             branch_name,
             base_asset_id,
@@ -6646,6 +6833,7 @@ impl VaultDb {
             compose_mode,
             auto_sync,
             preserve_local_overlays,
+            None,
             slots,
         )
     }
@@ -6661,6 +6849,62 @@ impl VaultDb {
         compose_mode: BranchComposeMode,
         auto_sync: bool,
         preserve_local_overlays: bool,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        self.upsert_branch_composition_inner(
+            asset_id,
+            branch_name,
+            base_asset_id,
+            base_branch_name,
+            branch_role,
+            compose_mode,
+            auto_sync,
+            preserve_local_overlays,
+            None,
+            slots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_branch_composition_with_recipe(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        branch_role: BranchRole,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        recipe: Option<&AssemblyRecipeV1>,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        self.upsert_branch_composition_inner(
+            asset_id,
+            branch_name,
+            base_asset_id,
+            base_branch_name,
+            branch_role,
+            compose_mode,
+            auto_sync,
+            preserve_local_overlays,
+            Some(recipe),
+            slots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_branch_composition_inner(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        branch_role: BranchRole,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        recipe_update: Option<Option<&AssemblyRecipeV1>>,
         slots: &[BranchCompositionSlotInput],
     ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
         let (resolved_asset_id, _) = self.resolve_asset_ids(asset_id)?;
@@ -6705,7 +6949,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at, branch_role
+                        last_sync_report_json, created_at, updated_at, branch_role, recipe_json
                  FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
                 params![resolved_asset_id, clean_branch],
                 Self::map_branch_composition,
@@ -6716,6 +6960,16 @@ impl VaultDb {
             .as_ref()
             .map(|c| c.id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let next_recipe_json: Option<String> = match recipe_update {
+            Some(Some(r)) => Some(serde_json::to_string(r)?),
+            Some(None) => None,
+            None => existing
+                .as_ref()
+                .and_then(|ex| ex.recipe.as_ref())
+                .map(serde_json::to_string)
+                .transpose()?,
+        };
 
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let tx_res: VaultResult<()> = (|| {
@@ -6736,8 +6990,9 @@ impl VaultDb {
                      SET base_asset_id = ?1, base_branch_name = ?2, compose_mode = ?3,
                          auto_sync = ?4, preserve_local_overlays = ?5,
                          last_synced_base_commit_id = ?6, last_sync_status = ?7,
-                         last_sync_message = ?8, updated_at = ?9, branch_role = ?10
-                     WHERE id = ?11",
+                         last_sync_message = ?8, updated_at = ?9, branch_role = ?10,
+                         recipe_json = ?11
+                     WHERE id = ?12",
                     params![
                         resolved_base_asset_id,
                         clean_base_branch,
@@ -6749,6 +7004,7 @@ impl VaultDb {
                         next_msg,
                         now,
                         branch_role.as_str(),
+                        next_recipe_json,
                         comp_id
                     ],
                 )?;
@@ -6758,8 +7014,8 @@ impl VaultDb {
                         id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         branch_role, auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, 'idle', '', NULL, ?10, ?11)",
+                        last_sync_report_json, recipe_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, 'idle', '', NULL, ?10, ?11, ?12)",
                     params![
                         comp_id,
                         resolved_asset_id,
@@ -6770,6 +7026,7 @@ impl VaultDb {
                         branch_role.as_str(),
                         if effective_auto_sync { 1 } else { 0 },
                         if preserve_local_overlays { 1 } else { 0 },
+                        next_recipe_json,
                         now,
                         now
                     ],
@@ -6869,6 +7126,438 @@ impl VaultDb {
         }
     }
 
+    pub fn update_branch_composition_recipe(
+        &self,
+        composition_id: &str,
+        recipe: Option<&AssemblyRecipeV1>,
+    ) -> VaultResult<BranchCompositionRecord> {
+        let now = Utc::now().to_rfc3339();
+        let recipe_json = recipe.map(serde_json::to_string).transpose()?;
+        let affected = self.conn.execute(
+            "UPDATE branch_compositions SET recipe_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![recipe_json, now, composition_id],
+        )?;
+        if affected == 0 {
+            return Err(VaultError::NotFound(format!(
+                "Branch composition not found: {composition_id}"
+            )));
+        }
+        self.get_branch_composition(composition_id)?
+            .map(|(c, _)| c)
+            .ok_or_else(|| {
+                VaultError::NotFound(format!("Branch composition not found: {composition_id}"))
+            })
+    }
+
+    /// Idempotently upserts a synced branch composition keyed by `(resolved_asset_id, branch_name)`.
+    ///
+    /// Performs FK existence checks on all commit/asset/occurrence references (storing `NULL` and
+    /// recording warnings rather than failing on missing optional refs), and protects receiver sync
+    /// pointers against stale overwrites when `!input.force_overwrite`.
+    pub fn upsert_synced_branch_composition(
+        &self,
+        input: &SyncedBranchCompositionInput,
+    ) -> VaultResult<(
+        BranchCompositionRecord,
+        Vec<BranchCompositionSlotRecord>,
+        Vec<String>,
+    )> {
+        let (resolved_asset_id, _) = self.resolve_asset_ids(&input.asset_id)?;
+        let (resolved_base_asset_id, _) = self.resolve_asset_ids(&input.base_asset_id)?;
+        let clean_branch = input.branch_name.trim();
+        let clean_base_branch = if input.base_branch_name.trim().is_empty() {
+            "main"
+        } else {
+            input.base_branch_name.trim()
+        };
+
+        if clean_branch.is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "Branch name cannot be empty".to_string(),
+            ));
+        }
+        let allow_main_shadow = input.branch_role == BranchRole::ExportShadow
+            && resolved_base_asset_id != resolved_asset_id;
+        if clean_branch == "main" && !allow_main_shadow {
+            return Err(VaultError::ProtectedRef(
+                "Default branch 'main' cannot be bound as a derived branch composition".to_string(),
+            ));
+        }
+
+        self.check_branch_composition_cycle(
+            &resolved_asset_id,
+            clean_branch,
+            &resolved_base_asset_id,
+            clean_base_branch,
+        )?;
+
+        let mut warnings = Vec::new();
+        let mut incoming_synced_base = input
+            .last_synced_base_commit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref cid) = incoming_synced_base {
+            if !self.commit_exists(cid)? {
+                warnings.push(format!(
+                    "composition '{clean_branch}': last_synced_base_commit_id '{cid}' missing on receiver; stored NULL"
+                ));
+                incoming_synced_base = None;
+            }
+        }
+
+        let mut incoming_synced_branch = input
+            .last_synced_branch_commit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref cid) = incoming_synced_branch {
+            if !self.commit_exists(cid)? {
+                warnings.push(format!(
+                    "composition '{clean_branch}': last_synced_branch_commit_id '{cid}' missing on receiver; stored NULL"
+                ));
+                incoming_synced_branch = None;
+            }
+        }
+
+        let existing: Option<BranchCompositionRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at, branch_role, recipe_json
+                 FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
+                params![resolved_asset_id, clean_branch],
+                Self::map_branch_composition,
+            )
+            .optional()?;
+
+        let incoming_updated_at = input
+            .updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let incoming_is_older = !input.force_overwrite
+            && existing
+                .as_ref()
+                .zip(incoming_updated_at)
+                .is_some_and(|(ex, inc)| {
+                    let ex_ts = ex.updated_at.trim();
+                    if ex_ts.is_empty() {
+                        return false;
+                    }
+                    match (
+                        chrono::DateTime::parse_from_rfc3339(inc),
+                        chrono::DateTime::parse_from_rfc3339(ex_ts),
+                    ) {
+                        (Ok(inc_dt), Ok(ex_dt)) => inc_dt < ex_dt,
+                        _ => inc < ex_ts,
+                    }
+                });
+
+        let preserve_for_null_branch = existing
+            .as_ref()
+            .is_some_and(|ex| ex.last_synced_branch_commit_id.is_some())
+            && incoming_synced_branch.is_none()
+            && !input.force_overwrite;
+
+        let preserve_existing_sync_ptrs = preserve_for_null_branch || incoming_is_older;
+
+        let (
+            final_synced_base,
+            final_synced_branch,
+            final_sync_status,
+            final_sync_message,
+            final_sync_report_json,
+        ) = if preserve_existing_sync_ptrs {
+            let ex = existing.as_ref().unwrap();
+            if incoming_is_older {
+                warnings.push(format!(
+                    "composition '{clean_branch}': preserved receiver sync pointers because incoming updatedAt is older than existing updatedAt"
+                ));
+            } else {
+                warnings.push(format!(
+                    "composition '{clean_branch}': preserved receiver sync pointers because incoming last_synced_branch_commit_id is null"
+                ));
+            }
+            (
+                ex.last_synced_base_commit_id.clone(),
+                ex.last_synced_branch_commit_id.clone(),
+                ex.last_sync_status.clone(),
+                ex.last_sync_message.clone(),
+                ex.last_sync_report
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+            )
+        } else {
+            let status = if input.last_sync_status.trim().is_empty() {
+                "idle".to_string()
+            } else {
+                input.last_sync_status.trim().to_string()
+            };
+            (
+                incoming_synced_base,
+                incoming_synced_branch,
+                status,
+                input.last_sync_message.clone(),
+                input
+                    .last_sync_report
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+            )
+        };
+
+        let recipe_json = input
+            .recipe
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let effective_auto_sync = if input.branch_role == BranchRole::ExportShadow {
+            false
+        } else {
+            input.auto_sync
+        };
+        let now = Utc::now().to_rfc3339();
+        let updated_at = if incoming_is_older {
+            existing.as_ref().unwrap().updated_at.clone()
+        } else {
+            incoming_updated_at
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| now.clone())
+        };
+
+        let comp_id = existing
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let mut prepared_slots = Vec::with_capacity(input.slots.len());
+        for (idx, s) in input.slots.iter().enumerate() {
+            let ord = if s.ordinal == 0 && idx > 0 {
+                idx as i64
+            } else {
+                s.ordinal
+            };
+            let clean_slot = if s.slot.trim().is_empty() {
+                "other"
+            } else {
+                s.slot.trim()
+            };
+            let target_asset_id = match s
+                .target_asset_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                Some(tid) => match self.resolve_asset_ids(tid) {
+                    Ok((aid, _)) => Some(aid),
+                    Err(_) => {
+                        warnings.push(format!(
+                            "composition '{clean_branch}' slot '{clean_slot}': target_asset_id '{tid}' missing on receiver; stored NULL"
+                        ));
+                        None
+                    }
+                },
+                None => None,
+            };
+            let target_branch = s
+                .target_branch_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    if s.source_kind == BranchSlotSourceKind::PartAsset {
+                        Some("main".to_string())
+                    } else {
+                        None
+                    }
+                });
+            let mut pinned_commit_id = s
+                .pinned_commit_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(ref cid) = pinned_commit_id {
+                if !self.commit_exists(cid)? {
+                    warnings.push(format!(
+                        "composition '{clean_branch}' slot '{clean_slot}': pinned_commit_id '{cid}' missing on receiver; stored NULL"
+                    ));
+                    pinned_commit_id = None;
+                }
+            }
+            let mut occ_id = s
+                .part_occurrence_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(ref oid) = occ_id {
+                if !self.part_occurrence_exists(oid)? {
+                    warnings.push(format!(
+                        "composition '{clean_branch}' slot '{clean_slot}': part_occurrence_id '{oid}' missing on receiver; stored NULL"
+                    ));
+                    occ_id = None;
+                }
+            }
+            prepared_slots.push((
+                Uuid::new_v4().to_string(),
+                clean_slot.to_string(),
+                ord,
+                s.source_kind,
+                target_asset_id,
+                target_branch,
+                pinned_commit_id,
+                s.tracking_mode,
+                occ_id,
+                serde_json::to_string(&s.overlay_paths)?,
+                serde_json::to_string(&s.strip_base_materials)?,
+                s.allow_texture_rewrite,
+                s.enabled,
+                s.notes.clone(),
+            ));
+        }
+
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: VaultResult<()> = (|| {
+            if existing.is_some() {
+                self.conn.execute(
+                    "UPDATE branch_compositions
+                     SET base_asset_id = ?1,
+                         base_branch_name = ?2,
+                         compose_mode = ?3,
+                         branch_role = ?4,
+                         auto_sync = ?5,
+                         preserve_local_overlays = ?6,
+                         recipe_json = ?7,
+                         last_synced_base_commit_id = ?8,
+                         last_synced_branch_commit_id = ?9,
+                         last_sync_status = ?10,
+                         last_sync_message = ?11,
+                         last_sync_report_json = ?12,
+                         updated_at = ?13
+                     WHERE id = ?14",
+                    params![
+                        resolved_base_asset_id,
+                        clean_base_branch,
+                        input.compose_mode.as_str(),
+                        input.branch_role.as_str(),
+                        if effective_auto_sync { 1 } else { 0 },
+                        if input.preserve_local_overlays { 1 } else { 0 },
+                        recipe_json,
+                        final_synced_base,
+                        final_synced_branch,
+                        final_sync_status,
+                        final_sync_message,
+                        final_sync_report_json,
+                        updated_at,
+                        comp_id
+                    ],
+                )?;
+            } else {
+                self.conn.execute(
+                    "INSERT INTO branch_compositions (
+                        id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        branch_role, auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, recipe_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![
+                        comp_id,
+                        resolved_asset_id,
+                        clean_branch,
+                        resolved_base_asset_id,
+                        clean_base_branch,
+                        input.compose_mode.as_str(),
+                        input.branch_role.as_str(),
+                        if effective_auto_sync { 1 } else { 0 },
+                        if input.preserve_local_overlays { 1 } else { 0 },
+                        final_synced_base,
+                        final_synced_branch,
+                        final_sync_status,
+                        final_sync_message,
+                        final_sync_report_json,
+                        recipe_json,
+                        now,
+                        updated_at
+                    ],
+                )?;
+            }
+
+            self.conn.execute(
+                "DELETE FROM branch_composition_slots WHERE composition_id = ?1",
+                params![comp_id],
+            )?;
+
+            for (
+                slot_id,
+                clean_slot,
+                ord,
+                source_kind,
+                target_asset_id,
+                target_branch,
+                pinned_commit_id,
+                tracking_mode,
+                occ_id,
+                overlay_json,
+                strip_json,
+                allow_texture_rewrite,
+                enabled,
+                notes,
+            ) in prepared_slots
+            {
+                self.conn.execute(
+                    "INSERT INTO branch_composition_slots (
+                        id, composition_id, slot, ordinal, source_kind, target_asset_id,
+                        target_branch_name, pinned_commit_id, tracking_mode, part_occurrence_id,
+                        overlay_paths_json, strip_base_materials_json, allow_texture_rewrite,
+                        enabled, notes, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        slot_id,
+                        comp_id,
+                        clean_slot,
+                        ord,
+                        source_kind.as_str(),
+                        target_asset_id,
+                        target_branch,
+                        pinned_commit_id,
+                        tracking_mode.as_str(),
+                        occ_id,
+                        overlay_json,
+                        strip_json,
+                        if allow_texture_rewrite { 1 } else { 0 },
+                        if enabled { 1 } else { 0 },
+                        notes,
+                        now
+                    ],
+                )?;
+            }
+            Ok(())
+        })();
+
+        match tx_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                let (comp, slots) = self.get_branch_composition(&comp_id)?.ok_or_else(|| {
+                    VaultError::NotFound(format!("Branch composition not found: {comp_id}"))
+                })?;
+                Ok((comp, slots, warnings))
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
     pub fn list_branch_composition_slots(
         &self,
         composition_id: &str,
@@ -6896,7 +7585,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at, branch_role
+                        last_sync_report_json, created_at, updated_at, branch_role, recipe_json
                  FROM branch_compositions WHERE id = ?1",
                 params![composition_id],
                 Self::map_branch_composition,
@@ -6923,7 +7612,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at, branch_role
+                        last_sync_report_json, created_at, updated_at, branch_role, recipe_json
                  FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
                 params![resolved_asset_id, branch_name.trim()],
                 Self::map_branch_composition,
@@ -6947,7 +7636,7 @@ impl VaultDb {
             "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                     auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                     last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                    last_sync_report_json, created_at, updated_at, branch_role
+                    last_sync_report_json, created_at, updated_at, branch_role, recipe_json
              FROM branch_compositions
              WHERE asset_id = ?1
              ORDER BY branch_name ASC",
@@ -6978,7 +7667,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at, branch_role
+                        last_sync_report_json, created_at, updated_at, branch_role, recipe_json
                  FROM branch_compositions
                  WHERE base_asset_id = ?1 AND base_branch_name = ?2
                  ORDER BY asset_id ASC, branch_name ASC",
@@ -6993,7 +7682,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at, branch_role
+                        last_sync_report_json, created_at, updated_at, branch_role, recipe_json
                  FROM branch_compositions
                  WHERE base_asset_id = ?1
                  ORDER BY base_branch_name ASC, asset_id ASC, branch_name ASC",
@@ -7182,6 +7871,7 @@ impl VaultDb {
         let preserve_overlays: i64 = row.get(7)?;
         let report_str: Option<String> = row.get(12)?;
         let role_str: String = row.get(15)?;
+        let recipe_str: Option<String> = row.get(16)?;
         Ok(BranchCompositionRecord {
             id: row.get(0)?,
             asset_id: row.get(1)?,
@@ -7192,6 +7882,7 @@ impl VaultDb {
             compose_mode: BranchComposeMode::from_db_str(&mode_str),
             auto_sync: auto_sync != 0,
             preserve_local_overlays: preserve_overlays != 0,
+            recipe: recipe_str.as_deref().and_then(|s| serde_json::from_str(s).ok()),
             last_synced_base_commit_id: row.get(8)?,
             last_synced_branch_commit_id: row.get(9)?,
             last_sync_status: row.get(10)?,

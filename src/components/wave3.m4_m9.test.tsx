@@ -24,6 +24,7 @@ import { VersionInspector } from './VersionInspector';
 import { Preview3DModal } from './modals/Preview3DModal';
 import { PruneHistoryModal } from './modals/PruneHistoryModal';
 import { SettingsModal } from './modals/SettingsModal';
+import { DEFAULT_PART_SLOTS } from '../utils/partSlots';
 import type {
   AppSettings,
   AssemblySlotInput,
@@ -31,6 +32,8 @@ import type {
   DeleteVersionsRequest,
   GcV2Report,
   JobStatusRecord,
+  PartItem,
+  PartSlotDefinition,
   StorageStatsResponse,
 } from '../types/models';
 
@@ -1556,6 +1559,289 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     await waitFor(() => {
       expect(onRunGc).toHaveBeenCalledWith(false);
       expect(screen.getByTestId('storage-gc-done-card')).toHaveTextContent('垃圾回收完成');
+    });
+  });
+
+  it('supports built-in head slot, custom slot badges & Slot Manager in PartsWardrobeView', async () => {
+    const earsPart: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'part-ears-1',
+      name: 'FoxEars_Mesh',
+      displayName: '狐耳饰品',
+      slot: 'ears',
+    };
+    const headPart: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'part-head-1',
+      name: 'OrigHead_Mesh',
+      displayName: '角色原头',
+      slot: 'head',
+    };
+    const onSavePartSlots = vi.fn().mockImplementation(async (slots: PartSlotDefinition[]) => slots);
+
+    render(
+      <PartsWardrobeView
+        parts={[headPart, earsPart]}
+        loading={false}
+        indexing={false}
+        canIndexCurrent={false}
+        slotDefinitions={DEFAULT_PART_SLOTS}
+        onSavePartSlots={onSavePartSlots}
+        onRefresh={vi.fn()}
+        onIndexCurrentCommit={vi.fn()}
+        onUpdateBinding={vi.fn().mockResolvedValue(undefined)}
+        onExtractPart={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    // head displays 头/脸 and custom slot ears displays 'ears' (NOT collapsed to 其他)
+    expect(screen.getByTestId('part-slot-badge-part-head-1')).toHaveTextContent('头/脸');
+    expect(screen.getByTestId('part-slot-badge-part-ears-1')).toHaveTextContent('ears');
+
+    // Open slot manager drawer, add custom slot `tail: 尾巴`, and save
+    fireEvent.click(screen.getByRole('button', { name: '槽位管理' }));
+    const manager = screen.getByTestId('part-slot-manager');
+    fireEvent.change(within(manager).getByLabelText('新槽位键'), { target: { value: 'tail' } });
+    fireEvent.change(within(manager).getByLabelText('新槽位名称'), { target: { value: '尾巴' } });
+    fireEvent.change(within(manager).getByLabelText('新槽位关键词'), { target: { value: 'tail,尾巴' } });
+    fireEvent.click(within(manager).getByRole('button', { name: '添加槽位' }));
+    fireEvent.click(within(manager).getByRole('button', { name: '保存槽位配置' }));
+
+    await waitFor(() => {
+      expect(onSavePartSlots).toHaveBeenCalledTimes(1);
+    });
+    const savedArg = onSavePartSlots.mock.calls[0][0] as PartSlotDefinition[];
+    expect(savedArg.find((s) => s.key === 'tail')).toMatchObject({
+      key: 'tail',
+      label: '尾巴',
+      role: 'multi',
+      builtin: false,
+    });
+  });
+
+  it('OutfitBuilderView renders dynamic head/custom multi slots, submits AssemblyRecipeV1, and displays exactRestoreVerified badge', async () => {
+    const earsSlotDef: PartSlotDefinition = {
+      key: 'ears',
+      label: '兽耳',
+      role: 'multi',
+      keywords: ['ear'],
+      defaultDrawOrder: 65,
+      builtin: false,
+    };
+    const bodyPart: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'p-body',
+      displayName: '基础素体A',
+      slot: 'body',
+      level: 'L2',
+    };
+    const ear1: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'p-ear-1',
+      assetId: 'asset-ear-1',
+      commitId: 'c-ear-1',
+      partAssetId: 'part-ear-1',
+      partCommitId: 'pc-ear-1',
+      displayName: '猫耳左',
+      slot: 'ears',
+      level: 'L2',
+    };
+    const ear2: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'p-ear-2',
+      assetId: 'asset-ear-2',
+      commitId: 'c-ear-2',
+      partAssetId: 'part-ear-2',
+      partCommitId: 'pc-ear-2',
+      displayName: '猫耳右',
+      slot: 'ears',
+      level: 'L2',
+    };
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+    const onBuildAssembly = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <OutfitBuilderView
+        parts={[bodyPart, ear1, ear2]}
+        initialSlots={[
+          { slot: 'body', assetId: bodyPart.assetId, commitId: bodyPart.commitId, assetName: '基础素体A', level: 'L2' },
+        ]}
+        slotDefinitions={[...DEFAULT_PART_SLOTS, earsSlotDef]}
+        resolved={{
+          name: '自定义测试',
+          slots: [],
+          dependencies: [],
+          totalBytes: 1024,
+          compatibility: {
+            overall: 'compatible',
+            rig: 'compatible',
+            textures: 'compatible',
+            geometry: 'compatible',
+            motion: 'compatible',
+            issues: [],
+          },
+          allowedOutputs: ['sources', 'pmx', 'blend'],
+        }}
+        resolving={false}
+        building={false}
+        saving={false}
+        activeJob={null}
+        lastBuildResult={{
+          jobId: 'job-ex-1',
+          status: 'succeeded',
+          targetFormat: 'pmx',
+          verificationReport: {
+            ok: true,
+            engine: 'scanner-pmx-exact-v1',
+            vertexCount: 5000,
+            boneCount: 120,
+            materialCount: 10,
+            exactRestoreAttempted: true,
+            exactRestoreVerified: true,
+            sourceBlake3: 'a'.repeat(64),
+            outputBlake3: 'a'.repeat(64),
+            consistencyReport: {
+              schemaVersion: 1,
+              passed: true,
+              engine: 'blender-consistency-v1',
+              meshes: [],
+              driversChecked: 6,
+              brokenDrivers: [],
+              shapeKeyErrors: [],
+              poseChecks: [],
+              missingObjects: [],
+              missingImages: [],
+              missingLibraries: [],
+              warnings: [],
+              errors: [],
+            },
+          },
+        }}
+        onResolve={onResolve}
+        onSaveAssembly={vi.fn()}
+        onBuildAssembly={onBuildAssembly}
+        onCancelJob={vi.fn()}
+      />,
+    );
+
+    // Dynamic head & custom multi ears slot buttons appear
+    expect(screen.getByRole('button', { name: '头/脸' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '兽耳' }));
+    // Stacking two items in a custom `multi` slot works!
+    fireEvent.click(screen.getByRole('button', { name: /猫耳左/ }));
+    fireEvent.click(screen.getByRole('button', { name: /猫耳右/ }));
+    expect(screen.getByText('已锁定搭配槽位 (3)')).toBeInTheDocument();
+
+    // Expand advanced recipe editor & configure exact_restore + materialDrawOrder
+    const recipeEditor = screen.getByTestId('outfit-recipe-editor');
+    fireEvent.click(within(recipeEditor).getByRole('button', { name: /装配配方（高级）/ }));
+    fireEvent.change(within(recipeEditor).getByLabelText('装配模式'), {
+      target: { value: 'exact_restore' },
+    });
+    fireEvent.change(within(recipeEditor).getByLabelText('材质绘制顺序'), {
+      target: { value: 'slot:body\nslot:head\nslot:ears' },
+    });
+    fireEvent.change(within(recipeEditor).getByLabelText('贴图策略'), {
+      target: { value: 'preserve_aliases' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '生成 L3 装配模型 (PMX)' }));
+    await waitFor(() => {
+      expect(onBuildAssembly).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetFormat: 'pmx',
+          recipe: expect.objectContaining({
+            mode: 'exact_restore',
+            blender: expect.objectContaining({
+              armatureMergePolicy: 'merge_incremental_bones',
+            }),
+            pmx: expect.objectContaining({
+              materialDrawOrder: ['slot:body', 'slot:head', 'slot:ears'],
+              texturePolicy: 'preserve_aliases',
+            }),
+          }),
+        }),
+      );
+    });
+
+    // Exact restore & consistency badges rendered
+    expect(screen.getByTestId('outfit-exact-restore-badge')).toHaveTextContent('exactRestoreVerified');
+    expect(screen.getByTestId('outfit-consistency-report')).toHaveTextContent('驱动 6 (坏 0)');
+
+    // Changing baseSlot re-triggers onResolve
+    onResolve.mockClear();
+    fireEvent.change(within(recipeEditor).getByLabelText('基础素体槽位'), {
+      target: { value: 'head' },
+    });
+    await waitFor(() => {
+      expect(onResolve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recipe: expect.objectContaining({ baseSlot: 'head' }),
+        }),
+      );
+    });
+  });
+
+  it('PartsWardrobeView keyword editor preserves commas/spaces while typing and validates inline custom slot keys', async () => {
+    const earsPart: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'part-kw-1',
+      displayName: '兽耳件',
+      slot: 'ears',
+    };
+    const onSavePartSlots = vi.fn().mockImplementation(async (slots: PartSlotDefinition[]) => slots);
+    const onUpdateBinding = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <PartsWardrobeView
+        parts={[earsPart]}
+        loading={false}
+        indexing={false}
+        canIndexCurrent={false}
+        slotDefinitions={DEFAULT_PART_SLOTS}
+        onSavePartSlots={onSavePartSlots}
+        onRefresh={vi.fn()}
+        onIndexCurrentCommit={vi.fn()}
+        onUpdateBinding={onUpdateBinding}
+        onExtractPart={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    // 1. Typing commas and spaces into existing slot keyword input does NOT get swallowed
+    fireEvent.click(screen.getByRole('button', { name: '槽位管理' }));
+    const manager = screen.getByTestId('part-slot-manager');
+    const kwInput = within(manager).getByLabelText('槽位关键词 body') as HTMLInputElement;
+    fireEvent.change(kwInput, { target: { value: 'body, skin，素体, my body' } });
+    expect(kwInput.value).toBe('body, skin，素体, my body');
+    fireEvent.click(within(manager).getByRole('button', { name: '保存槽位配置' }));
+    await waitFor(() => {
+      expect(onSavePartSlots).toHaveBeenCalledTimes(1);
+    });
+    const savedBody = (onSavePartSlots.mock.calls[0][0] as PartSlotDefinition[]).find(
+      (s) => s.key === 'body',
+    )!;
+    expect(savedBody.keywords).toEqual(['body', 'skin', '素体', 'my body']);
+
+    // 2. Inline custom slot key rejects invalid key before calling onUpdateBinding
+    fireEvent.click(screen.getByTitle('重命名、改槽位或手动分组（重扫保留人工绑定）'));
+    const editor = screen.getByTestId('part-editor-part-kw-1');
+    fireEvent.change(within(editor).getByLabelText('自定义槽位键'), {
+      target: { value: 'bad slot/!' },
+    });
+    fireEvent.click(within(editor).getByRole('button', { name: '保存绑定' }));
+    expect(within(editor).getByRole('alert')).toHaveTextContent('自定义槽位键');
+    expect(onUpdateBinding).not.toHaveBeenCalled();
+
+    // Valid uppercase custom key normalizes cleanly to lowercase
+    fireEvent.change(within(editor).getByLabelText('自定义槽位键'), {
+      target: { value: '  Fox_Tail ' },
+    });
+    fireEvent.click(within(editor).getByRole('button', { name: '保存绑定' }));
+    await waitFor(() => {
+      expect(onUpdateBinding).toHaveBeenCalledWith(
+        'part-kw-1',
+        expect.objectContaining({ slot: 'fox_tail' }),
+      );
     });
   });
 });

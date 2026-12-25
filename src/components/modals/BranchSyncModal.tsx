@@ -14,7 +14,9 @@ import {
   Trash2,
   Unlink,
 } from 'lucide-react';
+import { vaultApi } from '../../api/vaultApi';
 import type {
+  AssemblyConsistencyReport,
   BranchComposeMode,
   BranchCompositionSlotInput,
   BranchCompositionSummary,
@@ -24,9 +26,22 @@ import type {
   BranchSyncPreviewResponse,
   BranchSyncResult,
   PartItem,
+  PartSlotDefinition,
   UpsertBranchCompositionInput,
 } from '../../types/models';
+import {
+  createDefaultRecipeDraft,
+  draftToRecipe,
+  isRecipeDraftCustomized,
+  mergeSlotOverrides,
+  parseListText,
+  recipeToDraft,
+  type AssemblyRecipeDraft,
+} from '../../utils/assemblyRecipe';
 import { driftStatusMeta } from '../../utils/branchDrift';
+import { shortHash } from '../../utils/format';
+import { ensurePartSlotRegistry } from '../../utils/partSlots';
+import { AssemblyRecipeEditor } from '../AssemblyRecipeEditor';
 import { slotLabel } from '../PartsWardrobeView';
 import { ModalShell } from './ModalShell';
 
@@ -44,6 +59,8 @@ interface BranchSyncModalProps {
   targetBranchName?: string;
   availableBaseBranches: string[];
   parts: PartItem[];
+  slotDefinitions?: PartSlotDefinition[];
+  lastSyncResult?: BranchSyncResult | null;
   supportsBlendAssembly?: boolean;
   onPreviewSync: (
     compositionId: string,
@@ -71,6 +88,7 @@ const COMPOSE_MODE_OPTIONS: Array<{
 interface EditableSlot extends BranchCompositionSlotInput {
   displayName?: string;
   stripText: string;
+  hideText: string;
   fallbackCommitId?: string | null;
 }
 
@@ -84,6 +102,8 @@ export function BranchSyncModal({
   targetBranchName,
   availableBaseBranches,
   parts,
+  slotDefinitions,
+  lastSyncResult: externalSyncResult = null,
   supportsBlendAssembly = true,
   onPreviewSync,
   onExecuteSync,
@@ -100,6 +120,32 @@ export function BranchSyncModal({
   const [overrideMode, setOverrideMode] = useState<BranchComposeMode | ''>('');
   const [syncing, setSyncing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [localSyncResult, setLocalSyncResult] = useState<BranchSyncResult | null>(null);
+  const [recipeDraft, setRecipeDraft] = useState<AssemblyRecipeDraft>(() =>
+    createDefaultRecipeDraft('body'),
+  );
+  const [fetchedSlotDefs, setFetchedSlotDefs] = useState<PartSlotDefinition[] | null>(null);
+
+  useEffect(() => {
+    if (!open || slotDefinitions) return;
+    let active = true;
+    void vaultApi
+      .getPartSlots()
+      .then((res) => {
+        if (active) setFetchedSlotDefs(ensurePartSlotRegistry(res.slots));
+      })
+      .catch(() => {
+        // Fallback silently to DEFAULT_PART_SLOTS
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, slotDefinitions]);
+
+  const effectiveSlotDefs = useMemo(
+    () => ensurePartSlotRegistry(slotDefinitions ?? fetchedSlotDefs),
+    [slotDefinitions, fetchedSlotDefs],
+  );
 
   // Config tab state
   const effectiveBranchName = composition?.branchName ?? targetBranchName ?? '';
@@ -156,6 +202,7 @@ export function BranchSyncModal({
     setPreview(null);
     setPreviewError(null);
     setActionError(null);
+    setLocalSyncResult(null);
     setResolutions({});
     setSyncMessage('');
     setOverrideMode('');
@@ -167,10 +214,12 @@ export function BranchSyncModal({
       setComposeMode(composition.composeMode || 'auto');
       setAutoSync(isShadow ? false : composition.autoSync);
       setPreserveLocalOverlays(composition.preserveLocalOverlays);
+      setRecipeDraft(recipeToDraft(composition.recipe));
       setEditableSlots(
         composition.slots.map((s) => {
           const fallbackCommitId =
             s.pinnedCommitId ?? s.currentHeadCommitId ?? s.lastSyncedCommitId ?? null;
+          const slotOverride = composition.recipe?.slots?.[s.slot];
           return {
             slot: s.slot,
             ordinal: s.ordinal,
@@ -189,6 +238,7 @@ export function BranchSyncModal({
             displayName:
               s.targetAssetName || (s.sourceKind === 'branch_overlay' ? '分支本地覆盖层' : s.slot),
             stripText: s.stripBaseMaterials.join(', '),
+            hideText: (slotOverride?.hideBaseObjects ?? []).join(', '),
           };
         }),
       );
@@ -204,6 +254,7 @@ export function BranchSyncModal({
       setComposeMode('auto');
       setAutoSync(false);
       setPreserveLocalOverlays(true);
+      setRecipeDraft(createDefaultRecipeDraft('body'));
       setEditableSlots([]);
     }
   }, [open, composition?.id, initialTab, targetBranchName]);
@@ -248,6 +299,7 @@ export function BranchSyncModal({
         notes: '',
         displayName: part.displayName || part.name,
         stripText: '',
+        hideText: '',
       },
     ]);
   };
@@ -261,13 +313,18 @@ export function BranchSyncModal({
     setSyncing(true);
     setActionError(null);
     try {
-      await onExecuteSync(composition.id, {
+      const req: BranchSyncExecuteRequest = {
         resolutions: preview && preview.conflicts.length > 0 ? resolutions : undefined,
         overrideComposeMode: overrideMode || undefined,
         message: syncMessage.trim() || undefined,
         allowTextureRewrite: true,
         cascadeAutoSync,
-      });
+      };
+      if (isRecipeDraftCustomized(recipeDraft)) {
+        req.overrideRecipe = draftToRecipe(recipeDraft);
+      }
+      const res = await onExecuteSync(composition.id, req);
+      if (res) setLocalSyncResult(res);
       onClose();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -285,6 +342,26 @@ export function BranchSyncModal({
     setSavingConfig(true);
     setActionError(null);
     try {
+      const slotOverrides = mergeSlotOverrides(
+        editableSlots.map((s) => ({
+          slot: s.slot,
+          hideBaseObjects: parseListText(s.hideText),
+          stripBaseMaterials: parseListText(s.stripText),
+          overlayPaths: s.overlayPaths ?? [],
+        })),
+      );
+      const replaceKeys = Array.from(
+        new Set([
+          ...editableSlots.map((s) => s.slot.trim().toLowerCase()),
+          ...Object.keys(composition?.recipe?.slots ?? {}).map((k) => k.trim().toLowerCase()),
+        ]),
+      );
+      const hasAnyNonEmptyOverride = Object.values(slotOverrides).some(
+        (v) =>
+          v.hideBaseObjects.length > 0 ||
+          v.stripBaseMaterials.length > 0 ||
+          v.overlayPaths.length > 0,
+      );
       const payload: UpsertBranchCompositionInput = {
         branchName: effectiveBranchName,
         baseAssetId: composition?.baseAssetId,
@@ -308,15 +385,15 @@ export function BranchSyncModal({
           trackingMode: s.trackingMode ?? 'follow_branch',
           partOccurrenceId: s.partOccurrenceId,
           overlayPaths: s.overlayPaths ?? [],
-          stripBaseMaterials: s.stripText
-            .split(/[,，\n]/)
-            .map((t) => t.trim())
-            .filter(Boolean),
+          stripBaseMaterials: parseListText(s.stripText),
           allowTextureRewrite: s.allowTextureRewrite !== false,
           enabled: s.enabled !== false,
           notes: s.notes ?? '',
         })),
       };
+      if (isRecipeDraftCustomized(recipeDraft) || hasAnyNonEmptyOverride) {
+        payload.recipe = draftToRecipe(recipeDraft, slotOverrides, replaceKeys);
+      }
       await onSaveComposition(payload);
       onClose();
     } catch (err) {
@@ -599,7 +676,103 @@ export function BranchSyncModal({
                       冲突 {preview.conflicts.length}
                     </span>
                   )}
+                  {preview.exactRestoreEligible !== undefined && (
+                    <span
+                      data-testid="branch-sync-exact-eligible"
+                      className={`px-2 py-0.5 rounded border text-[11px] font-medium ${
+                        preview.exactRestoreEligible
+                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                          : 'bg-slate-500/15 border-slate-500/35 text-slate-300'
+                      }`}
+                    >
+                      {preview.exactRestoreEligible ? '支持无损精确还原' : '自由装配模式'}
+                    </span>
+                  )}
                 </div>
+
+                {/* Previous or latest exact-restore & consistency status */}
+                {(() => {
+                  const activeResult = externalSyncResult ?? localSyncResult;
+                  const reportObj =
+                    activeResult?.consistencyReport ??
+                    ((composition.lastSyncReport?.consistencyReport as AssemblyConsistencyReport | undefined) ??
+                      null);
+                  const exactAttempted =
+                    activeResult?.exactRestoreAttempted ??
+                    Boolean(composition.lastSyncReport?.exactRestoreAttempted);
+                  const exactVerified =
+                    activeResult?.exactRestoreVerified ??
+                    Boolean(composition.lastSyncReport?.exactRestoreVerified);
+                  const fallbackReason =
+                    activeResult?.fallbackReason ??
+                    (typeof composition.lastSyncReport?.fallbackReason === 'string'
+                      ? composition.lastSyncReport.fallbackReason
+                      : null);
+                  const srcHash =
+                    activeResult?.sourceBlake3 ??
+                    (typeof composition.lastSyncReport?.sourceBlake3 === 'string'
+                      ? composition.lastSyncReport.sourceBlake3
+                      : null);
+                  const outHash =
+                    activeResult?.outputBlake3 ??
+                    (typeof composition.lastSyncReport?.outputBlake3 === 'string'
+                      ? composition.lastSyncReport.outputBlake3
+                      : null);
+
+                  if (!exactAttempted && !reportObj) return null;
+                  return (
+                    <div
+                      data-testid="branch-sync-verification-status"
+                      className="p-2.5 rounded-xl bg-[#0F1218] border border-[#283449] space-y-1.5 text-[11.5px]"
+                    >
+                      {exactAttempted && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold ${
+                              exactVerified
+                                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                            }`}
+                          >
+                            {exactVerified ? '上次精确还原校验通过' : '精确还原已回退'}
+                          </span>
+                          {srcHash && outHash && (
+                            <span className="font-mono-num text-[10.5px] text-[#909CB2]">
+                              源 {shortHash(srcHash, 8)} / 输出 {shortHash(outHash, 8)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {fallbackReason && (
+                        <div className="text-[11px] text-amber-200">
+                          回退原因：{fallbackReason}
+                        </div>
+                      )}
+                      {reportObj && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#B8C4DA]">
+                          <span
+                            className={`px-1.5 py-0.2 rounded border text-[10px] font-semibold ${
+                              reportObj.passed
+                                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                            }`}
+                          >
+                            {reportObj.passed ? '一致性校验通过' : '一致性校验存在异常'}
+                          </span>
+                          <span className="font-mono-num">
+                            驱动 {reportObj.driversChecked} (异常 {reportObj.brokenDrivers.length})
+                          </span>
+                          <span className="font-mono-num">
+                            形态键异常 {reportObj.shapeKeyErrors.length}
+                          </span>
+                          <span className="font-mono-num">
+                            姿态测试 {reportObj.poseChecks.length}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Warnings */}
                 {preview.warnings.length > 0 && (
@@ -835,13 +1008,13 @@ export function BranchSyncModal({
                 <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
                   {editableSlots.map((slot, idx) => (
                     <div
-                      key={`${slot.slot}-${slot.targetAssetId ?? slot.partOccurrenceId ?? idx}`}
+                      key={`${slot.slot}-${slot.partOccurrenceId ?? slot.targetAssetId ?? 's'}-${idx}`}
                       className="p-2.5 rounded-xl bg-[#0F1218] border border-[#252C3B] space-y-2"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="px-1.5 py-0.5 rounded bg-[#1B2539] border border-[#324B7A] text-[#9CC0FF] text-[10px] font-semibold shrink-0">
-                            {slotLabel(slot.slot as PartItem['slot'])}
+                            {slotLabel(slot.slot, effectiveSlotDefs)}
                           </span>
                           <span className="text-[12px] font-medium text-[#EEF2F9] truncate">
                             {slot.displayName || slot.targetAssetId || slot.slot}
@@ -892,18 +1065,32 @@ export function BranchSyncModal({
                           </button>
                         </div>
                       </div>
-                      <input
-                        type="text"
-                        value={slot.stripText}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setEditableSlots((prev) =>
-                            prev.map((item, i) => (i === idx ? { ...item, stripText: val } : item)),
-                          );
-                        }}
-                        placeholder="可选：剥离素体旧材质名（逗号分隔，如 Hair_Old, Dress_Base）"
-                        className="w-full h-7 px-2 rounded bg-[#161B24] border border-[#252E3F] text-[11px] font-mono-num text-[#D5DDEC] placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF]"
-                      />
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                        <input
+                          type="text"
+                          value={slot.stripText}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditableSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, stripText: val } : item)),
+                            );
+                          }}
+                          placeholder="可选：剥离素体旧材质名（逗号分隔）"
+                          className="w-full h-7 px-2 rounded bg-[#161B24] border border-[#252E3F] text-[11px] font-mono-num text-[#D5DDEC] placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF]"
+                        />
+                        <input
+                          type="text"
+                          value={slot.hideText}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditableSlots((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, hideText: val } : item)),
+                            );
+                          }}
+                          placeholder="可选：隐藏基础对象 (hideBaseObjects)"
+                          className="w-full h-7 px-2 rounded bg-[#161B24] border border-[#252E3F] text-[11px] font-mono-num text-[#D5DDEC] placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF]"
+                        />
+                      </div>
                       {slot.trackingMode === 'pinned_commit' && !slot.pinnedCommitId && (
                         <div
                           role="alert"
@@ -954,7 +1141,7 @@ export function BranchSyncModal({
                           {part.displayName || part.name}
                         </div>
                         <div className="text-[10px] text-[#7D879B] truncate">
-                          {slotLabel(part.slot)} · {part.level} · {part.assetName}
+                          {slotLabel(part.slot, effectiveSlotDefs)} · {part.level} · {part.assetName}
                         </div>
                       </div>
                       <span className="text-[11px] text-[#84B2FF] font-semibold shrink-0">+ 添加</span>
@@ -963,6 +1150,17 @@ export function BranchSyncModal({
                 )}
               </div>
             </div>
+
+            {/* Collapsible Declarative Assembly Recipe Editor */}
+            {!isShadow && (
+              <AssemblyRecipeEditor
+                value={recipeDraft}
+                onChange={setRecipeDraft}
+                slotDefinitions={effectiveSlotDefs}
+                compact={true}
+                testId="branch-sync-recipe-editor"
+              />
+            )}
           </div>
         )}
       </div>

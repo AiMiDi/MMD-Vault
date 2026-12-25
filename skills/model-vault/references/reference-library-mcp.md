@@ -1,4 +1,4 @@
-# 参考图库、AI 引用解析与完整 52 工具 MCP 参考
+# 参考图库、AI 引用解析与完整 54 工具 MCP 参考
 
 返回总入口：[SKILL.md](../SKILL.md)
 
@@ -37,12 +37,12 @@ python $mv ref-restore <ref_asset_id> <old_version_id> --message "回退到 v1 �
 | `mmd-vault://m/...` 或 `mmd-vault://media/<variantId>@<label>` | `preview_audio_pairings` / `check_mmd_compatibility` |
 | `mmd-vault://p/...` 或 `mmd-vault://part/<partId>` | `extract_part_asset` / `resolve_outfit_assembly` |
 
-## 3. 全部 52 个 MCP 工具清单
+## 3. 全部 54 个 MCP 工具清单
 
 - **v1 基础与整理（10）**：`list_models`、`scan_workspace`、`get_variant_versions`、`create_version_snapshot`（支持 `expectedHeadId`/`idempotencyKey`/`markShadowSynced`/`syncedSourceCommitId`/`generateGlbPreview`）、`compare_model_versions`、`generate_preview_thumbnail`、`export_release_package`、`organize_variant`、`update_variant_thumbnail`、`prune_empty_variants`。
 - **v2 分支图、校验、下载、工作区、存储与兼容（9）**：`get_asset_graph`、`create_branch_or_tag`、`verify_commit_integrity`、`plan_version_download`、`download_version_package`、`get_workspace_status`、`submit_workspace_changes`、`get_storage_stats`、`check_mmd_compatibility`。
-- **v2 M4–M9 部件衣柜、媒体配对、L3 搭配装配与分组（8）**：`index_parts`、`search_parts`、`extract_part_asset`、`preview_audio_pairings`、`resolve_outfit_assembly`、`build_outfit_assembly`、`list_categories`、`assign_asset_categories`。
-- **v2 派生分支、PMX 导出影子、GLB 3D 预览与绑定（10）**：`list_branch_compositions`、`configure_branch_composition`（支持 `deleteCompositionId`、`branchRole: "source"|"export_shadow"`、`sourceCommitId`）、`mark_shadow_synced`、`preview_branch_sync`、`sync_branch_composition`、`propagate_base_updates`、`get_commit_preview_sources`、`generate_commit_preview_glb`、`list_saved_assemblies`、`update_part_binding`。
+- **v2 M4–M9 部件衣柜、可扩展槽位、媒体配对、L3 搭配装配与分组（10）**：`index_parts`、`search_parts`（支持自定义槽位键如 `head`/`ears`/`tail`）、`manage_part_slots`（`action: "list"|"save"`）、`extract_part_asset`、`preview_audio_pairings`、`resolve_outfit_assembly`、`build_outfit_assembly`（支持 `recipe: AssemblyRecipeV1`）、`verify_assembly_consistency`（支持 `referenceBlendPath`/`referenceCommitId`/`poseTestBones`/`maxVertexDelta`/`checkDrivers`/`checkShapeKeys`）、`list_categories`、`assign_asset_categories`。
+- **v2 派生分支、PMX 导出影子、GLB 3D 预览与绑定（10）**：`list_branch_compositions`、`configure_branch_composition`（支持 `deleteCompositionId`、`branchRole: "source"|"export_shadow"`、`sourceCommitId`、`recipe`）、`mark_shadow_synced`、`preview_branch_sync`、`sync_branch_composition`（支持 `recipe` 转发为 `overrideRecipe`）、`propagate_base_updates`、`get_commit_preview_sources`、`generate_commit_preview_glb`、`list_saved_assemblies`、`update_part_binding`（支持自定义槽位键）。
 - **v2 历史瘦身、GC 与 AI 引用（3）**：`prune_version_history`（默认 `dryRun=true`）、`run_vault_gc`（默认 `dryRun=true`）、`resolve_ai_ref`。
 - **v2 参考图与三视图库（12）**：`list_references`、`get_reference_image`、`create_reference_set`、`upload_reference_image`、`update_reference_meta`、`delete_reference_image`、`delete_reference_set`（需 `confirmPermanentDeletion=true`）、`list_reference_versions`、`get_reference_version`、`create_reference_version`、`update_reference_version`、`restore_reference_version`。
 

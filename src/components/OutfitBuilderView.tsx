@@ -21,7 +21,9 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { vaultApi } from '../api/vaultApi';
 import type {
+  AssemblyConsistencyReport,
   AssemblySlotInput,
   BuildAssemblyRequest,
   BuildAssemblyResponse,
@@ -31,13 +33,28 @@ import type {
   MediaTrackItem,
   PartItem,
   PartSlot,
+  PartSlotDefinition,
   Preview3dResponse,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
   SaveAssemblyRequest,
   SavedAssemblySummary,
 } from '../types/models';
+import {
+  createDefaultRecipeDraft,
+  draftToRecipe,
+  isRecipeDraftCustomized,
+  type AssemblyRecipeDraft,
+} from '../utils/assemblyRecipe';
 import { formatBytes, formatCompactCount, formatNumber, shortHash } from '../utils/format';
+import {
+  ensurePartSlotRegistry,
+  isSlotBase,
+  isSlotMulti,
+  normalizePartSlotKey,
+  sortPartSlots,
+} from '../utils/partSlots';
+import { AssemblyRecipeEditor } from './AssemblyRecipeEditor';
 import { slotLabel } from './PartsWardrobeView';
 
 const LazyModelViewer3D = lazy(() => import('./ModelViewer3D'));
@@ -58,6 +75,7 @@ export interface OutfitBuilderViewProps {
   savedAssemblies?: SavedAssemblySummary[];
   savedAssembliesLoading?: boolean;
   targetCharacterAssets?: Array<{ assetId: string; name: string }>;
+  slotDefinitions?: PartSlotDefinition[];
   onRefreshSavedAssemblies?: () => void;
   onSaveAsDerivedBranch?: (assetId: string, branchName: string, slots: AssemblySlotInput[]) => Promise<void> | void;
   onClearSlots?: () => void;
@@ -69,17 +87,37 @@ export interface OutfitBuilderViewProps {
   onLoadPreview?: () => Promise<void> | void;
 }
 
-const BUILDER_SLOTS: PartSlot[] = [
-  'body',
-  'hair',
-  'top',
-  'bottom',
-  'outfit',
-  'shoes',
-  'accessory',
-  'material',
-  'physics',
-];
+function ConsistencySummaryCard({ report }: { report: AssemblyConsistencyReport }) {
+  return (
+    <div
+      data-testid="outfit-consistency-report"
+      className="px-2.5 py-2 rounded-lg bg-[#0F1218] border border-[#283449] space-y-1 text-[11px]"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-[#DDE4F0]">一致性复检 (Pass-2)</span>
+        <span
+          className={`px-1.5 py-0.2 rounded border text-[10px] font-semibold ${
+            report.passed
+              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+              : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+          }`}
+        >
+          {report.passed ? '通过' : '发现异常'}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono-num text-[10.5px] text-[#9BA7BD]">
+        <span>驱动 {report.driversChecked} (坏 {report.brokenDrivers.length})</span>
+        <span>形态键异常 {report.shapeKeyErrors.length}</span>
+        <span>姿态 {report.poseChecks.length}</span>
+        {report.referenceParity && (
+          <span>
+            基准误差 {report.referenceParity.maxVertexDelta.toExponential(1)}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function compatBadgeMeta(status: CompatStatusLevel): {
   label: string;
@@ -157,6 +195,7 @@ export function OutfitBuilderView({
   savedAssemblies = [],
   savedAssembliesLoading = false,
   targetCharacterAssets = [],
+  slotDefinitions,
   onRefreshSavedAssemblies,
   onSaveAsDerivedBranch,
   onClearSlots,
@@ -167,6 +206,12 @@ export function OutfitBuilderView({
   onCreateAdaptation,
   onLoadPreview,
 }: OutfitBuilderViewProps) {
+  const [slotRegistry, setSlotRegistry] = useState<PartSlotDefinition[]>(() =>
+    ensurePartSlotRegistry(slotDefinitions),
+  );
+  const [recipeDraft, setRecipeDraft] = useState<AssemblyRecipeDraft>(() =>
+    createDefaultRecipeDraft('body'),
+  );
   const [builderMode, setBuilderMode] = useState<'outfit' | 'scene'>('outfit');
   const [outfitName, setOutfitName] = useState('自定义换装搭配');
   const [saveMessage, setSaveMessage] = useState('');
@@ -185,6 +230,65 @@ export function OutfitBuilderView({
     availableTracks.map((t) => t.id),
   );
 
+  // Sync external slot registry prop or fetch from API
+  useEffect(() => {
+    if (slotDefinitions) {
+      setSlotRegistry(ensurePartSlotRegistry(slotDefinitions));
+      return;
+    }
+    let active = true;
+    void vaultApi
+      .getPartSlots()
+      .then((res) => {
+        if (active) setSlotRegistry(ensurePartSlotRegistry(res.slots));
+      })
+      .catch(() => {
+        // Fallback silently to built-in 11 slots
+      });
+    return () => {
+      active = false;
+    };
+  }, [slotDefinitions]);
+
+  const effectiveSlotDefs = useMemo(() => {
+    const map = new Map<string, PartSlotDefinition>();
+    for (const def of slotRegistry) {
+      map.set(def.key, def);
+    }
+    for (const p of parts) {
+      const k = normalizePartSlotKey(p.slot);
+      if (k && !map.has(k)) {
+        map.set(k, {
+          key: k,
+          label: p.slot,
+          role: 'multi',
+          keywords: [],
+          defaultDrawOrder: 110,
+          builtin: false,
+        });
+      }
+    }
+    for (const s of slots) {
+      const k = normalizePartSlotKey(s.slot);
+      if (k && !map.has(k)) {
+        map.set(k, {
+          key: k,
+          label: s.slot,
+          role: 'multi',
+          keywords: [],
+          defaultDrawOrder: 110,
+          builtin: false,
+        });
+      }
+    }
+    return sortPartSlots(Array.from(map.values()));
+  }, [slotRegistry, parts, slots]);
+
+  const builderSlotKeys = useMemo(
+    () => effectiveSlotDefs.map((s) => s.key),
+    [effectiveSlotDefs],
+  );
+
   // Sync external slot additions (e.g. "加入搭配" from PartsWardrobeView)
   useEffect(() => {
     if (!initialSlots || initialSlots.length === 0) return;
@@ -200,11 +304,19 @@ export function OutfitBuilderView({
   const buildResolveRequest = (
     nextSlots: AssemblySlotInput[],
     nameOverride?: string,
-  ): ResolveAssemblyRequest => ({
-    name: (nameOverride ?? outfitName).trim() || '未命名换装搭配',
-    slots: nextSlots,
-    requestedOutputs: supportsBlendAssembly ? ['sources', 'pmx', 'blend'] : ['sources', 'pmx'],
-  });
+    recipeOverride?: AssemblyRecipeDraft,
+  ): ResolveAssemblyRequest => {
+    const draft = recipeOverride ?? recipeDraft;
+    const req: ResolveAssemblyRequest = {
+      name: (nameOverride ?? outfitName).trim() || '未命名换装搭配',
+      slots: nextSlots,
+      requestedOutputs: supportsBlendAssembly ? ['sources', 'pmx', 'blend'] : ['sources', 'pmx'],
+    };
+    if (isRecipeDraftCustomized(draft)) {
+      req.recipe = draftToRecipe(draft);
+    }
+    return req;
+  };
 
   // Trigger resolve whenever slots change
   const applySlotsAndResolve = (nextSlots: AssemblySlotInput[], nameOverride?: string) => {
@@ -240,11 +352,10 @@ export function OutfitBuilderView({
       return;
     }
 
-    // Accessory allows multiple items; other slots replace existing binding for that slot
-    const next =
-      part.slot === 'accessory'
-        ? [...slots, entry]
-        : [...slots.filter((s) => s.slot !== part.slot), entry];
+    // Respect slot registry role: multi allows stacking multiple items; base/exclusive replaces
+    const next = isSlotMulti(part.slot, effectiveSlotDefs)
+      ? [...slots, entry]
+      : [...slots.filter((s) => s.slot !== part.slot), entry];
     applySlotsAndResolve(next);
   };
 
@@ -292,10 +403,10 @@ export function OutfitBuilderView({
     (resolved?.allowedOutputs.includes('blend') ?? false) &&
     !building;
 
-  const bodySlot = slots.find((s) => s.slot === 'body');
+  const bodySlot = slots.find((s) => isSlotBase(s.slot, effectiveSlotDefs));
   const crossCharSlot = slots.find(
     (s) =>
-      s.slot !== 'body' &&
+      !isSlotBase(s.slot, effectiveSlotDefs) &&
       bodySlot?.characterName &&
       s.characterName &&
       s.characterName !== bodySlot.characterName,
@@ -316,7 +427,7 @@ export function OutfitBuilderView({
         ? availableTracks.filter((t) => selectedSceneTrackIds.includes(t.id))
         : undefined;
     const audioTrack = lockedTracks?.find((t) => t.trackKind === 'audio');
-    void onSaveAssembly({
+    const req: SaveAssemblyRequest = {
       kind: builderMode,
       name: outfitName.trim() || (builderMode === 'scene' ? '未命名演出工程' : '未命名换装搭配'),
       message: saveMessage.trim() || undefined,
@@ -324,16 +435,24 @@ export function OutfitBuilderView({
       tracks: lockedTracks,
       audioCommitId: audioTrack?.targetCommitId ?? null,
       audioFileId: audioTrack?.fileId ?? null,
-    });
+    };
+    if (isRecipeDraftCustomized(recipeDraft)) {
+      req.recipe = draftToRecipe(recipeDraft);
+    }
+    void onSaveAssembly(req);
   };
 
   const handleBuild = (targetFormat: 'sources' | 'pmx' | 'blend') => {
     if (slots.length === 0) return;
-    void onBuildAssembly({
+    const req: BuildAssemblyRequest = {
       resolveRequest: buildResolveRequest(slots),
       targetFormat,
       saveAsAssetName: outfitName.trim() || undefined,
-    });
+    };
+    if (isRecipeDraftCustomized(recipeDraft)) {
+      req.recipe = draftToRecipe(recipeDraft);
+    }
+    void onBuildAssembly(req);
   };
 
   const handleCreateAdaptationClick = () => {
@@ -601,7 +720,7 @@ export function OutfitBuilderView({
               1. 选择槽位与部件候选
             </div>
             <div className="flex flex-wrap gap-1">
-              {BUILDER_SLOTS.map((slot) => {
+              {builderSlotKeys.map((slot) => {
                 const count = slotCounts.get(slot) ?? 0;
                 const active = !showAllSlotCandidates && activeSlot === slot;
                 return (
@@ -618,7 +737,7 @@ export function OutfitBuilderView({
                         : 'bg-[#171B24] border-[#262D3B] text-[#97A2B6] hover:text-white'
                     }`}
                   >
-                    <span>{slotLabel(slot)}</span>
+                    <span>{slotLabel(slot, effectiveSlotDefs)}</span>
                     {count > 0 && (
                       <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 font-mono-num text-[10px]">
                         {count}
@@ -704,7 +823,7 @@ export function OutfitBuilderView({
                     <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#7D879C] font-mono-num">
                       <div className="flex items-center gap-1.5">
                         <span className="px-1.5 py-0.2 rounded bg-[#0F1218] border border-[#242B39] text-[#A9B5CA]">
-                          {slotLabel(part.slot)}
+                          {slotLabel(part.slot, effectiveSlotDefs)}
                         </span>
                         <span className="uppercase">{part.sourceFormat}</span>
                         <span>{formatCompactCount(part.vertexCount)} 顶点</span>
@@ -778,7 +897,7 @@ export function OutfitBuilderView({
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="px-1.5 py-0.5 rounded bg-[#1B2539] border border-[#324B7A] text-[#9CC0FF] text-[10px] font-semibold shrink-0">
-                          {slotLabel(slotItem.slot)}
+                          {slotLabel(slotItem.slot, effectiveSlotDefs)}
                         </span>
                         {slotItem.level && (
                           <span className="px-1.5 py-0.5 rounded bg-[#1A1F2B] border border-[#2C3548] text-[#B8C4DA] text-[10px] font-mono-num shrink-0">
@@ -818,6 +937,20 @@ export function OutfitBuilderView({
                 className="flex-1 h-7.5 px-2.5 rounded-lg bg-[#0F1218] border border-[#242B39] text-[12px] text-[#E4E9F2] placeholder:text-[#626B7E] focus:outline-none focus:border-[#4F8CFF]"
               />
             </div>
+
+            {/* Collapsible Declarative Assembly Recipe */}
+            <AssemblyRecipeEditor
+              value={recipeDraft}
+              onChange={(next) => {
+                const baseSlotChanged = next.baseSlot !== recipeDraft.baseSlot;
+                setRecipeDraft(next);
+                if (baseSlotChanged && slots.length > 0) {
+                  void onResolve(buildResolveRequest(slots, undefined, next));
+                }
+              }}
+              slotDefinitions={effectiveSlotDefs}
+              testId="outfit-recipe-editor"
+            />
           </div>
 
           {/* Optional Lazy 3D Assembly Preview */}
@@ -1238,6 +1371,38 @@ export function OutfitBuilderView({
                 <div className="text-[11px] text-rose-300">
                   缺失贴图：{verificationReport.missingTextures!.join(', ')}
                 </div>
+              )}
+
+              {verificationReport.exactRestoreAttempted && (
+                <div
+                  data-testid="outfit-exact-restore-badge"
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] space-y-0.5 ${
+                    verificationReport.exactRestoreVerified
+                      ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
+                      : 'bg-amber-500/12 border-amber-500/35 text-amber-200'
+                  }`}
+                >
+                  <div className="font-semibold">
+                    {verificationReport.exactRestoreVerified
+                      ? '无损精确还原校验通过 (exactRestoreVerified)'
+                      : '精确还原未完全一致，已按策略处理'}
+                  </div>
+                  {verificationReport.sourceBlake3 && verificationReport.outputBlake3 && (
+                    <div className="font-mono-num text-[10.5px] opacity-85">
+                      源 {shortHash(verificationReport.sourceBlake3, 8)} / 输出{' '}
+                      {shortHash(verificationReport.outputBlake3, 8)}
+                    </div>
+                  )}
+                  {verificationReport.fallbackReason && (
+                    <div className="text-[10.5px] opacity-90">
+                      回退原因：{verificationReport.fallbackReason}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {verificationReport.consistencyReport && (
+                <ConsistencySummaryCard report={verificationReport.consistencyReport} />
               )}
 
               <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200">

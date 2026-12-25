@@ -1,18 +1,21 @@
 use crate::api_types::{
-    BlobCheckRequest, BlobCheckResponse, BlobPreviewGlbDto, CapabilitiesV2Response,
-    ChunkCheckRequest, ChunkCheckResponse, CommitPreviewSourcesResponse, CommitVerifyV2Request,
-    CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
+    AssetSyncRef, BlobCheckRequest, BlobCheckResponse, BlobPreviewGlbDto,
+    CapabilitiesV2Response, ChunkCheckRequest, ChunkCheckResponse, CommitPreviewSourcesResponse,
+    CommitVerifyV2Request, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
     CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
     DeleteThumbnailResponse, DeleteVariantResponse, DeleteVersionsV2HttpRequest,
     ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto,
     FileEntryDto, GcV2HttpRequest, GenerateCommitPreviewGlbRequest, GeneratePreviewGlbResponse,
     GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
     ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
-    MarkShadowSyncedRequest, MergePreviewV2Request, PutBlobResponse, PutChunkResponse,
-    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
+    MarkShadowSyncedRequest, MergePreviewV2Request, PartSlotRegistryResponse, PutBlobResponse,
+    PutChunkResponse, RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
     SetAssetCategoriesHttpResponse, StorageCharacterBreakdownDto, StorageEstimateHttpRequest,
-    StorageEstimateHttpResponse, StorageStatsHttpResponse, TextureItemDto,
-    UpdateVariantHttpRequest, UploadThumbnailResponse, VaultVerifyResponse, VersionBundleResponse,
+    StorageEstimateHttpResponse, StorageStatsHttpResponse, SyncAssemblySlotItem,
+    SyncBranchCompositionItem, SyncBranchCompositionSlotItem, SyncCompositionsBundleResponse,
+    SyncCompositionsRequest, SyncCompositionsResponse, SyncDependencyItem, TextureItemDto,
+    UpdatePartSlotsRequest, UpdateVariantHttpRequest, UploadThumbnailResponse,
+    VaultVerifyResponse, VerifyCommitAssemblyRequest, VersionBundleResponse,
 };
 use crate::auth_http::{
     AuthChangePasswordRequest, AuthLoginRequest, AuthRateLimiter, AuthRotateApiTokenResponse,
@@ -28,17 +31,18 @@ use crate::security::validate_allowed_file_path;
 use crate::v2_airef::{resolve_ai_ref_v2 as core_resolve_ai_ref_v2, ResolvedAiRefResponse};
 use crate::v2_assemblies::{
     build_assembly_v2, cancel_job_v2, create_adaptation_v2, get_job_v2, list_jobs_v2,
-    list_saved_assemblies_v2, resolve_assembly_v2, save_assembly_v2, BuildAssemblyRequest,
-    BuildAssemblyResponse, CreateAdaptationRequest, CreateAdaptationResponse, JobStatusDto,
-    ResolveAssemblyRequest, ResolveAssemblyResponse, SaveAssemblyRequest, SaveAssemblyResponse,
+    list_saved_assemblies_v2, resolve_assembly_v2, save_assembly_v2, verify_commit_assembly_v2,
+    BuildAssemblyRequest, BuildAssemblyResponse, CreateAdaptationRequest, CreateAdaptationResponse,
+    JobStatusDto, ResolveAssemblyRequest, ResolveAssemblyResponse, SaveAssemblyRequest,
+    SaveAssemblyResponse,
 };
 use crate::v2_branch_compose::{
     delete_branch_composition_v2, execute_branch_sync_v2, list_branch_compositions_v2,
     mark_shadow_synced_v2, preview_branch_sync_v2, propagate_branch_sync_v2,
     try_auto_propagate_after_commit, try_mark_shadow_synced_on_commit,
-    upsert_branch_composition_v2, BranchCompositionsListResponse, DeleteBranchCompositionResponse,
-    ExecuteBranchSyncRequest, PreviewBranchSyncRequest, PropagateBranchSyncRequest,
-    UpsertBranchCompositionResponse,
+    upsert_branch_composition_v2, BranchCompositionsListResponse, BranchSyncPreviewHttpResponse,
+    BranchSyncResultHttpResponse, DeleteBranchCompositionResponse, ExecuteBranchSyncRequest,
+    PreviewBranchSyncRequest, PropagateBranchSyncRequest, UpsertBranchCompositionResponse,
 };
 use crate::v2_downloads::{
     build_download_plan, build_restore_plan, execute_download_plan_with_handles,
@@ -57,8 +61,9 @@ use crate::v2_media::{
     SaveMediaTracksRequest, SaveMediaTracksResponse,
 };
 use crate::v2_parts::{
-    extract_part_v2, index_parts_v2, search_parts_v2, update_part_binding_v2, ExtractPartRequest,
-    ExtractPartResponse, IndexPartsRequest, IndexPartsResponse, SearchPartsQuery,
+    extract_part_v2, get_part_slots_v2, index_parts_v2, save_part_slots_v2, search_parts_v2,
+    update_part_binding_v2, ExtractPartRequest, ExtractPartResponse, IndexPartsRequest,
+    IndexPartsResponse, SearchPartsQuery,
 };
 use crate::v2_preview3d::{
     get_commit_preview_3d_v2, get_commit_preview_sources_v2, glb_record_to_dto, glb_record_to_meta,
@@ -1840,7 +1845,10 @@ impl AppState {
         Ok(self.lock_settings()?.clone())
     }
 
-    pub fn update_settings(&self, new_settings: AppSettings) -> Result<AppSettings, ApiError> {
+    pub fn update_settings(&self, mut new_settings: AppSettings) -> Result<AppSettings, ApiError> {
+        new_settings
+            .extra
+            .retain(|k, _| !vault_core::VaultDb::is_protected_internal_setting_key(k));
         let mut current = self.lock_settings()?;
         let vault_changed = !new_settings.vault_root.trim().is_empty()
             && new_settings.vault_root != current.vault_root;
@@ -2512,6 +2520,10 @@ impl AppState {
             supports_branch_compose: true,
             supports_export_shadow: true,
             supports_glb_preview_sidecar: true,
+            supports_custom_part_slots: true,
+            supports_assembly_recipes: true,
+            supports_exact_pmx_restore: true,
+            supports_composition_sync: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -3861,8 +3873,21 @@ impl AppState {
     }
 
     // -------------------------------------------------------------------------
-    // Wave 3: M4 Parts Index & L2 Extraction
+    // Wave 3: M4 Parts Index, Slot Registry & L2 Extraction
     // -------------------------------------------------------------------------
+
+    pub fn get_part_slots_v2(&self) -> Result<PartSlotRegistryResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        get_part_slots_v2(&engine)
+    }
+
+    pub fn save_part_slots_v2(
+        &self,
+        req: UpdatePartSlotsRequest,
+    ) -> Result<PartSlotRegistryResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        save_part_slots_v2(&engine, req)
+    }
 
     pub fn index_parts_v2(&self, req: IndexPartsRequest) -> Result<IndexPartsResponse, ApiError> {
         let settings = self.lock_settings()?.clone();
@@ -4238,7 +4263,25 @@ impl AppState {
     ) -> Result<BuildAssemblyResponse, ApiError> {
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
-        build_assembly_v2(&engine, &settings, &self.v2_registry, &self.job_cancel, req)
+        build_assembly_v2(
+            &engine,
+            &settings,
+            &self.v2_registry,
+            &self.job_cancel,
+            &self.runtime_mode,
+            req,
+        )
+    }
+
+    pub fn verify_commit_assembly_v2(
+        &self,
+        commit_id: &str,
+        req: VerifyCommitAssemblyRequest,
+    ) -> Result<vault_core::AssemblyConsistencyReport, ApiError> {
+        self.require_preview_client()?;
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        verify_commit_assembly_v2(&engine, &settings, commit_id, req)
     }
 
     pub fn create_adaptation_v2(
@@ -4290,7 +4333,7 @@ impl AppState {
     ) -> Result<UpsertBranchCompositionResponse, ApiError> {
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
-        upsert_branch_composition_v2(&engine, &settings, asset_id, req)
+        upsert_branch_composition_v2(&engine, &settings, &self.runtime_mode, asset_id, req)
     }
 
     pub fn delete_branch_composition_v2(
@@ -4306,7 +4349,7 @@ impl AppState {
         &self,
         comp_id: &str,
         req: PreviewBranchSyncRequest,
-    ) -> Result<vault_core::BranchSyncPreviewResponse, ApiError> {
+    ) -> Result<BranchSyncPreviewHttpResponse, ApiError> {
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
         preview_branch_sync_v2(&engine, &settings, comp_id, req)
@@ -4316,10 +4359,10 @@ impl AppState {
         &self,
         comp_id: &str,
         req: ExecuteBranchSyncRequest,
-    ) -> Result<vault_core::BranchSyncResult, ApiError> {
+    ) -> Result<BranchSyncResultHttpResponse, ApiError> {
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
-        execute_branch_sync_v2(&engine, &settings, comp_id, req)
+        execute_branch_sync_v2(&engine, &settings, &self.runtime_mode, comp_id, req)
     }
 
     pub fn propagate_branch_sync_v2(
@@ -4329,7 +4372,434 @@ impl AppState {
     ) -> Result<vault_core::PropagateSyncResponse, ApiError> {
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
-        propagate_branch_sync_v2(&engine, &settings, asset_id, req)
+        propagate_branch_sync_v2(&engine, &settings, &self.runtime_mode, asset_id, req)
+    }
+
+    // -------------------------------------------------------------------------
+    // Headless-Safe NAS Sync of Branch Compositions, Assembly Slots & Dependencies
+    // -------------------------------------------------------------------------
+
+    fn build_asset_sync_ref(
+        engine: &VaultEngine,
+        raw_asset_id: &str,
+        hint_commit_id: Option<&str>,
+    ) -> Result<AssetSyncRef, ApiError> {
+        let (resolved_id, opt_var_id) = engine.db().resolve_asset_ids(raw_asset_id)?;
+        let asset = engine.db().get_asset_record(&resolved_id)?;
+        let (character_name, skin_name, variant_name) = if let Some(vid) = opt_var_id {
+            match engine.db().get_character_and_skin_for_variant(&vid) {
+                Ok((ch, sk, var)) => (Some(ch.name), Some(sk.name), Some(var.name)),
+                Err(_) => (asset.character_name.clone(), None, Some(asset.name.clone())),
+            }
+        } else {
+            (asset.character_name.clone(), None, None)
+        };
+        Ok(AssetSyncRef {
+            asset_id: resolved_id,
+            asset_name: asset.name,
+            asset_kind: asset.kind,
+            character_name,
+            skin_name,
+            variant_name,
+            hint_commit_id: hint_commit_id.map(ToOwned::to_owned),
+        })
+    }
+
+    fn collect_compositions_bundle_inner(
+        engine: &VaultEngine,
+        asset_id_or_variant: &str,
+        commit_id_filter: Option<&str>,
+        include_last_synced_commit_slots: bool,
+    ) -> Result<SyncCompositionsBundleResponse, ApiError> {
+        let (resolved_asset_id, _) = engine.db().resolve_asset_ids(asset_id_or_variant)?;
+        let comp_rows = engine.db().list_branch_compositions_for_asset(&resolved_asset_id)?;
+
+        let mut compositions: Vec<SyncBranchCompositionItem> = Vec::with_capacity(comp_rows.len());
+        let mut commit_ids: HashSet<String> = HashSet::new();
+
+        if let Some(cid) = commit_id_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            commit_ids.insert(cid.to_string());
+        }
+
+        for (comp, slot_records) in comp_rows {
+            if include_last_synced_commit_slots {
+                if let Some(ref lbc) = comp.last_synced_branch_commit_id {
+                    commit_ids.insert(lbc.clone());
+                }
+            }
+            let asset_ref = Self::build_asset_sync_ref(
+                engine,
+                &comp.asset_id,
+                comp.last_synced_branch_commit_id
+                    .as_deref()
+                    .or(commit_id_filter),
+            )?;
+            let base_ref = Self::build_asset_sync_ref(
+                engine,
+                &comp.base_asset_id,
+                comp.last_synced_base_commit_id.as_deref(),
+            )?;
+
+            let mut slots = Vec::with_capacity(slot_records.len());
+            for sr in slot_records {
+                let target_asset = match sr.target_asset_id.as_deref() {
+                    Some(taid) if !taid.trim().is_empty() => Self::build_asset_sync_ref(
+                        engine,
+                        taid,
+                        sr.pinned_commit_id.as_deref(),
+                    )
+                    .ok(),
+                    _ => None,
+                };
+                slots.push(SyncBranchCompositionSlotItem {
+                    slot: sr.slot,
+                    ordinal: sr.ordinal,
+                    source_kind: sr.source_kind,
+                    target_asset,
+                    target_branch_name: sr.target_branch_name,
+                    pinned_commit_id: sr.pinned_commit_id,
+                    tracking_mode: sr.tracking_mode,
+                    part_occurrence_id: sr.part_occurrence_id,
+                    overlay_paths: sr.overlay_paths,
+                    strip_base_materials: sr.strip_base_materials,
+                    allow_texture_rewrite: sr.allow_texture_rewrite,
+                    enabled: sr.enabled,
+                    notes: sr.notes,
+                });
+            }
+
+            compositions.push(SyncBranchCompositionItem {
+                asset: asset_ref,
+                branch_name: comp.branch_name,
+                base_asset: base_ref,
+                base_branch_name: comp.base_branch_name,
+                branch_role: comp.branch_role,
+                compose_mode: comp.compose_mode,
+                auto_sync: comp.auto_sync,
+                preserve_local_overlays: comp.preserve_local_overlays,
+                recipe: comp.recipe,
+                last_synced_base_commit_id: comp.last_synced_base_commit_id,
+                last_synced_branch_commit_id: comp.last_synced_branch_commit_id,
+                last_sync_status: comp.last_sync_status,
+                last_sync_message: comp.last_sync_message,
+                last_sync_report: comp.last_sync_report,
+                updated_at: comp.updated_at,
+                slots,
+            });
+        }
+
+        let mut assembly_slots: Vec<SyncAssemblySlotItem> = Vec::new();
+        let mut dependencies: Vec<SyncDependencyItem> = Vec::new();
+
+        for cid in commit_ids {
+            if let Ok(rows) = engine.db().list_assembly_slots_for_commit(&cid) {
+                for r in rows {
+                    if let Ok(tref) =
+                        Self::build_asset_sync_ref(engine, &r.target_asset_id, Some(&r.target_commit_id))
+                    {
+                        assembly_slots.push(SyncAssemblySlotItem {
+                            owner_commit_id: r.owner_commit_id,
+                            slot: r.slot,
+                            ordinal: r.ordinal,
+                            target_asset: tref,
+                            target_commit_id: r.target_commit_id,
+                            parameters: r.parameters,
+                        });
+                    }
+                }
+            }
+            if let Ok(deps) = engine.db().list_commit_dependencies(&cid) {
+                for d in deps {
+                    if let Ok(tref) =
+                        Self::build_asset_sync_ref(engine, &d.target_asset_id, Some(&d.target_commit_id))
+                    {
+                        dependencies.push(SyncDependencyItem {
+                            owner_commit_id: d.owner_commit_id,
+                            target_asset: tref,
+                            target_commit_id: d.target_commit_id,
+                            role: d.role,
+                            required: d.required,
+                            rel_path_override: d.rel_path_override,
+                            notes: d.notes,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(SyncCompositionsBundleResponse {
+            asset_id: resolved_asset_id,
+            compositions,
+            assembly_slots,
+            dependencies,
+        })
+    }
+
+    pub fn get_sync_compositions_bundle(
+        &self,
+        asset_id: &str,
+        commit_id: Option<&str>,
+    ) -> Result<SyncCompositionsBundleResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        Self::collect_compositions_bundle_inner(&engine, asset_id, commit_id, true)
+    }
+
+    pub fn build_sync_compositions_push_request(
+        &self,
+        asset_id: &str,
+        commit_id: &str,
+    ) -> Result<SyncCompositionsRequest, ApiError> {
+        let engine = self.lock_engine()?;
+        let bundle =
+            Self::collect_compositions_bundle_inner(&engine, asset_id, Some(commit_id), true)?;
+        Ok(SyncCompositionsRequest {
+            compositions: bundle.compositions,
+            assembly_slots: bundle.assembly_slots,
+            dependencies: bundle.dependencies,
+            force_overwrite: false,
+        })
+    }
+
+    pub fn import_synced_compositions(
+        &self,
+        req: SyncCompositionsRequest,
+    ) -> Result<SyncCompositionsResponse, ApiError> {
+        // Reject invalid/traversal hook filenames upfront before mutating SQLite
+        for item in &req.compositions {
+            crate::v2_assemblies::validate_recipe_hooks_only(item.recipe.as_ref())?;
+        }
+        let engine = self.lock_engine()?;
+        let db = engine.db();
+        let mut synced_compositions = 0u64;
+        let mut synced_assembly_slots = 0u64;
+        let mut synced_dependencies = 0u64;
+        let mut skipped_items: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        let resolve_ref = |r: &AssetSyncRef| -> Option<String> {
+            db.resolve_asset_id_by_commit_or_names(
+                &r.asset_id,
+                &r.asset_kind,
+                &r.asset_name,
+                r.character_name.as_deref(),
+                r.skin_name.as_deref(),
+                r.variant_name.as_deref(),
+                r.hint_commit_id.as_deref(),
+            )
+            .ok()
+            .flatten()
+        };
+
+        for item in req.compositions {
+            let Some(resolved_asset_id) = resolve_ref(&item.asset) else {
+                skipped_items.push(format!(
+                    "composition:{}:{}: asset not found ({})",
+                    item.asset.asset_name, item.branch_name, item.asset.asset_id
+                ));
+                continue;
+            };
+            let Some(resolved_base_asset_id) = resolve_ref(&item.base_asset) else {
+                skipped_items.push(format!(
+                    "composition:{}:{}: base asset not found ({})",
+                    item.asset.asset_name, item.branch_name, item.base_asset.asset_id
+                ));
+                continue;
+            };
+
+            let mut slot_inputs = Vec::with_capacity(item.slots.len());
+            for s in item.slots {
+                let target_asset_id = match s.target_asset.as_ref() {
+                    Some(tr) => {
+                        let resolved = resolve_ref(tr);
+                        if resolved.is_none() {
+                            warnings.push(format!(
+                                "composition {}:{}: slot '{}' target asset '{}' not found",
+                                item.asset.asset_name, item.branch_name, s.slot, tr.asset_id
+                            ));
+                        }
+                        resolved
+                    }
+                    None => None,
+                };
+                let pinned_commit_id = match s.pinned_commit_id.as_deref() {
+                    Some(cid) if db.commit_exists(cid).unwrap_or(false) => Some(cid.to_string()),
+                    Some(cid) => {
+                        warnings.push(format!(
+                            "composition {}:{}: slot '{}' pinned commit '{}' missing",
+                            item.asset.asset_name, item.branch_name, s.slot, cid
+                        ));
+                        None
+                    }
+                    None => None,
+                };
+                let part_occurrence_id = match s.part_occurrence_id.as_deref() {
+                    Some(oid) if db.part_occurrence_exists(oid).unwrap_or(false) => {
+                        Some(oid.to_string())
+                    }
+                    Some(oid) => {
+                        warnings.push(format!(
+                            "composition {}:{}: slot '{}' part occurrence '{}' missing",
+                            item.asset.asset_name, item.branch_name, s.slot, oid
+                        ));
+                        None
+                    }
+                    None => None,
+                };
+                slot_inputs.push(vault_core::BranchCompositionSlotInput {
+                    slot: s.slot,
+                    ordinal: s.ordinal,
+                    source_kind: s.source_kind,
+                    target_asset_id,
+                    target_branch_name: s.target_branch_name,
+                    pinned_commit_id,
+                    tracking_mode: s.tracking_mode,
+                    part_occurrence_id,
+                    overlay_paths: s.overlay_paths,
+                    strip_base_materials: s.strip_base_materials,
+                    allow_texture_rewrite: s.allow_texture_rewrite,
+                    enabled: s.enabled,
+                    notes: s.notes,
+                });
+            }
+
+            let sync_in = vault_core::SyncedBranchCompositionInput {
+                asset_id: resolved_asset_id,
+                branch_name: item.branch_name.clone(),
+                base_asset_id: resolved_base_asset_id,
+                base_branch_name: item.base_branch_name,
+                branch_role: item.branch_role,
+                compose_mode: item.compose_mode,
+                auto_sync: item.auto_sync,
+                preserve_local_overlays: item.preserve_local_overlays,
+                recipe: item.recipe,
+                last_synced_base_commit_id: item.last_synced_base_commit_id,
+                last_synced_branch_commit_id: item.last_synced_branch_commit_id,
+                last_sync_status: item.last_sync_status,
+                last_sync_message: item.last_sync_message,
+                last_sync_report: item.last_sync_report,
+                updated_at: if item.updated_at.trim().is_empty() {
+                    None
+                } else {
+                    Some(item.updated_at)
+                },
+                slots: slot_inputs,
+                force_overwrite: req.force_overwrite,
+            };
+
+            match db.upsert_synced_branch_composition(&sync_in) {
+                Ok((_, _, db_warns)) => {
+                    synced_compositions += 1;
+                    warnings.extend(db_warns);
+                }
+                Err(e) => {
+                    skipped_items.push(format!(
+                        "composition:{}:{}: {}",
+                        item.asset.asset_name, item.branch_name, e
+                    ));
+                }
+            }
+        }
+
+        // Group assembly_slots by owner_commit_id and replace idempotently inside BEGIN IMMEDIATE
+        let mut slots_by_owner: BTreeMap<String, Vec<vault_core::AssemblySlotRecord>> =
+            BTreeMap::new();
+        for s in req.assembly_slots {
+            if !db.commit_exists(&s.owner_commit_id).unwrap_or(false) {
+                skipped_items.push(format!(
+                    "assembly_slot:{}:{}: owner commit missing",
+                    s.owner_commit_id, s.slot
+                ));
+                continue;
+            }
+            if !db.commit_exists(&s.target_commit_id).unwrap_or(false) {
+                skipped_items.push(format!(
+                    "assembly_slot:{}:{}: target commit {} missing",
+                    s.owner_commit_id, s.slot, s.target_commit_id
+                ));
+                continue;
+            }
+            let Some(target_aid) = resolve_ref(&s.target_asset) else {
+                skipped_items.push(format!(
+                    "assembly_slot:{}:{}: target asset {} missing",
+                    s.owner_commit_id, s.slot, s.target_asset.asset_id
+                ));
+                continue;
+            };
+            slots_by_owner
+                .entry(s.owner_commit_id.clone())
+                .or_default()
+                .push(vault_core::AssemblySlotRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: s.owner_commit_id,
+                    slot: s.slot,
+                    ordinal: s.ordinal,
+                    target_asset_id: target_aid,
+                    target_commit_id: s.target_commit_id,
+                    parameters: s.parameters,
+                });
+        }
+        for (owner_cid, rows) in slots_by_owner {
+            let count = rows.len() as u64;
+            match db.replace_assembly_slots_for_commit(&owner_cid, &rows) {
+                Ok(()) => synced_assembly_slots += count,
+                Err(e) => skipped_items.push(format!("assembly_slots:{owner_cid}: {e}")),
+            }
+        }
+
+        // Group dependencies by owner_commit_id and replace idempotently inside BEGIN IMMEDIATE
+        let mut deps_by_owner: BTreeMap<String, Vec<vault_core::DependencyRecord>> =
+            BTreeMap::new();
+        for d in req.dependencies {
+            if !db.commit_exists(&d.owner_commit_id).unwrap_or(false) {
+                skipped_items.push(format!(
+                    "dependency:{}:{}: owner commit missing",
+                    d.owner_commit_id, d.role
+                ));
+                continue;
+            }
+            if !db.commit_exists(&d.target_commit_id).unwrap_or(false) {
+                skipped_items.push(format!(
+                    "dependency:{}:{}: target commit {} missing",
+                    d.owner_commit_id, d.role, d.target_commit_id
+                ));
+                continue;
+            }
+            let Some(target_aid) = resolve_ref(&d.target_asset) else {
+                skipped_items.push(format!(
+                    "dependency:{}:{}: target asset {} missing",
+                    d.owner_commit_id, d.role, d.target_asset.asset_id
+                ));
+                continue;
+            };
+            deps_by_owner
+                .entry(d.owner_commit_id.clone())
+                .or_default()
+                .push(vault_core::DependencyRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: d.owner_commit_id,
+                    target_asset_id: target_aid,
+                    target_commit_id: d.target_commit_id,
+                    role: d.role,
+                    required: d.required,
+                    rel_path_override: d.rel_path_override,
+                    notes: d.notes,
+                });
+        }
+        for (owner_cid, rows) in deps_by_owner {
+            let count = rows.len() as u64;
+            match db.replace_commit_dependencies_for_commit(&owner_cid, &rows) {
+                Ok(()) => synced_dependencies += count,
+                Err(e) => skipped_items.push(format!("dependencies:{owner_cid}: {e}")),
+            }
+        }
+
+        Ok(SyncCompositionsResponse {
+            synced_compositions,
+            synced_assembly_slots,
+            synced_dependencies,
+            skipped_items,
+            warnings,
+        })
     }
 
     pub fn mark_shadow_synced_v2(

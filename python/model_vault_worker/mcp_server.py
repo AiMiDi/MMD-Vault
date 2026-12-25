@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -1045,7 +1046,8 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "search_parts",
         "description": (
             "Search indexed M4 wardrobe parts across PMX and Blender projects by keyword (`q`), slot "
-            "(body/hair/top/bottom/outfit/shoes/accessory/other), format (`pmx`|`blend`), character, or level "
+            "(supports built-in & custom slot registry keys such as body/head/hair/top/bottom/outfit/shoes/"
+            "accessory/material/physics/other/ears/tail), format (`pmx`|`blend`), character, or level "
             "(GET /api/v2/parts)."
         ),
         "inputSchema": {
@@ -1061,8 +1063,11 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "slot": {
                     "type": "string",
-                    "enum": ["body", "hair", "top", "bottom", "outfit", "shoes", "accessory", "other"],
-                    "description": "Optional wardrobe slot filter.",
+                    "description": (
+                        "Optional wardrobe slot filter (any validated registry slot key, e.g. "
+                        "'head', 'body', 'hair', 'top', 'bottom', 'outfit', 'shoes', 'accessory', "
+                        "'material', 'physics', 'ears', 'tail', 'other')."
+                    ),
                 },
                 "character": {
                     "type": "string",
@@ -1272,7 +1277,114 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "Allow renaming colliding texture paths during PMX assembly (default: false).",
                     "default": False,
                 },
+                "recipe": {
+                    "type": "object",
+                    "description": (
+                        "Optional AssemblyRecipeV1 object ({ schemaVersion?, mode: 'free_compose'|'exact_restore'|'file_overlay', "
+                        "baseSlot?, strictExactRestore?, blender?, pmx?, slots?, hooks? })."
+                    ),
+                },
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "manage_part_slots",
+        "description": (
+            "List or save the extensible part slot registry (GET/PUT /api/v2/parts/slots). "
+            "Built-in slots include body, head, top, bottom, outfit, shoes, hair, accessory, "
+            "material, physics, and other; custom slots (e.g. ears, tail) must use lowercase "
+            "keys matching ^[a-z0-9][a-z0-9_-]{0,31}$."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "save"],
+                    "description": "'list' calls GET /api/v2/parts/slots; 'save' calls PUT /api/v2/parts/slots.",
+                    "default": "list",
+                },
+                "slots": {
+                    "type": "array",
+                    "description": (
+                        "Full PartSlotDefinition list to persist when action='save' "
+                        "([{ key, label, role: 'base'|'exclusive'|'multi', keywords?, defaultDrawOrder?, builtin? }])."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string"},
+                            "label": {"type": "string"},
+                            "role": {"type": "string", "enum": ["base", "exclusive", "multi"]},
+                            "keywords": {"type": "array", "items": {"type": "string"}},
+                            "defaultDrawOrder": {"type": "integer"},
+                            "builtin": {"type": "boolean"},
+                        },
+                        "required": ["key", "label", "role"],
+                    },
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "verify_assembly_consistency",
+        "description": (
+            "Run Pass-2 assembly consistency verification for a commit's .blend (drivers, shape keys, "
+            "pose sanity checks, and optional reference parity) or pure-Rust PMX integrity verification "
+            "(POST /api/v2/commits/:id/verify-assembly)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Target commit/version ID to verify.",
+                },
+                "fileId": {
+                    "type": "string",
+                    "description": "Optional specific file ID inside the commit.",
+                },
+                "expectObjects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of expected object names.",
+                },
+                "referenceCommitId": {
+                    "type": "string",
+                    "description": "Optional reference commit ID for parity comparison.",
+                },
+                "referenceFileId": {
+                    "type": "string",
+                    "description": "Optional reference file ID inside referenceCommitId.",
+                },
+                "referenceBlendPath": {
+                    "type": "string",
+                    "description": "Optional local reference .blend path for vertex/topology/UV/weight/shape-key/driver parity.",
+                },
+                "poseTestBones": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional bone names to test rotation deformation and NaN vertex checks.",
+                },
+                "maxVertexDelta": {
+                    "type": "number",
+                    "description": "Optional L2 vertex delta tolerance for reference parity (default 1e-4).",
+                },
+                "checkDrivers": {
+                    "type": "boolean",
+                    "description": "Audit object/mesh/shape-key/armature drivers (default: true).",
+                    "default": True,
+                },
+                "checkShapeKeys": {
+                    "type": "boolean",
+                    "description": "Audit Basis presence, NaN/Inf deltas, and sample evaluation (default: true).",
+                    "default": True,
+                },
+            },
+            "required": ["commitId"],
             "additionalProperties": False,
         },
     },
@@ -2032,6 +2144,13 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "branchRole is 'export_shadow'."
                     ),
                 },
+                "recipe": {
+                    "type": "object",
+                    "description": (
+                        "Optional AssemblyRecipeV1 object ({ schemaVersion?, mode: 'free_compose'|'exact_restore'|'file_overlay', "
+                        "baseSlot?, strictExactRestore?, blender?, pmx?, slots?, hooks? })."
+                    ),
+                },
             },
             "required": ["assetId"],
             "additionalProperties": False,
@@ -2207,6 +2326,13 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "Cascade sync to downstream child branches with autoSync=true (default: true).",
                     "default": True,
                 },
+                "recipe": {
+                    "type": "object",
+                    "description": (
+                        "Optional AssemblyRecipeV1 override for this sync (forwarded as overrideRecipe: "
+                        "{ mode: 'free_compose'|'exact_restore'|'file_overlay', baseSlot?, blender?, pmx?, slots?, hooks? })."
+                    ),
+                },
             },
             "required": ["compositionId"],
             "additionalProperties": False,
@@ -2295,8 +2421,11 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "slot": {
                     "type": "string",
-                    "enum": ["body", "hair", "top", "bottom", "outfit", "shoes", "accessory", "other"],
-                    "description": "Optional wardrobe slot reassignment.",
+                    "description": (
+                        "Optional wardrobe slot reassignment (any validated registry slot key, e.g. "
+                        "'head', 'body', 'hair', 'top', 'bottom', 'outfit', 'shoes', 'accessory', "
+                        "'material', 'physics', 'ears', 'tail', 'other')."
+                    ),
                 },
                 "groupKey": {
                     "type": "string",
@@ -2335,6 +2464,174 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 VALID_REFERENCE_TYPES = ("turnaround", "concept", "outfit", "hair", "face", "prop", "other")
 MAX_ORIGINAL_MCP_IMAGE_BYTES = 8 * 1024 * 1024
+_SLOT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_HOOK_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.py$")
+VALID_HOOK_KEYS = ("preMerge", "postMerge", "postVerify")
+VALID_PART_SLOT_ROLES = ("base", "exclusive", "multi")
+VALID_ASSEMBLY_RECIPE_MODES = ("free_compose", "exact_restore", "file_overlay")
+VALID_ARMATURE_MERGE_POLICIES = ("merge_incremental_bones", "rebind_only", "keep_separate")
+VALID_PMX_TEXTURE_POLICIES = ("preserve_aliases", "dedup", "rewrite_on_collision")
+VALID_PMX_DISPLAY_FRAME_POLICIES = ("merge_by_name", "prefix")
+
+
+def _validate_slot_key(raw_key: Any) -> str:
+    if not isinstance(raw_key, str):
+        raise ValueError("Slot key must be a string")
+    key = raw_key.strip().lower()
+    if not _SLOT_KEY_RE.match(key):
+        raise ValueError(
+            f"Invalid slot key '{raw_key}' (must match ^[a-z0-9][a-z0-9_-]{{0,31}}$)"
+        )
+    return key
+
+
+def _validate_part_slots_payload(raw_slots: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_slots, list) or not raw_slots:
+        raise ValueError("'slots' must be a non-empty array of PartSlotDefinition objects")
+    if len(raw_slots) > 64:
+        raise ValueError("At most 64 part slots are allowed")
+    seen_keys: set[str] = set()
+    normalized: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(raw_slots):
+        if not isinstance(entry, dict):
+            raise ValueError(f"slots[{idx}] must be an object")
+        key = _validate_slot_key(entry.get("key"))
+        if key in seen_keys:
+            raise ValueError(f"Duplicate slot key '{key}'")
+        seen_keys.add(key)
+
+        raw_label = entry.get("label")
+        if not isinstance(raw_label, str) or not raw_label.strip():
+            raise ValueError(f"slots[{idx}].label must be a non-empty string")
+        label = raw_label.strip()
+        if len(label) > 64:
+            raise ValueError(f"slots[{idx}].label exceeds 64 characters")
+
+        role = str(entry.get("role") or "").strip().lower()
+        if role not in VALID_PART_SLOT_ROLES:
+            raise ValueError(
+                f"slots[{idx}].role '{role}' invalid (expected one of {', '.join(VALID_PART_SLOT_ROLES)})"
+            )
+
+        slot_obj: Dict[str, Any] = {
+            "key": key,
+            "label": label,
+            "role": role,
+        }
+        if entry.get("keywords") is not None:
+            raw_kw = entry["keywords"]
+            if not isinstance(raw_kw, list):
+                raise ValueError(f"slots[{idx}].keywords must be a list of strings")
+            dedup_kw: List[str] = []
+            seen_kw: set[str] = set()
+            for kw in raw_kw:
+                k_norm = str(kw).strip().lower()
+                if not k_norm:
+                    continue
+                if len(k_norm) > 48:
+                    raise ValueError(f"slots[{idx}].keywords entry '{k_norm}' exceeds 48 characters")
+                if k_norm not in seen_kw:
+                    seen_kw.add(k_norm)
+                    dedup_kw.append(k_norm)
+            if len(dedup_kw) > 64:
+                raise ValueError(f"slots[{idx}].keywords exceeds 64 entries")
+            slot_obj["keywords"] = dedup_kw
+        if entry.get("defaultDrawOrder") is not None:
+            raw_ord = entry["defaultDrawOrder"]
+            if isinstance(raw_ord, bool) or not isinstance(raw_ord, int):
+                raise ValueError(f"slots[{idx}].defaultDrawOrder must be an integer")
+            slot_obj["defaultDrawOrder"] = raw_ord
+        if entry.get("builtin") is not None:
+            slot_obj["builtin"] = bool(entry["builtin"])
+        normalized.append(slot_obj)
+    return normalized
+
+
+def _validate_assembly_recipe(raw_recipe: Any) -> Dict[str, Any]:
+    if not isinstance(raw_recipe, dict):
+        raise ValueError("'recipe' must be an object (AssemblyRecipeV1)")
+    recipe = dict(raw_recipe)
+    if recipe.get("schemaVersion") is not None:
+        sv = recipe["schemaVersion"]
+        if isinstance(sv, bool) or not isinstance(sv, int) or sv < 1:
+            raise ValueError("recipe.schemaVersion must be a positive integer")
+    if recipe.get("mode") is not None:
+        mode = str(recipe["mode"]).strip().lower()
+        if mode not in VALID_ASSEMBLY_RECIPE_MODES:
+            raise ValueError(
+                f"Invalid recipe.mode '{mode}' (expected one of {', '.join(VALID_ASSEMBLY_RECIPE_MODES)})"
+            )
+        recipe["mode"] = mode
+    if recipe.get("baseSlot") is not None:
+        base_slot = str(recipe["baseSlot"]).strip()
+        if not base_slot:
+            raise ValueError("recipe.baseSlot cannot be empty")
+        recipe["baseSlot"] = base_slot
+    if recipe.get("strictExactRestore") is not None:
+        recipe["strictExactRestore"] = bool(recipe["strictExactRestore"])
+
+    for dict_key in ("blender", "pmx", "slots", "hooks"):
+        if recipe.get(dict_key) is not None and not isinstance(recipe[dict_key], dict):
+            raise ValueError(f"recipe.{dict_key} must be an object")
+
+    blender_cfg = recipe.get("blender")
+    if isinstance(blender_cfg, dict) and blender_cfg.get("armatureMergePolicy") is not None:
+        pol = str(blender_cfg["armatureMergePolicy"]).strip().lower()
+        if pol not in VALID_ARMATURE_MERGE_POLICIES:
+            raise ValueError(
+                f"Invalid recipe.blender.armatureMergePolicy '{pol}' "
+                f"(expected one of {', '.join(VALID_ARMATURE_MERGE_POLICIES)})"
+            )
+        blender_copy = dict(blender_cfg)
+        blender_copy["armatureMergePolicy"] = pol
+        recipe["blender"] = blender_copy
+
+    pmx_cfg = recipe.get("pmx")
+    if isinstance(pmx_cfg, dict):
+        pmx_copy = dict(pmx_cfg)
+        if pmx_copy.get("texturePolicy") is not None:
+            tpol = str(pmx_copy["texturePolicy"]).strip().lower()
+            if tpol not in VALID_PMX_TEXTURE_POLICIES:
+                raise ValueError(
+                    f"Invalid recipe.pmx.texturePolicy '{tpol}' "
+                    f"(expected one of {', '.join(VALID_PMX_TEXTURE_POLICIES)})"
+                )
+            pmx_copy["texturePolicy"] = tpol
+        if pmx_copy.get("displayFramePolicy") is not None:
+            dpol = str(pmx_copy["displayFramePolicy"]).strip().lower()
+            if dpol not in VALID_PMX_DISPLAY_FRAME_POLICIES:
+                raise ValueError(
+                    f"Invalid recipe.pmx.displayFramePolicy '{dpol}' "
+                    f"(expected one of {', '.join(VALID_PMX_DISPLAY_FRAME_POLICIES)})"
+                )
+            pmx_copy["displayFramePolicy"] = dpol
+        recipe["pmx"] = pmx_copy
+
+    hooks_cfg = recipe.get("hooks")
+    if isinstance(hooks_cfg, dict):
+        hooks_copy = dict(hooks_cfg)
+        for hk, hv in hooks_copy.items():
+            if hv is None:
+                continue
+            if hk not in VALID_HOOK_KEYS:
+                raise ValueError(
+                    f"Unknown recipe.hooks key '{hk}' (expected one of {', '.join(VALID_HOOK_KEYS)})"
+                )
+            if not isinstance(hv, str):
+                raise ValueError(f"recipe.hooks.{hk} must be a bare .py filename string")
+            h_name = hv.strip()
+            if not h_name:
+                hooks_copy[hk] = None
+                continue
+            if not _HOOK_FILENAME_RE.match(h_name):
+                raise ValueError(
+                    f"Invalid recipe.hooks.{hk} '{hv}' "
+                    f"(must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}\\.py$; no path separators or '..')"
+                )
+            hooks_copy[hk] = h_name
+        recipe["hooks"] = hooks_copy
+
+    return recipe
 
 
 def _encode_reference_image_deterministic(
@@ -2927,7 +3224,66 @@ class ModelVaultMcpServer:
                 body["saveAsAssetName"] = str(args["saveAsAssetName"]).strip()
             if args.get("allowTextureRewrite") is not None:
                 body["allowTextureRewrite"] = bool(args["allowTextureRewrite"])
+            if args.get("recipe") is not None:
+                body["recipe"] = _validate_assembly_recipe(args["recipe"])
             return self.api.request_json("POST", "/api/v2/assemblies/build", payload=body)
+
+        if name == "manage_part_slots":
+            action = str(args.get("action", "list")).strip().lower() or "list"
+            if action == "list":
+                return self.api.request_json("GET", "/api/v2/parts/slots")
+            if action == "save":
+                slots_payload = _validate_part_slots_payload(args.get("slots"))
+                return self.api.request_json(
+                    "PUT", "/api/v2/parts/slots", payload={"slots": slots_payload}
+                )
+            raise ValueError(f"Invalid action '{action}' for manage_part_slots (expected 'list' or 'save')")
+
+        if name == "verify_assembly_consistency":
+            commit_id = args.get("commitId") or args.get("commit_id")
+            if not isinstance(commit_id, str) or commit_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: commitId")
+            encoded_cid = urllib.parse.quote(commit_id.strip(), safe="")
+            body = {}
+            for camel, snake in (
+                ("fileId", "file_id"),
+                ("referenceCommitId", "reference_commit_id"),
+                ("referenceFileId", "reference_file_id"),
+                ("referenceBlendPath", "reference_blend_path"),
+            ):
+                val = args.get(camel) if args.get(camel) is not None else args.get(snake)
+                if val is not None and str(val).strip():
+                    body[camel] = str(val).strip()
+            for camel, snake in (
+                ("expectObjects", "expect_objects"),
+                ("poseTestBones", "pose_test_bones"),
+            ):
+                val = args.get(camel) if args.get(camel) is not None else args.get(snake)
+                if val is not None:
+                    if not isinstance(val, list):
+                        raise ValueError(f"'{camel}' must be a list of strings")
+                    body[camel] = [str(item) for item in val if str(item).strip()]
+            max_delta = (
+                args.get("maxVertexDelta")
+                if args.get("maxVertexDelta") is not None
+                else args.get("max_vertex_delta")
+            )
+            if max_delta is not None:
+                if isinstance(max_delta, bool) or not isinstance(max_delta, (int, float)):
+                    raise ValueError("'maxVertexDelta' must be a number")
+                if float(max_delta) < 0.0:
+                    raise ValueError("'maxVertexDelta' must be >= 0")
+                body["maxVertexDelta"] = float(max_delta)
+            for camel, snake in (
+                ("checkDrivers", "check_drivers"),
+                ("checkShapeKeys", "check_shape_keys"),
+            ):
+                val = args.get(camel) if args.get(camel) is not None else args.get(snake)
+                if val is not None:
+                    body[camel] = bool(val)
+            return self.api.request_json(
+                "POST", f"/api/v2/commits/{encoded_cid}/verify-assembly", payload=body
+            )
 
         if name == "list_categories":
             data = self.api.request_json("GET", "/api/v2/categories")
@@ -3348,6 +3704,8 @@ class ModelVaultMcpServer:
                     body["autoSync"] = False
             if args.get("sourceCommitId") is not None and str(args["sourceCommitId"]).strip():
                 body["sourceCommitId"] = str(args["sourceCommitId"]).strip()
+            if args.get("recipe") is not None:
+                body["recipe"] = _validate_assembly_recipe(args["recipe"])
             return self.api.request_json(
                 "PUT", f"/api/v2/assets/{encoded_aid}/branch-compositions", payload=body
             )
@@ -3454,6 +3812,9 @@ class ModelVaultMcpServer:
                 body["allowTextureRewrite"] = bool(args["allowTextureRewrite"])
             if args.get("cascadeAutoSync") is not None:
                 body["cascadeAutoSync"] = bool(args["cascadeAutoSync"])
+            raw_recipe = args.get("recipe") if args.get("recipe") is not None else args.get("overrideRecipe")
+            if raw_recipe is not None:
+                body["overrideRecipe"] = _validate_assembly_recipe(raw_recipe)
             return self.api.request_json(
                 "POST", f"/api/v2/branch-compositions/{encoded_cid}/sync", payload=body
             )
@@ -3502,7 +3863,10 @@ class ModelVaultMcpServer:
             body = {}
             for str_field in ("partAssetId", "displayName", "slot", "groupKey", "reviewState", "notes"):
                 if args.get(str_field) is not None:
-                    body[str_field] = str(args[str_field])
+                    if str_field == "slot":
+                        body["slot"] = _validate_slot_key(args["slot"])
+                    else:
+                        body[str_field] = str(args[str_field])
             if args.get("excluded") is not None:
                 body["excluded"] = bool(args["excluded"])
             for list_field in ("compatibleChars", "tags"):

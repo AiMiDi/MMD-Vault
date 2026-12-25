@@ -319,6 +319,152 @@ pub struct TexturePathRewrite {
     pub blake3_hash: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxSidecarFileRef {
+    pub rel_path: String,
+    pub blake3_hash: String,
+    pub raw_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxMorphHeaderEntry {
+    pub index: usize,
+    pub name_jp: String,
+    pub name_en: String,
+    pub panel: u8,
+    pub morph_type: PmxMorphType,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxPartExactMapping {
+    pub part_pmx_blake3: String,
+    pub vertex_old_indices: Vec<u32>,
+    pub material_old_indices: Vec<usize>,
+    pub material_orig_tex_indices: Vec<[i32; 3]>,
+    pub bone_old_indices: Vec<i32>,
+    pub morph_old_indices: Vec<i32>,
+    pub morph_offset_ordinals: BTreeMap<usize, Vec<usize>>,
+    pub rigid_body_old_indices: Vec<i32>,
+    pub joint_old_indices: Vec<i32>,
+    /// Original vertex bone slots for any vertex where a 0-weight bone index was dropped during extraction.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vertex_orig_bones: BTreeMap<u32, [i32; 4]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxExactRestoreManifest {
+    pub schema_version: u32,
+    pub source_commit_id: String,
+    pub source_file_id: String,
+    pub source_rel_path: String,
+    pub source_pmx_blake3: String,
+    pub header: PmxHeader,
+    pub extra_globals: Vec<u8>,
+    pub has_soft_body_section: bool,
+    pub model_info: PmxModelInfo,
+    pub textures: Vec<String>,
+    pub unreferenced_files: Vec<PmxSidecarFileRef>,
+    pub vertex_count: usize,
+    pub index_count: usize,
+    pub material_count: usize,
+    pub bone_count: usize,
+    pub morph_count: usize,
+    pub display_frame_count: usize,
+    pub rigid_body_count: usize,
+    pub joint_count: usize,
+    pub display_frames: Vec<FullPmxDisplayFrame>,
+    pub morph_headers: Vec<PmxMorphHeaderEntry>,
+    pub part_mapping: PmxPartExactMapping,
+    #[serde(default)]
+    pub orphan_vertices: Vec<(u32, FullPmxVertex)>,
+    #[serde(default)]
+    pub unassigned_bones: Vec<(usize, FullPmxBone)>,
+    #[serde(default)]
+    pub unassigned_morphs: Vec<(usize, FullPmxMorph)>,
+    #[serde(default)]
+    pub unassigned_rigid_bodies: Vec<(usize, PmxRigidBody)>,
+    #[serde(default)]
+    pub unassigned_joints: Vec<(usize, PmxJoint)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxExactRestoreSourceContext {
+    pub source_commit_id: String,
+    pub source_file_id: String,
+    pub source_rel_path: String,
+    pub source_pmx_blake3: String,
+    #[serde(default)]
+    pub unreferenced_files: Vec<PmxSidecarFileRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PmxAssemblyMode {
+    #[default]
+    FreeCompose,
+    ExactRestore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PmxTexturePolicy {
+    PreserveAliases,
+    Dedup,
+    #[default]
+    RewriteOnCollision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PmxDisplayFramePolicy {
+    #[default]
+    MergeByName,
+    Prefix,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmxModelInfoOverride {
+    #[serde(default = "default_true_bool")]
+    pub preserve_from_base: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_jp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_jp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_en: Option<String>,
+}
+
+impl Default for PmxModelInfoOverride {
+    fn default() -> Self {
+        Self {
+            preserve_from_base: true,
+            name_jp: None,
+            name_en: None,
+            comment_jp: None,
+            comment_en: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PmxExactRestorePartInput {
+    pub label: String,
+    pub part_pmx_bytes: Vec<u8>,
+    pub manifest: PmxExactRestoreManifest,
+}
+
 #[derive(Debug, Clone)]
 pub struct PmxAssemblyInput {
     pub label: String,
@@ -327,14 +473,40 @@ pub struct PmxAssemblyInput {
     pub texture_hashes: HashMap<String, String>,
     /// Optional base material indices to exclude when merging this addon (e.g. replacing a base slot).
     pub strip_base_materials: Vec<usize>,
+    /// Optional slot key (e.g. `"hair"`, `"outfit"`, `"ears"`) used for `"slot:<key>"` matching in `material_draw_order`.
+    pub slot_key: Option<String>,
+    /// Optional raw PMX bytes BLAKE3 hash of this part for `exact_restore` integrity checks.
+    pub part_pmx_blake3: Option<String>,
+    /// Optional exact-restore manifest captured when this part was split from a source PMX.
+    pub exact_restore_manifest: Option<PmxExactRestoreManifest>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PmxAssemblyOptions {
-    /// When false (default), same-path different-content texture collisions return an error.
-    /// When true, colliding addon textures are rewritten to `parts/<label>/<orig>` and logged in `texture_rewrites`.
+    /// Legacy convenience flag; used when `texture_policy` is `None`.
+    /// When `false` (default), same-path different-content texture collisions return `PATH_COLLISION`.
+    /// When `true`, colliding addon textures are rewritten to `parts/<label>/<orig>`.
+    #[serde(default)]
     pub allow_texture_rewrite: bool,
+    #[serde(default)]
+    pub mode: PmxAssemblyMode,
+    #[serde(default)]
+    pub strict_exact_restore: bool,
+    #[serde(default)]
+    pub material_draw_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_info: Option<PmxModelInfoOverride>,
+    /// Optional explicit texture policy; when `None`, falls back to `allow_texture_rewrite`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_policy: Option<PmxTexturePolicy>,
+    #[serde(default)]
+    pub display_frame_policy: PmxDisplayFramePolicy,
+    #[serde(default)]
+    pub extra_asset_paths: Vec<String>,
+    /// Optional slot key label for the base PMX when matching `"slot:<key>"` in `material_draw_order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_slot_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -354,6 +526,20 @@ pub struct AssemblyVerificationReport {
     pub integrity: PmxIntegrityReport,
     pub round_trip_verified: bool,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub exact_restore_attempted: bool,
+    #[serde(default)]
+    pub exact_restore_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_blake3: Option<String>,
+    #[serde(default)]
+    pub fallback_to_free_compose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub preserved_extra_assets: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +548,7 @@ pub struct PmxAssemblyResult {
     pub pmx_blake3: String,
     pub stats: PmxQuickStats,
     pub referenced_textures: Vec<String>,
+    pub extra_asset_paths: Vec<String>,
     pub verification: AssemblyVerificationReport,
 }
 
@@ -1438,6 +1625,22 @@ pub fn extract_pmx_part_from_bytes(
     extract_pmx_part(&doc, material_indices, part_name)
 }
 
+/// Convenience helper: parses bytes and runs `extract_pmx_part_with_manifest`,
+/// automatically hashing `pmx_bytes` when `source_ctx.source_pmx_blake3` is empty.
+pub fn extract_pmx_part_from_bytes_with_manifest(
+    pmx_bytes: &[u8],
+    material_indices: &[usize],
+    part_name: &str,
+    source_ctx: &PmxExactRestoreSourceContext,
+) -> Result<(PmxPartExtractResult, PmxExactRestoreManifest)> {
+    let doc = parse_full_pmx_bytes(pmx_bytes)?;
+    let mut ctx = source_ctx.clone();
+    if ctx.source_pmx_blake3.is_empty() {
+        ctx.source_pmx_blake3 = blake3::hash(pmx_bytes).to_hex().to_string();
+    }
+    extract_pmx_part_with_manifest(&doc, material_indices, part_name, &ctx)
+}
+
 /// L2 Standalone PMX Part Extractor: extracts the selected material indices into a self-contained,
 /// validated `.pmx` with tightly remapped vertices, faces, textures, bones (with transitive parents/IK),
 /// morphs, display frames, rigid bodies, and joints, guaranteeing 0 orphan vertices and 0 OOB indices.
@@ -1446,6 +1649,33 @@ pub fn extract_pmx_part(
     material_indices: &[usize],
     part_name: &str,
 ) -> Result<PmxPartExtractResult> {
+    let (res, _manifest) = extract_pmx_part_inner(doc, material_indices, part_name, None)?;
+    Ok(res)
+}
+
+/// L2 Standalone PMX Part Extractor with lossless `PmxExactRestoreManifest` capture for
+/// byte-for-byte identical same-source restoration via `assemble_pmx_parts_exact_restore` or
+/// `PmxAssemblyMode::ExactRestore`.
+pub fn extract_pmx_part_with_manifest(
+    doc: &FullPmxDocument,
+    material_indices: &[usize],
+    part_name: &str,
+    source_ctx: &PmxExactRestoreSourceContext,
+) -> Result<(PmxPartExtractResult, PmxExactRestoreManifest)> {
+    let (res, manifest) =
+        extract_pmx_part_inner(doc, material_indices, part_name, Some(source_ctx))?;
+    Ok((
+        res,
+        manifest.expect("manifest must be returned when source_ctx is provided"),
+    ))
+}
+
+fn extract_pmx_part_inner(
+    doc: &FullPmxDocument,
+    material_indices: &[usize],
+    part_name: &str,
+    source_ctx: Option<&PmxExactRestoreSourceContext>,
+) -> Result<(PmxPartExtractResult, Option<PmxExactRestoreManifest>)> {
     doc.ensure_writable("extract_pmx_part")?;
 
     let selected: Vec<usize> = {
@@ -1470,9 +1700,12 @@ pub fn extract_pmx_part(
 
     // 1. Gather vertices & faces from selected materials -> guarantees ZERO orphan vertices!
     let mut old_to_new_vert: HashMap<u32, u32> = HashMap::new();
+    let mut vertex_old_indices: Vec<u32> = Vec::new();
     let mut new_vertices: Vec<FullPmxVertex> = Vec::new();
     let mut new_indices: Vec<u32> = Vec::new();
     let mut old_to_new_mat: HashMap<usize, i32> = HashMap::new();
+    let mut material_old_indices: Vec<usize> = Vec::with_capacity(selected.len());
+    let mut material_orig_tex_indices: Vec<[i32; 3]> = Vec::with_capacity(selected.len());
     let mut selected_material_names = Vec::with_capacity(selected.len());
 
     // Track used textures
@@ -1502,6 +1735,7 @@ pub fn extract_pmx_part(
             }
             let nv = *old_to_new_vert.entry(old_v).or_insert_with(|| {
                 let id = new_vertices.len() as u32;
+                vertex_old_indices.push(old_v);
                 new_vertices.push(doc.vertices[old_v as usize].clone());
                 id
             });
@@ -1509,7 +1743,15 @@ pub fn extract_pmx_part(
             mat_face_idx_count += 1;
         }
 
-        let mut mat = doc.materials[mi].clone();
+        let orig_mat = &doc.materials[mi];
+        material_orig_tex_indices.push([
+            orig_mat.texture_index,
+            orig_mat.sphere_texture_index,
+            orig_mat.toon_index,
+        ]);
+        material_old_indices.push(mi);
+
+        let mut mat = orig_mat.clone();
         mat.texture_index = map_tex(mat.texture_index);
         mat.sphere_texture_index = map_tex(mat.sphere_texture_index);
         if !mat.toon_is_internal {
@@ -1570,9 +1812,11 @@ pub fn extract_pmx_part(
     }
 
     let mut old_to_new_bone: HashMap<i32, i32> = HashMap::new();
+    let mut bone_old_indices: Vec<i32> = Vec::with_capacity(needed_bones.len());
     let mut new_bones: Vec<FullPmxBone> = Vec::with_capacity(needed_bones.len());
     for old_bi in &needed_bones {
         old_to_new_bone.insert(*old_bi as i32, new_bones.len() as i32);
+        bone_old_indices.push(*old_bi as i32);
         new_bones.push(doc.bones[*old_bi].clone());
     }
     let remap_bone = |old: i32| -> i32 {
@@ -1599,30 +1843,47 @@ pub fn extract_pmx_part(
         }
     }
 
-    for v in &mut new_vertices {
+    let mut vertex_orig_bones: BTreeMap<u32, [i32; 4]> = BTreeMap::new();
+    for (part_vi, v) in new_vertices.iter_mut().enumerate() {
         let slots = weight_slot_count(v.weight.weight_type);
+        let orig_bones = v.weight.bones;
+        let mut lost_zero_weight_bone = false;
         for s in 0..slots {
             if v.weight.bones[s] >= 0 {
                 let mapped = remap_bone(v.weight.bones[s]);
-                v.weight.bones[s] = if mapped >= 0 { mapped } else { 0 };
+                if mapped >= 0 {
+                    v.weight.bones[s] = mapped;
+                } else {
+                    lost_zero_weight_bone = true;
+                    v.weight.bones[s] = 0;
+                }
             }
+        }
+        if lost_zero_weight_bone && source_ctx.is_some() {
+            vertex_orig_bones.insert(vertex_old_indices[part_vi], orig_bones);
         }
     }
 
     // 3. Retain rigid bodies bound to retained bones + joints connecting two retained rigid bodies
     let mut old_to_new_rb: HashMap<i32, i32> = HashMap::new();
+    let mut rigid_body_old_indices: Vec<i32> = Vec::new();
+    let mut retained_rb_set: HashSet<usize> = HashSet::new();
     let mut new_rigid_bodies: Vec<PmxRigidBody> = Vec::new();
     for (old_ri, rb) in doc.rigid_bodies.iter().enumerate() {
         if rb.bone_index >= 0 && old_to_new_bone.contains_key(&rb.bone_index) {
             let mut cloned = rb.clone();
             cloned.bone_index = remap_bone(cloned.bone_index);
             old_to_new_rb.insert(old_ri as i32, new_rigid_bodies.len() as i32);
+            rigid_body_old_indices.push(old_ri as i32);
+            retained_rb_set.insert(old_ri);
             new_rigid_bodies.push(cloned);
         }
     }
 
+    let mut joint_old_indices: Vec<i32> = Vec::new();
+    let mut retained_joint_set: HashSet<usize> = HashSet::new();
     let mut new_joints: Vec<PmxJoint> = Vec::new();
-    for j in &doc.joints {
+    for (old_ji, j) in doc.joints.iter().enumerate() {
         if let (Some(&na), Some(&nb)) = (
             old_to_new_rb.get(&j.rigid_body_a),
             old_to_new_rb.get(&j.rigid_body_b),
@@ -1630,104 +1891,95 @@ pub fn extract_pmx_part(
             let mut cloned = j.clone();
             cloned.rigid_body_a = na;
             cloned.rigid_body_b = nb;
+            joint_old_indices.push(old_ji as i32);
+            retained_joint_set.insert(old_ji);
             new_joints.push(cloned);
         }
     }
 
     // 4. Filter & remap morphs (first non-group morphs, then group/flip morphs referencing retained morphs)
     let mut old_to_new_morph: HashMap<i32, i32> = HashMap::new();
+    let mut morph_old_indices: Vec<i32> = Vec::new();
+    let mut morph_offset_ordinals: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut new_morphs: Vec<FullPmxMorph> = Vec::new();
     let mut deferred_group_morphs: Vec<(usize, &FullPmxMorph)> = Vec::new();
 
     for (old_mi, mo) in doc.morphs.iter().enumerate() {
-        let mapped_offsets = match &mo.offsets {
+        let mapped_offsets: Option<(FullPmxMorphOffsets, Vec<usize>)> = match &mo.offsets {
             FullPmxMorphOffsets::Vertex(list) => {
-                let filtered: Vec<VertexMorphOffset> = list
-                    .iter()
-                    .filter_map(|o| {
-                        old_to_new_vert.get(&o.vertex_index).map(|&nv| VertexMorphOffset {
+                let mut filtered = Vec::new();
+                let mut ords = Vec::new();
+                for (ord, o) in list.iter().enumerate() {
+                    if let Some(&nv) = old_to_new_vert.get(&o.vertex_index) {
+                        filtered.push(VertexMorphOffset {
                             vertex_index: nv,
                             translation: o.translation,
-                        })
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    None
-                } else {
-                    Some(FullPmxMorphOffsets::Vertex(filtered))
+                        });
+                        ords.push(ord);
+                    }
                 }
+                (!filtered.is_empty()).then_some((FullPmxMorphOffsets::Vertex(filtered), ords))
             }
             FullPmxMorphOffsets::Uv(list) => {
-                let filtered: Vec<UvMorphOffset> = list
-                    .iter()
-                    .filter_map(|o| {
-                        old_to_new_vert.get(&o.vertex_index).map(|&nv| UvMorphOffset {
+                let mut filtered = Vec::new();
+                let mut ords = Vec::new();
+                for (ord, o) in list.iter().enumerate() {
+                    if let Some(&nv) = old_to_new_vert.get(&o.vertex_index) {
+                        filtered.push(UvMorphOffset {
                             vertex_index: nv,
                             floats: o.floats,
-                        })
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    None
-                } else {
-                    Some(FullPmxMorphOffsets::Uv(filtered))
+                        });
+                        ords.push(ord);
+                    }
                 }
+                (!filtered.is_empty()).then_some((FullPmxMorphOffsets::Uv(filtered), ords))
             }
             FullPmxMorphOffsets::Bone(list) => {
-                let filtered: Vec<BoneMorphOffset> = list
-                    .iter()
-                    .filter_map(|o| {
-                        old_to_new_bone.get(&o.bone_index).map(|&nb| BoneMorphOffset {
+                let mut filtered = Vec::new();
+                let mut ords = Vec::new();
+                for (ord, o) in list.iter().enumerate() {
+                    if let Some(&nb) = old_to_new_bone.get(&o.bone_index) {
+                        filtered.push(BoneMorphOffset {
                             bone_index: nb,
                             translation: o.translation,
                             rotation: o.rotation,
-                        })
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    None
-                } else {
-                    Some(FullPmxMorphOffsets::Bone(filtered))
+                        });
+                        ords.push(ord);
+                    }
                 }
+                (!filtered.is_empty()).then_some((FullPmxMorphOffsets::Bone(filtered), ords))
             }
             FullPmxMorphOffsets::Material(list) => {
-                let filtered: Vec<MaterialMorphOffset> = list
-                    .iter()
-                    .filter_map(|o| {
-                        if o.material_index == -1 {
-                            Some(o.clone())
-                        } else {
-                            old_to_new_mat.get(&(o.material_index as usize)).map(|&nm| {
-                                let mut c = o.clone();
-                                c.material_index = nm;
-                                c
-                            })
-                        }
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    None
-                } else {
-                    Some(FullPmxMorphOffsets::Material(filtered))
+                let mut filtered = Vec::new();
+                let mut ords = Vec::new();
+                for (ord, o) in list.iter().enumerate() {
+                    if o.material_index == -1 {
+                        filtered.push(o.clone());
+                        ords.push(ord);
+                    } else if let Some(&nm) = old_to_new_mat.get(&(o.material_index as usize)) {
+                        let mut c = o.clone();
+                        c.material_index = nm;
+                        filtered.push(c);
+                        ords.push(ord);
+                    }
                 }
+                (!filtered.is_empty()).then_some((FullPmxMorphOffsets::Material(filtered), ords))
             }
             FullPmxMorphOffsets::Impulse(list) => {
-                let filtered: Vec<ImpulseMorphOffset> = list
-                    .iter()
-                    .filter_map(|o| {
-                        old_to_new_rb.get(&o.rigid_body_index).map(|&nr| ImpulseMorphOffset {
+                let mut filtered = Vec::new();
+                let mut ords = Vec::new();
+                for (ord, o) in list.iter().enumerate() {
+                    if let Some(&nr) = old_to_new_rb.get(&o.rigid_body_index) {
+                        filtered.push(ImpulseMorphOffset {
                             rigid_body_index: nr,
                             is_local: o.is_local,
                             velocity: o.velocity,
                             torque: o.torque,
-                        })
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    None
-                } else {
-                    Some(FullPmxMorphOffsets::Impulse(filtered))
+                        });
+                        ords.push(ord);
+                    }
                 }
+                (!filtered.is_empty()).then_some((FullPmxMorphOffsets::Impulse(filtered), ords))
             }
             FullPmxMorphOffsets::Group(_) | FullPmxMorphOffsets::Flip(_) => {
                 deferred_group_morphs.push((old_mi, mo));
@@ -1735,8 +1987,13 @@ pub fn extract_pmx_part(
             }
         };
 
-        if let Some(offsets) = mapped_offsets {
-            old_to_new_morph.insert(old_mi as i32, new_morphs.len() as i32);
+        if let Some((offsets, ords)) = mapped_offsets {
+            let new_idx = new_morphs.len();
+            old_to_new_morph.insert(old_mi as i32, new_idx as i32);
+            morph_old_indices.push(old_mi as i32);
+            if source_ctx.is_some() {
+                morph_offset_ordinals.insert(new_idx, ords);
+            }
             new_morphs.push(FullPmxMorph {
                 name_jp: mo.name_jp.clone(),
                 name_en: mo.name_en.clone(),
@@ -1753,17 +2010,24 @@ pub fn extract_pmx_part(
             FullPmxMorphOffsets::Flip(l) => (true, l),
             _ => continue,
         };
-        let filtered: Vec<GroupMorphOffset> = list
-            .iter()
-            .filter_map(|o| {
-                old_to_new_morph.get(&o.morph_index).map(|&nm| GroupMorphOffset {
+        let mut filtered = Vec::new();
+        let mut ords = Vec::new();
+        for (ord, o) in list.iter().enumerate() {
+            if let Some(&nm) = old_to_new_morph.get(&o.morph_index) {
+                filtered.push(GroupMorphOffset {
                     morph_index: nm,
                     weight: o.weight,
-                })
-            })
-            .collect();
+                });
+                ords.push(ord);
+            }
+        }
         if !filtered.is_empty() {
-            old_to_new_morph.insert(old_mi as i32, new_morphs.len() as i32);
+            let new_idx = new_morphs.len();
+            old_to_new_morph.insert(old_mi as i32, new_idx as i32);
+            morph_old_indices.push(old_mi as i32);
+            if source_ctx.is_some() {
+                morph_offset_ordinals.insert(new_idx, ords);
+            }
             new_morphs.push(FullPmxMorph {
                 name_jp: mo.name_jp.clone(),
                 name_en: mo.name_en.clone(),
@@ -1885,13 +2149,253 @@ pub fn extract_pmx_part(
         round_trip_verified,
     };
 
-    Ok(PmxPartExtractResult {
-        pmx_bytes,
-        pmx_blake3,
-        stats,
-        referenced_textures,
-        report,
-    })
+    let manifest = if let Some(ctx) = source_ctx {
+        let source_pmx_blake3 = if !ctx.source_pmx_blake3.is_empty() {
+            ctx.source_pmx_blake3.clone()
+        } else {
+            let full_bytes = write_full_pmx_bytes(doc)?;
+            blake3::hash(&full_bytes).to_hex().to_string()
+        };
+
+        // Compute global source coverage sets so orphan/unassigned elements are preserved losslessly.
+        let mut globally_used_verts = vec![false; doc.vertices.len()];
+        for &(s, e) in &mat_ranges {
+            for &vi in &doc.indices[s..e] {
+                if (vi as usize) < globally_used_verts.len() {
+                    globally_used_verts[vi as usize] = true;
+                }
+            }
+        }
+        let orphan_vertices: Vec<(u32, FullPmxVertex)> = doc
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(vi, _)| !globally_used_verts[*vi])
+            .map(|(vi, v)| (vi as u32, v.clone()))
+            .collect();
+
+        let mut globally_owned_bones: BTreeSet<usize> = BTreeSet::new();
+        let mut g_queue: Vec<usize> = Vec::new();
+        if !doc.bones.is_empty() {
+            enqueue_bone(0, &mut globally_owned_bones, &mut g_queue);
+        }
+        for (vi, &used) in globally_used_verts.iter().enumerate() {
+            if !used {
+                continue;
+            }
+            let v = &doc.vertices[vi];
+            let slots = weight_slot_count(v.weight.weight_type);
+            for s in 0..slots {
+                if v.weight.weights[s].abs() > 0.0 || slots == 1 {
+                    enqueue_bone(v.weight.bones[s], &mut globally_owned_bones, &mut g_queue);
+                }
+            }
+        }
+        while let Some(bi) = g_queue.pop() {
+            let b = &doc.bones[bi];
+            enqueue_bone(b.parent_index, &mut globally_owned_bones, &mut g_queue);
+            if let Some(ti) = b.tail_bone_index {
+                enqueue_bone(ti, &mut globally_owned_bones, &mut g_queue);
+            }
+            if let Some(ii) = b.inherit_parent_index {
+                enqueue_bone(ii, &mut globally_owned_bones, &mut g_queue);
+            }
+            if let Some(ik) = &b.ik {
+                enqueue_bone(ik.target_index, &mut globally_owned_bones, &mut g_queue);
+                for link in &ik.links {
+                    enqueue_bone(link.bone_index, &mut globally_owned_bones, &mut g_queue);
+                }
+            }
+        }
+        let unassigned_bones: Vec<(usize, FullPmxBone)> = doc
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(bi, _)| !globally_owned_bones.contains(bi))
+            .map(|(bi, b)| (bi, b.clone()))
+            .collect();
+
+        let mut globally_owned_rbs: BTreeSet<usize> = BTreeSet::new();
+        let mut unassigned_rigid_bodies: Vec<(usize, PmxRigidBody)> = Vec::new();
+        for (ri, rb) in doc.rigid_bodies.iter().enumerate() {
+            if rb.bone_index >= 0 && globally_owned_bones.contains(&(rb.bone_index as usize)) {
+                globally_owned_rbs.insert(ri);
+            } else {
+                unassigned_rigid_bodies.push((ri, rb.clone()));
+            }
+        }
+
+        // Preserve both truly unassigned joints AND cross-part boundary joints touching this part.
+        let unassigned_joints: Vec<(usize, PmxJoint)> = doc
+            .joints
+            .iter()
+            .enumerate()
+            .filter(|(ji, j)| {
+                if retained_joint_set.contains(ji) {
+                    return false;
+                }
+                let a_in_part = j.rigid_body_a >= 0
+                    && retained_rb_set.contains(&(j.rigid_body_a as usize));
+                let b_in_part = j.rigid_body_b >= 0
+                    && retained_rb_set.contains(&(j.rigid_body_b as usize));
+                let a_unassigned = j.rigid_body_a < 0
+                    || !globally_owned_rbs.contains(&(j.rigid_body_a as usize));
+                let b_unassigned = j.rigid_body_b < 0
+                    || !globally_owned_rbs.contains(&(j.rigid_body_b as usize));
+                a_in_part || b_in_part || a_unassigned || b_unassigned
+            })
+            .map(|(ji, j)| (ji, j.clone()))
+            .collect();
+
+        // Preserve empty morphs, morphs touching orphan/unassigned elements, and nested group/flip morphs.
+        let mut unassigned_morph_indices: BTreeSet<usize> = BTreeSet::new();
+        for (mi, mo) in doc.morphs.iter().enumerate() {
+            let needs_full = match &mo.offsets {
+                FullPmxMorphOffsets::Vertex(list) => {
+                    list.is_empty()
+                        || list.iter().any(|o| {
+                            (o.vertex_index as usize) >= globally_used_verts.len()
+                                || !globally_used_verts[o.vertex_index as usize]
+                        })
+                }
+                FullPmxMorphOffsets::Uv(list) => {
+                    list.is_empty()
+                        || list.iter().any(|o| {
+                            (o.vertex_index as usize) >= globally_used_verts.len()
+                                || !globally_used_verts[o.vertex_index as usize]
+                        })
+                }
+                FullPmxMorphOffsets::Bone(list) => {
+                    list.is_empty()
+                        || list.iter().any(|o| {
+                            o.bone_index < 0
+                                || !globally_owned_bones.contains(&(o.bone_index as usize))
+                        })
+                }
+                FullPmxMorphOffsets::Material(list) => {
+                    list.is_empty()
+                        || list.iter().any(|o| {
+                            o.material_index < -1
+                                || o.material_index >= doc.materials.len() as i32
+                        })
+                }
+                FullPmxMorphOffsets::Impulse(list) => {
+                    list.is_empty()
+                        || list.iter().any(|o| {
+                            o.rigid_body_index < 0
+                                || !globally_owned_rbs.contains(&(o.rigid_body_index as usize))
+                        })
+                }
+                FullPmxMorphOffsets::Group(list) | FullPmxMorphOffsets::Flip(list) => {
+                    list.is_empty()
+                        || list.iter().any(|o| {
+                            o.morph_index < 0
+                                || o.morph_index >= doc.morphs.len() as i32
+                                || matches!(
+                                    doc.morphs[o.morph_index as usize].offsets,
+                                    FullPmxMorphOffsets::Group(_) | FullPmxMorphOffsets::Flip(_)
+                                )
+                        })
+                }
+            };
+            if needs_full {
+                unassigned_morph_indices.insert(mi);
+            }
+        }
+        loop {
+            let mut added = false;
+            for (mi, mo) in doc.morphs.iter().enumerate() {
+                if unassigned_morph_indices.contains(&mi) {
+                    continue;
+                }
+                if let FullPmxMorphOffsets::Group(list) | FullPmxMorphOffsets::Flip(list) =
+                    &mo.offsets
+                {
+                    if list.iter().any(|o| {
+                        o.morph_index >= 0
+                            && unassigned_morph_indices.contains(&(o.morph_index as usize))
+                    }) {
+                        unassigned_morph_indices.insert(mi);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        let unassigned_morphs: Vec<(usize, FullPmxMorph)> = unassigned_morph_indices
+            .into_iter()
+            .map(|mi| (mi, doc.morphs[mi].clone()))
+            .collect();
+
+        let morph_headers: Vec<PmxMorphHeaderEntry> = doc
+            .morphs
+            .iter()
+            .enumerate()
+            .map(|(index, mo)| PmxMorphHeaderEntry {
+                index,
+                name_jp: mo.name_jp.clone(),
+                name_en: mo.name_en.clone(),
+                panel: mo.panel,
+                morph_type: mo.morph_type,
+            })
+            .collect();
+
+        Some(PmxExactRestoreManifest {
+            schema_version: 1,
+            source_commit_id: ctx.source_commit_id.clone(),
+            source_file_id: ctx.source_file_id.clone(),
+            source_rel_path: ctx.source_rel_path.clone(),
+            source_pmx_blake3,
+            header: doc.header.clone(),
+            extra_globals: doc.extra_globals.clone(),
+            has_soft_body_section: doc.has_soft_body_section,
+            model_info: doc.model_info.clone(),
+            textures: doc.textures.clone(),
+            unreferenced_files: ctx.unreferenced_files.clone(),
+            vertex_count: doc.vertices.len(),
+            index_count: doc.indices.len(),
+            material_count: doc.materials.len(),
+            bone_count: doc.bones.len(),
+            morph_count: doc.morphs.len(),
+            display_frame_count: doc.display_frames.len(),
+            rigid_body_count: doc.rigid_bodies.len(),
+            joint_count: doc.joints.len(),
+            display_frames: doc.display_frames.clone(),
+            morph_headers,
+            part_mapping: PmxPartExactMapping {
+                part_pmx_blake3: pmx_blake3.clone(),
+                vertex_old_indices,
+                material_old_indices,
+                material_orig_tex_indices,
+                bone_old_indices,
+                morph_old_indices,
+                morph_offset_ordinals,
+                rigid_body_old_indices,
+                joint_old_indices,
+                vertex_orig_bones,
+            },
+            orphan_vertices,
+            unassigned_bones,
+            unassigned_morphs,
+            unassigned_rigid_bodies,
+            unassigned_joints,
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        PmxPartExtractResult {
+            pmx_bytes,
+            pmx_blake3,
+            stats,
+            referenced_textures,
+            report,
+        },
+        manifest,
+    ))
 }
 
 /// L3 PMX Assembler with default strict collision checking (`allow_texture_rewrite = false`).
@@ -1909,12 +2413,814 @@ pub fn assemble_pmx_parts(
     )
 }
 
-/// L3 PMX Assembler: merges a base body PMX with one or more locked addon PMX parts,
-/// performing bone-name union/remapping, texture merging & collision checking/rewriting,
-/// morph/rigid-body/joint remapping, full index/geometry verification, and lossless re-parse check.
+/// Lossless same-source PMX restoration from raw split part bytes and their `PmxExactRestoreManifest`s.
+/// Guarantees byte-for-byte identical output (verified by BLAKE3) or returns `EXACT_RESTORE_MISMATCH`.
+pub fn assemble_pmx_parts_exact_restore(
+    parts: &[PmxExactRestorePartInput],
+    output_name: &str,
+) -> Result<PmxAssemblyResult> {
+    if parts.is_empty() {
+        return Err(ScannerPmxError::Assembly(
+            "EXACT_RESTORE_MISMATCH: no parts supplied for exact restore".to_string(),
+        ));
+    }
+
+    let first_manifest = &parts[0].manifest;
+    let source_blake3 = first_manifest.source_pmx_blake3.clone();
+    let source_commit_id = first_manifest.source_commit_id.clone();
+
+    if source_blake3.is_empty() {
+        return Err(ScannerPmxError::Assembly(
+            "EXACT_RESTORE_MISMATCH: manifest is missing source_pmx_blake3".to_string(),
+        ));
+    }
+
+    // 1. Validate compatibility across all participating parts
+    let mut parsed_parts: Vec<(&PmxExactRestorePartInput, FullPmxDocument)> =
+        Vec::with_capacity(parts.len());
+    let mut covered_materials = vec![false; first_manifest.material_count];
+    let mut merged_addon_labels = Vec::with_capacity(parts.len());
+    let mut extra_assets_set: BTreeSet<String> = BTreeSet::new();
+
+    for part in parts {
+        let m = &part.manifest;
+        merged_addon_labels.push(part.label.clone());
+
+        if m.source_commit_id != source_commit_id || m.source_pmx_blake3 != source_blake3 {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' comes from a different source PMX (expected {source_commit_id}/{source_blake3}, got {}/{})",
+                part.label, m.source_commit_id, m.source_pmx_blake3
+            )));
+        }
+        if m.header != first_manifest.header
+            || m.material_count != first_manifest.material_count
+            || m.vertex_count != first_manifest.vertex_count
+            || m.bone_count != first_manifest.bone_count
+            || m.morph_count != first_manifest.morph_count
+            || m.rigid_body_count != first_manifest.rigid_body_count
+            || m.joint_count != first_manifest.joint_count
+        {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' manifest dimensions diverge from primary manifest",
+                part.label
+            )));
+        }
+
+        let actual_hash = blake3::hash(&part.part_pmx_bytes).to_hex().to_string();
+        if actual_hash != m.part_mapping.part_pmx_blake3 {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' PMX bytes were modified after split (expected {}, got {})",
+                part.label, m.part_mapping.part_pmx_blake3, actual_hash
+            )));
+        }
+
+        for &src_mi in &m.part_mapping.material_old_indices {
+            if src_mi >= first_manifest.material_count {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: part '{}' references out-of-range source material #{src_mi}",
+                    part.label
+                )));
+            }
+            if covered_materials[src_mi] {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: duplicate ownership of source material #{src_mi} (part '{}')",
+                    part.label
+                )));
+            }
+            covered_materials[src_mi] = true;
+        }
+
+        for f in &m.unreferenced_files {
+            let norm = normalize_pmx_rel_path(&f.rel_path);
+            if !norm.is_empty() {
+                extra_assets_set.insert(norm);
+            }
+        }
+
+        let doc = parse_full_pmx_bytes(&part.part_pmx_bytes)?;
+        doc.ensure_writable(&format!("assemble_pmx_parts_exact_restore ('{}')", part.label))?;
+        parsed_parts.push((part, doc));
+    }
+
+    if let Some((missing_mi, _)) = covered_materials.iter().enumerate().find(|(_, &c)| !c) {
+        return Err(ScannerPmxError::Assembly(format!(
+            "EXACT_RESTORE_MISMATCH: missing part covering source material #{missing_mi} (of {})",
+            first_manifest.material_count
+        )));
+    }
+    if first_manifest.morph_headers.len() != first_manifest.morph_count {
+        return Err(ScannerPmxError::Assembly(format!(
+            "EXACT_RESTORE_MISMATCH: morph_headers len ({}) != morph_count ({})",
+            first_manifest.morph_headers.len(),
+            first_manifest.morph_count
+        )));
+    }
+
+    // 2. Allocate exact-sized tables and seed orphan/unassigned elements
+    let mut vertex_slots: Vec<Option<FullPmxVertex>> = vec![None; first_manifest.vertex_count];
+    let mut mat_slots: Vec<Option<PmxMaterial>> = vec![None; first_manifest.material_count];
+    let mut mat_face_slices: Vec<Option<Vec<u32>>> = vec![None; first_manifest.material_count];
+    let mut bone_slots: Vec<Option<FullPmxBone>> = vec![None; first_manifest.bone_count];
+    let mut rb_slots: Vec<Option<PmxRigidBody>> = vec![None; first_manifest.rigid_body_count];
+    let mut joint_slots: Vec<Option<PmxJoint>> = vec![None; first_manifest.joint_count];
+
+    enum MorphAccumulator {
+        Group(BTreeMap<usize, GroupMorphOffset>),
+        Vertex(BTreeMap<usize, VertexMorphOffset>),
+        Bone(BTreeMap<usize, BoneMorphOffset>),
+        Uv(BTreeMap<usize, UvMorphOffset>),
+        Material(BTreeMap<usize, MaterialMorphOffset>),
+        Flip(BTreeMap<usize, GroupMorphOffset>),
+        Impulse(BTreeMap<usize, ImpulseMorphOffset>),
+        Unassigned(FullPmxMorphOffsets),
+    }
+
+    let mut morph_accs: Vec<Option<MorphAccumulator>> =
+        (0..first_manifest.morph_count).map(|_| None).collect();
+
+    // Seed orphans / unassigned elements from all participating manifests (dedup by slot index)
+    for (part, _) in &parsed_parts {
+        let m = &part.manifest;
+        for (vi, v) in &m.orphan_vertices {
+            if let Some(slot) = vertex_slots.get_mut(*vi as usize) {
+                if slot.is_none() {
+                    *slot = Some(v.clone());
+                }
+            }
+        }
+        for (bi, b) in &m.unassigned_bones {
+            if let Some(slot) = bone_slots.get_mut(*bi) {
+                if slot.is_none() {
+                    *slot = Some(b.clone());
+                }
+            }
+        }
+        for (ri, rb) in &m.unassigned_rigid_bodies {
+            if let Some(slot) = rb_slots.get_mut(*ri) {
+                if slot.is_none() {
+                    *slot = Some(rb.clone());
+                }
+            }
+        }
+        for (mi, mo) in &m.unassigned_morphs {
+            if let Some(slot) = morph_accs.get_mut(*mi) {
+                if slot.is_none() {
+                    *slot = Some(MorphAccumulator::Unassigned(mo.offsets.clone()));
+                }
+            }
+        }
+    }
+
+    // 3. Scatter each part's vertices, materials, face slices, bones, rigid bodies, joints, morphs
+    for (part, doc) in &parsed_parts {
+        let map = &part.manifest.part_mapping;
+
+        if doc.vertices.len() != map.vertex_old_indices.len() {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' vertex_old_indices len mismatch",
+                part.label
+            )));
+        }
+        if doc.materials.len() != map.material_old_indices.len()
+            || doc.materials.len() != map.material_orig_tex_indices.len()
+        {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' material mapping len mismatch",
+                part.label
+            )));
+        }
+        if doc.bones.len() != map.bone_old_indices.len() {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' bone_old_indices len mismatch",
+                part.label
+            )));
+        }
+        if doc.rigid_bodies.len() != map.rigid_body_old_indices.len() {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' rigid_body_old_indices len mismatch",
+                part.label
+            )));
+        }
+        if doc.joints.len() != map.joint_old_indices.len() {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' joint_old_indices len mismatch",
+                part.label
+            )));
+        }
+        if doc.morphs.len() != map.morph_old_indices.len() {
+            return Err(ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: part '{}' morph_old_indices len mismatch",
+                part.label
+            )));
+        }
+
+        let map_bone = |part_bi: i32| -> i32 {
+            if part_bi < 0 {
+                -1
+            } else {
+                map.bone_old_indices
+                    .get(part_bi as usize)
+                    .copied()
+                    .unwrap_or(-1)
+            }
+        };
+        let map_rb = |part_ri: i32| -> i32 {
+            if part_ri < 0 {
+                -1
+            } else {
+                map.rigid_body_old_indices
+                    .get(part_ri as usize)
+                    .copied()
+                    .unwrap_or(-1)
+            }
+        };
+        let map_morph = |part_mo: i32| -> i32 {
+            if part_mo < 0 {
+                -1
+            } else {
+                map.morph_old_indices
+                    .get(part_mo as usize)
+                    .copied()
+                    .unwrap_or(-1)
+            }
+        };
+
+        // Vertices
+        for (part_vi, v) in doc.vertices.iter().enumerate() {
+            let src_vi = map.vertex_old_indices[part_vi];
+            let slot = vertex_slots.get_mut(src_vi as usize).ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: vertex index {src_vi} out of range in part '{}'",
+                    part.label
+                ))
+            })?;
+            if slot.is_none() {
+                let mut restored = v.clone();
+                if let Some(orig_bones) = map.vertex_orig_bones.get(&src_vi) {
+                    restored.weight.bones = *orig_bones;
+                } else {
+                    let slots = weight_slot_count(restored.weight.weight_type);
+                    for s in 0..slots {
+                        if restored.weight.bones[s] >= 0 {
+                            restored.weight.bones[s] = map_bone(restored.weight.bones[s]);
+                        }
+                    }
+                }
+                *slot = Some(restored);
+            }
+        }
+
+        // Materials & face slices
+        let ranges = doc.material_index_ranges();
+        for (part_mi, mat) in doc.materials.iter().enumerate() {
+            let src_mi = map.material_old_indices[part_mi];
+            let orig_tex = map.material_orig_tex_indices[part_mi];
+            let mut restored_mat = mat.clone();
+            restored_mat.texture_index = orig_tex[0];
+            restored_mat.sphere_texture_index = orig_tex[1];
+            restored_mat.toon_index = orig_tex[2];
+            mat_slots[src_mi] = Some(restored_mat);
+
+            let (s, e) = ranges[part_mi];
+            let mut src_slice = Vec::with_capacity(e.saturating_sub(s));
+            for &part_vi in &doc.indices[s..e] {
+                let src_vi = *map.vertex_old_indices.get(part_vi as usize).ok_or_else(|| {
+                    ScannerPmxError::Assembly(format!(
+                        "EXACT_RESTORE_MISMATCH: face vertex {part_vi} out of range in part '{}'",
+                        part.label
+                    ))
+                })?;
+                src_slice.push(src_vi);
+            }
+            mat_face_slices[src_mi] = Some(src_slice);
+        }
+
+        // Bones
+        for (part_bi, b) in doc.bones.iter().enumerate() {
+            let src_bi = map.bone_old_indices[part_bi];
+            if src_bi < 0 || (src_bi as usize) >= bone_slots.len() {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: bone index {src_bi} out of range in part '{}'",
+                    part.label
+                )));
+            }
+            if bone_slots[src_bi as usize].is_none() {
+                let mut restored = b.clone();
+                restored.parent_index = map_bone(restored.parent_index);
+                if let Some(ti) = restored.tail_bone_index {
+                    restored.tail_bone_index = Some(map_bone(ti));
+                }
+                if let Some(ii) = restored.inherit_parent_index {
+                    restored.inherit_parent_index = Some(map_bone(ii));
+                }
+                if let Some(ik) = &mut restored.ik {
+                    ik.target_index = map_bone(ik.target_index);
+                    for link in &mut ik.links {
+                        link.bone_index = map_bone(link.bone_index);
+                    }
+                }
+                bone_slots[src_bi as usize] = Some(restored);
+            }
+        }
+
+        // Rigid bodies
+        for (part_ri, rb) in doc.rigid_bodies.iter().enumerate() {
+            let src_ri = map.rigid_body_old_indices[part_ri];
+            if src_ri < 0 || (src_ri as usize) >= rb_slots.len() {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: rigid body index {src_ri} out of range in part '{}'",
+                    part.label
+                )));
+            }
+            if rb_slots[src_ri as usize].is_none() {
+                let mut restored = rb.clone();
+                restored.bone_index = map_bone(restored.bone_index);
+                rb_slots[src_ri as usize] = Some(restored);
+            }
+        }
+
+        // Joints
+        for (part_ji, j) in doc.joints.iter().enumerate() {
+            let src_ji = map.joint_old_indices[part_ji];
+            if src_ji < 0 || (src_ji as usize) >= joint_slots.len() {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: joint index {src_ji} out of range in part '{}'",
+                    part.label
+                )));
+            }
+            if joint_slots[src_ji as usize].is_none() {
+                let mut restored = j.clone();
+                restored.rigid_body_a = map_rb(restored.rigid_body_a);
+                restored.rigid_body_b = map_rb(restored.rigid_body_b);
+                joint_slots[src_ji as usize] = Some(restored);
+            }
+        }
+
+        // Morphs (scatter offsets by original ordinals!)
+        for (part_mo, mo) in doc.morphs.iter().enumerate() {
+            let src_mo = map.morph_old_indices[part_mo];
+            if src_mo < 0 || (src_mo as usize) >= morph_accs.len() {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: morph index {src_mo} out of range in part '{}'",
+                    part.label
+                )));
+            }
+            if matches!(morph_accs[src_mo as usize], Some(MorphAccumulator::Unassigned(_))) {
+                continue;
+            }
+            let ords = map.morph_offset_ordinals.get(&part_mo).ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing morph_offset_ordinals for morph #{part_mo} in part '{}'",
+                    part.label
+                ))
+            })?;
+            if ords.len() != mo.offsets.len() {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: morph #{part_mo} ordinal len ({}) != offsets len ({}) in part '{}'",
+                    ords.len(),
+                    mo.offsets.len(),
+                    part.label
+                )));
+            }
+
+            let acc = &mut morph_accs[src_mo as usize];
+            match &mo.offsets {
+                FullPmxMorphOffsets::Group(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Group(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Group(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Group(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (group)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        target.entry(ord).or_insert_with(|| GroupMorphOffset {
+                            morph_index: map_morph(o.morph_index),
+                            weight: o.weight,
+                        });
+                    }
+                }
+                FullPmxMorphOffsets::Flip(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Flip(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Flip(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Flip(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (flip)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        target.entry(ord).or_insert_with(|| GroupMorphOffset {
+                            morph_index: map_morph(o.morph_index),
+                            weight: o.weight,
+                        });
+                    }
+                }
+                FullPmxMorphOffsets::Vertex(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Vertex(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Vertex(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Vertex(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (vertex)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        let src_vi = *map
+                            .vertex_old_indices
+                            .get(o.vertex_index as usize)
+                            .ok_or_else(|| {
+                                ScannerPmxError::Assembly(format!(
+                                    "EXACT_RESTORE_MISMATCH: morph vertex {} out of range in part '{}'",
+                                    o.vertex_index, part.label
+                                ))
+                            })?;
+                        target.entry(ord).or_insert_with(|| VertexMorphOffset {
+                            vertex_index: src_vi,
+                            translation: o.translation,
+                        });
+                    }
+                }
+                FullPmxMorphOffsets::Bone(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Bone(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Bone(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Bone(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (bone)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        target.entry(ord).or_insert_with(|| BoneMorphOffset {
+                            bone_index: map_bone(o.bone_index),
+                            translation: o.translation,
+                            rotation: o.rotation,
+                        });
+                    }
+                }
+                FullPmxMorphOffsets::Uv(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Uv(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Uv(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Uv(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (uv)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        let src_vi = *map
+                            .vertex_old_indices
+                            .get(o.vertex_index as usize)
+                            .ok_or_else(|| {
+                                ScannerPmxError::Assembly(format!(
+                                    "EXACT_RESTORE_MISMATCH: UV morph vertex {} out of range in part '{}'",
+                                    o.vertex_index, part.label
+                                ))
+                            })?;
+                        target.entry(ord).or_insert_with(|| UvMorphOffset {
+                            vertex_index: src_vi,
+                            floats: o.floats,
+                        });
+                    }
+                }
+                FullPmxMorphOffsets::Material(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Material(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Material(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Material(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (material)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        let mut c = o.clone();
+                        if c.material_index >= 0 {
+                            c.material_index = *map
+                                .material_old_indices
+                                .get(c.material_index as usize)
+                                .ok_or_else(|| {
+                                    ScannerPmxError::Assembly(format!(
+                                        "EXACT_RESTORE_MISMATCH: material morph idx {} out of range",
+                                        c.material_index
+                                    ))
+                                })? as i32;
+                        }
+                        target.entry(ord).or_insert(c);
+                    }
+                }
+                FullPmxMorphOffsets::Impulse(list) => {
+                    let target = match acc {
+                        Some(MorphAccumulator::Impulse(m)) => m,
+                        None => {
+                            *acc = Some(MorphAccumulator::Impulse(BTreeMap::new()));
+                            match acc.as_mut().unwrap() {
+                                MorphAccumulator::Impulse(m) => m,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            return Err(ScannerPmxError::Assembly(format!(
+                                "EXACT_RESTORE_MISMATCH: morph #{src_mo} type mismatch (impulse)"
+                            )))
+                        }
+                    };
+                    for (&ord, o) in ords.iter().zip(list.iter()) {
+                        target.entry(ord).or_insert_with(|| ImpulseMorphOffset {
+                            rigid_body_index: map_rb(o.rigid_body_index),
+                            is_local: o.is_local,
+                            velocity: o.velocity,
+                            torque: o.torque,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Fill cross-part & unassigned joints after scattering all retained joints
+    for (part, _) in &parsed_parts {
+        for (ji, j) in &part.manifest.unassigned_joints {
+            if let Some(slot) = joint_slots.get_mut(*ji) {
+                if slot.is_none() {
+                    *slot = Some(j.clone());
+                }
+            }
+        }
+    }
+
+    // 4. Finalize dense arrays, verifying zero gaps
+    let vertices: Vec<FullPmxVertex> = vertex_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing source vertex #{i}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    let materials: Vec<PmxMaterial> = mat_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            m.ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing source material #{i}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    let mut indices: Vec<u32> = Vec::with_capacity(first_manifest.index_count);
+    for (i, slice_opt) in mat_face_slices.into_iter().enumerate() {
+        let slice = slice_opt.ok_or_else(|| {
+            ScannerPmxError::Assembly(format!(
+                "EXACT_RESTORE_MISMATCH: missing face slice for source material #{i}"
+            ))
+        })?;
+        indices.extend(slice);
+    }
+
+    let bones: Vec<FullPmxBone> = bone_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| {
+            b.ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing source bone #{i}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    let rigid_bodies: Vec<PmxRigidBody> = rb_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, rb)| {
+            rb.ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing source rigid body #{i}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    let joints: Vec<PmxJoint> = joint_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, j)| {
+            j.ok_or_else(|| {
+                ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing source joint #{i}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    fn check_contiguous<T>(map: BTreeMap<usize, T>, morph_idx: usize) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(map.len());
+        for (expected, (actual, val)) in map.into_iter().enumerate() {
+            if expected != actual {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: morph #{morph_idx} offset ordinal gap (expected {expected}, got {actual})"
+                )));
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    let mut morphs: Vec<FullPmxMorph> = Vec::with_capacity(first_manifest.morph_count);
+    for (idx, (hdr, acc_opt)) in first_manifest
+        .morph_headers
+        .iter()
+        .zip(morph_accs.into_iter())
+        .enumerate()
+    {
+        let offsets = match acc_opt {
+            Some(MorphAccumulator::Unassigned(o)) => o,
+            Some(MorphAccumulator::Group(m)) => {
+                FullPmxMorphOffsets::Group(check_contiguous(m, idx)?)
+            }
+            Some(MorphAccumulator::Flip(m)) => {
+                FullPmxMorphOffsets::Flip(check_contiguous(m, idx)?)
+            }
+            Some(MorphAccumulator::Vertex(m)) => {
+                FullPmxMorphOffsets::Vertex(check_contiguous(m, idx)?)
+            }
+            Some(MorphAccumulator::Bone(m)) => {
+                FullPmxMorphOffsets::Bone(check_contiguous(m, idx)?)
+            }
+            Some(MorphAccumulator::Uv(m)) => FullPmxMorphOffsets::Uv(check_contiguous(m, idx)?),
+            Some(MorphAccumulator::Material(m)) => {
+                FullPmxMorphOffsets::Material(check_contiguous(m, idx)?)
+            }
+            Some(MorphAccumulator::Impulse(m)) => {
+                FullPmxMorphOffsets::Impulse(check_contiguous(m, idx)?)
+            }
+            None => {
+                return Err(ScannerPmxError::Assembly(format!(
+                    "EXACT_RESTORE_MISMATCH: missing source morph #{idx} ('{}')",
+                    hdr.name_jp
+                )))
+            }
+        };
+        morphs.push(FullPmxMorph {
+            name_jp: hdr.name_jp.clone(),
+            name_en: hdr.name_en.clone(),
+            panel: hdr.panel,
+            morph_type: hdr.morph_type,
+            offsets,
+        });
+    }
+
+    let restored_doc = FullPmxDocument {
+        header: first_manifest.header.clone(),
+        extra_globals: first_manifest.extra_globals.clone(),
+        model_info: first_manifest.model_info.clone(),
+        vertices,
+        indices,
+        textures: first_manifest.textures.clone(),
+        materials,
+        bones,
+        morphs,
+        display_frames: first_manifest.display_frames.clone(),
+        rigid_bodies,
+        joints,
+        soft_body_count: 0,
+        has_soft_body_section: first_manifest.has_soft_body_section,
+        trailing_bytes_len: 0,
+    };
+
+    let integrity = verify_full_pmx(&restored_doc);
+    let pmx_bytes = write_full_pmx_bytes(&restored_doc)?;
+    let output_blake3 = blake3::hash(&pmx_bytes).to_hex().to_string();
+
+    if output_blake3 != source_blake3 {
+        return Err(ScannerPmxError::Assembly(format!(
+            "EXACT_RESTORE_MISMATCH: output BLAKE3 ({output_blake3}) != source BLAKE3 ({source_blake3})"
+        )));
+    }
+
+    let reparsed = parse_full_pmx_bytes(&pmx_bytes)?;
+    let round_trip_verified = reparsed.quick_stats() == restored_doc.quick_stats();
+    if !round_trip_verified {
+        return Err(ScannerPmxError::Assembly(
+            "EXACT_RESTORE_MISMATCH: restored PMX failed round-trip re-parse verification"
+                .to_string(),
+        ));
+    }
+
+    let stats = restored_doc.quick_stats();
+    let referenced_textures = restored_doc.referenced_textures();
+    let extra_asset_paths: Vec<String> = extra_assets_set.into_iter().collect();
+
+    let verification = AssemblyVerificationReport {
+        ok: integrity.valid && round_trip_verified && output_blake3 == source_blake3,
+        output_name: output_name.to_string(),
+        base_stats: stats.clone(),
+        merged_stats: stats.clone(),
+        merged_addon_labels,
+        shared_bones_mapped: 0,
+        added_bones: 0,
+        new_orphan_vertices: 0,
+        new_zero_area_faces: 0,
+        texture_collisions: Vec::new(),
+        texture_rewrites: Vec::new(),
+        integrity,
+        round_trip_verified,
+        warnings: Vec::new(),
+        exact_restore_attempted: true,
+        exact_restore_verified: true,
+        source_blake3: Some(source_blake3),
+        output_blake3: Some(output_blake3.clone()),
+        fallback_to_free_compose: false,
+        fallback_reason: None,
+        preserved_extra_assets: extra_asset_paths.clone(),
+    };
+
+    Ok(PmxAssemblyResult {
+        pmx_bytes,
+        pmx_blake3: output_blake3,
+        stats,
+        referenced_textures,
+        extra_asset_paths,
+        verification,
+    })
+}
+
+/// L3 PMX Assembler supporting both `ExactRestore` (when manifests are attached to `base_manifest`
+/// and every `PmxAssemblyInput`) and declarative `FreeCompose` recipe controls.
 pub fn assemble_pmx_parts_with_options(
     base_body: &FullPmxDocument,
     base_texture_hashes: &HashMap<String, String>,
+    addons: &[PmxAssemblyInput],
+    output_name: &str,
+    options: &PmxAssemblyOptions,
+) -> Result<PmxAssemblyResult> {
+    assemble_pmx_parts_with_options_and_manifests(
+        base_body,
+        base_texture_hashes,
+        None,
+        None,
+        addons,
+        output_name,
+        options,
+    )
+}
+
+/// Full-featured L3 PMX Assembler allowing an optional base `PmxExactRestoreManifest` and base raw
+/// PMX BLAKE3 hash for `PmxAssemblyMode::ExactRestore` verification.
+pub fn assemble_pmx_parts_with_options_and_manifests(
+    base_body: &FullPmxDocument,
+    base_texture_hashes: &HashMap<String, String>,
+    base_manifest: Option<&PmxExactRestoreManifest>,
+    base_pmx_blake3: Option<&str>,
     addons: &[PmxAssemblyInput],
     output_name: &str,
     options: &PmxAssemblyOptions,
@@ -1926,10 +3232,177 @@ pub fn assemble_pmx_parts_with_options(
             .ensure_writable(&format!("assemble_pmx_parts (addon '{}')", addon.label))?;
     }
 
+    let mut exact_restore_attempted = false;
+    let mut exact_restore_source_blake3: Option<String> = None;
+    let mut fallback_reason: Option<String> = None;
+
+    if options.mode == PmxAssemblyMode::ExactRestore {
+        exact_restore_attempted = true;
+        let attempt = try_exact_restore_from_docs(
+            base_body,
+            base_manifest,
+            base_pmx_blake3,
+            addons,
+            output_name,
+            options,
+        );
+        match attempt {
+            Ok(mut res) => {
+                // Append any explicitly requested extra_asset_paths
+                if !options.extra_asset_paths.is_empty() {
+                    let mut set: BTreeSet<String> =
+                        res.extra_asset_paths.iter().cloned().collect();
+                    for p in &options.extra_asset_paths {
+                        let norm = normalize_pmx_rel_path(p);
+                        if !norm.is_empty() {
+                            set.insert(norm);
+                        }
+                    }
+                    res.extra_asset_paths = set.into_iter().collect();
+                    res.verification.preserved_extra_assets = res.extra_asset_paths.clone();
+                }
+                return Ok(res);
+            }
+            Err((reason, src_hash)) => {
+                exact_restore_source_blake3 = src_hash;
+                if options.strict_exact_restore {
+                    return Err(ScannerPmxError::Assembly(format!(
+                        "EXACT_RESTORE_MISMATCH: {reason}"
+                    )));
+                }
+                fallback_reason = Some(reason);
+            }
+        }
+    }
+
+    let mut result = assemble_pmx_free_compose(
+        base_body,
+        base_texture_hashes,
+        addons,
+        output_name,
+        options,
+    )?;
+
+    if exact_restore_attempted {
+        if let Some(reason) = fallback_reason {
+            result
+                .verification
+                .warnings
+                .push(format!("EXACT_RESTORE_FALLBACK: {reason}"));
+            result.verification.fallback_to_free_compose = true;
+            result.verification.fallback_reason = Some(reason);
+        }
+        result.verification.exact_restore_attempted = true;
+        result.verification.exact_restore_verified = false;
+        result.verification.source_blake3 = exact_restore_source_blake3;
+        result.verification.output_blake3 = Some(result.pmx_blake3.clone());
+    }
+
+    Ok(result)
+}
+
+fn try_exact_restore_from_docs(
+    base_body: &FullPmxDocument,
+    base_manifest: Option<&PmxExactRestoreManifest>,
+    base_pmx_blake3: Option<&str>,
+    addons: &[PmxAssemblyInput],
+    output_name: &str,
+    options: &PmxAssemblyOptions,
+) -> std::result::Result<PmxAssemblyResult, (String, Option<String>)> {
+    let base_m = base_manifest
+        .ok_or_else(|| ("missing exact restore manifest for base slot".to_string(), None))?;
+    let src_hash = Some(base_m.source_pmx_blake3.clone());
+
+    if addons.iter().any(|a| !a.strip_base_materials.is_empty()) {
+        return Err((
+            "strip_base_materials is active; cannot perform lossless exact restore".to_string(),
+            src_hash,
+        ));
+    }
+
+    let base_bytes = write_full_pmx_bytes(base_body)
+        .map_err(|e| (format!("failed to serialize base PMX: {e}"), src_hash.clone()))?;
+    if let Some(expected_base_hash) = base_pmx_blake3 {
+        let actual_base_hash = blake3::hash(&base_bytes).to_hex().to_string();
+        if actual_base_hash != expected_base_hash {
+            return Err((
+                format!(
+                    "base PMX hash mismatch (expected {expected_base_hash}, got {actual_base_hash})"
+                ),
+                src_hash,
+            ));
+        }
+    }
+
+    let mut inputs = Vec::with_capacity(1 + addons.len());
+    inputs.push(PmxExactRestorePartInput {
+        label: options
+            .base_slot_key
+            .clone()
+            .unwrap_or_else(|| "base".to_string()),
+        part_pmx_bytes: base_bytes,
+        manifest: base_m.clone(),
+    });
+
+    for addon in addons {
+        let am = addon.exact_restore_manifest.as_ref().ok_or_else(|| {
+            (
+                format!("missing exact restore manifest for addon '{}'", addon.label),
+                src_hash.clone(),
+            )
+        })?;
+        let addon_bytes = write_full_pmx_bytes(&addon.doc).map_err(|e| {
+            (
+                format!("failed to serialize addon '{}': {e}", addon.label),
+                src_hash.clone(),
+            )
+        })?;
+        if let Some(expected_addon_hash) = addon.part_pmx_blake3.as_deref() {
+            let actual_addon_hash = blake3::hash(&addon_bytes).to_hex().to_string();
+            if actual_addon_hash != expected_addon_hash {
+                return Err((
+                    format!(
+                        "addon '{}' PMX hash mismatch (expected {expected_addon_hash}, got {actual_addon_hash})",
+                        addon.label
+                    ),
+                    src_hash,
+                ));
+            }
+        }
+        inputs.push(PmxExactRestorePartInput {
+            label: addon.label.clone(),
+            part_pmx_bytes: addon_bytes,
+            manifest: am.clone(),
+        });
+    }
+
+    assemble_pmx_parts_exact_restore(&inputs, output_name).map_err(|e| {
+        let msg = e.to_string();
+        let clean = msg
+            .strip_prefix("EXACT_RESTORE_MISMATCH: ")
+            .unwrap_or(&msg)
+            .to_string();
+        (clean, src_hash)
+    })
+}
+
+fn assemble_pmx_free_compose(
+    base_body: &FullPmxDocument,
+    base_texture_hashes: &HashMap<String, String>,
+    addons: &[PmxAssemblyInput],
+    output_name: &str,
+    options: &PmxAssemblyOptions,
+) -> Result<PmxAssemblyResult> {
     let base_integrity = verify_full_pmx(base_body);
     let mut warnings = Vec::new();
     let mut texture_collisions: Vec<TextureCollision> = Vec::new();
     let mut texture_rewrites: Vec<TexturePathRewrite> = Vec::new();
+
+    let tex_policy = options.texture_policy.unwrap_or(if options.allow_texture_rewrite {
+        PmxTexturePolicy::RewriteOnCollision
+    } else {
+        PmxTexturePolicy::Dedup
+    });
 
     // Determine unified additional vec4 count & encoding
     let max_vec4 = addons
@@ -1958,8 +3431,18 @@ pub fn assemble_pmx_parts_with_options(
         })
         .collect();
 
+    let base_slot_label = options
+        .base_slot_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("body")
+        .to_string();
+
     let mut merged_indices: Vec<u32> = Vec::new();
     let mut merged_materials: Vec<PmxMaterial> = Vec::new();
+    let mut material_owner_slots: Vec<String> = Vec::new();
+    let mut material_face_slices: Vec<Vec<u32>> = Vec::new();
     let mut base_mat_remap: HashMap<i32, i32> = HashMap::new();
     let base_ranges = base_body.material_index_ranges();
     for (mi, mat) in base_body.materials.iter().enumerate() {
@@ -1970,6 +3453,8 @@ pub fn assemble_pmx_parts_with_options(
         let mut cloned = mat.clone();
         let slice = &base_body.indices[s..e];
         merged_indices.extend_from_slice(slice);
+        material_face_slices.push(slice.to_vec());
+        material_owner_slots.push(base_slot_label.clone());
         cloned.face_index_count = slice.len() as i32;
         cloned.face_count = (slice.len() / 3) as i32;
         base_mat_remap.insert(mi as i32, merged_materials.len() as i32);
@@ -2050,61 +3535,115 @@ pub fn assemble_pmx_parts_with_options(
     // Merge each addon in order
     for addon in addons {
         merged_addon_labels.push(addon.label.clone());
+        let addon_slot = addon
+            .slot_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| addon.label.clone());
         let a = &addon.doc;
         let addon_hashes_ci = build_ci_map(&addon.texture_hashes);
 
-        // 1. Texture table merge + collision detection / optional rewrite
+        // 1. Texture table merge honoring `tex_policy`
         let mut addon_tex_map: Vec<i32> = vec![-1; a.textures.len()];
         for (ti, raw_t) in a.textures.iter().enumerate() {
             let norm = normalize_pmx_rel_path(raw_t);
             let key = norm.to_lowercase();
             let addon_hash = addon_hashes_ci.get(&key).cloned();
 
-            if let Some((existing_idx, existing_src, existing_hash)) = tex_registry.get(&key).cloned()
-            {
-                let collides = match (&existing_hash, &addon_hash) {
-                    (Some(h1), Some(h2)) => h1 != h2,
-                    _ => false,
-                };
-                if !collides {
-                    addon_tex_map[ti] = existing_idx;
-                } else {
-                    let h1 = existing_hash.unwrap_or_default();
-                    let h2 = addon_hash.unwrap_or_default();
-                    if options.allow_texture_rewrite {
-                        let safe_label = sanitize_slug(&addon.label);
-                        let rewritten = format!("parts/{safe_label}/{norm}");
-                        let new_idx = merged_textures.len() as i32;
-                        merged_textures.push(rewritten.clone());
-                        tex_registry.insert(
-                            rewritten.to_lowercase(),
-                            (new_idx, addon.label.clone(), Some(h2.clone())),
-                        );
-                        texture_rewrites.push(TexturePathRewrite {
-                            source_label: addon.label.clone(),
-                            original_path: norm,
-                            rewritten_path: rewritten,
-                            blake3_hash: h2,
-                        });
-                        addon_tex_map[ti] = new_idx;
+            match tex_policy {
+                PmxTexturePolicy::PreserveAliases => {
+                    if let Some((_existing_idx, _existing_src, existing_hash)) =
+                        tex_registry.get(&key).cloned()
+                    {
+                        let collides = match (&existing_hash, &addon_hash) {
+                            (Some(h1), Some(h2)) => h1 != h2,
+                            _ => false,
+                        };
+                        if collides {
+                            let h2 = addon_hash.unwrap_or_default();
+                            let safe_label = sanitize_slug(&addon.label);
+                            let rewritten = format!("parts/{safe_label}/{norm}");
+                            let new_idx = merged_textures.len() as i32;
+                            merged_textures.push(rewritten.clone());
+                            tex_registry.insert(
+                                rewritten.to_lowercase(),
+                                (new_idx, addon.label.clone(), Some(h2.clone())),
+                            );
+                            texture_rewrites.push(TexturePathRewrite {
+                                source_label: addon.label.clone(),
+                                original_path: norm,
+                                rewritten_path: rewritten,
+                                blake3_hash: h2,
+                            });
+                            addon_tex_map[ti] = new_idx;
+                        } else {
+                            // Append without collapsing duplicate aliases!
+                            let new_idx = merged_textures.len() as i32;
+                            merged_textures.push(raw_t.clone());
+                            addon_tex_map[ti] = new_idx;
+                        }
                     } else {
-                        texture_collisions.push(TextureCollision {
-                            path: norm,
-                            existing_source: existing_src,
-                            existing_hash: h1,
-                            colliding_source: addon.label.clone(),
-                            colliding_hash: h2,
-                        });
-                        addon_tex_map[ti] = existing_idx;
+                        let new_idx = merged_textures.len() as i32;
+                        merged_textures.push(raw_t.clone());
+                        if !key.is_empty() {
+                            tex_registry
+                                .insert(key, (new_idx, addon.label.clone(), addon_hash));
+                        }
+                        addon_tex_map[ti] = new_idx;
                     }
                 }
-            } else {
-                let new_idx = merged_textures.len() as i32;
-                merged_textures.push(raw_t.clone());
-                if !key.is_empty() {
-                    tex_registry.insert(key, (new_idx, addon.label.clone(), addon_hash));
+                PmxTexturePolicy::Dedup | PmxTexturePolicy::RewriteOnCollision => {
+                    if let Some((existing_idx, existing_src, existing_hash)) =
+                        tex_registry.get(&key).cloned()
+                    {
+                        let collides = match (&existing_hash, &addon_hash) {
+                            (Some(h1), Some(h2)) => h1 != h2,
+                            _ => false,
+                        };
+                        if !collides {
+                            addon_tex_map[ti] = existing_idx;
+                        } else {
+                            let h1 = existing_hash.unwrap_or_default();
+                            let h2 = addon_hash.unwrap_or_default();
+                            if tex_policy == PmxTexturePolicy::RewriteOnCollision {
+                                let safe_label = sanitize_slug(&addon.label);
+                                let rewritten = format!("parts/{safe_label}/{norm}");
+                                let new_idx = merged_textures.len() as i32;
+                                merged_textures.push(rewritten.clone());
+                                tex_registry.insert(
+                                    rewritten.to_lowercase(),
+                                    (new_idx, addon.label.clone(), Some(h2.clone())),
+                                );
+                                texture_rewrites.push(TexturePathRewrite {
+                                    source_label: addon.label.clone(),
+                                    original_path: norm,
+                                    rewritten_path: rewritten,
+                                    blake3_hash: h2,
+                                });
+                                addon_tex_map[ti] = new_idx;
+                            } else {
+                                texture_collisions.push(TextureCollision {
+                                    path: norm,
+                                    existing_source: existing_src,
+                                    existing_hash: h1,
+                                    colliding_source: addon.label.clone(),
+                                    colliding_hash: h2,
+                                });
+                                addon_tex_map[ti] = existing_idx;
+                            }
+                        }
+                    } else {
+                        let new_idx = merged_textures.len() as i32;
+                        merged_textures.push(raw_t.clone());
+                        if !key.is_empty() {
+                            tex_registry
+                                .insert(key, (new_idx, addon.label.clone(), addon_hash));
+                        }
+                        addon_tex_map[ti] = new_idx;
+                    }
                 }
-                addon_tex_map[ti] = new_idx;
             }
         }
 
@@ -2185,9 +3724,14 @@ pub fn assemble_pmx_parts_with_options(
         for (mi, mat) in a.materials.iter().enumerate() {
             let (s, e) = addon_ranges[mi];
             let slice = &a.indices[s..e];
+            let mut remapped_slice = Vec::with_capacity(slice.len());
             for &vi in slice {
-                merged_indices.push(vert_base + vi);
+                let rv = vert_base + vi;
+                merged_indices.push(rv);
+                remapped_slice.push(rv);
             }
+            material_face_slices.push(remapped_slice);
+            material_owner_slots.push(addon_slot.clone());
             let mut cloned = mat.clone();
             cloned.texture_index = remap_vec_idx(&addon_tex_map, cloned.texture_index);
             cloned.sphere_texture_index = remap_vec_idx(&addon_tex_map, cloned.sphere_texture_index);
@@ -2394,12 +3938,106 @@ pub fn assemble_pmx_parts_with_options(
                 })
                 .collect();
             if !elements.is_empty() {
-                merged_frames.push(FullPmxDisplayFrame {
-                    name_jp: format!("{}_{}", addon.label, df.name_jp),
-                    name_en: format!("{}_{}", addon.label, df.name_en),
-                    special_flag: 0,
-                    elements,
-                });
+                match options.display_frame_policy {
+                    PmxDisplayFramePolicy::MergeByName => {
+                        let jp_key = df.name_jp.trim().to_lowercase();
+                        let en_key = df.name_en.trim().to_lowercase();
+                        if let Some(existing) = merged_frames.iter_mut().find(|ef| {
+                            ef.special_flag == 0
+                                && ((!jp_key.is_empty()
+                                    && ef.name_jp.trim().to_lowercase() == jp_key)
+                                    || (!en_key.is_empty()
+                                        && ef.name_en.trim().to_lowercase() == en_key))
+                        }) {
+                            for el in elements {
+                                if !existing.elements.contains(&el) {
+                                    existing.elements.push(el);
+                                }
+                            }
+                        } else {
+                            merged_frames.push(FullPmxDisplayFrame {
+                                name_jp: df.name_jp.clone(),
+                                name_en: df.name_en.clone(),
+                                special_flag: 0,
+                                elements,
+                            });
+                        }
+                    }
+                    PmxDisplayFramePolicy::Prefix => {
+                        merged_frames.push(FullPmxDisplayFrame {
+                            name_jp: format!("{}_{}", addon.label, df.name_jp),
+                            name_en: format!("{}_{}", addon.label, df.name_en),
+                            special_flag: 0,
+                            elements,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply optional custom `material_draw_order` (reordering materials, face slices, and MaterialMorphOffsets)
+    if !options.material_draw_order.is_empty() && merged_materials.len() > 1 {
+        let count = merged_materials.len();
+        let mut placed = vec![false; count];
+        let mut order: Vec<usize> = Vec::with_capacity(count);
+
+        for raw_pat in &options.material_draw_order {
+            let pat = raw_pat.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            if let Some(slot_pat) = pat
+                .strip_prefix("slot:")
+                .or_else(|| pat.strip_prefix("SLOT:"))
+            {
+                let target_slot = slot_pat.trim().to_lowercase();
+                for mi in 0..count {
+                    if !placed[mi] && material_owner_slots[mi].to_lowercase() == target_slot {
+                        placed[mi] = true;
+                        order.push(mi);
+                    }
+                }
+            } else {
+                let target_name = pat.to_lowercase();
+                for mi in 0..count {
+                    if placed[mi] {
+                        continue;
+                    }
+                    let mat = &merged_materials[mi];
+                    if mat.name_jp.trim().to_lowercase() == target_name
+                        || mat.name_en.trim().to_lowercase() == target_name
+                    {
+                        placed[mi] = true;
+                        order.push(mi);
+                    }
+                }
+            }
+        }
+        for mi in 0..count {
+            if !placed[mi] {
+                order.push(mi);
+            }
+        }
+
+        let mut old_to_new_mat = vec![-1i32; count];
+        let mut reordered_mats = Vec::with_capacity(count);
+        let mut reordered_indices = Vec::with_capacity(merged_indices.len());
+        for (new_mi, &old_mi) in order.iter().enumerate() {
+            old_to_new_mat[old_mi] = new_mi as i32;
+            reordered_mats.push(merged_materials[old_mi].clone());
+            reordered_indices.extend_from_slice(&material_face_slices[old_mi]);
+        }
+        merged_materials = reordered_mats;
+        merged_indices = reordered_indices;
+
+        for mo in &mut merged_morphs {
+            if let FullPmxMorphOffsets::Material(ref mut list) = mo.offsets {
+                for o in list.iter_mut() {
+                    if o.material_index >= 0 && (o.material_index as usize) < count {
+                        o.material_index = old_to_new_mat[o.material_index as usize];
+                    }
+                }
             }
         }
     }
@@ -2412,6 +4050,44 @@ pub fn assemble_pmx_parts_with_options(
             paths
         )));
     }
+
+    let model_info = match &options.model_info {
+        Some(ov) if !ov.preserve_from_base => PmxModelInfo {
+            name_jp: ov.name_jp.clone().unwrap_or_else(|| output_name.to_string()),
+            name_en: ov.name_en.clone().unwrap_or_else(|| output_name.to_string()),
+            comment_jp: ov.comment_jp.clone().unwrap_or_else(|| {
+                format!(
+                    "Assembled L3 PMX '{}' from base '{}' + {} part(s)",
+                    output_name,
+                    display_name(&base_body.model_info.name_jp, &base_body.model_info.name_en),
+                    addons.len()
+                )
+            }),
+            comment_en: ov
+                .comment_en
+                .clone()
+                .unwrap_or_else(|| format!("Assembled L3 PMX '{output_name}'")),
+        },
+        Some(ov) => PmxModelInfo {
+            name_jp: ov
+                .name_jp
+                .clone()
+                .unwrap_or_else(|| base_body.model_info.name_jp.clone()),
+            name_en: ov
+                .name_en
+                .clone()
+                .unwrap_or_else(|| base_body.model_info.name_en.clone()),
+            comment_jp: ov
+                .comment_jp
+                .clone()
+                .unwrap_or_else(|| base_body.model_info.comment_jp.clone()),
+            comment_en: ov
+                .comment_en
+                .clone()
+                .unwrap_or_else(|| base_body.model_info.comment_en.clone()),
+        },
+        None => base_body.model_info.clone(),
+    };
 
     let merged_doc = FullPmxDocument {
         header: PmxHeader {
@@ -2426,17 +4102,7 @@ pub fn assemble_pmx_parts_with_options(
             rigid_body_index_size: required_signed_idx_size(merged_rbs.len()),
         },
         extra_globals: Vec::new(),
-        model_info: PmxModelInfo {
-            name_jp: output_name.to_string(),
-            name_en: output_name.to_string(),
-            comment_jp: format!(
-                "Assembled L3 PMX '{}' from base '{}' + {} part(s)",
-                output_name,
-                display_name(&base_body.model_info.name_jp, &base_body.model_info.name_en),
-                addons.len()
-            ),
-            comment_en: format!("Assembled L3 PMX '{output_name}'"),
-        },
+        model_info,
         vertices: merged_vertices,
         indices: merged_indices,
         textures: merged_textures,
@@ -2487,6 +4153,15 @@ pub fn assemble_pmx_parts_with_options(
     let stats = merged_doc.quick_stats();
     let referenced_textures = merged_doc.referenced_textures();
 
+    let mut extra_set: BTreeSet<String> = BTreeSet::new();
+    for p in &options.extra_asset_paths {
+        let norm = normalize_pmx_rel_path(p);
+        if !norm.is_empty() {
+            extra_set.insert(norm);
+        }
+    }
+    let extra_asset_paths: Vec<String> = extra_set.into_iter().collect();
+
     let verification = AssemblyVerificationReport {
         ok: integrity.valid && round_trip_verified,
         output_name: output_name.to_string(),
@@ -2502,6 +4177,13 @@ pub fn assemble_pmx_parts_with_options(
         integrity,
         round_trip_verified,
         warnings,
+        exact_restore_attempted: false,
+        exact_restore_verified: false,
+        source_blake3: None,
+        output_blake3: Some(pmx_blake3.clone()),
+        fallback_to_free_compose: false,
+        fallback_reason: None,
+        preserved_extra_assets: extra_asset_paths.clone(),
     };
 
     Ok(PmxAssemblyResult {
@@ -2509,6 +4191,7 @@ pub fn assemble_pmx_parts_with_options(
         pmx_blake3,
         stats,
         referenced_textures,
+        extra_asset_paths,
         verification,
     })
 }
@@ -2999,6 +4682,9 @@ mod tests {
             doc: addon_doc,
             texture_hashes: addon_hashes,
             strip_base_materials: Vec::new(),
+            slot_key: Some("hair".to_string()),
+            part_pmx_blake3: None,
+            exact_restore_manifest: None,
         };
 
         // Default strict mode rejects PATH_COLLISION
@@ -3009,6 +4695,7 @@ mod tests {
             "MergedStrict",
             &PmxAssemblyOptions {
                 allow_texture_rewrite: false,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -3022,6 +4709,7 @@ mod tests {
             "MergedRewritten",
             &PmxAssemblyOptions {
                 allow_texture_rewrite: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3087,6 +4775,9 @@ mod tests {
                 doc: extracted_doc,
                 texture_hashes: HashMap::new(),
                 strip_base_materials: Vec::new(),
+                slot_key: Some("outfit".to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
             }],
             "Anchorage_Assembled_Test",
         )
@@ -3101,5 +4792,563 @@ mod tests {
             body_doc.vertices.len() + extracted.stats.vertex_count
         );
         assert!(assembled.verification.shared_bones_mapped > 0);
+    }
+
+    fn build_complex_synthetic_doc() -> FullPmxDocument {
+        // Contains: duplicate texture aliases, unreferenced texture, custom index widths,
+        // orphan vertex, 0-weight bone index, cross-part joint, unassigned bone/RB,
+        // split vertex morph, material morph, nested group morph, non-special display frames.
+        let make_vert = |pos: [f32; 3], wt: PmxWeight| FullPmxVertex {
+            position: pos,
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            additional_vec4s: vec![[1.0, 2.0, 3.0, 4.0]],
+            weight: wt,
+            edge_scale: 1.0,
+        };
+        let bdef1 = |b: i32| PmxWeight {
+            weight_type: PmxWeightType::Bdef1,
+            bones: [b, -1, -1, -1],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            sdef_c: None,
+            sdef_r0: None,
+            sdef_r1: None,
+        };
+        let bdef2_zero_second = |b0: i32, b1: i32| PmxWeight {
+            weight_type: PmxWeightType::Bdef2,
+            bones: [b0, b1, -1, -1],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            sdef_c: None,
+            sdef_r0: None,
+            sdef_r1: None,
+        };
+        let make_bone = |name: &str, parent: i32| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0, 0.0, 0.0],
+            parent_index: parent,
+            layer: 0,
+            flags: 0x001E,
+            tail_bone_index: None,
+            tail_offset: Some([0.0, 1.0, 0.0]),
+            inherit_parent_index: None,
+            inherit_weight: None,
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: None,
+        };
+        let make_mat = |name: &str, tex_idx: i32, face_idx_count: i32| PmxMaterial {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            specular: [0.1, 0.1, 0.1],
+            specular_strength: 5.0,
+            ambient: [0.5, 0.5, 0.5],
+            draw_flags: 0x0F,
+            edge_color: [0.0, 0.0, 0.0, 1.0],
+            edge_scale: 1.0,
+            texture_index: tex_idx,
+            sphere_texture_index: -1,
+            sphere_mode: 0,
+            toon_is_internal: true,
+            toon_index: 0,
+            memo: format!("memo_{name}"),
+            face_index_count: face_idx_count,
+            face_count: face_idx_count / 3,
+        };
+        let make_rb = |name: &str, bone_idx: i32| PmxRigidBody {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            bone_index: bone_idx,
+            group: 1,
+            collision_mask: 0xFFFF,
+            shape: PmxRigidBodyShape::Sphere,
+            size: [0.2, 0.2, 0.2],
+            position: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0],
+            mass: 1.0,
+            linear_damping: 0.5,
+            angular_damping: 0.5,
+            restitution: 0.0,
+            friction: 0.5,
+            physics_mode: PmxPhysicsMode::Dynamic,
+        };
+
+        FullPmxDocument {
+            header: PmxHeader {
+                version: 2.0,
+                encoding: PmxEncoding::Utf8,
+                additional_vec4_count: 1,
+                vertex_index_size: 2, // intentionally wider than needed to verify preservation!
+                texture_index_size: 2,
+                material_index_size: 2,
+                bone_index_size: 2,
+                morph_index_size: 2,
+                rigid_body_index_size: 2,
+            },
+            extra_globals: Vec::new(),
+            model_info: PmxModelInfo {
+                name_jp: "原版モデル".to_string(),
+                name_en: "OriginalModel".to_string(),
+                comment_jp: "完全復元テスト".to_string(),
+                comment_en: "Exact restore test".to_string(),
+            },
+            vertices: vec![
+                // Part A (mat 0): verts 0, 1, 2 (v0 has 0-weight bone 3!)
+                make_vert([0.0, 0.0, 0.0], bdef2_zero_second(1, 3)),
+                make_vert([1.0, 0.0, 0.0], bdef1(1)),
+                make_vert([0.0, 1.0, 0.0], bdef1(1)),
+                // Orphan vertex 3 (unused by any face!)
+                make_vert([9.0, 9.0, 9.0], bdef1(0)),
+                // Part B (mat 1): verts 4, 5, 6
+                make_vert([2.0, 0.0, 0.0], bdef1(2)),
+                make_vert([3.0, 0.0, 0.0], bdef1(2)),
+                make_vert([2.0, 1.0, 0.0], bdef1(2)),
+            ],
+            indices: vec![0, 1, 2, 4, 5, 6],
+            textures: vec![
+                r"tex\alias.png".to_string(),     // 0
+                r"tex\alias.png".to_string(),     // 1 duplicate alias used by mat 1!
+                r"tex\hair_flow.png".to_string(), // 2 unreferenced texture!
+            ],
+            materials: vec![
+                make_mat("BodyMat", 0, 3),
+                make_mat("HairMat", 1, 3),
+            ],
+            bones: vec![
+                make_bone("Root", -1),         // 0
+                make_bone("BodyBone", 0),      // 1
+                make_bone("HairBone", 0),      // 2
+                make_bone("UnusedHelper", 0),  // 3 (unassigned except 0-weight ref!)
+            ],
+            morphs: vec![
+                // 0: vertex morph spanning BOTH Part A (v0) and Part B (v5)
+                FullPmxMorph {
+                    name_jp: "SplitMorph".to_string(),
+                    name_en: "SplitMorph".to_string(),
+                    panel: 1,
+                    morph_type: PmxMorphType::Vertex,
+                    offsets: FullPmxMorphOffsets::Vertex(vec![
+                        VertexMorphOffset {
+                            vertex_index: 5,
+                            translation: [0.0, 0.1, 0.0],
+                        },
+                        VertexMorphOffset {
+                            vertex_index: 0,
+                            translation: [0.0, 0.2, 0.0],
+                        },
+                    ]),
+                },
+                // 1: material morph targeting mat 0 and mat 1
+                FullPmxMorph {
+                    name_jp: "MatFade".to_string(),
+                    name_en: "MatFade".to_string(),
+                    panel: 4,
+                    morph_type: PmxMorphType::Material,
+                    offsets: FullPmxMorphOffsets::Material(vec![
+                        MaterialMorphOffset {
+                            material_index: 0,
+                            calc_mode: 0,
+                            diffuse: [1.0, 1.0, 1.0, 0.5],
+                            specular: [0.0; 3],
+                            specular_strength: 0.0,
+                            ambient: [0.0; 3],
+                            edge_color: [0.0; 4],
+                            edge_size: 0.0,
+                            texture_tint: [1.0; 4],
+                            env_tint: [1.0; 4],
+                            toon_tint: [1.0; 4],
+                        },
+                        MaterialMorphOffset {
+                            material_index: 1,
+                            calc_mode: 1,
+                            diffuse: [0.0, 0.0, 0.0, 0.2],
+                            specular: [0.0; 3],
+                            specular_strength: 0.0,
+                            ambient: [0.0; 3],
+                            edge_color: [0.0; 4],
+                            edge_size: 0.0,
+                            texture_tint: [1.0; 4],
+                            env_tint: [1.0; 4],
+                            toon_tint: [1.0; 4],
+                        },
+                    ]),
+                },
+                // 2: group morph referencing 0 and 1
+                FullPmxMorph {
+                    name_jp: "Combo".to_string(),
+                    name_en: "Combo".to_string(),
+                    panel: 4,
+                    morph_type: PmxMorphType::Group,
+                    offsets: FullPmxMorphOffsets::Group(vec![
+                        GroupMorphOffset {
+                            morph_index: 0,
+                            weight: 0.5,
+                        },
+                        GroupMorphOffset {
+                            morph_index: 1,
+                            weight: 0.8,
+                        },
+                    ]),
+                },
+            ],
+            display_frames: vec![
+                FullPmxDisplayFrame {
+                    name_jp: "Root".to_string(),
+                    name_en: "Root".to_string(),
+                    special_flag: 1,
+                    elements: vec![DisplayFrameElement {
+                        is_morph: false,
+                        index: 0,
+                    }],
+                },
+                FullPmxDisplayFrame {
+                    name_jp: "Custom".to_string(),
+                    name_en: "Custom".to_string(),
+                    special_flag: 0,
+                    elements: vec![
+                        DisplayFrameElement {
+                            is_morph: false,
+                            index: 1,
+                        },
+                        DisplayFrameElement {
+                            is_morph: false,
+                            index: 2,
+                        },
+                    ],
+                },
+            ],
+            rigid_bodies: vec![
+                make_rb("RB_Body", 1),
+                make_rb("RB_Hair", 2),
+                make_rb("RB_Unused", 3),
+            ],
+            joints: vec![
+                // Cross-part joint connecting RB_Body (Part A) and RB_Hair (Part B)!
+                PmxJoint {
+                    name_jp: "CrossJoint".to_string(),
+                    name_en: "CrossJoint".to_string(),
+                    joint_type: 0,
+                    rigid_body_a: 0,
+                    rigid_body_b: 1,
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    limit_move_min: [0.0; 3],
+                    limit_move_max: [0.0; 3],
+                    limit_rot_min: [0.0; 3],
+                    limit_rot_max: [0.0; 3],
+                    spring_move: [0.0; 3],
+                    spring_rot: [0.0; 3],
+                },
+            ],
+            soft_body_count: 0,
+            has_soft_body_section: false,
+            trailing_bytes_len: 0,
+        }
+    }
+
+    #[test]
+    fn exact_restore_round_trip_matches_source_blake3_byte_for_byte() {
+        let src_doc = build_complex_synthetic_doc();
+        let src_bytes = write_full_pmx_bytes(&src_doc).unwrap();
+        let src_blake3 = blake3::hash(&src_bytes).to_hex().to_string();
+
+        let ctx = PmxExactRestoreSourceContext {
+            source_commit_id: "commit_src_1".to_string(),
+            source_file_id: "file_src_1".to_string(),
+            source_rel_path: "model.pmx".to_string(),
+            source_pmx_blake3: src_blake3.clone(),
+            unreferenced_files: vec![PmxSidecarFileRef {
+                rel_path: "tex/hair_flow.png".to_string(),
+                blake3_hash: "hash_hair_flow".to_string(),
+                raw_size: 42,
+            }],
+        };
+
+        let (part_a, manifest_a) =
+            extract_pmx_part_from_bytes_with_manifest(&src_bytes, &[0], "Body", &ctx).unwrap();
+        let (part_b, manifest_b) =
+            extract_pmx_part_from_bytes_with_manifest(&src_bytes, &[1], "Hair", &ctx).unwrap();
+
+        // Direct exact restore helper
+        let restored = assemble_pmx_parts_exact_restore(
+            &[
+                PmxExactRestorePartInput {
+                    label: "body".to_string(),
+                    part_pmx_bytes: part_a.pmx_bytes.clone(),
+                    manifest: manifest_a.clone(),
+                },
+                PmxExactRestorePartInput {
+                    label: "hair".to_string(),
+                    part_pmx_bytes: part_b.pmx_bytes.clone(),
+                    manifest: manifest_b.clone(),
+                },
+            ],
+            "IgnoredOutputName",
+        )
+        .unwrap();
+
+        assert_eq!(restored.pmx_bytes, src_bytes, "Restored PMX must be byte-for-byte identical!");
+        assert_eq!(restored.pmx_blake3, src_blake3);
+        assert!(restored.verification.exact_restore_attempted);
+        assert!(restored.verification.exact_restore_verified);
+        assert!(!restored.verification.fallback_to_free_compose);
+        assert_eq!(restored.verification.source_blake3.as_deref(), Some(src_blake3.as_str()));
+        assert_eq!(restored.verification.output_blake3.as_deref(), Some(src_blake3.as_str()));
+        assert_eq!(restored.extra_asset_paths, vec!["tex/hair_flow.png".to_string()]);
+
+        // Via assemble_pmx_parts_with_options_and_manifests in ExactRestore mode
+        let doc_a = parse_full_pmx_bytes(&part_a.pmx_bytes).unwrap();
+        let doc_b = parse_full_pmx_bytes(&part_b.pmx_bytes).unwrap();
+        let via_opts = assemble_pmx_parts_with_options_and_manifests(
+            &doc_a,
+            &HashMap::new(),
+            Some(&manifest_a),
+            Some(&part_a.pmx_blake3),
+            &[PmxAssemblyInput {
+                label: "hair".to_string(),
+                doc: doc_b.clone(),
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some("hair".to_string()),
+                part_pmx_blake3: Some(part_b.pmx_blake3.clone()),
+                exact_restore_manifest: Some(manifest_b.clone()),
+            }],
+            "IgnoredOutputName",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::ExactRestore,
+                strict_exact_restore: true,
+                base_slot_key: Some("body".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(via_opts.pmx_blake3, src_blake3);
+        assert!(via_opts.verification.exact_restore_verified);
+    }
+
+    #[test]
+    fn exact_restore_diverged_slot_falls_back_or_errors_when_strict() {
+        let src_doc = build_complex_synthetic_doc();
+        let src_bytes = write_full_pmx_bytes(&src_doc).unwrap();
+        let ctx = PmxExactRestoreSourceContext {
+            source_commit_id: "c1".to_string(),
+            source_file_id: "f1".to_string(),
+            source_rel_path: "model.pmx".to_string(),
+            source_pmx_blake3: String::new(),
+            unreferenced_files: Vec::new(),
+        };
+
+        let (part_a, manifest_a) =
+            extract_pmx_part_from_bytes_with_manifest(&src_bytes, &[0], "Body", &ctx).unwrap();
+        let (part_b, manifest_b) =
+            extract_pmx_part_from_bytes_with_manifest(&src_bytes, &[1], "Hair", &ctx).unwrap();
+
+        let doc_a = parse_full_pmx_bytes(&part_a.pmx_bytes).unwrap();
+        let mut modified_doc_b = parse_full_pmx_bytes(&part_b.pmx_bytes).unwrap();
+        modified_doc_b.materials[0].edge_scale = 2.5; // diverges from manifest hash!
+
+        let addon_diverged = PmxAssemblyInput {
+            label: "hair".to_string(),
+            doc: modified_doc_b,
+            texture_hashes: HashMap::new(),
+            strip_base_materials: Vec::new(),
+            slot_key: Some("hair".to_string()),
+            part_pmx_blake3: None, // forces hash check against serialized doc
+            exact_restore_manifest: Some(manifest_b),
+        };
+
+        // Strict mode returns explicit EXACT_RESTORE_MISMATCH error
+        let err = assemble_pmx_parts_with_options_and_manifests(
+            &doc_a,
+            &HashMap::new(),
+            Some(&manifest_a),
+            Some(&part_a.pmx_blake3),
+            &[addon_diverged.clone()],
+            "StrictFail",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::ExactRestore,
+                strict_exact_restore: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("EXACT_RESTORE_MISMATCH"));
+
+        // Non-strict mode falls back cleanly to FreeCompose with warning
+        let fallback = assemble_pmx_parts_with_options_and_manifests(
+            &doc_a,
+            &HashMap::new(),
+            Some(&manifest_a),
+            Some(&part_a.pmx_blake3),
+            &[addon_diverged],
+            "FallbackOk",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::ExactRestore,
+                strict_exact_restore: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fallback.verification.ok);
+        assert!(fallback.verification.exact_restore_attempted);
+        assert!(!fallback.verification.exact_restore_verified);
+        assert!(fallback.verification.fallback_to_free_compose);
+        assert!(fallback.verification.fallback_reason.is_some());
+        assert!(fallback
+            .verification
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("EXACT_RESTORE_FALLBACK:")));
+    }
+
+    #[test]
+    fn free_compose_honors_draw_order_model_info_aliases_frames_and_extras() {
+        let mut base = build_complex_synthetic_doc();
+        // Keep only BodyMat + duplicate alias texture table
+        base.indices = vec![0, 1, 2];
+        base.materials.truncate(1);
+        base.textures = vec![
+            r"tex\alias.png".to_string(),
+            r"tex\alias.png".to_string(),
+        ];
+        base.rigid_bodies.truncate(1);
+        base.joints.clear();
+        base.morphs.retain(|m| m.morph_type == PmxMorphType::Material);
+        if let FullPmxMorphOffsets::Material(ref mut list) = base.morphs[0].offsets {
+            list.retain(|o| o.material_index == 0);
+        }
+
+        let mut addon_doc = build_complex_synthetic_doc();
+        addon_doc.indices = vec![4, 5, 6];
+        addon_doc.materials = vec![addon_doc.materials[1].clone()];
+        addon_doc.materials[0].texture_index = 1;
+        addon_doc.textures = vec![
+            r"tex\hair_a.png".to_string(),
+            r"tex\hair_a.png".to_string(),
+        ];
+        addon_doc.rigid_bodies.clear();
+        addon_doc.joints.clear();
+        addon_doc.morphs.retain(|m| m.morph_type == PmxMorphType::Material);
+        if let FullPmxMorphOffsets::Material(ref mut list) = addon_doc.morphs[0].offsets {
+            list.retain(|o| o.material_index == 1);
+            list[0].material_index = 0;
+        }
+
+        let result = assemble_pmx_parts_with_options(
+            &base,
+            &HashMap::new(),
+            &[PmxAssemblyInput {
+                label: "hair_addon".to_string(),
+                doc: addon_doc,
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some("hair".to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            }],
+            "SyntheticNameShouldNotOverwrite",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                base_slot_key: Some("body".to_string()),
+                material_draw_order: vec!["slot:hair".to_string(), "BodyMat".to_string()],
+                model_info: Some(PmxModelInfoOverride {
+                    preserve_from_base: true,
+                    comment_en: Some("Overridden EN comment".to_string()),
+                    ..Default::default()
+                }),
+                texture_policy: Some(PmxTexturePolicy::PreserveAliases),
+                display_frame_policy: PmxDisplayFramePolicy::MergeByName,
+                extra_asset_paths: vec![r"tex\hair_flow.png".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let parsed = parse_full_pmx_bytes(&result.pmx_bytes).unwrap();
+        // 1. Custom draw order placed HairMat BEFORE BodyMat and remapped material morph indices!
+        assert_eq!(parsed.materials[0].name_jp, "HairMat");
+        assert_eq!(parsed.materials[1].name_jp, "BodyMat");
+        match &parsed.morphs[0].offsets {
+            FullPmxMorphOffsets::Material(list) => {
+                assert_eq!(list.len(), 2);
+                assert_eq!(list[0].material_index, 1, "BodyMat moved to index 1");
+                assert_eq!(list[1].material_index, 0, "HairMat moved to index 0");
+            }
+            _ => panic!("expected material morph"),
+        }
+        // 2. model_info preserved from base with only comment_en overridden
+        assert_eq!(parsed.model_info.name_jp, "原版モデル");
+        assert_eq!(parsed.model_info.name_en, "OriginalModel");
+        assert_eq!(parsed.model_info.comment_jp, "完全復元テスト");
+        assert_eq!(parsed.model_info.comment_en, "Overridden EN comment");
+        // 3. PreserveAliases kept ALL 4 texture table entries (2 base + 2 addon)!
+        assert_eq!(parsed.textures.len(), 4);
+        // 4. Display frames merged by name instead of prefixed!
+        let custom_frames: Vec<_> = parsed
+            .display_frames
+            .iter()
+            .filter(|f| f.special_flag == 0)
+            .collect();
+        assert_eq!(custom_frames.len(), 1);
+        assert_eq!(custom_frames[0].name_jp, "Custom");
+        // 5. Extra unreferenced asset path preserved!
+        assert_eq!(result.extra_asset_paths, vec!["tex/hair_flow.png".to_string()]);
+        assert_eq!(
+            result.verification.preserved_extra_assets,
+            vec!["tex/hair_flow.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn real_workspace_split_exact_restore_round_trip() {
+        let body_path = Path::new(r"F:\blender\安克雷奇_正式版1\01_PMX\01_Body\Anchorage_Body_v1.pmx");
+        if !body_path.is_file() {
+            return;
+        }
+        let orig_bytes = fs::read(body_path).unwrap();
+        let orig_blake3 = blake3::hash(&orig_bytes).to_hex().to_string();
+        let doc = parse_full_pmx_bytes(&orig_bytes).unwrap();
+        if doc.materials.len() < 2 {
+            return;
+        }
+        let mid = doc.materials.len() / 2;
+        let mats_a: Vec<usize> = (0..mid).collect();
+        let mats_b: Vec<usize> = (mid..doc.materials.len()).collect();
+        let ctx = PmxExactRestoreSourceContext {
+            source_commit_id: "real_commit".to_string(),
+            source_file_id: "real_file".to_string(),
+            source_rel_path: "Anchorage_Body_v1.pmx".to_string(),
+            source_pmx_blake3: orig_blake3.clone(),
+            unreferenced_files: Vec::new(),
+        };
+
+        let (part_a, manifest_a) =
+            extract_pmx_part_from_bytes_with_manifest(&orig_bytes, &mats_a, "PartA", &ctx).unwrap();
+        let (part_b, manifest_b) =
+            extract_pmx_part_from_bytes_with_manifest(&orig_bytes, &mats_b, "PartB", &ctx).unwrap();
+
+        let restored = assemble_pmx_parts_exact_restore(
+            &[
+                PmxExactRestorePartInput {
+                    label: "part_a".to_string(),
+                    part_pmx_bytes: part_a.pmx_bytes,
+                    manifest: manifest_a,
+                },
+                PmxExactRestorePartInput {
+                    label: "part_b".to_string(),
+                    part_pmx_bytes: part_b.pmx_bytes,
+                    manifest: manifest_b,
+                },
+            ],
+            "Anchorage_Body_Restored",
+        )
+        .unwrap();
+
+        assert_eq!(restored.pmx_blake3, orig_blake3);
+        assert!(restored.verification.exact_restore_verified);
+        assert_eq!(restored.pmx_bytes.len(), orig_bytes.len());
     }
 }

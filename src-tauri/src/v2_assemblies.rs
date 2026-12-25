@@ -1,4 +1,9 @@
-use crate::python_bridge::run_python_assemble_blend;
+use crate::api_types::VerifyCommitAssemblyRequest;
+use crate::python_bridge::{
+    parse_consistency_report, run_python_assemble_blend, run_python_verify_assembly,
+    BlendVerifyOptions,
+};
+use crate::security::validate_allowed_file_path;
 use crate::service::ApiError;
 use crate::v2_downloads::{DownloadAndRestoreRegistry, ReadyDownloadArtifact};
 use crate::v2_jobs::{cancel_job_record, complete_job, fail_job, start_job, JobCancelRegistry};
@@ -7,8 +12,9 @@ use crate::v2_media::MediaTrackItemDto;
 use chrono::{Duration, Utc};
 use scanner_pmx::pmx::{normalize_pmx_rel_path, parse_pmx_bytes};
 use scanner_pmx::pmx_codec::{
-    assemble_pmx_parts_with_options, parse_full_pmx_bytes, FullPmxDocument, PmxAssemblyInput,
-    PmxAssemblyOptions,
+    assemble_pmx_parts_with_options_and_manifests, parse_full_pmx_bytes, FullPmxDocument,
+    PmxAssemblyInput, PmxAssemblyMode, PmxAssemblyOptions, PmxDisplayFramePolicy,
+    PmxExactRestoreManifest, PmxModelInfoOverride, PmxTexturePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,9 +26,11 @@ use std::process::Command;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    AppSettings, AssemblySlotRecord, CasStore, CommitEntrySource, DependencyRecord, FileRole,
-    JobRecord, MediaTrackRecord, SavedAssemblySummary, SynthesizedCommitEntry, VaultEngine,
-    VersionFile,
+    validate_assembly_hooks, AppSettings, ArmatureMergePolicy, AssemblyConsistencyReport,
+    AssemblyRecipeMode, AssemblyRecipeV1, AssemblySlotRecord, BlenderAssemblyRecipe, CasStore,
+    CommitEntrySource, DependencyRecord, FileRole, JobRecord, MediaTrackRecord,
+    PartSlotDefinition, PartSlotRole, SavedAssemblySummary, SlotAssemblyOverride,
+    SynthesizedCommitEntry, VaultEngine, VersionFile,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -86,6 +94,8 @@ pub struct ResolveAssemblyRequest {
     pub slots: Vec<AssemblySlotInput>,
     #[serde(default)]
     pub requested_outputs: Vec<String>, // "sources" | "pmx" | "blend"
+    #[serde(default)]
+    pub recipe: Option<AssemblyRecipeV1>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +123,8 @@ pub struct SaveAssemblyRequest {
     pub tracks: Vec<MediaTrackItemDto>,
     pub audio_commit_id: Option<String>,
     pub audio_file_id: Option<String>,
+    #[serde(default)]
+    pub recipe: Option<AssemblyRecipeV1>,
 }
 
 fn default_outfit_kind() -> String {
@@ -140,6 +152,8 @@ pub struct BuildAssemblyRequest {
     pub save_as_asset_name: Option<String>,
     #[serde(default)]
     pub allow_texture_rewrite: Option<bool>,
+    #[serde(default)]
+    pub recipe: Option<AssemblyRecipeV1>,
 }
 
 fn default_target_sources() -> String {
@@ -158,6 +172,46 @@ pub struct VerificationReportDto {
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub physics_verified: bool,
+    #[serde(default)]
+    pub exact_restore_attempted: bool,
+    #[serde(default)]
+    pub exact_restore_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_blake3: Option<String>,
+    #[serde(default)]
+    pub fallback_to_free_compose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub preserved_extra_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency_report: Option<AssemblyConsistencyReport>,
+}
+
+impl VerificationReportDto {
+    pub fn simple(ok: bool, engine: impl Into<String>) -> Self {
+        Self {
+            ok,
+            engine: engine.into(),
+            vertex_count: None,
+            bone_count: None,
+            material_count: None,
+            missing_textures: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            physics_verified: false,
+            exact_restore_attempted: false,
+            exact_restore_verified: false,
+            source_blake3: None,
+            output_blake3: None,
+            fallback_to_free_compose: false,
+            fallback_reason: None,
+            preserved_extra_assets: Vec::new(),
+            consistency_report: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +224,22 @@ pub struct BuildAssemblyResponse {
     pub output_asset_id: Option<String>,
     pub output_commit_id: Option<String>,
     pub verification_report: Option<VerificationReportDto>,
+    #[serde(default)]
+    pub exact_restore_attempted: bool,
+    #[serde(default)]
+    pub exact_restore_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_blake3: Option<String>,
+    #[serde(default)]
+    pub fallback_to_free_compose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub preserved_extra_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency_report: Option<AssemblyConsistencyReport>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,6 +331,479 @@ pub(crate) fn blender_available_on_host(settings: &AppSettings) -> bool {
     cfg!(windows) && !p.is_empty()
 }
 
+pub(crate) fn load_slot_registry_map(
+    engine: &VaultEngine,
+) -> HashMap<String, PartSlotDefinition> {
+    engine
+        .db()
+        .get_part_slot_registry()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| (d.key.to_ascii_lowercase(), d))
+        .collect()
+}
+
+pub(crate) fn resolve_base_slot_key<'a>(
+    recipe: Option<&'a AssemblyRecipeV1>,
+    slot_keys: &[String],
+    registry: &HashMap<String, PartSlotDefinition>,
+) -> String {
+    if let Some(r) = recipe {
+        let explicit = r.base_slot.trim().to_ascii_lowercase();
+        if !explicit.is_empty()
+            && slot_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&explicit))
+        {
+            return explicit;
+        }
+    }
+    if slot_keys.iter().any(|k| k.eq_ignore_ascii_case("body")) {
+        return "body".to_string();
+    }
+    if let Some(first_base) = slot_keys.iter().find(|k| {
+        registry
+            .get(&k.to_ascii_lowercase())
+            .map(|d| d.role == PartSlotRole::Base)
+            .unwrap_or(false)
+    }) {
+        return first_base.to_ascii_lowercase();
+    }
+    slot_keys
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "body".to_string())
+}
+
+pub(crate) fn resolve_strip_base_materials_for_doc(
+    base_doc: &FullPmxDocument,
+    specs: &[String],
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(idx) = trimmed.parse::<usize>() {
+            if idx < base_doc.materials.len() && seen.insert(idx) {
+                out.push(idx);
+            }
+            continue;
+        }
+        let target_ci = trimmed.to_ascii_lowercase();
+        for (idx, mat) in base_doc.materials.iter().enumerate() {
+            let jp = mat.name_jp.trim().to_ascii_lowercase();
+            let en = mat.name_en.trim().to_ascii_lowercase();
+            if (jp == target_ci || en == target_ci) && seen.insert(idx) {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_slot_override_from_params_and_recipe(
+    slot_key: &str,
+    parameters: Option<&Value>,
+    recipe: Option<&AssemblyRecipeV1>,
+) -> SlotAssemblyOverride {
+    let mut out = SlotAssemblyOverride::default();
+
+    // Lower precedence: `AssemblySlotInput.parameters`
+    if let Some(obj) = parameters.and_then(Value::as_object) {
+        if let Some(arr) = obj.get("hideBaseObjects").and_then(Value::as_array) {
+            out.hide_base_objects = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = obj.get("stripBaseMaterials").and_then(Value::as_array) {
+            out.strip_base_materials = arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(pol_val) = obj.get("armatureMergePolicy") {
+            if let Ok(pol) = serde_json::from_value::<ArmatureMergePolicy>(pol_val.clone()) {
+                out.armature_merge_policy = Some(pol);
+            }
+        }
+        if let Some(map_obj) = obj.get("boneRemapMap").and_then(Value::as_object) {
+            for (k, v) in map_obj {
+                if let Some(dst) = v.as_str() {
+                    out.bone_remap_map.insert(k.clone(), dst.to_string());
+                }
+            }
+        }
+        if let Some(flag) = obj.get("allowTextureRewrite").and_then(Value::as_bool) {
+            out.allow_texture_rewrite = Some(flag);
+        }
+        if let Some(arr) = obj.get("overlayPaths").and_then(Value::as_array) {
+            out.overlay_paths = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
+    // Higher precedence: `recipe.slots[slot]`
+    if let Some(r) = recipe {
+        let slot_ci = slot_key.trim().to_ascii_lowercase();
+        let ov_opt = r.slots.get(slot_key).or_else(|| {
+            r.slots
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase() == slot_ci)
+                .map(|(_, v)| v)
+        });
+        if let Some(ov) = ov_opt {
+            for item in &ov.hide_base_objects {
+                if !item.trim().is_empty() && !out.hide_base_objects.contains(item) {
+                    out.hide_base_objects.push(item.clone());
+                }
+            }
+            for item in &ov.strip_base_materials {
+                if !item.trim().is_empty() && !out.strip_base_materials.contains(item) {
+                    out.strip_base_materials.push(item.clone());
+                }
+            }
+            if ov.armature_merge_policy.is_some() {
+                out.armature_merge_policy = ov.armature_merge_policy;
+            }
+            for (k, v) in &ov.bone_remap_map {
+                out.bone_remap_map.insert(k.clone(), v.clone());
+            }
+            if ov.allow_texture_rewrite.is_some() {
+                out.allow_texture_rewrite = ov.allow_texture_rewrite;
+            }
+            for item in &ov.overlay_paths {
+                if !item.trim().is_empty() && !out.overlay_paths.contains(item) {
+                    out.overlay_paths.push(item.clone());
+                }
+            }
+            for (k, v) in &ov.extra_options {
+                out.extra_options.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    out
+}
+
+pub(crate) fn load_pmx_exact_restore_manifest(
+    engine: &VaultEngine,
+    commit_files: &[VersionFile],
+) -> Option<PmxExactRestoreManifest> {
+    let mf = commit_files.iter().find(|f| {
+        Path::new(&f.rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("pmx_exact_restore_manifest.json"))
+            .unwrap_or(false)
+    })?;
+    let bytes = engine.read_blob(&mf.blake3_hash).ok()?;
+    serde_json::from_slice::<PmxExactRestoreManifest>(&bytes).ok()
+}
+
+pub(crate) fn check_exact_restore_eligible(
+    parts: &[(Option<&PmxExactRestoreManifest>, &str)],
+    strip_base_materials_active: bool,
+) -> bool {
+    if strip_base_materials_active || parts.is_empty() {
+        return false;
+    }
+    let Some((Some(first_mf), first_hash)) = parts.first() else {
+        return false;
+    };
+    if !first_hash.eq_ignore_ascii_case(&first_mf.part_mapping.part_pmx_blake3) {
+        return false;
+    }
+    let mut covered: HashSet<usize> = HashSet::new();
+    for &idx in &first_mf.part_mapping.material_old_indices {
+        if !covered.insert(idx) {
+            return false;
+        }
+    }
+    for (mf_opt, pmx_hash) in parts.iter().skip(1) {
+        let Some(mf) = mf_opt else {
+            return false;
+        };
+        if mf.source_commit_id != first_mf.source_commit_id
+            || !mf
+                .source_pmx_blake3
+                .eq_ignore_ascii_case(&first_mf.source_pmx_blake3)
+            || !pmx_hash.eq_ignore_ascii_case(&mf.part_mapping.part_pmx_blake3)
+        {
+            return false;
+        }
+        for &idx in &mf.part_mapping.material_old_indices {
+            if !covered.insert(idx) {
+                return false;
+            }
+        }
+    }
+    covered.len() == first_mf.material_count
+        && (0..first_mf.material_count).all(|i| covered.contains(&i))
+}
+
+pub(crate) fn pmx_options_from_recipe(
+    recipe: Option<&AssemblyRecipeV1>,
+    allow_texture_rewrite: bool,
+    base_slot_key: Option<String>,
+) -> PmxAssemblyOptions {
+    let Some(r) = recipe else {
+        return PmxAssemblyOptions {
+            allow_texture_rewrite,
+            base_slot_key,
+            ..Default::default()
+        };
+    };
+    let mode = match r.mode {
+        AssemblyRecipeMode::ExactRestore => PmxAssemblyMode::ExactRestore,
+        AssemblyRecipeMode::FreeCompose | AssemblyRecipeMode::FileOverlay => {
+            PmxAssemblyMode::FreeCompose
+        }
+    };
+    let pmx_cfg = r.pmx.as_ref();
+    let texture_policy = pmx_cfg.map(|p| match p.texture_policy {
+        vault_core::PmxTexturePolicy::PreserveAliases => PmxTexturePolicy::PreserveAliases,
+        vault_core::PmxTexturePolicy::Dedup => PmxTexturePolicy::Dedup,
+        vault_core::PmxTexturePolicy::RewriteOnCollision => PmxTexturePolicy::RewriteOnCollision,
+    });
+    let display_frame_policy = pmx_cfg
+        .map(|p| match p.display_frame_policy {
+            vault_core::PmxDisplayFramePolicy::MergeByName => PmxDisplayFramePolicy::MergeByName,
+            vault_core::PmxDisplayFramePolicy::Prefix => PmxDisplayFramePolicy::Prefix,
+        })
+        .unwrap_or(PmxDisplayFramePolicy::MergeByName);
+    let model_info = pmx_cfg
+        .and_then(|p| p.model_info.as_ref())
+        .map(|mi| PmxModelInfoOverride {
+            preserve_from_base: mi.preserve_from_base,
+            name_jp: mi.name_jp.clone(),
+            name_en: mi.name_en.clone(),
+            comment_jp: mi.comment_jp.clone(),
+            comment_en: mi.comment_en.clone(),
+        });
+    PmxAssemblyOptions {
+        allow_texture_rewrite,
+        mode,
+        strict_exact_restore: r.strict_exact_restore,
+        material_draw_order: pmx_cfg
+            .map(|p| p.material_draw_order.clone())
+            .unwrap_or_default(),
+        model_info,
+        texture_policy,
+        display_frame_policy,
+        extra_asset_paths: pmx_cfg
+            .map(|p| p.extra_asset_paths.clone())
+            .unwrap_or_default(),
+        base_slot_key,
+    }
+}
+
+/// Validates allow-listed assembly hooks BEFORE invoking Blender.
+/// Validates hook filenames without touching the filesystem or requiring desktop mode.
+/// Must be called on EVERY recipe write/ingest boundary (`upsert_branch_composition_v2`,
+/// `save_assembly_v2`, `build_assembly_v2`, `preview_branch_sync_v2`, `execute_branch_sync_v2`,
+/// and `import_synced_compositions`).
+pub(crate) fn validate_recipe_hooks_only(recipe: Option<&AssemblyRecipeV1>) -> Result<(), ApiError> {
+    let Some(hooks) = recipe.and_then(|r| r.hooks.as_ref()) else {
+        return Ok(());
+    };
+    if !hooks.has_any() {
+        return Ok(());
+    }
+    validate_assembly_hooks(hooks).map_err(|e| ApiError::bad_request_code("INVALID_HOOK_NAME", e))
+}
+
+/// Validates a user/recipe-supplied `referenceBlendPath` against allowed local roots
+/// (`workspace_root`, `vault_root`, `engine.vault_root()`), explicitly rejecting UNC/SMB paths.
+pub(crate) fn validate_allowed_reference_blend_path(
+    engine: &VaultEngine,
+    settings: &AppSettings,
+    raw_path: &str,
+) -> Result<PathBuf, ApiError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request_code(
+            "INVALID_REFERENCE_PATH",
+            "referenceBlendPath cannot be empty",
+        ));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(ApiError::bad_request_code(
+            "INVALID_REFERENCE_PATH",
+            format!("UNC/network referenceBlendPath is forbidden: '{trimmed}'"),
+        ));
+    }
+    let mut allowed_roots = Vec::new();
+    if !settings.workspace_root.trim().is_empty() {
+        allowed_roots.push(PathBuf::from(settings.workspace_root.trim()));
+    }
+    if !settings.vault_root.trim().is_empty() {
+        allowed_roots.push(PathBuf::from(settings.vault_root.trim()));
+    }
+    allowed_roots.push(engine.vault_root().to_path_buf());
+    let validated = validate_allowed_file_path(trimmed, &allowed_roots).map_err(|e| {
+        ApiError::forbidden(format!("referenceBlendPath rejected: {e}"))
+    })?;
+    if !validated
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("blend"))
+    {
+        return Err(ApiError::bad_request_code(
+            "INVALID_REFERENCE_PATH",
+            format!("referenceBlendPath must point to a .blend file: '{trimmed}'"),
+        ));
+    }
+    Ok(validated)
+}
+
+/// Validates `recipe.blender.verify.referenceBlendPath` when set, returning `Ok(())` when absent.
+pub(crate) fn validate_recipe_reference_blend_path(
+    engine: &VaultEngine,
+    settings: &AppSettings,
+    recipe: Option<&AssemblyRecipeV1>,
+) -> Result<(), ApiError> {
+    let Some(raw_ref) = recipe
+        .and_then(|r| r.blender.as_ref())
+        .and_then(|b| b.verify.as_ref())
+        .and_then(|v| v.reference_blend_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let _ = validate_allowed_reference_blend_path(engine, settings, raw_ref)?;
+    Ok(())
+}
+
+/// Rejects invalid hook names (`INVALID_HOOK_NAME`), non-desktop execution (`HOOKS_DESKTOP_ONLY`),
+/// and symlinks/paths escaping `<vault_root>/assembly_hooks` (`HOOK_PATH_INVALID`).
+pub(crate) fn validate_and_resolve_hooks_dir(
+    engine: &VaultEngine,
+    runtime_mode: &str,
+    recipe: Option<&AssemblyRecipeV1>,
+) -> Result<Option<PathBuf>, ApiError> {
+    let Some(hooks) = recipe.and_then(|r| r.hooks.as_ref()) else {
+        return Ok(None);
+    };
+    if !hooks.has_any() {
+        return Ok(None);
+    }
+    validate_assembly_hooks(hooks)
+        .map_err(|e| ApiError::bad_request_code("INVALID_HOOK_NAME", e))?;
+    if runtime_mode != "desktop" {
+        return Err(ApiError::bad_request_code(
+            "HOOKS_DESKTOP_ONLY",
+            "自定义装配钩子脚本仅允许在 Windows 桌面端运行",
+        ));
+    }
+
+    let hooks_dir = engine.vault_root().join("assembly_hooks");
+    if !hooks_dir.is_dir() {
+        return Err(ApiError::bad_request_code(
+            "HOOK_NOT_FOUND",
+            format!(
+                "装配钩子目录不存在: {}",
+                hooks_dir.to_string_lossy()
+            ),
+        ));
+    }
+    let hooks_dir_canon = fs::canonicalize(&hooks_dir)
+        .map_err(|e| ApiError::bad_request_code("HOOK_PATH_INVALID", e.to_string()))?;
+
+    for name in [
+        hooks.pre_merge.as_deref(),
+        hooks.post_merge.as_deref(),
+        hooks.post_verify.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = hooks_dir_canon.join(trimmed);
+        let resolved = fs::canonicalize(&candidate).map_err(|_| {
+            ApiError::bad_request_code(
+                "HOOK_NOT_FOUND",
+                format!("找不到装配钩子脚本: {trimmed}"),
+            )
+        })?;
+        if resolved.parent() != Some(hooks_dir_canon.as_path()) {
+            return Err(ApiError::bad_request_code(
+                "INVALID_HOOK_NAME",
+                format!("钩子脚本路径越界被拒绝: {trimmed}"),
+            ));
+        }
+        if !resolved.is_file() {
+            return Err(ApiError::bad_request_code(
+                "HOOK_NOT_FOUND",
+                format!("装配钩子不是有效文件: {trimmed}"),
+            ));
+        }
+    }
+
+    Ok(Some(hooks_dir_canon))
+}
+
+pub(crate) fn build_effective_blender_recipe(
+    recipe: Option<&AssemblyRecipeV1>,
+    slot_overrides: &[SlotAssemblyOverride],
+) -> (AssemblyRecipeV1, Vec<String>, String, bool) {
+    let mut eff = recipe.cloned().unwrap_or_default();
+    let has_global_blender_cfg = eff.blender.is_some();
+    let mut blender_cfg = eff
+        .blender
+        .take()
+        .unwrap_or_else(BlenderAssemblyRecipe::default);
+    let mut hide_set: HashSet<String> = blender_cfg
+        .hide_base_objects
+        .iter()
+        .cloned()
+        .collect();
+    for ov in slot_overrides {
+        for obj in &ov.hide_base_objects {
+            if !obj.trim().is_empty() && hide_set.insert(obj.clone()) {
+                blender_cfg.hide_base_objects.push(obj.clone());
+            }
+        }
+        // Per-slot / recipe.slots boneRemapMap overrides global recipe.blender.boneRemapMap.
+        for (k, v) in &ov.bone_remap_map {
+            blender_cfg.bone_remap_map.insert(k.clone(), v.clone());
+        }
+        if let Some(pol) = ov.armature_merge_policy {
+            if !has_global_blender_cfg {
+                blender_cfg.armature_merge_policy = pol;
+            }
+        }
+    }
+    let policy_str = match blender_cfg.armature_merge_policy {
+        ArmatureMergePolicy::MergeIncrementalBones => "merge_incremental_bones",
+        ArmatureMergePolicy::RebindOnly => "rebind_only",
+        ArmatureMergePolicy::KeepSeparate => "keep_separate",
+    }
+    .to_string();
+    let hide_objs = blender_cfg.hide_base_objects.clone();
+    let preserve_physics = blender_cfg.preserve_physics_helpers;
+    eff.blender = Some(blender_cfg);
+    (eff, hide_objs, policy_str, preserve_physics)
+}
+
 fn worst_compat(levels: &[&str]) -> String {
     if levels.contains(&"incompatible") {
         "incompatible".to_string()
@@ -306,6 +849,9 @@ pub fn resolve_assembly_v2(
 
     let mut base_bone_names: Option<HashSet<String>> = None;
     let mut addon_bone_sets: Vec<(String, HashSet<String>)> = Vec::new();
+    let slot_registry = load_slot_registry_map(engine);
+    let slot_keys_in_order: Vec<String> = req.slots.iter().map(|s| s.slot.clone()).collect();
+    let base_slot_key = resolve_base_slot_key(req.recipe.as_ref(), &slot_keys_in_order, &slot_registry);
 
     for slot_in in &req.slots {
         let slot_key = slot_in.slot.trim().to_ascii_lowercase();
@@ -478,7 +1024,9 @@ pub fn resolve_assembly_v2(
                             })
                             .filter(|s| !s.is_empty())
                             .collect();
-                        if slot_key == "body" || (base_bone_names.is_none() && enriched_slots.is_empty()) {
+                        if slot_key == base_slot_key
+                            || (base_bone_names.is_none() && enriched_slots.is_empty())
+                        {
                             base_bone_names = Some(bones);
                         } else {
                             addon_bone_sets.push((slot_in.slot.clone(), bones));
@@ -539,15 +1087,19 @@ pub fn resolve_assembly_v2(
         });
     }
 
-    // Slot conflict check for exclusive slots (body, hair)
+    // Slot conflict check for exclusive slots defined in the part slot registry
     for (slot_name, cnt) in &slot_counts {
-        if *cnt > 1 && matches!(slot_name.as_str(), "body" | "hair") {
+        let is_exclusive = slot_registry
+            .get(slot_name)
+            .map(|d| d.role == PartSlotRole::Exclusive)
+            .unwrap_or(false);
+        if *cnt > 1 && is_exclusive {
             issues.push(AssemblyIssueDto {
                 severity: "warning".to_string(),
                 code: "SLOT_CONFLICT".to_string(),
                 slot: Some(slot_name.clone()),
                 message: format!("独占槽位 '{slot_name}' 被放入了 {cnt} 个部件，可能产生模型重叠"),
-                fix_hint: Some("建议保留 1 个主素体/发型，或确认其余项为可叠加组件。".to_string()),
+                fix_hint: Some("建议保留 1 个主部件，或将槽位角色调整为可叠加 (multi)。".to_string()),
             });
         }
     }
@@ -669,7 +1221,8 @@ pub fn save_assembly_v2(
         "outfit"
     };
 
-    // Validate all referenced slot commits exist
+    // Validate all referenced slot commits exist and validate any recipe hook filenames
+    validate_recipe_hooks_only(req.recipe.as_ref())?;
     for s in &req.slots {
         let _ = engine.db().get_version(&s.commit_id)?;
     }
@@ -688,6 +1241,7 @@ pub fn save_assembly_v2(
         "tracks": req.tracks,
         "audioCommitId": req.audio_commit_id,
         "audioFileId": req.audio_file_id,
+        "recipe": req.recipe,
         "savedAt": Utc::now().to_rfc3339(),
     }))
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -850,6 +1404,7 @@ pub fn build_assembly_v2(
     settings: &AppSettings,
     registry: &DownloadAndRestoreRegistry,
     cancel_reg: &JobCancelRegistry,
+    runtime_mode: &str,
     req: BuildAssemblyRequest,
 ) -> Result<BuildAssemblyResponse, ApiError> {
     let target_format = req.target_format.trim().to_ascii_lowercase();
@@ -861,7 +1416,7 @@ pub fn build_assembly_v2(
     }
 
     // Resolve slots either from saved `outfitCommitId` (strictly locked commit IDs!) or `resolveRequest`
-    let (assembly_name, slots) = if let Some(ref outfit_cid) = req
+    let (assembly_name, slots, saved_recipe) = if let Some(ref outfit_cid) = req
         .outfit_commit_id
         .as_deref()
         .map(str::trim)
@@ -876,6 +1431,19 @@ pub fn build_assembly_v2(
                 "Outfit commit {outfit_cid} has no locked assembly slots"
             )));
         }
+        let manifest_recipe = engine
+            .db()
+            .list_version_files(outfit_cid)
+            .ok()
+            .and_then(|files| {
+                files
+                    .into_iter()
+                    .find(|f| f.rel_path.eq_ignore_ascii_case("assembly_manifest.json"))
+            })
+            .and_then(|mf| engine.read_blob(&mf.blake3_hash).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|val| val.get("recipe").cloned())
+            .and_then(|rv| serde_json::from_value::<AssemblyRecipeV1>(rv).ok());
         let mapped: Vec<AssemblySlotInput> = saved_slots
             .into_iter()
             .map(|s| AssemblySlotInput {
@@ -889,9 +1457,13 @@ pub fn build_assembly_v2(
                 parameters: Some(s.parameters),
             })
             .collect();
-        (asset.name, mapped)
+        (asset.name, mapped, manifest_recipe)
     } else if let Some(ref resolve_req) = req.resolve_request {
-        (resolve_req.name.clone(), resolve_req.slots.clone())
+        (
+            resolve_req.name.clone(),
+            resolve_req.slots.clone(),
+            resolve_req.recipe.clone(),
+        )
     } else {
         return Err(ApiError::bad_request(
             "Either outfitCommitId or resolveRequest must be provided",
@@ -900,6 +1472,14 @@ pub fn build_assembly_v2(
 
     if slots.is_empty() {
         return Err(ApiError::bad_request("No assembly slots provided"));
+    }
+
+    let effective_recipe = req.recipe.clone().or(saved_recipe);
+    // Validate hook filenames on ALL target formats BEFORE checking desktop-only or starting a job.
+    validate_recipe_hooks_only(effective_recipe.as_ref())?;
+    if target_format == "blend" {
+        let _ = validate_and_resolve_hooks_dir(engine, runtime_mode, effective_recipe.as_ref())?;
+        validate_recipe_reference_blend_path(engine, settings, effective_recipe.as_ref())?;
     }
 
     let leased_commits: Vec<String> = {
@@ -923,7 +1503,16 @@ pub fn build_assembly_v2(
     )?;
 
     let result = match target_format.as_str() {
-        "sources" => build_sources_zip(engine, registry, cancel_reg, &job, &assembly_name, &slots, req.outfit_commit_id.as_deref()),
+        "sources" => build_sources_zip(
+            engine,
+            registry,
+            cancel_reg,
+            &job,
+            &assembly_name,
+            &slots,
+            req.outfit_commit_id.as_deref(),
+            effective_recipe.as_ref(),
+        ),
         "pmx" => build_l3_pmx(
             engine,
             registry,
@@ -935,17 +1524,20 @@ pub fn build_assembly_v2(
             req.run_test_motion_commit_id.as_deref(),
             req.save_as_asset_name.as_deref(),
             req.allow_texture_rewrite.unwrap_or(true),
+            effective_recipe.as_ref(),
         ),
         "blend" => build_l3_blend(
             engine,
             settings,
             registry,
             cancel_reg,
+            runtime_mode,
             &job,
             &assembly_name,
             &slots,
             req.outfit_commit_id.as_deref(),
             req.save_as_asset_name.as_deref(),
+            effective_recipe.as_ref(),
         ),
         _ => unreachable!(),
     };
@@ -980,6 +1572,7 @@ fn register_export_artifact(
     Ok(format!("/api/v2/downloads/{download_id}/content"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_sources_zip(
     engine: &VaultEngine,
     registry: &DownloadAndRestoreRegistry,
@@ -988,6 +1581,7 @@ fn build_sources_zip(
     assembly_name: &str,
     slots: &[AssemblySlotInput],
     outfit_commit_id: Option<&str>,
+    recipe: Option<&AssemblyRecipeV1>,
 ) -> Result<BuildAssemblyResponse, ApiError> {
     let exports_dir = engine.vault_root().join("exports");
     fs::create_dir_all(&exports_dir).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1032,6 +1626,7 @@ fn build_sources_zip(
         "format": "sources",
         "assemblyName": assembly_name,
         "slots": slots,
+        "recipe": recipe,
         "files": manifest_entries,
         "generatedAt": Utc::now().to_rfc3339(),
     }))
@@ -1044,17 +1639,7 @@ fn build_sources_zip(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let download_url = register_export_artifact(registry, zip_path.clone(), zip_name, "application/zip")?;
-    let report = VerificationReportDto {
-        ok: true,
-        engine: "vault-l2-packager".to_string(),
-        vertex_count: None,
-        bone_count: None,
-        material_count: None,
-        missing_textures: Vec::new(),
-        warnings: Vec::new(),
-        errors: Vec::new(),
-        physics_verified: false,
-    };
+    let report = VerificationReportDto::simple(true, "vault-l2-packager");
 
     if let Some(ocid) = outfit_commit_id {
         let _ = engine.db().insert_test_run(
@@ -1088,6 +1673,14 @@ fn build_sources_zip(
         output_asset_id: None,
         output_commit_id: outfit_commit_id.map(ToOwned::to_owned),
         verification_report: Some(report),
+        exact_restore_attempted: false,
+        exact_restore_verified: false,
+        source_blake3: None,
+        output_blake3: None,
+        fallback_to_free_compose: false,
+        fallback_reason: None,
+        preserved_extra_assets: Vec::new(),
+        consistency_report: None,
     })
 }
 
@@ -1131,14 +1724,19 @@ fn build_l3_pmx(
     test_motion_commit_id: Option<&str>,
     save_as_asset_name: Option<&str>,
     allow_texture_rewrite: bool,
+    recipe: Option<&AssemblyRecipeV1>,
 ) -> Result<BuildAssemblyResponse, ApiError> {
-    // Load PMX documents for all slots that contain a PMX
+    // Load PMX documents + optional exact-restore manifests for all slots that contain a PMX
     struct LoadedSlotPmx {
         slot: AssemblySlotInput,
         pmx_bytes: Vec<u8>,
+        pmx_blake3: String,
         doc: FullPmxDocument,
         tex_hashes: HashMap<String, String>,
         tex_files_ci: HashMap<String, VersionFile>,
+        all_files_ci: HashMap<String, VersionFile>,
+        manifest: Option<PmxExactRestoreManifest>,
+        slot_override: SlotAssemblyOverride,
     }
 
     let mut loaded: Vec<LoadedSlotPmx> = Vec::new();
@@ -1158,12 +1756,35 @@ fn build_l3_pmx(
         let doc = parse_full_pmx_bytes(&pmx_bytes)
             .map_err(|e| ApiError::bad_request(format!("槽位 '{}' PMX 解析失败: {e}", s.slot)))?;
         let (tex_hashes, tex_files_ci) = collect_slot_textures(&files, &pmx_vf.rel_path);
+        let pmx_parent = Path::new(&pmx_vf.rel_path)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|p| !p.is_empty() && p != ".")
+            .unwrap_or_default();
+        let mut all_files_ci: HashMap<String, VersionFile> = HashMap::new();
+        for f in &files {
+            let norm = normalize_pmx_rel_path(&f.rel_path);
+            all_files_ci.insert(norm.to_ascii_lowercase(), f.clone());
+            if !pmx_parent.is_empty() {
+                let prefix = format!("{pmx_parent}/");
+                if let Some(stripped) = norm.strip_prefix(&prefix) {
+                    all_files_ci.insert(stripped.to_ascii_lowercase(), f.clone());
+                }
+            }
+        }
+        let manifest = load_pmx_exact_restore_manifest(engine, &files);
+        let slot_override =
+            extract_slot_override_from_params_and_recipe(&s.slot, s.parameters.as_ref(), recipe);
         loaded.push(LoadedSlotPmx {
             slot: s.clone(),
             pmx_bytes,
+            pmx_blake3: pmx_vf.blake3_hash.clone(),
             doc,
             tex_hashes,
             tex_files_ci,
+            all_files_ci,
+            manifest,
+            slot_override,
         });
     }
 
@@ -1173,37 +1794,71 @@ fn build_l3_pmx(
         ));
     }
 
-    // Base body = first slot with `slot == "body"`, else slot 0
+    let slot_registry = load_slot_registry_map(engine);
+    let slot_keys: Vec<String> = loaded.iter().map(|l| l.slot.slot.clone()).collect();
+    let base_slot_key = resolve_base_slot_key(recipe, &slot_keys, &slot_registry);
     let base_idx = loaded
         .iter()
-        .position(|l| l.slot.slot.eq_ignore_ascii_case("body"))
+        .position(|l| l.slot.slot.eq_ignore_ascii_case(&base_slot_key))
         .unwrap_or(0);
     let base = loaded.remove(base_idx);
 
+    let mut effective_allow_rewrite = allow_texture_rewrite;
     let mut addons: Vec<PmxAssemblyInput> = Vec::with_capacity(loaded.len());
     let mut addon_tex_maps: HashMap<String, HashMap<String, VersionFile>> = HashMap::new();
+    let mut extra_file_pool_ci: HashMap<String, VersionFile> = base.all_files_ci.clone();
+
     for (idx, item) in loaded.into_iter().enumerate() {
         let label = format!("{}_{}", sanitize_zip_segment(&item.slot.slot), idx + 1);
         addon_tex_maps.insert(label.clone(), item.tex_files_ci);
+        for (k, v) in item.all_files_ci {
+            extra_file_pool_ci.entry(k).or_insert(v);
+        }
+        if let Some(flag) = item.slot_override.allow_texture_rewrite {
+            if !flag {
+                effective_allow_rewrite = false;
+            }
+        }
+        let strip_indices = resolve_strip_base_materials_for_doc(
+            &base.doc,
+            &item.slot_override.strip_base_materials,
+        );
         addons.push(PmxAssemblyInput {
             label,
             doc: item.doc,
             texture_hashes: item.tex_hashes,
-            strip_base_materials: Vec::new(),
+            strip_base_materials: strip_indices,
+            slot_key: Some(item.slot.slot.clone()),
+            part_pmx_blake3: Some(item.pmx_blake3),
+            exact_restore_manifest: item.manifest,
         });
     }
 
-    let assembled = assemble_pmx_parts_with_options(
+    let pmx_options = pmx_options_from_recipe(
+        recipe,
+        effective_allow_rewrite,
+        Some(base.slot.slot.clone()),
+    );
+
+    let assembled = assemble_pmx_parts_with_options_and_manifests(
         &base.doc,
         &base.tex_hashes,
+        base.manifest.as_ref(),
+        Some(&base.pmx_blake3),
         &addons,
         assembly_name,
-        &PmxAssemblyOptions {
-            allow_texture_rewrite,
-        },
-    )?;
+        &pmx_options,
+    )
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("EXACT_RESTORE_MISMATCH") {
+            ApiError::bad_request_code("EXACT_RESTORE_MISMATCH", msg)
+        } else {
+            ApiError::from(e)
+        }
+    })?;
 
-    // Collect merged texture files (preserving rewritten paths!) for both verification dir & output ZIP/commit
+    // Collect merged texture files (preserving rewritten paths AND aliases)
     let mut final_textures: BTreeMap<String, VersionFile> = BTreeMap::new();
     for t in &base.doc.referenced_textures() {
         let norm = normalize_pmx_rel_path(t);
@@ -1211,7 +1866,6 @@ fn build_l3_pmx(
             final_textures.insert(norm, vf.clone());
         }
     }
-    // Map rewritten addon texture paths cleanly
     let mut rewrite_lookup: HashMap<(String, String), String> = HashMap::new();
     for rw in &assembled.verification.texture_rewrites {
         rewrite_lookup.insert(
@@ -1234,6 +1888,72 @@ fn build_l3_pmx(
                 if let Some(vf) = tmap.get(&ci) {
                     final_textures.entry(target_rel).or_insert_with(|| vf.clone());
                 }
+            }
+        }
+    }
+
+    // Also include extra unreferenced sidecar assets (e.g. hair_flow.png) zero-copy!
+    let mut preserved_extra_assets: Vec<String> = Vec::new();
+    let mut extra_seen: HashSet<String> = HashSet::new();
+    let mut source_extra_refs: HashMap<String, (String, u64)> = HashMap::new();
+    if let Some(ref mf) = base.manifest {
+        for sc in &mf.unreferenced_files {
+            source_extra_refs.insert(
+                normalize_pmx_rel_path(&sc.rel_path).to_ascii_lowercase(),
+                (sc.blake3_hash.clone(), sc.raw_size),
+            );
+        }
+    }
+    for addon in &addons {
+        if let Some(ref mf) = addon.exact_restore_manifest {
+            for sc in &mf.unreferenced_files {
+                source_extra_refs
+                    .entry(normalize_pmx_rel_path(&sc.rel_path).to_ascii_lowercase())
+                    .or_insert_with(|| (sc.blake3_hash.clone(), sc.raw_size));
+            }
+        }
+    }
+
+    let mut candidate_extras: Vec<String> = assembled.extra_asset_paths.clone();
+    for p in &assembled.verification.preserved_extra_assets {
+        candidate_extras.push(p.clone());
+    }
+    if let Some(r) = recipe {
+        if let Some(ref pmx_r) = r.pmx {
+            candidate_extras.extend(pmx_r.extra_asset_paths.clone());
+        }
+    }
+    for raw_extra in candidate_extras {
+        let norm = normalize_pmx_rel_path(&raw_extra);
+        let ci = norm.to_ascii_lowercase();
+        if ci.is_empty() || final_textures.keys().any(|k| normalize_pmx_rel_path(k).to_ascii_lowercase() == ci) {
+            if extra_seen.insert(ci) {
+                preserved_extra_assets.push(norm);
+            }
+            continue;
+        }
+        if let Some(vf) = extra_file_pool_ci.get(&ci) {
+            final_textures.insert(norm.clone(), vf.clone());
+            if extra_seen.insert(ci) {
+                preserved_extra_assets.push(norm);
+            }
+        } else if let Some((hash, sz)) = source_extra_refs.get(&ci) {
+            final_textures.insert(
+                norm.clone(),
+                VersionFile {
+                    id: String::new(),
+                    version_id: String::new(),
+                    rel_path: norm.clone(),
+                    abs_source_path: String::new(),
+                    role: FileRole::Texture,
+                    blake3_hash: hash.clone(),
+                    raw_size: *sz,
+                    stored_size: *sz,
+                    mtime: 0,
+                },
+            );
+            if extra_seen.insert(ci) {
+                preserved_extra_assets.push(norm);
             }
         }
     }
@@ -1334,6 +2054,13 @@ fn build_l3_pmx(
     }
 
     let verified_ok = errors.is_empty();
+    let exact_restore_attempted = assembled.verification.exact_restore_attempted;
+    let exact_restore_verified = assembled.verification.exact_restore_verified;
+    let source_blake3 = assembled.verification.source_blake3.clone();
+    let output_blake3 = assembled.verification.output_blake3.clone();
+    let fallback_to_free_compose = assembled.verification.fallback_to_free_compose;
+    let fallback_reason = assembled.verification.fallback_reason.clone();
+
     let verification_report = VerificationReportDto {
         ok: verified_ok,
         engine: engine_label,
@@ -1344,6 +2071,14 @@ fn build_l3_pmx(
         warnings,
         errors,
         physics_verified: false,
+        exact_restore_attempted,
+        exact_restore_verified,
+        source_blake3: source_blake3.clone(),
+        output_blake3: output_blake3.clone(),
+        fallback_to_free_compose,
+        fallback_reason: fallback_reason.clone(),
+        preserved_extra_assets: preserved_extra_assets.clone(),
+        consistency_report: None,
     };
 
     // Write verified L3 PMX + textures + report into downloadable ZIP in `<vault_root>/exports/`
@@ -1478,6 +2213,14 @@ fn build_l3_pmx(
             output_asset_id,
             output_commit_id,
             verification_report: Some(verification_report),
+            exact_restore_attempted,
+            exact_restore_verified,
+            source_blake3,
+            output_blake3,
+            fallback_to_free_compose,
+            fallback_reason,
+            preserved_extra_assets,
+            consistency_report: None,
         });
     }
 
@@ -1490,6 +2233,13 @@ fn build_l3_pmx(
             "targetFormat": "pmx",
             "outputAssetId": output_asset_id,
             "outputCommitId": output_commit_id,
+            "exactRestoreAttempted": exact_restore_attempted,
+            "exactRestoreVerified": exact_restore_verified,
+            "sourceBlake3": source_blake3,
+            "outputBlake3": output_blake3,
+            "fallbackToFreeCompose": fallback_to_free_compose,
+            "fallbackReason": fallback_reason,
+            "preservedExtraAssets": preserved_extra_assets,
             "verificationReport": verification_report,
         })),
         Some(zip_path.to_string_lossy().to_string()),
@@ -1503,6 +2253,14 @@ fn build_l3_pmx(
         output_asset_id,
         output_commit_id,
         verification_report: Some(verification_report),
+        exact_restore_attempted,
+        exact_restore_verified,
+        source_blake3,
+        output_blake3,
+        fallback_to_free_compose,
+        fallback_reason,
+        preserved_extra_assets,
+        consistency_report: None,
     })
 }
 
@@ -1512,12 +2270,16 @@ fn build_l3_blend(
     settings: &AppSettings,
     registry: &DownloadAndRestoreRegistry,
     cancel_reg: &JobCancelRegistry,
+    runtime_mode: &str,
     job: &JobRecord,
     assembly_name: &str,
     slots: &[AssemblySlotInput],
     outfit_commit_id: Option<&str>,
     save_as_asset_name: Option<&str>,
+    recipe: Option<&AssemblyRecipeV1>,
 ) -> Result<BuildAssemblyResponse, ApiError> {
+    let hooks_dir_opt = validate_and_resolve_hooks_dir(engine, runtime_mode, recipe)?;
+    validate_recipe_reference_blend_path(engine, settings, recipe)?;
     if !blender_available_on_host(settings) {
         return Err(ApiError::bad_request(
             "BLENDER_UNAVAILABLE: .blend L3 装配需要 Windows 本机安装并配置 Blender（NAS 无头模式仅支持 sources 与纯 Rust PMX 装配）",
@@ -1526,10 +2288,13 @@ fn build_l3_blend(
 
     let tmp = TempDir::new().map_err(|e| ApiError::internal(e.to_string()))?;
     let mut blend_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut slot_overrides: Vec<SlotAssemblyOverride> = Vec::new();
     for (idx, s) in slots.iter().enumerate() {
         if cancel_reg.is_cancelled(&job.id) {
             return Err(ApiError::conflict("JOB_CANCELLED: 用户已取消构建任务"));
         }
+        let ov = extract_slot_override_from_params_and_recipe(&s.slot, s.parameters.as_ref(), recipe);
+        slot_overrides.push(ov);
         let files = engine.db().list_version_files(&s.commit_id)?;
         let Some(blend_vf) = files
             .iter()
@@ -1550,12 +2315,22 @@ fn build_l3_blend(
         ));
     }
 
+    let slot_registry = load_slot_registry_map(engine);
+    let slot_keys: Vec<String> = blend_paths.iter().map(|(k, _)| k.clone()).collect();
+    let base_slot_key = resolve_base_slot_key(recipe, &slot_keys, &slot_registry);
     let base_idx = blend_paths
         .iter()
-        .position(|(slot, _)| slot.eq_ignore_ascii_case("body"))
+        .position(|(slot, _)| slot.eq_ignore_ascii_case(&base_slot_key))
         .unwrap_or(0);
     let (_, base_blend) = blend_paths.remove(base_idx);
     let part_blends: Vec<PathBuf> = blend_paths.into_iter().map(|(_, p)| p).collect();
+
+    let (eff_recipe, hide_base_objects, policy_str, preserve_physics) =
+        build_effective_blender_recipe(recipe, &slot_overrides);
+    let recipe_path = tmp.path().join("recipe.json");
+    let recipe_bytes = serde_json::to_vec_pretty(&eff_recipe)
+        .map_err(|e| ApiError::internal(format!("Serialize recipe.json failed: {e}")))?;
+    fs::write(&recipe_path, recipe_bytes).map_err(|e| ApiError::internal(e.to_string()))?;
 
     let exports_dir = engine.vault_root().join("exports");
     fs::create_dir_all(&exports_dir).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1567,8 +2342,12 @@ fn build_l3_blend(
         &base_blend,
         &part_blends,
         &out_blend,
-        &[],
+        &hide_base_objects,
         Some(settings.blender_path.trim()),
+        Some(&recipe_path),
+        hooks_dir_opt.as_deref(),
+        Some(&policy_str),
+        preserve_physics,
     )
     .map_err(ApiError::bad_request)?;
 
@@ -1577,6 +2356,48 @@ fn build_l3_blend(
         && out_blend.is_file();
 
     let ver_obj = py_res.get("verification");
+    let mut consistency_report = ver_obj.and_then(|v| parse_consistency_report(v, &out_blend));
+    if consistency_report.is_none() && out_blend.is_file() {
+        let verify_opts = BlendVerifyOptions {
+            expect_objects: Vec::new(),
+            pose_bones: eff_recipe
+                .blender
+                .as_ref()
+                .and_then(|b| b.verify.as_ref())
+                .map(|v| v.pose_test_bones.clone())
+                .unwrap_or_default(),
+            recipe_json: Some(recipe_path.clone()),
+            hooks_dir: hooks_dir_opt.clone(),
+            reference_blend: None,
+            max_vertex_delta: eff_recipe
+                .blender
+                .as_ref()
+                .and_then(|b| b.verify.as_ref())
+                .and_then(|v| v.max_vertex_delta),
+            check_drivers: eff_recipe
+                .blender
+                .as_ref()
+                .and_then(|b| b.verify.as_ref())
+                .map(|v| v.check_drivers)
+                .unwrap_or(true),
+            check_shape_keys: eff_recipe
+                .blender
+                .as_ref()
+                .and_then(|b| b.verify.as_ref())
+                .map(|v| v.check_shape_keys)
+                .unwrap_or(true),
+            no_pose_check: false,
+        };
+        if let Ok(vr) = run_python_verify_assembly(
+            &settings.python_path,
+            &out_blend,
+            &verify_opts,
+            Some(settings.blender_path.trim()),
+        ) {
+            consistency_report = parse_consistency_report(&vr, &out_blend);
+        }
+    }
+
     let warnings: Vec<String> = ver_obj
         .and_then(|v| v.get("warnings"))
         .and_then(Value::as_array)
@@ -1600,8 +2421,11 @@ fn build_l3_blend(
     let report = VerificationReportDto {
         ok,
         engine: "blender-reopen-verify".to_string(),
-        vertex_count: None,
-        bone_count: py_res.get("baseBoneCount").and_then(Value::as_u64),
+        vertex_count: consistency_report.as_ref().map(|c| c.summary.total_vertices),
+        bone_count: consistency_report
+            .as_ref()
+            .map(|c| c.summary.total_bones)
+            .or_else(|| py_res.get("baseBoneCount").and_then(Value::as_u64)),
         material_count: None,
         missing_textures: ver_obj
             .and_then(|v| v.get("missingImages"))
@@ -1611,6 +2435,14 @@ fn build_l3_blend(
         warnings,
         errors,
         physics_verified: false,
+        exact_restore_attempted: false,
+        exact_restore_verified: false,
+        source_blake3: None,
+        output_blake3: None,
+        fallback_to_free_compose: false,
+        fallback_reason: None,
+        preserved_extra_assets: Vec::new(),
+        consistency_report: consistency_report.clone(),
     };
 
     let download_url = if out_blend.is_file() {
@@ -1680,6 +2512,14 @@ fn build_l3_blend(
             output_asset_id,
             output_commit_id,
             verification_report: Some(report),
+            exact_restore_attempted: false,
+            exact_restore_verified: false,
+            source_blake3: None,
+            output_blake3: None,
+            fallback_to_free_compose: false,
+            fallback_reason: None,
+            preserved_extra_assets: Vec::new(),
+            consistency_report,
         });
     }
 
@@ -1693,6 +2533,7 @@ fn build_l3_blend(
             "outputAssetId": output_asset_id,
             "outputCommitId": output_commit_id,
             "verificationReport": report,
+            "consistencyReport": consistency_report,
         })),
         Some(out_blend.to_string_lossy().to_string()),
     );
@@ -1705,6 +2546,14 @@ fn build_l3_blend(
         output_asset_id,
         output_commit_id,
         verification_report: Some(report),
+        exact_restore_attempted: false,
+        exact_restore_verified: false,
+        source_blake3: None,
+        output_blake3: None,
+        fallback_to_free_compose: false,
+        fallback_reason: None,
+        preserved_extra_assets: Vec::new(),
+        consistency_report,
     })
 }
 
@@ -1843,10 +2692,14 @@ pub fn list_saved_assemblies_v2(
 
 pub(crate) struct LoadedPmxSlotForCompose {
     pub label: String,
+    pub slot_key: Option<String>,
     pub doc: FullPmxDocument,
+    pub pmx_blake3: Option<String>,
     pub tex_hashes: HashMap<String, String>,
     pub tex_files_ci: HashMap<String, VersionFile>,
+    pub all_files_ci: HashMap<String, VersionFile>,
     pub strip_base_materials: Vec<usize>,
+    pub exact_restore_manifest: Option<PmxExactRestoreManifest>,
 }
 
 pub(crate) struct AssembledPmxForCompose {
@@ -1854,43 +2707,84 @@ pub(crate) struct AssembledPmxForCompose {
     pub stats: scanner_pmx::pmx::PmxQuickStats,
     pub final_textures: BTreeMap<String, VersionFile>,
     pub rewritten_paths: Vec<String>,
+    pub preserved_extra_assets: Vec<String>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     pub missing_textures: Vec<String>,
     pub verification: scanner_pmx::pmx_codec::AssemblyVerificationReport,
 }
 
-/// Shared pure-Rust PMX assembly + texture rewrite + independent re-parse helper used by
-/// branch composition sync (`v2_branch_compose.rs`).
-pub(crate) fn assemble_pmx_from_slot_docs(
+/// Shared pure-Rust PMX assembly + texture rewrite + exact-restore + independent re-parse helper
+/// used by branch composition sync (`v2_branch_compose.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_pmx_from_slot_docs_with_recipe(
     base_doc: &FullPmxDocument,
     base_tex_hashes: &HashMap<String, String>,
     base_tex_files_ci: &HashMap<String, VersionFile>,
+    base_all_files_ci: &HashMap<String, VersionFile>,
+    base_manifest: Option<&PmxExactRestoreManifest>,
+    base_pmx_blake3: Option<&str>,
+    base_slot_key: Option<String>,
     addons_loaded: Vec<LoadedPmxSlotForCompose>,
     assembly_name: &str,
     allow_texture_rewrite: bool,
+    recipe: Option<&AssemblyRecipeV1>,
 ) -> Result<AssembledPmxForCompose, ApiError> {
     let mut addons: Vec<PmxAssemblyInput> = Vec::with_capacity(addons_loaded.len());
     let mut addon_tex_maps: HashMap<String, HashMap<String, VersionFile>> = HashMap::new();
+    let mut extra_file_pool_ci: HashMap<String, VersionFile> = base_all_files_ci.clone();
+    let mut source_extra_refs: HashMap<String, (String, u64)> = HashMap::new();
+
+    if let Some(mf) = base_manifest {
+        for sc in &mf.unreferenced_files {
+            source_extra_refs.insert(
+                normalize_pmx_rel_path(&sc.rel_path).to_ascii_lowercase(),
+                (sc.blake3_hash.clone(), sc.raw_size),
+            );
+        }
+    }
+
     for item in addons_loaded {
         addon_tex_maps.insert(item.label.clone(), item.tex_files_ci);
+        for (k, v) in item.all_files_ci {
+            extra_file_pool_ci.entry(k).or_insert(v);
+        }
+        if let Some(ref mf) = item.exact_restore_manifest {
+            for sc in &mf.unreferenced_files {
+                source_extra_refs
+                    .entry(normalize_pmx_rel_path(&sc.rel_path).to_ascii_lowercase())
+                    .or_insert_with(|| (sc.blake3_hash.clone(), sc.raw_size));
+            }
+        }
         addons.push(PmxAssemblyInput {
             label: item.label,
             doc: item.doc,
             texture_hashes: item.tex_hashes,
             strip_base_materials: item.strip_base_materials,
+            slot_key: item.slot_key,
+            part_pmx_blake3: item.pmx_blake3,
+            exact_restore_manifest: item.exact_restore_manifest,
         });
     }
 
-    let assembled = assemble_pmx_parts_with_options(
+    let options = pmx_options_from_recipe(recipe, allow_texture_rewrite, base_slot_key);
+    let assembled = assemble_pmx_parts_with_options_and_manifests(
         base_doc,
         base_tex_hashes,
+        base_manifest,
+        base_pmx_blake3,
         &addons,
         assembly_name,
-        &PmxAssemblyOptions {
-            allow_texture_rewrite,
-        },
-    )?;
+        &options,
+    )
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("EXACT_RESTORE_MISMATCH") {
+            ApiError::bad_request_code("EXACT_RESTORE_MISMATCH", msg)
+        } else {
+            ApiError::from(e)
+        }
+    })?;
 
     let mut final_textures: BTreeMap<String, VersionFile> = BTreeMap::new();
     for t in &base_doc.referenced_textures() {
@@ -1932,6 +2826,56 @@ pub(crate) fn assemble_pmx_from_slot_docs(
         }
     }
 
+    let mut preserved_extra_assets: Vec<String> = Vec::new();
+    let mut extra_seen: HashSet<String> = HashSet::new();
+    let mut candidate_extras: Vec<String> = assembled.extra_asset_paths.clone();
+    for p in &assembled.verification.preserved_extra_assets {
+        candidate_extras.push(p.clone());
+    }
+    if let Some(r) = recipe {
+        if let Some(ref pmx_r) = r.pmx {
+            candidate_extras.extend(pmx_r.extra_asset_paths.clone());
+        }
+    }
+    for raw_extra in candidate_extras {
+        let norm = normalize_pmx_rel_path(&raw_extra);
+        let ci = norm.to_ascii_lowercase();
+        if ci.is_empty()
+            || final_textures
+                .keys()
+                .any(|k| normalize_pmx_rel_path(k).to_ascii_lowercase() == ci)
+        {
+            if extra_seen.insert(ci) {
+                preserved_extra_assets.push(norm);
+            }
+            continue;
+        }
+        if let Some(vf) = extra_file_pool_ci.get(&ci) {
+            final_textures.insert(norm.clone(), vf.clone());
+            if extra_seen.insert(ci) {
+                preserved_extra_assets.push(norm);
+            }
+        } else if let Some((hash, sz)) = source_extra_refs.get(&ci) {
+            final_textures.insert(
+                norm.clone(),
+                VersionFile {
+                    id: String::new(),
+                    version_id: String::new(),
+                    rel_path: norm.clone(),
+                    abs_source_path: String::new(),
+                    role: FileRole::Texture,
+                    blake3_hash: hash.clone(),
+                    raw_size: *sz,
+                    stored_size: *sz,
+                    mtime: 0,
+                },
+            );
+            if extra_seen.insert(ci) {
+                preserved_extra_assets.push(norm);
+            }
+        }
+    }
+
     let mut errors = assembled.verification.integrity.out_of_bounds_errors.clone();
     let warnings = assembled.verification.warnings.clone();
     let mut missing_textures = Vec::new();
@@ -1959,11 +2903,264 @@ pub(crate) fn assemble_pmx_from_slot_docs(
         stats: assembled.stats,
         final_textures,
         rewritten_paths,
+        preserved_extra_assets,
         errors,
         warnings,
         missing_textures,
         verification: assembled.verification,
     })
+}
+
+/// Stages a commit's `.blend` (+ textures & optional reference `.blend`) lock-free into `TempDir`
+/// and runs Pass-2 Blender `verify-assembly`. Caller enforces desktop-only guard (`require_preview_client`).
+pub fn verify_commit_assembly_v2(
+    engine: &VaultEngine,
+    settings: &AppSettings,
+    commit_id: &str,
+    req: VerifyCommitAssemblyRequest,
+) -> Result<AssemblyConsistencyReport, ApiError> {
+    let _ver = engine.db().get_version(commit_id)?;
+    let files = engine.db().list_version_files(commit_id)?;
+
+    let explicit_fid = req
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let selected_blend = if let Some(fid) = explicit_fid {
+        files
+            .iter()
+            .find(|f| f.role == FileRole::Blend && (f.id == fid || f.rel_path == fid))
+    } else {
+        files
+            .iter()
+            .filter(|f| f.role == FileRole::Blend)
+            .max_by_key(|f| f.raw_size)
+    };
+
+    // Pure-Rust PMX integrity fallback on desktop when verifying a PMX-only commit (or explicit PMX fileId)
+    let Some(target_vf) = selected_blend else {
+        let pmx_vf = if let Some(fid) = explicit_fid {
+            files
+                .iter()
+                .find(|f| f.role == FileRole::Pmx && (f.id == fid || f.rel_path == fid))
+                .ok_or_else(|| {
+                    ApiError::not_found(format!(
+                        "No .blend or .pmx file matching '{fid}' found in commit {commit_id}"
+                    ))
+                })?
+        } else {
+            files
+                .iter()
+                .filter(|f| f.role == FileRole::Pmx)
+                .max_by_key(|f| f.raw_size)
+                .ok_or_else(|| {
+                    ApiError::not_found(format!(
+                        "No .blend or .pmx file found in commit {commit_id}"
+                    ))
+                })?
+        };
+        let pmx_bytes = engine.read_blob(&pmx_vf.blake3_hash)?;
+        let doc = parse_full_pmx_bytes(&pmx_bytes)
+            .map_err(|e| ApiError::bad_request(format!("PMX 解析失败: {e}")))?;
+        let integrity = scanner_pmx::pmx_codec::verify_full_pmx(&doc);
+        let mut missing_images = Vec::new();
+        let mut errors = integrity.out_of_bounds_errors.clone();
+        let mut warnings = Vec::new();
+
+        let pmx_parent = Path::new(&pmx_vf.rel_path)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty() && s != ".")
+            .unwrap_or_default();
+        let commit_rels_ci: HashSet<String> = files
+            .iter()
+            .map(|f| normalize_pmx_rel_path(&f.rel_path).to_ascii_lowercase())
+            .collect();
+        for tex in doc.referenced_textures() {
+            let k1 = normalize_pmx_rel_path(&tex).to_ascii_lowercase();
+            let k2 = if pmx_parent.is_empty() {
+                k1.clone()
+            } else {
+                normalize_pmx_rel_path(&format!("{pmx_parent}/{tex}")).to_ascii_lowercase()
+            };
+            if !commit_rels_ci.contains(&k1) && !commit_rels_ci.contains(&k2) {
+                missing_images.push(tex.clone());
+                warnings.push(format!("缺少引用贴图: {tex}"));
+            }
+        }
+        if !integrity.valid && errors.is_empty() {
+            errors.push("PMX 完整性校验未通过".to_string());
+        }
+        let passed = errors.is_empty();
+        let report = AssemblyConsistencyReport {
+            schema_version: 1,
+            passed,
+            engine: "pmx-consistency-v1".to_string(),
+            blender_version: String::new(),
+            blend_path: pmx_vf.rel_path.clone(),
+            summary: vault_core::AssemblyConsistencySummary {
+                mesh_count: doc.materials.len() as u64,
+                armature_count: u64::from(!doc.bones.is_empty()),
+                total_vertices: doc.vertices.len() as u64,
+                total_faces: (doc.indices.len() / 3) as u64,
+                total_shape_keys: doc.morphs.len() as u64,
+                total_bones: doc.bones.len() as u64,
+                total_uv_layers: 1 + doc.header.additional_vec4_count as u64,
+                total_vertex_groups: doc.bones.len() as u64,
+            },
+            meshes: Vec::new(),
+            drivers_checked: 0,
+            broken_drivers: Vec::new(),
+            shape_key_errors: Vec::new(),
+            pose_checks: Vec::new(),
+            reference_parity: None,
+            missing_objects: Vec::new(),
+            missing_images,
+            missing_libraries: Vec::new(),
+            warnings,
+            errors,
+        };
+        let _ = engine.db().insert_test_run(
+            commit_id,
+            "assembly_consistency_verify",
+            if report.passed { "passed" } else { "failed" },
+            if report.passed {
+                "纯 Rust PMX 一致性校验通过"
+            } else {
+                "纯 Rust PMX 一致性校验发现异常"
+            },
+            Some(&serde_json::to_value(&report).unwrap_or_else(|_| json!({}))),
+            Some(&pmx_vf.rel_path),
+        );
+        return Ok(report);
+    };
+
+    if !blender_available_on_host(settings) {
+        return Err(ApiError::bad_request_code(
+            "BLENDER_UNAVAILABLE",
+            "当前运行环境未配置 Blender，无法执行 .blend 一致性验证",
+        ));
+    }
+
+    let tmp = TempDir::new().map_err(|e| ApiError::internal(e.to_string()))?;
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&target_dir).map_err(|e| ApiError::internal(e.to_string()))?;
+    let target_blend_path = target_dir.join(
+        Path::new(&target_vf.rel_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.blend"),
+    );
+    fs::write(&target_blend_path, engine.read_blob(&target_vf.blake3_hash)?)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    for tf in &files {
+        if tf.role == FileRole::Texture {
+            if let Ok(bytes) = engine.read_blob(&tf.blake3_hash) {
+                let dst = target_dir.join(&tf.rel_path);
+                if let Some(p) = dst.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = fs::write(&dst, bytes);
+            }
+        }
+    }
+
+    let mut reference_blend_path: Option<PathBuf> = None;
+    if let Some(ref_cid) = req
+        .reference_commit_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _rver = engine.db().get_version(ref_cid)?;
+        let rfiles = engine.db().list_version_files(ref_cid)?;
+        let ref_vf = if let Some(rfid) = req
+            .reference_file_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rfiles
+                .iter()
+                .find(|f| f.role == FileRole::Blend && (f.id == rfid || f.rel_path == rfid))
+                .ok_or_else(|| {
+                    ApiError::not_found(format!(
+                        "Reference .blend '{rfid}' not found in commit {ref_cid}"
+                    ))
+                })?
+        } else {
+            rfiles
+                .iter()
+                .filter(|f| f.role == FileRole::Blend)
+                .max_by_key(|f| f.raw_size)
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("No .blend file found in reference commit {ref_cid}"))
+                })?
+        };
+        let ref_dir = tmp.path().join("reference");
+        fs::create_dir_all(&ref_dir).map_err(|e| ApiError::internal(e.to_string()))?;
+        let rpath = ref_dir.join(
+            Path::new(&ref_vf.rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("reference.blend"),
+        );
+        fs::write(&rpath, engine.read_blob(&ref_vf.blake3_hash)?)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        reference_blend_path = Some(rpath);
+    } else if let Some(raw_ref_path) = req
+        .reference_blend_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let validated = validate_allowed_reference_blend_path(engine, settings, raw_ref_path)?;
+        reference_blend_path = Some(validated);
+    }
+
+    let opts = BlendVerifyOptions {
+        expect_objects: req.expect_objects,
+        pose_bones: req.pose_test_bones,
+        recipe_json: None,
+        hooks_dir: None,
+        reference_blend: reference_blend_path,
+        max_vertex_delta: req.max_vertex_delta,
+        check_drivers: req.check_drivers.unwrap_or(true),
+        check_shape_keys: req.check_shape_keys.unwrap_or(true),
+        no_pose_check: false,
+    };
+
+    let py_val = run_python_verify_assembly(
+        &settings.python_path,
+        &target_blend_path,
+        &opts,
+        Some(settings.blender_path.trim()),
+    )
+    .map_err(ApiError::bad_request)?;
+
+    let report = parse_consistency_report(&py_val, &target_blend_path).ok_or_else(|| {
+        ApiError::internal(format!(
+            "Failed to parse AssemblyConsistencyReport from verify-assembly: {py_val}"
+        ))
+    })?;
+
+    let _ = engine.db().insert_test_run(
+        commit_id,
+        "assembly_consistency_verify",
+        if report.passed { "passed" } else { "failed" },
+        if report.passed {
+            "Pass-2 Blender 一致性验证通过"
+        } else {
+            "Pass-2 Blender 一致性验证发现异常"
+        },
+        Some(&serde_json::to_value(&report).unwrap_or_else(|_| json!({}))),
+        Some(&target_vf.rel_path),
+    );
+
+    Ok(report)
 }
 
 pub fn list_jobs_v2(engine: &VaultEngine, limit: usize) -> Result<Vec<JobStatusDto>, ApiError> {

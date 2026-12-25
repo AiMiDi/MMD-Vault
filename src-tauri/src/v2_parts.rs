@@ -1,9 +1,13 @@
+use crate::api_types::{PartSlotRegistryResponse, UpdatePartSlotsRequest};
 use crate::python_bridge::{run_python_extract_blend_part, run_python_index_blend};
 use crate::service::ApiError;
 use chrono::Utc;
 use scanner_pmx::pmx::normalize_pmx_rel_path;
-use scanner_pmx::pmx_codec::{extract_pmx_part, parse_full_pmx_bytes};
-use scanner_pmx::pmx_parts::analyze_pmx_parts;
+use scanner_pmx::pmx_codec::{
+    extract_pmx_part_with_manifest, parse_full_pmx_bytes, PmxExactRestoreSourceContext,
+    PmxSidecarFileRef,
+};
+use scanner_pmx::pmx_parts::{analyze_pmx_parts_with_rules, SlotClassificationRule};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -12,10 +16,42 @@ use std::path::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    AppSettings, CommitEntrySource, DependencyRecord, FileRole, PartOccurrenceRecord,
-    PartWardrobeFilter, PartWardrobeItem, SynthesizedCommitEntry, UpdatePartBindingInput,
-    VaultEngine, VersionFile,
+    default_part_slot_definitions, AppSettings, CommitEntrySource, DependencyRecord, FileRole,
+    PartOccurrenceRecord, PartSlotDefinition, PartWardrobeFilter, PartWardrobeItem,
+    SynthesizedCommitEntry, UpdatePartBindingInput, VaultEngine, VersionFile,
 };
+
+fn build_pmx_slot_rules(defs: &[PartSlotDefinition]) -> Vec<SlotClassificationRule> {
+    defs.iter()
+        .map(|d| SlotClassificationRule {
+            key: d.key.clone(),
+            keywords: d.keywords.clone(),
+            builtin: d.builtin,
+        })
+        .collect()
+}
+
+pub fn get_part_slots_v2(engine: &VaultEngine) -> Result<PartSlotRegistryResponse, ApiError> {
+    let slots = engine.db().get_part_slot_registry()?;
+    Ok(PartSlotRegistryResponse {
+        slots,
+        defaults: default_part_slot_definitions(),
+    })
+}
+
+pub fn save_part_slots_v2(
+    engine: &VaultEngine,
+    req: UpdatePartSlotsRequest,
+) -> Result<PartSlotRegistryResponse, ApiError> {
+    let saved = engine
+        .db()
+        .save_part_slot_registry(&req.slots)
+        .map_err(|e| ApiError::bad_request_code("INVALID_SLOT_KEY", e.to_string()))?;
+    Ok(PartSlotRegistryResponse {
+        slots: saved,
+        defaults: default_part_slot_definitions(),
+    })
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +161,9 @@ pub fn index_parts_v2(
     let mut needs_rebind_count = 0u64;
     let now = Utc::now().to_rfc3339();
 
+    let slot_defs = engine.db().get_part_slot_registry()?;
+    let pmx_slot_rules = build_pmx_slot_rules(&slot_defs);
+
     // 1. Pure-Rust PMX part analysis (works 100% offline & on ARM64 NAS!)
     for vf in target_files.iter().filter(|f| f.role == FileRole::Pmx) {
         let bytes = match engine.read_blob(&vf.blake3_hash) {
@@ -141,10 +180,15 @@ pub fn index_parts_v2(
                 continue;
             }
         };
-        let candidates = analyze_pmx_parts(&doc);
+        let candidates = analyze_pmx_parts_with_rules(&doc, &pmx_slot_rules);
         let mut active_occ_ids = Vec::with_capacity(candidates.len());
 
         for c in candidates {
+            let slot_key = if c.slot_key.trim().is_empty() {
+                c.slot_guess.as_str().to_string()
+            } else {
+                c.slot_key
+            };
             let locator = json!({
                 "idHint": c.id_hint,
                 "materialIndices": c.material_indices,
@@ -159,7 +203,7 @@ pub fn index_parts_v2(
                 file_hash: vf.blake3_hash.clone(),
                 source_format: "pmx".to_string(),
                 name: c.name,
-                slot: c.slot_guess.as_str().to_string(),
+                slot: slot_key,
                 locator_json: locator.to_string(),
                 fingerprint: c.fingerprint,
                 vertex_count: c.vertex_count as u64,
@@ -226,8 +270,18 @@ pub fn index_parts_v2(
                     .unwrap_or("model.blend");
                 let tmp_blend = tmp.path().join(fname);
                 fs::write(&tmp_blend, &bytes).map_err(|e| ApiError::internal(e.to_string()))?;
+                let slot_rules_path = tmp.path().join("slot_rules.json");
+                let slot_rules_opt = serde_json::to_vec(&pmx_slot_rules)
+                    .ok()
+                    .and_then(|raw| fs::write(&slot_rules_path, raw).ok())
+                    .map(|_| slot_rules_path.as_path());
 
-                match run_python_index_blend(&settings.python_path, &tmp_blend, blender_opt) {
+                match run_python_index_blend(
+                    &settings.python_path,
+                    &tmp_blend,
+                    blender_opt,
+                    slot_rules_opt,
+                ) {
                     Ok(val) if val.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
                         let mut active_occ_ids = Vec::new();
                         if let Some(parts_arr) = val.get("parts").and_then(Value::as_array) {
@@ -368,8 +422,18 @@ pub fn search_parts_v2(
 pub fn update_part_binding_v2(
     engine: &VaultEngine,
     part_id: &str,
-    input: UpdatePartBindingInput,
+    mut input: UpdatePartBindingInput,
 ) -> Result<PartWardrobeItem, ApiError> {
+    if let Some(ref raw_slot) = input.slot {
+        let normalized = raw_slot.trim().to_ascii_lowercase();
+        if !vault_core::is_valid_part_slot_key(&normalized) {
+            return Err(ApiError::bad_request_code(
+                "INVALID_SLOT_KEY",
+                format!("Invalid part slot key: '{raw_slot}'"),
+            ));
+        }
+        input.slot = Some(normalized);
+    }
     Ok(engine.db().update_part_binding(part_id, input)?)
 }
 
@@ -446,7 +510,77 @@ pub fn extract_part_v2(
             ));
         }
 
-        let extracted = extract_pmx_part(&doc, &mat_indices, &part_name)?;
+        // Build case-insensitive lookup of source commit files for zero-copy texture reuse
+        // and collect unreferenced sidecar textures (e.g. hair_flow.png) for lossless restore.
+        let pmx_parent = Path::new(&source_vf.rel_path)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty() && s != ".")
+            .unwrap_or_default();
+        let mut commit_file_ci: HashMap<String, &VersionFile> = HashMap::new();
+        for f in &commit_files {
+            commit_file_ci.insert(normalize_pmx_rel_path(&f.rel_path).to_ascii_lowercase(), f);
+        }
+
+        let mut doc_ref_tex_ci: HashSet<String> = HashSet::new();
+        for t in doc.referenced_textures() {
+            let norm = normalize_pmx_rel_path(&t);
+            doc_ref_tex_ci.insert(norm.to_ascii_lowercase());
+            if !pmx_parent.is_empty() {
+                doc_ref_tex_ci.insert(
+                    normalize_pmx_rel_path(&format!("{pmx_parent}/{norm}")).to_ascii_lowercase(),
+                );
+            }
+        }
+        let parent_prefix_ci = if pmx_parent.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", normalize_pmx_rel_path(&pmx_parent).to_ascii_lowercase())
+        };
+        let mut unreferenced_files: Vec<PmxSidecarFileRef> = Vec::new();
+        let mut unref_seen: HashSet<String> = HashSet::new();
+        for f in &commit_files {
+            if f.role != FileRole::Texture {
+                continue;
+            }
+            let norm = normalize_pmx_rel_path(&f.rel_path);
+            let norm_ci = norm.to_ascii_lowercase();
+            if doc_ref_tex_ci.contains(&norm_ci) {
+                continue;
+            }
+            let rel_for_manifest = if !parent_prefix_ci.is_empty() {
+                if let Some(stripped) = norm_ci.strip_prefix(&parent_prefix_ci) {
+                    let orig_prefix_len = normalize_pmx_rel_path(&pmx_parent).len() + 1;
+                    let rel = norm
+                        .get(orig_prefix_len..)
+                        .unwrap_or(stripped)
+                        .to_string();
+                    rel
+                } else {
+                    continue;
+                }
+            } else {
+                norm.clone()
+            };
+            if unref_seen.insert(rel_for_manifest.to_ascii_lowercase()) {
+                unreferenced_files.push(PmxSidecarFileRef {
+                    rel_path: rel_for_manifest,
+                    blake3_hash: f.blake3_hash.clone(),
+                    raw_size: f.raw_size,
+                });
+            }
+        }
+
+        let source_ctx = PmxExactRestoreSourceContext {
+            source_commit_id: part.commit_id.clone(),
+            source_file_id: source_vf.id.clone(),
+            source_rel_path: source_vf.rel_path.clone(),
+            source_pmx_blake3: source_vf.blake3_hash.clone(),
+            unreferenced_files: unreferenced_files.clone(),
+        };
+
+        let (extracted, exact_manifest) =
+            extract_pmx_part_with_manifest(&doc, &mat_indices, &part_name, &source_ctx)?;
         let pmx_rel = format!("{safe_stem}.pmx");
         entries.push(SynthesizedCommitEntry {
             rel_path: pmx_rel.clone(),
@@ -456,17 +590,8 @@ pub fn extract_part_v2(
             },
         });
 
-        // Build case-insensitive lookup of source commit files for zero-copy texture reuse!
-        let pmx_parent = Path::new(&source_vf.rel_path)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let mut commit_file_ci: HashMap<String, &VersionFile> = HashMap::new();
-        for f in &commit_files {
-            commit_file_ci.insert(normalize_pmx_rel_path(&f.rel_path).to_ascii_lowercase(), f);
-        }
-
         let mut bundled_textures = Vec::new();
+        let mut bundled_ci: HashSet<String> = HashSet::new();
         for tex_rel in &extracted.referenced_textures {
             let norm_tex = normalize_pmx_rel_path(tex_rel);
             let k_direct = norm_tex.to_ascii_lowercase();
@@ -480,19 +605,47 @@ pub fn extract_part_v2(
                 .get(&k_parent)
                 .or_else(|| commit_file_ci.get(&k_direct))
             {
-                entries.push(SynthesizedCommitEntry {
-                    rel_path: norm_tex.clone(),
-                    role: FileRole::Texture,
-                    source: CommitEntrySource::ExistingHash {
-                        blake3_hash: vf_tex.blake3_hash.clone(),
-                        raw_size: vf_tex.raw_size,
-                    },
-                });
-                bundled_textures.push(norm_tex);
+                if bundled_ci.insert(k_direct) {
+                    entries.push(SynthesizedCommitEntry {
+                        rel_path: norm_tex.clone(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::ExistingHash {
+                            blake3_hash: vf_tex.blake3_hash.clone(),
+                            raw_size: vf_tex.raw_size,
+                        },
+                    });
+                    bundled_textures.push(norm_tex);
+                }
             } else {
                 warnings.push(format!("源提交中缺少引用贴图: {norm_tex}"));
             }
         }
+
+        // Bundle unreferenced source sidecar textures (e.g. hair_flow.png) zero-copy as well
+        // so downstream exact_restore/free_compose can restore them directly from part commits.
+        for sidecar in &unreferenced_files {
+            let key_ci = normalize_pmx_rel_path(&sidecar.rel_path).to_ascii_lowercase();
+            if bundled_ci.insert(key_ci) {
+                entries.push(SynthesizedCommitEntry {
+                    rel_path: normalize_pmx_rel_path(&sidecar.rel_path),
+                    role: FileRole::Texture,
+                    source: CommitEntrySource::ExistingHash {
+                        blake3_hash: sidecar.blake3_hash.clone(),
+                        raw_size: sidecar.raw_size,
+                    },
+                });
+            }
+        }
+
+        let exact_manifest_bytes = serde_json::to_vec_pretty(&exact_manifest)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        entries.push(SynthesizedCommitEntry {
+            rel_path: "pmx_exact_restore_manifest.json".to_string(),
+            role: FileRole::Other,
+            source: CommitEntrySource::RawBytes {
+                bytes: exact_manifest_bytes,
+            },
+        });
 
         let manifest_json = serde_json::to_vec_pretty(&json!({
             "schemaVersion": 1,
@@ -502,12 +655,14 @@ pub fn extract_part_v2(
             "slot": part.slot,
             "pmxFile": pmx_rel,
             "pmxBlake3": extracted.pmx_blake3,
+            "exactRestoreManifestFile": "pmx_exact_restore_manifest.json",
             "sourceAssetId": part.asset_id,
             "sourceCommitId": part.commit_id,
             "sourceFileId": source_vf.id,
             "sourceFileHash": source_vf.blake3_hash,
             "sourceCharacter": part.character_name,
             "bundledTextures": bundled_textures,
+            "unreferencedFiles": unreferenced_files,
             "extractionReport": extracted.report,
             "createdAt": Utc::now().to_rfc3339(),
         }))

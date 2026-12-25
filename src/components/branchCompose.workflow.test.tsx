@@ -1732,4 +1732,302 @@ describe('Parts-Driven Composable Branches & Auto-Propagation UI Workflows', () 
     );
     expect(screen.queryByText(/坐标系：PMX\(LH\)/)).not.toBeInTheDocument();
   });
+
+  it('CreateBranchModal and BranchSyncModal support declarative AssemblyRecipeV1, per-slot hideBaseObjects, and verification status', async () => {
+    const onSubmitComposed = vi.fn().mockResolvedValue(undefined);
+    render(
+      <CreateBranchModal
+        open={true}
+        onClose={vi.fn()}
+        assetName="基础素体"
+        baseCommit={COMMITS[1]}
+        existingNames={['main']}
+        availableBaseBranches={['main']}
+        parts={SAMPLE_PARTS}
+        submitting={false}
+        initialMode="composed"
+        onSubmit={vi.fn()}
+        onSubmitComposed={onSubmitComposed}
+      />,
+    );
+
+    fireEvent.change(screen.getByPlaceholderText(/hair\/披发/), {
+      target: { value: 'outfit/exact-test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /睡衣上衣L2/ }));
+    fireEvent.change(screen.getByPlaceholderText(/hideBaseObjects/), {
+      target: { value: 'Base_Inner' },
+    });
+
+    const createRecipe = screen.getByTestId('create-branch-recipe-editor');
+    fireEvent.click(within(createRecipe).getByRole('button', { name: /装配配方（高级）/ }));
+    fireEvent.change(within(createRecipe).getByLabelText('装配模式'), {
+      target: { value: 'exact_restore' },
+    });
+    fireEvent.change(within(createRecipe).getByLabelText('材质绘制顺序'), {
+      target: { value: 'slot:body, slot:top' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建部件派生分支' }));
+
+    await waitFor(() => {
+      expect(onSubmitComposed).toHaveBeenCalledTimes(1);
+    });
+    expect(onSubmitComposed.mock.calls[0][0].recipe).toMatchObject({
+      mode: 'exact_restore',
+      blender: { armatureMergePolicy: 'merge_incremental_bones' },
+      pmx: { materialDrawOrder: ['slot:body', 'slot:top'] },
+      slots: {
+        top: expect.objectContaining({ hideBaseObjects: ['Base_Inner'] }),
+      },
+    });
+
+    // BranchSyncModal displays exactRestoreEligible and verification status in sync tab
+    const previewRes: BranchSyncPreviewResponse = {
+      compositionId: 'comp-hair-1',
+      assetId: 'asset-base',
+      branchName: 'hair/披发',
+      baseAssetId: 'asset-base',
+      baseBranchName: 'main',
+      effectiveComposeMode: 'pmx_assemble',
+      exactRestoreEligible: true,
+      canSync: true,
+      requiresDesktopRebuild: false,
+      fileChanges: [],
+      conflicts: [],
+      slotUpdates: [],
+      warnings: [],
+    };
+    render(
+      <BranchSyncModal
+        open={true}
+        initialTab="sync"
+        onClose={vi.fn()}
+        assetId="asset-base"
+        assetName="基础素体"
+        composition={{
+          ...DERIVED_COMP_OUTDATED,
+          lastSyncReport: {
+            exactRestoreAttempted: true,
+            exactRestoreVerified: true,
+            sourceBlake3: 'a'.repeat(64),
+            outputBlake3: 'a'.repeat(64),
+          },
+        }}
+        availableBaseBranches={['main']}
+        parts={SAMPLE_PARTS}
+        onPreviewSync={vi.fn().mockResolvedValue(previewRes)}
+        onExecuteSync={vi.fn().mockResolvedValue({
+          compositionId: 'comp-hair-1',
+          branchName: 'hair/披发',
+          status: 'synced',
+          warnings: [],
+          message: 'ok',
+        } satisfies BranchSyncResult)}
+        onSaveComposition={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('branch-sync-exact-eligible')).toHaveTextContent('支持无损精确还原');
+      expect(screen.getByTestId('branch-sync-verification-status')).toHaveTextContent('上次精确还原校验通过');
+    });
+  });
+
+  it('preserves advanced CLI/MCP recipe fields, clears hideBaseObjects, merges multi-slot overrides, and resets localSyncResult across compositions', async () => {
+    const richRecipe = {
+      schemaVersion: 1,
+      mode: 'exact_restore' as const,
+      baseSlot: 'body',
+      strictExactRestore: true,
+      blender: {
+        armatureMergePolicy: 'merge_incremental_bones' as const,
+        hideBaseObjects: ['Base_Old'],
+        boneRemapMap: { SrcBone: 'DstBone' },
+        preservePhysicsHelpers: true,
+        verify: {
+          checkDrivers: true,
+          checkShapeKeys: true,
+          poseTestBones: ['Arm_L'],
+          referenceBlendPath: 'F:\\refs\\base.blend',
+          maxVertexDelta: 0.0002,
+        },
+      },
+      pmx: {
+        materialDrawOrder: ['slot:body'],
+        modelInfo: {
+          preserveFromBase: true,
+          nameJp: '元モデル',
+          nameEn: 'OriginalModel',
+          commentEn: 'EnglishNote',
+        },
+        texturePolicy: 'preserve_aliases' as const,
+        displayFramePolicy: 'merge_by_name' as const,
+        extraAssetPaths: ['hair_flow.png'],
+      },
+      slots: {
+        hair: {
+          hideBaseObjects: ['Base_Hair'],
+          stripBaseMaterials: ['Hair_Old'],
+          armatureMergePolicy: 'keep_separate' as const,
+          boneRemapMap: { HairRoot: 'Head' },
+          allowTextureRewrite: false,
+          overlayPaths: ['overlay/hair.png'],
+          extraOptions: { customFlag: 42 },
+        },
+      },
+      hooks: {
+        preMerge: 'pre_hook.py',
+        postMerge: 'post_hook.py',
+      },
+    };
+
+    const onSaveComposition = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <BranchSyncModal
+        open={true}
+        initialTab="config"
+        onClose={vi.fn()}
+        assetId="asset-base"
+        assetName="基础素体"
+        composition={{
+          ...DERIVED_COMP_OUTDATED,
+          recipe: richRecipe,
+        }}
+        availableBaseBranches={['main']}
+        parts={SAMPLE_PARTS}
+        onPreviewSync={vi.fn().mockResolvedValue({
+          compositionId: 'comp-hair-1',
+          assetId: 'asset-base',
+          branchName: 'hair/披发',
+          baseAssetId: 'asset-base',
+          baseBranchName: 'main',
+          effectiveComposeMode: 'pmx_assemble',
+          canSync: true,
+          requiresDesktopRebuild: false,
+          fileChanges: [],
+          conflicts: [],
+          slotUpdates: [],
+          warnings: [],
+        })}
+        onExecuteSync={vi.fn().mockResolvedValue({
+          compositionId: 'comp-hair-1',
+          branchName: 'hair/披发',
+          status: 'synced',
+          warnings: [],
+          message: 'ok',
+          exactRestoreAttempted: true,
+          exactRestoreVerified: true,
+        })}
+        onSaveComposition={onSaveComposition}
+      />,
+    );
+
+    // Clear hideBaseObjects and stripBaseMaterials on the hair slot
+    fireEvent.change(screen.getByDisplayValue('Base_Hair'), { target: { value: '' } });
+    fireEvent.change(screen.getByDisplayValue('Hair_Base'), { target: { value: '' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '保存部件层配置' }));
+    await waitFor(() => {
+      expect(onSaveComposition).toHaveBeenCalledTimes(1);
+    });
+
+    const savedRecipe = onSaveComposition.mock.calls[0][0].recipe;
+    // Unedited CLI/MCP fields must survive intact
+    expect(savedRecipe.hooks).toEqual({ preMerge: 'pre_hook.py', postMerge: 'post_hook.py' });
+    expect(savedRecipe.blender.boneRemapMap).toEqual({ SrcBone: 'DstBone' });
+    expect(savedRecipe.blender.verify).toMatchObject({
+      poseTestBones: ['Arm_L'],
+      referenceBlendPath: 'F:\\refs\\base.blend',
+      maxVertexDelta: 0.0002,
+    });
+    expect(savedRecipe.pmx.modelInfo).toMatchObject({
+      nameJp: '元モデル',
+      nameEn: 'OriginalModel',
+      commentEn: 'EnglishNote',
+    });
+    // Cleared hideBaseObjects & stripBaseMaterials actually cleared, while slot advanced fields survive
+    expect(savedRecipe.slots.hair).toMatchObject({
+      hideBaseObjects: [],
+      stripBaseMaterials: [],
+      armatureMergePolicy: 'keep_separate',
+      boneRemapMap: { HairRoot: 'Head' },
+      allowTextureRewrite: false,
+      overlayPaths: ['overlay/hair.png'],
+      extraOptions: { customFlag: 42 },
+    });
+
+    // Multi-slot override merge check (CreateBranchModal)
+    const earA: PartItem = { ...SAMPLE_PARTS[0], id: 'ear-a', occurrenceId: 'ear-a', slot: 'ears', displayName: '左耳', partAssetId: null, partCommitId: null };
+    const earB: PartItem = { ...SAMPLE_PARTS[0], id: 'ear-b', occurrenceId: 'ear-b', slot: 'ears', displayName: '右耳', partAssetId: null, partCommitId: null };
+    const onSubmitComposed = vi.fn().mockResolvedValue(undefined);
+    const createView = render(
+      <CreateBranchModal
+        open={true}
+        onClose={vi.fn()}
+        assetName="基础素体"
+        baseCommit={COMMITS[1]}
+        existingNames={['main']}
+        availableBaseBranches={['main']}
+        parts={[earA, earB]}
+        submitting={false}
+        initialMode="composed"
+        onSubmit={vi.fn()}
+        onSubmitComposed={onSubmitComposed}
+      />,
+    );
+    const createModal = createView.container;
+    fireEvent.change(within(createModal).getByPlaceholderText(/hair\/披发/), { target: { value: 'ears/dual' } });
+    fireEvent.click(within(createModal).getByRole('button', { name: /左耳/ }));
+    fireEvent.click(within(createModal).getByRole('button', { name: /右耳/ }));
+    const hideInputs = within(createModal).getAllByPlaceholderText(/hideBaseObjects/);
+    fireEvent.change(hideInputs[0], { target: { value: 'Hide_A, Shared' } });
+    fireEvent.change(hideInputs[1], { target: { value: 'Hide_B, Shared' } });
+    fireEvent.click(within(createModal).getByRole('button', { name: '创建部件派生分支' }));
+    await waitFor(() => {
+      expect(onSubmitComposed).toHaveBeenCalledTimes(1);
+    });
+    expect(onSubmitComposed.mock.calls[0][0].recipe.slots.ears.hideBaseObjects).toEqual([
+      'Hide_A',
+      'Shared',
+      'Hide_B',
+    ]);
+
+    // Switching composition resets stale localSyncResult so verification banner does not leak
+    rerender(
+      <BranchSyncModal
+        open={true}
+        initialTab="sync"
+        onClose={vi.fn()}
+        assetId="asset-base"
+        assetName="基础素体"
+        composition={{
+          ...DERIVED_COMP_OUTDATED,
+          id: 'comp-other-2',
+          branchName: 'outfit/other',
+          lastSyncReport: null,
+        }}
+        availableBaseBranches={['main']}
+        parts={SAMPLE_PARTS}
+        onPreviewSync={vi.fn().mockResolvedValue({
+          compositionId: 'comp-other-2',
+          assetId: 'asset-base',
+          branchName: 'outfit/other',
+          baseAssetId: 'asset-base',
+          baseBranchName: 'main',
+          effectiveComposeMode: 'file_overlay',
+          canSync: true,
+          requiresDesktopRebuild: false,
+          fileChanges: [],
+          conflicts: [],
+          slotUpdates: [],
+          warnings: [],
+        })}
+        onExecuteSync={vi.fn()}
+        onSaveComposition={onSaveComposition}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('branch-sync-verification-status')).not.toBeInTheDocument();
+    });
+  });
 });

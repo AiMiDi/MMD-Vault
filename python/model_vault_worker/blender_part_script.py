@@ -1,13 +1,14 @@
 """Blender-embedded read-only `.blend` part & dependency indexer (M4).
 
 Executed inside Blender background mode with strict safety flags:
-    blender -b <file.blend> --factory-startup --disable-autoexec --python blender_part_script.py --
+    blender -b <file.blend> --factory-startup --disable-autoexec --python blender_part_script.py -- [--slot-rules-json <path>]
 
 NEVER mutates or saves the source `.blend` file. Emits `MV_PARTS_RESULT:<json>` to stdout.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -15,8 +16,12 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-import bpy  # type: ignore
-from mathutils import Vector  # type: ignore
+try:
+    import bpy  # type: ignore
+    from mathutils import Vector  # type: ignore
+except ImportError:  # pragma: no cover - allows pure-Python unit tests outside Blender
+    bpy = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment]
 
 HELPER_NAME_KEYWORDS = (
     "rigidbody",
@@ -64,32 +69,6 @@ HELPER_COLLECTION_KEYWORDS = (
     "studio",
 )
 
-# Slot classification heuristics (ordered specific -> general)
-SLOT_RULES: Sequence[Tuple[str, Sequence[str]]] = (
-    ("hair", ("hair", "发", "髪", "辫", "刘海", "鬓", "髻", "ponytail", "bangs", "twin")),
-    ("shoes", ("shoe", "boot", "heel", "sandal", "foot", "鞋", "靴", "足")),
-    ("accessory", ("eye_mask", "eyemask", "mask", "lace", "ribbon", "bow", "pin", "clip", "hat", "cap", "glove", "collar", "choker", "ear", "ring", "horn", "wing", "tail", "sock", "stocking", "garter", "belt", "acc", "眼罩", "蕾丝", "头饰", "发饰", "饰", "飘带", "丝带", "袜", "手套", "颈", "腿环", "披肩", "领")),
-    ("top", ("shirt", "top", "blouse", "coat", "jacket", "sweater", "hoodie", "vest", "bra", "上衣", "内衣", "睡衣", "毛衣", "卫衣", "衬衫", "外套", "马甲", "衫", "胸")),
-    ("bottom", ("skirt", "pant", "short", "trouser", "underwear", "panty", "brief", "layer", "内搭", "内裤", "下装", "裙", "裤", "安全裤")),
-    ("outfit", ("dress", "qipao", "cheongsam", "outfit", "costume", "suit", "uniform", "full", "完整", "旗袍", "衣装", "套装", "礼服", "赛车服")),
-    ("body", ("body", "base", "skin", "head", "face", "eye", "eyelash", "brow", "mouth", "teeth", "tongue", "素体", "原头", "身体", "脸", "头", "眼")),
-)
-
-
-def _build_collection_map(scene: "bpy.types.Scene") -> Dict[str, List[str]]:
-    obj_cols: Dict[str, List[str]] = {}
-
-    def walk(col: "bpy.types.Collection", prefix: str) -> None:
-        path = f"{prefix}/{col.name}" if prefix else col.name
-        for obj in col.objects:
-            obj_cols.setdefault(obj.name, []).append(path)
-        for child in col.children:
-            walk(child, path)
-
-    walk(scene.collection, "")
-    return obj_cols
-
-
 HELPER_ANCESTOR_KEYWORDS = (
     "rigid",
     "joint",
@@ -104,6 +83,372 @@ HELPER_ANCESTOR_KEYWORDS = (
     "proxy",
     "cage",
 )
+
+# Built-in slot specificity order from frozen spec #98 Section 1
+# (`head` cleanly split out of `body`; `accessory` precedes `head` so `eyepatch` -> `accessory`)
+BUILTIN_SPECIFICITY_ORDER: Tuple[str, ...] = (
+    "hair",
+    "shoes",
+    "accessory",
+    "outfit",
+    "top",
+    "bottom",
+    "head",
+    "body",
+    "material",
+    "physics",
+)
+
+BUILTIN_SLOT_KEYS: Set[str] = set(BUILTIN_SLOT_KEYS_LIST := (*BUILTIN_SPECIFICITY_ORDER, "other"))
+
+# Default slot classification rules (ordered by BUILTIN_SPECIFICITY_ORDER)
+SLOT_RULES: Sequence[Tuple[str, Sequence[str]]] = (
+    (
+        "hair",
+        (
+            "hair",
+            "bangs",
+            "ponytail",
+            "braid",
+            "ahoge",
+            "twin",
+            "髪",
+            "发",
+            "辮",
+            "辫",
+            "刘海",
+            "前髪",
+            "後髪",
+            "后发",
+            "鬓",
+            "髻",
+            "ツイン",
+            "ポニテ",
+        ),
+    ),
+    (
+        "shoes",
+        ("shoe", "boot", "heel", "sandal", "slipper", "footwear", "鞋", "靴", "履", "高跟"),
+    ),
+    (
+        "accessory",
+        (
+            "eye_mask",
+            "eyemask",
+            "eyepatch",
+            "mask",
+            "lace",
+            "ribbon",
+            "bow",
+            "pin",
+            "clip",
+            "hat",
+            "cap",
+            "crown",
+            "tiara",
+            "glasses",
+            "glove",
+            "collar",
+            "choker",
+            "ear",
+            "earring",
+            "ring",
+            "necklace",
+            "bracelet",
+            "badge",
+            "buckle",
+            "horn",
+            "wing",
+            "tail",
+            "belt",
+            "cuff",
+            "flower",
+            "petal",
+            "bell",
+            "chain",
+            "acc",
+            "眼罩",
+            "蕾丝",
+            "花边",
+            "头饰",
+            "发饰",
+            "饰",
+            "配饰",
+            "飘带",
+            "丝带",
+            "蝴蝶结",
+            "手套",
+            "颈",
+            "项链",
+            "耳环",
+            "挂件",
+            "吊坠",
+            "腰带",
+            "领",
+            "扣",
+            "镶边",
+        ),
+    ),
+    (
+        "outfit",
+        (
+            "dress",
+            "qipao",
+            "cheongsam",
+            "outfit",
+            "costume",
+            "suit",
+            "uniform",
+            "swimsuit",
+            "bodysuit",
+            "pajama",
+            "sleepwear",
+            "racing",
+            "旗袍",
+            "连衣裙",
+            "衣装",
+            "套装",
+            "礼服",
+            "赛车服",
+            "制服",
+            "衣裙",
+            "服",
+        ),
+    ),
+    (
+        "top",
+        (
+            "shirt",
+            "top",
+            "blouse",
+            "coat",
+            "jacket",
+            "sweater",
+            "hoodie",
+            "cardigan",
+            "vest",
+            "sleeve",
+            "bra",
+            "camisole",
+            "shawl",
+            "cape",
+            "cloak",
+            "上衣",
+            "内衣",
+            "睡衣",
+            "毛衣",
+            "卫衣",
+            "衬衫",
+            "外套",
+            "外衫",
+            "马甲",
+            "内搭",
+            "吊带",
+            "披肩",
+            "斗篷",
+            "袖",
+            "胸衣",
+            "衫",
+            "胸",
+        ),
+    ),
+    (
+        "bottom",
+        (
+            "skirt",
+            "pant",
+            "pants",
+            "short",
+            "shorts",
+            "trouser",
+            "trousers",
+            "jeans",
+            "underwear",
+            "panty",
+            "brief",
+            "sock",
+            "stocking",
+            "tight",
+            "legging",
+            "garter",
+            "下装",
+            "裙",
+            "裤",
+            "安全裤",
+            "内裤",
+            "短裤",
+            "袜",
+            "丝袜",
+            "腿环",
+        ),
+    ),
+    (
+        "head",
+        (
+            "head",
+            "face",
+            "eye",
+            "iris",
+            "pupil",
+            "eyelash",
+            "lash",
+            "brow",
+            "mouth",
+            "tooth",
+            "teeth",
+            "tongue",
+            "blush",
+            "cheek",
+            "原头",
+            "头",
+            "脸",
+            "顔",
+            "目",
+            "眼",
+            "瞳",
+            "睫",
+            "眉",
+            "口",
+            "齿",
+            "歯",
+            "舌",
+            "白目",
+            "ハイライト",
+        ),
+    ),
+    (
+        "body",
+        (
+            "body",
+            "base",
+            "skin",
+            "nail",
+            "hand",
+            "arm",
+            "leg",
+            "foot",
+            "素体",
+            "身体",
+            "体",
+            "肌",
+            "爪",
+            "指甲",
+        ),
+    ),
+    ("material", ("mat", "material", "shader", "toon", "spa", "sph", "材质", "着色")),
+    ("physics", ("physics", "rigid", "joint", "phys", "物理", "刚体")),
+)
+
+
+def normalize_slot_rules(raw: Any) -> List[Tuple[str, Tuple[str, ...]]]:
+    """Normalize slot rules JSON into ordered `(slot_key, keywords)` tuples.
+
+    Evaluation specificity order:
+      1. Custom slots (`builtin == False`) in declared order
+      2. Built-in slots in `BUILTIN_SPECIFICITY_ORDER` (missing built-ins merged from defaults)
+      3. Fallback `"other"` (handled by `_guess_slot`)
+    """
+    default_map: Dict[str, Tuple[str, ...]] = {
+        key: tuple(kw.lower() for kw in kws if kw) for key, kws in SLOT_RULES
+    }
+
+    entries: Any = raw
+    if isinstance(raw, dict):
+        if "slots" in raw and isinstance(raw["slots"], list):
+            entries = raw["slots"]
+        else:
+            # Mapping form: {"ears": ["ear", "猫耳"], ...}
+            entries = [
+                {"key": k, "keywords": v, "builtin": str(k).strip().lower() in BUILTIN_SLOT_KEYS}
+                for k, v in raw.items()
+            ]
+
+    if not isinstance(entries, list):
+        return [(k, default_map[k]) for k in BUILTIN_SPECIFICITY_ORDER]
+
+    custom_rules: List[Tuple[str, Tuple[str, ...]]] = []
+    seen_custom: Set[str] = set()
+    builtin_overrides: Dict[str, Tuple[str, ...]] = {}
+
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip().lower()
+        if not key or key == "other":
+            continue
+        raw_kws = item.get("keywords")
+        if not isinstance(raw_kws, (list, tuple)):
+            raw_kws = []
+        kws: List[str] = []
+        seen_kw: Set[str] = set()
+        for kw in raw_kws:
+            if isinstance(kw, str):
+                kw_l = kw.strip().lower()
+                if kw_l and kw_l not in seen_kw:
+                    seen_kw.add(kw_l)
+                    kws.append(kw_l)
+
+        is_builtin = bool(item.get("builtin", key in BUILTIN_SLOT_KEYS)) and key in BUILTIN_SLOT_KEYS
+        if is_builtin:
+            builtin_overrides[key] = tuple(kws)
+        else:
+            if key not in seen_custom:
+                seen_custom.add(key)
+                custom_rules.append((key, tuple(kws)))
+
+    ordered: List[Tuple[str, Tuple[str, ...]]] = list(custom_rules)
+    for key in BUILTIN_SPECIFICITY_ORDER:
+        ordered.append((key, builtin_overrides.get(key, default_map[key])))
+    return ordered
+
+
+def load_slot_rules(path: Optional[str]) -> List[Tuple[str, Tuple[str, ...]]]:
+    """Load and normalize slot classification rules from an optional JSON file."""
+    if not path:
+        return [(k, tuple(kw.lower() for kw in kws)) for k, kws in SLOT_RULES]
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return normalize_slot_rules(data)
+
+
+def _guess_slot(
+    name: str,
+    col_paths: Sequence[str],
+    mat_names: Sequence[str],
+    slot_rules: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+) -> Tuple[str, float]:
+    rules = slot_rules if slot_rules is not None else SLOT_RULES
+
+    name_l = name.lower()
+    for slot, keywords in rules:
+        if any(kw in name_l for kw in keywords):
+            return slot, 0.88
+
+    col_text = " ".join(col_paths).lower()
+    for slot, keywords in rules:
+        if any(kw in col_text for kw in keywords):
+            return slot, 0.72
+
+    mat_text = " ".join(mat_names).lower()
+    for slot, keywords in rules:
+        if any(kw in mat_text for kw in keywords):
+            return slot, 0.62
+
+    return "other", 0.45
+
+
+def _build_collection_map(scene: "bpy.types.Scene") -> Dict[str, List[str]]:
+    obj_cols: Dict[str, List[str]] = {}
+
+    def walk(col: "bpy.types.Collection", prefix: str) -> None:
+        path = f"{prefix}/{col.name}" if prefix else col.name
+        for obj in col.objects:
+            obj_cols.setdefault(obj.name, []).append(path)
+        for child in col.children:
+            walk(child, path)
+
+    walk(scene.collection, "")
+    return obj_cols
 
 
 def _mmd_type_of(obj: "bpy.types.Object") -> Optional[str]:
@@ -165,25 +510,6 @@ def _helper_reason(obj: "bpy.types.Object", col_paths: Sequence[str]) -> Optiona
         return "empty_mesh"
 
     return None
-
-
-def _guess_slot(name: str, col_paths: Sequence[str], mat_names: Sequence[str]) -> Tuple[str, float]:
-    name_l = name.lower()
-    for slot, keywords in SLOT_RULES:
-        if any(kw in name_l for kw in keywords):
-            return slot, 0.88
-
-    col_text = " ".join(col_paths).lower()
-    for slot, keywords in SLOT_RULES:
-        if any(kw in col_text for kw in keywords):
-            return slot, 0.72
-
-    mat_text = " ".join(mat_names).lower()
-    for slot, keywords in SLOT_RULES:
-        if any(kw in mat_text for kw in keywords):
-            return slot, 0.62
-
-    return "other", 0.45
 
 
 def _extract_material_images(mat: Optional["bpy.types.Material"]) -> List[str]:
@@ -255,7 +581,25 @@ def _world_bbox(obj: "bpy.types.Object") -> Optional[Dict[str, List[float]]]:
         return None
 
 
+def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    script_args = list(argv[argv.index("--") + 1 :]) if "--" in argv else []
+    parser = argparse.ArgumentParser(description="Read-only Blender part & dependency indexer")
+    parser.add_argument(
+        "--slot-rules-json",
+        dest="slot_rules_json",
+        default=None,
+        help="Optional JSON file containing custom/built-in PartSlotDefinition rules",
+    )
+    return parser.parse_args(script_args)
+
+
 def main() -> int:
+    if bpy is None:
+        raise RuntimeError("blender_part_script.main() must be executed inside Blender")
+
+    args = _parse_args(sys.argv)
+    slot_rules = load_slot_rules(args.slot_rules_json)
+
     scene = bpy.context.scene
     col_map = _build_collection_map(scene)
 
@@ -346,7 +690,7 @@ def main() -> int:
 
         drivers = _collect_drivers(obj)
         constraints = [{"name": c.name, "type": c.type} for c in obj.constraints]
-        slot_guess, confidence = _guess_slot(obj.name, cols, mat_names)
+        slot_guess, confidence = _guess_slot(obj.name, cols, mat_names, slot_rules=slot_rules)
 
         warnings: List[str] = []
         needs_review = False
@@ -432,6 +776,7 @@ def main() -> int:
         "schemaVersion": 1,
         "blenderVersion": bpy.app.version_string,
         "blendPath": bpy.data.filepath,
+        "slotRulesApplied": [k for k, _ in slot_rules],
         "partCount": len(parts),
         "parts": parts,
         "armatures": armatures,

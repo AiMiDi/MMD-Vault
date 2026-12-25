@@ -14,14 +14,17 @@ from unittest.mock import patch
 
 import pytest
 
-from model_vault_worker import blender_glb_script, cli
+from model_vault_worker import blender_assemble_script, blender_glb_script, blender_part_script, cli
 from model_vault_worker.blend_assembly import (
     assemble_blend,
     build_assemble_blend_command,
     build_extract_part_command,
     build_verify_blend_command,
     extract_blend_part,
+    parse_verify_report,
+    verify_blend_reopen,
 )
+from model_vault_worker.blend_parts import build_index_blend_command, index_blend_parts
 from model_vault_worker.blender_render import find_blender_executable
 from model_vault_worker.glb_preview import (
     build_export_glb_command,
@@ -551,3 +554,715 @@ def test_real_cli_l2_extract_and_l3_assemble_with_pass2_verification(tmp_path: P
     # Strict read-only invariant on all source .blend files
     assert (SHIRT_BLEND.stat().st_mtime_ns, SHIRT_BLEND.stat().st_size) == before_shirt
     assert (BODY_BLEND.stat().st_mtime_ns, BODY_BLEND.stat().st_size) == before_body
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 tests: head/custom slots, bone merge ordering, hooks, recipes, Pass-2 verify
+# ---------------------------------------------------------------------------
+
+
+def test_default_slot_rules_split_head_from_body_and_custom_rules_take_priority(tmp_path: Path):
+    default_rules = blender_part_script.load_slot_rules(None)
+    keys = [k for k, _ in default_rules]
+    assert "head" in keys
+    assert "body" in keys
+    assert keys.index("head") < keys.index("body")
+    assert keys.index("accessory") < keys.index("head")
+
+    # Head/face/eye split cleanly from body
+    assert blender_part_script._guess_slot("AC_Body_Face", [], [], default_rules)[0] == "head"
+    assert blender_part_script._guess_slot("原头_眼白", [], [], default_rules)[0] == "head"
+    assert blender_part_script._guess_slot("Eyelash_L", [], [], default_rules)[0] == "head"
+    assert blender_part_script._guess_slot("ハイライト", [], [], default_rules)[0] == "head"
+    assert blender_part_script._guess_slot("AC_Body", [], [], default_rules)[0] == "body"
+    assert blender_part_script._guess_slot("素体_皮肤", [], [], default_rules)[0] == "body"
+    # accessory precedes head so eyepatch -> accessory
+    assert blender_part_script._guess_slot("eyepatch_L", [], [], default_rules)[0] == "accessory"
+
+    # Custom slots override built-ins in declared order (list format)
+    custom_json = tmp_path / "slots.json"
+    custom_json.write_text(
+        json.dumps(
+            [
+                {"key": "ears", "keywords": ["cat_ear", "猫耳"], "builtin": False},
+                {"key": "tail", "keywords": ["fox_tail", "尾巴"], "builtin": False},
+                {"key": "stockings", "keywords": ["stocking", "丝袜"], "builtin": False},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = blender_part_script.load_slot_rules(str(custom_json))
+    assert [k for k, _ in loaded[:3]] == ["ears", "tail", "stockings"]
+    assert blender_part_script._guess_slot("Cat_Ear_L", [], [], loaded)[0] == "ears"
+    assert blender_part_script._guess_slot("Fox_Tail", [], [], loaded)[0] == "tail"
+    assert blender_part_script._guess_slot("Black_Stocking", [], [], loaded)[0] == "stockings"
+    # Omitted built-ins remain active
+    assert blender_part_script._guess_slot("Face_Main", [], [], loaded)[0] == "head"
+    assert blender_part_script._guess_slot("AC_Body", [], [], loaded)[0] == "body"
+
+    # Object-wrapped {"slots": [...]} and mapping {"wings": [...]} formats both normalize cleanly
+    wrapped = blender_part_script.normalize_slot_rules(
+        {"slots": [{"key": "wings", "keywords": ["angel_wing"], "builtin": False}]}
+    )
+    assert blender_part_script._guess_slot("Angel_Wing_L", [], [], wrapped)[0] == "wings"
+    mapped = blender_part_script.normalize_slot_rules({"cape": ["cape"]})
+    assert blender_part_script._guess_slot("Royal_Cape", [], [], mapped)[0] == "cape"
+
+
+def test_topological_sort_bones_parent_first_remap_and_cycle_guard():
+    bone_names = ["HairTip", "Root", "HairMid", "Head", "HairRoot"]
+    parent_map = {
+        "Root": None,
+        "Head": "Root",
+        "HairRoot": "Head",
+        "HairMid": "HairRoot",
+        "HairTip": "HairMid",
+    }
+    ordered = blender_assemble_script.topological_sort_bones(
+        bone_names, parent_map, existing_bones={"Root", "Head"}
+    )
+    assert ordered == ["HairRoot", "HairMid", "HairTip"]
+
+    # With bone remap: HairRoot_src already maps to existing Head -> skipped
+    remapped = blender_assemble_script.topological_sort_bones(
+        ["Child", "Parent"],
+        {"Parent": None, "Child": "Parent"},
+        existing_bones={"Head"},
+        bone_remap={"Parent": "Head"},
+    )
+    assert remapped == ["Child"]
+
+    # Cycle guard: must terminate without losing bones
+    cycled = blender_assemble_script.topological_sort_bones(
+        ["A", "B", "C"],
+        {"A": "B", "B": "A", "C": "A"},
+        existing_bones=set(),
+    )
+    assert set(cycled) == {"A", "B", "C"}
+    assert len(cycled) == 3
+
+    # Driver data path remap
+    dp = 'pose.bones["OldBone"].rotation_euler'
+    assert (
+        blender_assemble_script.remap_bone_data_path(dp, {"OldBone": "NewBone"})
+        == 'pose.bones["NewBone"].rotation_euler'
+    )
+
+
+def test_hook_security_validation_and_recipe_loading(tmp_path: Path):
+    hooks_dir = tmp_path / "assembly_hooks"
+    hooks_dir.mkdir()
+    good = hooks_dir / "post_fix_01.py"
+    good.write_text("def run(ctx):\n    return {'ok': True}\n", encoding="utf-8")
+    outside = tmp_path / "evil.py"
+    outside.write_text("def run(ctx):\n    return {'ok': True}\n", encoding="utf-8")
+
+    assert blender_assemble_script.validate_hook_name("post_fix_01.py") == "post_fix_01.py"
+    assert blender_assemble_script.resolve_hook_path("post_fix_01.py", hooks_dir) == good.resolve()
+
+    for bad in (
+        "",
+        "../evil.py",
+        "..\\evil.py",
+        "sub/hook.py",
+        "sub\\hook.py",
+        "C:evil.py",
+        "hook.txt",
+        "hook.py.bak",
+        "bad\x00.py",
+        ".hidden.py",
+        "space hook.py",
+        "a" * 70 + ".py",
+    ):
+        with pytest.raises(ValueError):
+            blender_assemble_script.validate_hook_name(bad)
+
+    with pytest.raises(ValueError):
+        blender_assemble_script.resolve_hook_path("post_fix_01.py", None)
+    with pytest.raises(ValueError):
+        blender_assemble_script.resolve_hook_path("missing.py", hooks_dir)
+
+    # Reject bad hook cleanly in assemble_blend wrapper without running Blender
+    base = tmp_path / "base.blend"
+    part = tmp_path / "part.blend"
+    base.write_bytes(b"BLENDER")
+    part.write_bytes(b"BLENDER")
+    bad_res = assemble_blend(
+        base,
+        [part],
+        tmp_path / "out.blend",
+        recipe={"hooks": {"preMerge": "../evil.py"}},
+        hooks_dir=hooks_dir,
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["errorCode"] == "INVALID_HOOK"
+
+    # Load full AssemblyRecipeV1 JSON merging global + per-slot overrides
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "mode": "free_compose",
+                "baseSlot": "body",
+                "blender": {
+                    "armatureMergePolicy": "merge_incremental_bones",
+                    "hideBaseObjects": ["OldHair"],
+                    "boneRemapMap": {"H_Root": "Head"},
+                    "preservePhysicsHelpers": True,
+                    "verify": {
+                        "checkDrivers": True,
+                        "checkShapeKeys": True,
+                        "poseTestBones": ["Head", "HairRoot"],
+                        "referenceBlendPath": str(base),
+                        "maxVertexDelta": 0.0005,
+                    },
+                },
+                "slots": {
+                    "outfit": {
+                        "hideBaseObjects": ["OldDress", "OldHair"],
+                        "boneRemapMap": {"S_L": "Skirt.L"},
+                    }
+                },
+                "hooks": {"postMerge": "post_fix_01.py"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = blender_assemble_script.load_recipe_config(
+        str(recipe_path), cli_hide_base_objects="ExtraHide"
+    )
+    assert loaded["armatureMergePolicy"] == "merge_incremental_bones"
+    assert loaded["preservePhysicsHelpers"] is True
+    assert loaded["hideBaseObjects"] == ["OldHair", "OldDress", "ExtraHide"]
+    assert loaded["boneRemapMap"] == {"H_Root": "Head", "S_L": "Skirt.L"}
+    assert loaded["hooks"]["postMerge"] == "post_fix_01.py"
+    assert loaded["verify"]["poseTestBones"] == ["Head", "HairRoot"]
+    assert loaded["verify"]["maxVertexDelta"] == pytest.approx(0.0005)
+
+
+def test_recipe_and_verify_cli_forwarding_and_report_parsing(tmp_path: Path):
+    src = tmp_path / "base.blend"
+    part = tmp_path / "part.blend"
+    out = tmp_path / "out.blend"
+    recipe = tmp_path / "recipe.json"
+    slots = tmp_path / "slots.json"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    ref = tmp_path / "ref.blend"
+
+    # index-blend --slot-rules-json
+    idx_cmd = build_index_blend_command("blender", src, slot_rules_json=slots)
+    assert idx_cmd[idx_cmd.index("--slot-rules-json") + 1] == str(slots.resolve())
+
+    # assemble-blend command builder
+    asm_cmd = build_assemble_blend_command(
+        "blender",
+        src,
+        [part],
+        out,
+        recipe_json=recipe,
+        hooks_dir=hooks,
+        armature_merge_policy="rebind_only",
+        preserve_physics_helpers=True,
+    )
+    assert asm_cmd[asm_cmd.index("--recipe-json") + 1] == str(recipe.resolve())
+    assert asm_cmd[asm_cmd.index("--hooks-dir") + 1] == str(hooks.resolve())
+    assert asm_cmd[asm_cmd.index("--armature-merge-policy") + 1] == "rebind_only"
+    assert "--preserve-physics-helpers" in asm_cmd
+
+    # verify command builder
+    ver_cmd = build_verify_blend_command(
+        "blender",
+        out,
+        expect_objects=["Body", "Hair"],
+        pose_check=True,
+        pose_bones=["Head", "HairRoot"],
+        recipe_json=recipe,
+        hooks_dir=hooks,
+        reference_blend=ref,
+        max_vertex_delta=1e-4,
+        check_drivers=True,
+        check_shape_keys=True,
+    )
+    assert ver_cmd[ver_cmd.index("--pose-bones") + 1] == "Head,HairRoot"
+    assert ver_cmd[ver_cmd.index("--reference-blend") + 1] == str(ref.resolve())
+    assert ver_cmd[ver_cmd.index("--max-vertex-delta") + 1] == "0.0001"
+
+    # CLI forwarding for index-blend, assemble-blend, and verify-assembly
+    with patch("model_vault_worker.blend_parts.index_blend_parts") as mock_idx:
+        mock_idx.return_value = {"ok": True}
+        assert cli.main(["index-blend", "--blend", str(src), "--slot-rules-json", str(slots)]) == 0
+        assert mock_idx.call_args.kwargs["slot_rules_json"] == str(slots)
+
+    with patch("model_vault_worker.blend_assembly.assemble_blend") as mock_asm:
+        mock_asm.return_value = {"ok": True}
+        assert (
+            cli.main(
+                [
+                    "assemble-blend",
+                    "--base",
+                    str(src),
+                    "--part",
+                    str(part),
+                    "--out",
+                    str(out),
+                    "--recipe-json",
+                    str(recipe),
+                    "--hooks-dir",
+                    str(hooks),
+                    "--armature-merge-policy",
+                    "merge_incremental_bones",
+                    "--preserve-physics-helpers",
+                ]
+            )
+            == 0
+        )
+        kw = mock_asm.call_args.kwargs
+        assert kw["recipe_json"] == str(recipe)
+        assert kw["hooks_dir"] == str(hooks)
+        assert kw["armature_merge_policy"] == "merge_incremental_bones"
+        assert kw["preserve_physics_helpers"] is True
+
+    with patch("model_vault_worker.blend_assembly.verify_blend_reopen") as mock_ver:
+        mock_ver.return_value = {"ok": True, "passed": True}
+        assert (
+            cli.main(
+                [
+                    "verify-assembly",
+                    "--blend",
+                    str(out),
+                    "--expect-objects",
+                    "Body,Hair",
+                    "--pose-bones",
+                    "Head,HairRoot",
+                    "--reference-blend",
+                    str(ref),
+                    "--max-vertex-delta",
+                    "0.001",
+                    "--recipe-json",
+                    str(recipe),
+                    "--hooks-dir",
+                    str(hooks),
+                ]
+            )
+            == 0
+        )
+        kw = mock_ver.call_args.kwargs
+        assert kw["expect_objects"] == ["Body", "Hair"]
+        assert kw["pose_bones"] == ["Head", "HairRoot"]
+        assert kw["reference_blend"] == str(ref)
+        assert kw["max_vertex_delta"] == pytest.approx(0.001)
+        assert kw["recipe_json"] == str(recipe)
+        assert kw["hooks_dir"] == str(hooks)
+
+    # parse_verify_report normalizes full AssemblyConsistencyReport
+    norm = parse_verify_report(
+        {
+            "ok": True,
+            "passed": True,
+            "engine": "blender-consistency-v1",
+            "summary": {"meshCount": 2, "totalVertices": 12, "totalBones": 5},
+            "meshStats": [{"objectName": "Body", "vertexCount": 8}],
+            "driversChecked": 3,
+            "brokenDrivers": [],
+            "shapeKeyErrors": [],
+            "poseChecks": [{"boneName": "Head", "passed": True}],
+            "referenceParity": {"maxVertexDelta": 0.0, "mismatches": []},
+            "warnings": [],
+        }
+    )
+    assert norm["passed"] is True
+    assert norm["summary"]["meshCount"] == 2
+    assert norm["summary"]["totalVertices"] == 12
+    assert norm["summary"]["totalBones"] == 5
+    assert norm["driversChecked"] == 3
+    assert norm["brokenDrivers"] == []
+    assert norm["shapeKeyErrors"] == []
+    assert norm["poseChecks"][0]["boneName"] == "Head"
+    assert norm["referenceParity"]["maxVertexDelta"] == 0.0
+
+
+def test_real_blender_incremental_bone_merge_hooks_verify_and_parity(tmp_path: Path):
+    exe = find_blender_executable()
+    if not exe:
+        pytest.skip("Blender required")
+
+    def run_bl(code: str, *files: Path) -> None:
+        subprocess.run(
+            [
+                exe,
+                "-b",
+                "--factory-startup",
+                "--disable-autoexec",
+                *map(str, files),
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                code,
+            ],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            timeout=90,
+        )
+
+    # Create tiny base.blend (Body + Rig with Root -> Spine -> Head) and hair_part.blend
+    # (HairMesh + HairRig with Root, Head + extra chain HairRoot -> HairMid -> HairTip,
+    #  pose bone properties, constraint, bone collection, driver, and physics helper)
+    run_bl(
+        """
+import bpy, os
+from mathutils import Vector
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+# --- base.blend ---
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 1))
+body = bpy.context.object
+body.name = 'Body'
+body.data.uv_layers.new(name='UVMap')
+
+bpy.ops.mesh.primitive_plane_add(size=0.5, location=(0, 0, 1.8))
+old_hair = bpy.context.object
+old_hair.name = 'OldHair'
+
+bpy.ops.object.armature_add(location=(0, 0, 0))
+rig = bpy.context.object
+rig.name = 'BaseRig'
+bpy.ops.object.mode_set(mode='EDIT')
+ebs = rig.data.edit_bones
+ebs[0].name = 'Root'
+ebs[0].head = Vector((0, 0, 0))
+ebs[0].tail = Vector((0, 0, 0.8))
+spine = ebs.new('Spine')
+spine.head = Vector((0, 0, 0.8))
+spine.tail = Vector((0, 0, 1.5))
+spine.parent = ebs['Root']
+spine.use_connect = True
+head = ebs.new('Head')
+head.head = Vector((0, 0, 1.5))
+head.tail = Vector((0, 0, 2.0))
+head.parent = spine
+head.use_connect = True
+bpy.ops.object.mode_set(mode='OBJECT')
+
+if hasattr(rig.data, 'collections'):
+    bc = rig.data.collections.new('BodyCols')
+    bc.assign(rig.data.bones['Root'])
+
+body.parent = rig
+mod = body.modifiers.new('Armature', 'ARMATURE')
+mod.object = rig
+vg = body.vertex_groups.new(name='Spine')
+vg.add([v.index for v in body.data.vertices], 1.0, 'REPLACE')
+body.shape_key_add(name='Basis')
+sk = body.shape_key_add(name='Breath')
+sk.data[0].co.z += 0.05
+
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath('base.blend'), copy=True)
+
+# --- hair_part.blend ---
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+bpy.ops.object.armature_add(location=(0, 0, 0))
+hrig = bpy.context.object
+hrig.name = 'HairRig'
+bpy.ops.object.mode_set(mode='EDIT')
+hbs = hrig.data.edit_bones
+hbs[0].name = 'Root'
+hbs[0].head = Vector((0, 0, 0))
+hbs[0].tail = Vector((0, 0, 0.8))
+hhead = hbs.new('Head')
+hhead.head = Vector((0, 0, 1.5))
+hhead.tail = Vector((0, 0, 2.0))
+hhead.parent = hbs['Root']
+hroot = hbs.new('HairRoot')
+hroot.head = Vector((0, 0.2, 2.0))
+hroot.tail = Vector((0, 0.2, 1.7))
+hroot.parent = hhead
+hmid = hbs.new('HairMid')
+hmid.head = Vector((0, 0.2, 1.7))
+hmid.tail = Vector((0, 0.2, 1.4))
+hmid.parent = hroot
+hmid.use_connect = True
+htip = hbs.new('HairTip')
+htip.head = Vector((0, 0.2, 1.4))
+htip.tail = Vector((0, 0.2, 1.1))
+htip.parent = hmid
+htip.use_connect = True
+bpy.ops.object.mode_set(mode='OBJECT')
+
+if hasattr(hrig.data, 'collections'):
+    hbc = hrig.data.collections.new('HairCols')
+    for bn in ('HairRoot', 'HairMid', 'HairTip'):
+        hbc.assign(hrig.data.bones[bn])
+
+pb_mid = hrig.pose.bones['HairMid']
+pb_mid.rotation_mode = 'XYZ'
+pb_mid.lock_location = (True, False, True)
+con = pb_mid.constraints.new('COPY_ROTATION')
+con.name = 'FollowHairRoot'
+con.target = hrig
+con.subtarget = 'HairRoot'
+con.influence = 0.5
+
+bpy.ops.mesh.primitive_plane_add(size=0.4, location=(0, 0.2, 1.5))
+hair = bpy.context.object
+hair.name = 'HairMesh'
+hair.data.uv_layers.new(name='UVMap')
+hair.parent = hrig
+hmod = hair.modifiers.new('Armature', 'ARMATURE')
+hmod.object = hrig
+hvg = hair.vertex_groups.new(name='HairTip')
+hvg.add([v.index for v in hair.data.vertices], 1.0, 'REPLACE')
+
+hair.shape_key_add(name='Basis')
+flow = hair.shape_key_add(name='Flow')
+flow.data[0].co.y += 0.1
+drv = flow.driver_add('value').driver
+drv.type = 'AVERAGE'
+var = drv.variables.new()
+var.name = 'tip_x'
+var.type = 'TRANSFORMS'
+t = var.targets[0]
+t.id = hrig
+t.bone_target = 'HairTip'
+t.transform_type = 'ROT_X'
+t.transform_space = 'LOCAL_SPACE'
+
+# Physics helper mesh
+bpy.ops.mesh.primitive_cube_add(size=0.1, location=(0, 0.2, 1.3))
+rb = bpy.context.object
+rb.name = 'Hair_RB_01'
+rb['mmd_type'] = 'RIGID_BODY'
+rb.parent = hrig
+rb.parent_bone = 'HairTip'
+
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath('hair_part.blend'), copy=True)
+
+# --- broken_driver.blend (for Pass-2 driver failure test) ---
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_cube_add(size=1.0)
+c = bpy.context.object
+c.name = 'BrokenCube'
+c.shape_key_add(name='Basis')
+sk_b = c.shape_key_add(name='Test')
+bpy.ops.object.armature_add()
+ar = bpy.context.object
+ar.name = 'Rig'
+bd = sk_b.driver_add('value').driver
+bd.type = 'AVERAGE'
+bv = bd.variables.new()
+bv.type = 'TRANSFORMS'
+bv.targets[0].id = ar
+bv.targets[0].bone_target = 'DOES_NOT_EXIST'
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath('broken_driver.blend'), copy=True)
+
+# --- custom_slots.blend (for index-blend --slot-rules-json test) ---
+bpy.ops.wm.read_factory_settings(use_empty=True)
+for nm in ('CatEars_L', 'AC_Face_Main', 'AC_Body'):
+    bpy.ops.mesh.primitive_plane_add(size=0.2)
+    bpy.context.object.name = nm
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath('custom_slots.blend'), copy=True)
+"""
+    )
+
+    hooks_dir = tmp_path / "hooks"
+    hooks_dir.mkdir()
+    (hooks_dir / "tag_assembled.py").write_text(
+        "def run(ctx):\n"
+        "    return {'ok': True, 'warnings': [f'hook saw {len(ctx.get(\"mergedBoneNames\", []))} merged bones']}\n",
+        encoding="utf-8",
+    )
+
+    recipe = {
+        "schemaVersion": 1,
+        "mode": "free_compose",
+        "baseSlot": "body",
+        "blender": {
+            "armatureMergePolicy": "merge_incremental_bones",
+            "hideBaseObjects": ["OldHair"],
+            "preservePhysicsHelpers": True,
+            "verify": {
+                "checkDrivers": True,
+                "checkShapeKeys": True,
+                "poseTestBones": ["Head", "HairRoot", "HairTip"],
+            },
+        },
+        "hooks": {
+            "postMerge": "tag_assembled.py",
+        },
+    }
+
+    base = tmp_path / "base.blend"
+    part = tmp_path / "hair_part.blend"
+    out = tmp_path / "assembled.blend"
+    before_base = (base.stat().st_mtime_ns, base.stat().st_size)
+    before_part = (part.stat().st_mtime_ns, part.stat().st_size)
+
+    res = assemble_blend(
+        base,
+        [part],
+        out,
+        recipe=recipe,
+        hooks_dir=hooks_dir,
+        blender_exe=exe,
+    )
+    assert res["ok"] is True, res
+    assert res["verified"] is True, res
+    assert res["armatureMergePolicy"] == "merge_incremental_bones"
+    assert res["mergedBoneCount"] == 3
+    assert res["mergedBoneNames"] == ["HairRoot", "HairMid", "HairTip"]
+    assert res["mergedConstraintCount"] >= 1
+    assert res["retargetedDriverCount"] >= 1
+    assert res["hiddenBaseObjects"] == ["OldHair"]
+    assert "Hair_RB_01" in res["preservedPhysicsHelpers"]
+    assert any("hook saw 3 merged bones" in w for w in res["warnings"])
+
+    ver = res["verification"]
+    assert ver["passed"] is True, ver
+    assert ver["engine"] == "blender-consistency-v1"
+    assert ver["driversChecked"] >= 1
+    assert ver["brokenDrivers"] == []
+    assert ver["shapeKeyErrors"] == []
+    assert [pc["boneName"] for pc in ver["poseChecks"]] == ["Head", "HairRoot", "HairTip"]
+    assert all(pc["passed"] for pc in ver["poseChecks"])
+    assert ver["summary"]["totalBones"] == 6
+
+    # Inspect merged armature internals directly in Blender
+    run_bl(
+        """
+import bpy
+rig = bpy.data.objects['BaseRig']
+assert set(b.name for b in rig.data.bones) == {'Root', 'Spine', 'Head', 'HairRoot', 'HairMid', 'HairTip'}
+assert rig.data.bones['HairRoot'].parent.name == 'Head'
+assert rig.data.bones['HairMid'].parent.name == 'HairRoot'
+assert rig.data.bones['HairMid'].use_connect is True
+assert rig.data.bones['HairTip'].parent.name == 'HairMid'
+assert rig.data.bones['HairTip'].use_connect is True
+if hasattr(rig.data, 'collections'):
+    assert 'HairCols' in rig.data.collections
+    hair_col_bones = {b.name for b in rig.data.collections['HairCols'].bones}
+    assert hair_col_bones == {'HairRoot', 'HairMid', 'HairTip'}
+
+pb_mid = rig.pose.bones['HairMid']
+assert pb_mid.rotation_mode == 'XYZ'
+assert tuple(pb_mid.lock_location) == (True, False, True)
+con = pb_mid.constraints['FollowHairRoot']
+assert con.target == rig
+assert con.subtarget == 'HairRoot'
+assert abs(con.influence - 0.5) < 1e-5
+
+# Physics helper preserved and reparented onto BaseRig
+rb = bpy.data.objects['Hair_RB_01']
+assert rb.parent == rig
+assert rb.parent_bone == 'HairTip'
+assert any(c.name == 'MV_AssembledPhysics' for c in rb.users_collection)
+
+# Driver on HairMesh shape key Flow is retargeted to BaseRig / HairTip and evaluates live
+hair = bpy.data.objects['HairMesh']
+drv = hair.data.shape_keys.animation_data.drivers[0].driver
+assert drv.variables[0].targets[0].id == rig
+assert drv.variables[0].targets[0].bone_target == 'HairTip'
+rig.pose.bones['HairTip'].rotation_mode = 'XYZ'
+rig.pose.bones['HairTip'].rotation_euler.x = 0.42
+bpy.context.view_layer.update()
+assert abs(hair.data.shape_keys.key_blocks['Flow'].value - 0.42) < 1e-4
+
+# OldHair hidden cleanly
+assert bpy.data.objects['OldHair'].hide_viewport is True
+assert bpy.data.objects['OldHair'].hide_render is True
+""",
+        out,
+    )
+
+    # Pass-2 self-parity check (same file path) passes cleanly without ValueError
+    parity_self = verify_blend_reopen(
+        out,
+        reference_blend=out,
+        max_vertex_delta=1e-4,
+        pose_bones=["Head", "HairTip"],
+        blender_exe=exe,
+    )
+    assert parity_self["passed"] is True, parity_self
+    assert parity_self["referenceParity"]["maxVertexDelta"] == 0.0
+    assert parity_self["referenceParity"]["mismatches"] == []
+
+    # Pass-2 parity check against a distinct copy runs libraries.load() end-to-end
+    import shutil
+
+    out_copy = tmp_path / "assembled_ref_copy.blend"
+    shutil.copy2(out, out_copy)
+    parity_ok = verify_blend_reopen(
+        out,
+        reference_blend=out_copy,
+        max_vertex_delta=1e-4,
+        pose_bones=["Head", "HairTip"],
+        blender_exe=exe,
+    )
+    assert parity_ok["passed"] is True, parity_ok
+    assert parity_ok["referenceParity"]["vertexCountMatch"] is True
+    assert parity_ok["referenceParity"]["topologyMatch"] is True
+    assert parity_ok["referenceParity"]["uvMatch"] is True
+    assert parity_ok["referenceParity"]["weightMatch"] is True
+    assert parity_ok["referenceParity"]["shapeKeyMatch"] is True
+    assert parity_ok["referenceParity"]["driverMatch"] is True
+    assert parity_ok["referenceParity"]["maxVertexDelta"] == 0.0
+    assert parity_ok["referenceParity"]["mismatches"] == []
+
+    # Pass-2 parity check against a modified reference flags vertex delta mismatch
+    out_diff = tmp_path / "assembled_ref_diff.blend"
+    shutil.copy2(out, out_diff)
+    run_bl(
+        """
+import bpy
+bpy.data.objects['HairMesh'].data.vertices[0].co.z += 0.05
+bpy.ops.wm.save_as_mainfile()
+""",
+        out_diff,
+    )
+    parity_bad = verify_blend_reopen(
+        out,
+        reference_blend=out_diff,
+        max_vertex_delta=1e-4,
+        pose_check=False,
+        blender_exe=exe,
+    )
+    assert parity_bad["passed"] is False, parity_bad
+    assert parity_bad["referenceParity"]["vertexCountMatch"] is False
+    assert parity_bad["referenceParity"]["maxVertexDelta"] > 0.01
+    assert parity_bad["referenceParity"]["mismatches"]
+
+    # Broken driver detection flags missing bone target
+    broken = verify_blend_reopen(
+        tmp_path / "broken_driver.blend",
+        pose_check=False,
+        blender_exe=exe,
+    )
+    assert broken["passed"] is False, broken
+    assert broken["driversChecked"] == 1
+    assert len(broken["brokenDrivers"]) == 1
+    assert "DOES_NOT_EXIST" in broken["brokenDrivers"][0]["reason"]
+
+    # Custom slot rules in real Blender index-blend
+    slot_rules_file = tmp_path / "custom_slots.json"
+    slot_rules_file.write_text(
+        json.dumps([{"key": "ears", "keywords": ["catears"], "builtin": False}]),
+        encoding="utf-8",
+    )
+    idx_res = index_blend_parts(
+        tmp_path / "custom_slots.blend",
+        blender_exe=exe,
+        slot_rules_json=slot_rules_file,
+    )
+    assert idx_res["ok"] is True, idx_res
+    slots_by_name = {p["objectName"]: p["slotGuess"] for p in idx_res["parts"]}
+    assert slots_by_name["CatEars_L"] == "ears"
+    assert slots_by_name["AC_Face_Main"] == "head"
+    assert slots_by_name["AC_Body"] == "body"
+
+    # Source .blend files remain untouched
+    assert (base.stat().st_mtime_ns, base.stat().st_size) == before_base
+    assert (part.stat().st_mtime_ns, part.stat().st_size) == before_part

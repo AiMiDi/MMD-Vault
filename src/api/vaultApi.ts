@@ -10,6 +10,8 @@ function loadWave3DemoData() {
 }
 import type {
   AppSettings,
+  AssemblyConsistencyReport,
+  AssemblyRecipeV1,
   AssetAvailability,
   AssetGraphResponse,
   AssetRecord,
@@ -96,6 +98,8 @@ import type {
   NasTestResponse,
   OutboxEntry,
   PartItem,
+  PartSlotDefinition,
+  PartSlotRegistryResponse,
   PmxDiffReport,
   PmxQuickStats,
   Preview3dResponse,
@@ -148,6 +152,7 @@ import type {
   VariantSummary,
   VaultStats,
   VaultVerifyResponse,
+  VerifyAssemblyRequest,
   VersionCompareResponse,
   VersionFile,
   VersionRecord,
@@ -160,6 +165,11 @@ import type {
   WorkspaceSubmitResponse,
   WorkspaceSummary,
 } from '../types/models';
+import {
+  DEFAULT_PART_SLOTS,
+  ensurePartSlotRegistry,
+  normalizePartSlotDefinition,
+} from '../utils/partSlots';
 
 declare global {
   interface Window {
@@ -242,6 +252,10 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supportsHistoryPrune: false,
   supportsCommitVerify: false,
   supportsBranchCompose: false,
+  supportsCustomPartSlots: false,
+  supportsAssemblyRecipes: false,
+  supportsExactPmxRestore: false,
+  supportsCompositionSync: false,
 };
 
 export type DataSourceMode = 'local' | 'nas';
@@ -1627,6 +1641,10 @@ export const vaultApi = {
         supportsBranchCompose: Boolean(data.supportsBranchCompose ?? false),
         supportsExportShadow: Boolean(data.supportsExportShadow ?? false),
         supportsGlbPreviewSidecar: Boolean(data.supportsGlbPreviewSidecar ?? false),
+        supportsCustomPartSlots: Boolean(data.supportsCustomPartSlots ?? false),
+        supportsAssemblyRecipes: Boolean(data.supportsAssemblyRecipes ?? false),
+        supportsExactPmxRestore: Boolean(data.supportsExactPmxRestore ?? false),
+        supportsCompositionSync: Boolean(data.supportsCompositionSync ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1928,6 +1946,12 @@ export const vaultApi = {
       newBaseCommitId: data.newBaseCommitId ? String(data.newBaseCommitId) : null,
       newBaseLabel: data.newBaseLabel ? String(data.newBaseLabel) : null,
       effectiveComposeMode: normalizeComposeMode(data.effectiveComposeMode),
+      effectiveRecipe:
+        data.effectiveRecipe && typeof data.effectiveRecipe === 'object'
+          ? (data.effectiveRecipe as AssemblyRecipeV1)
+          : null,
+      exactRestoreEligible:
+        typeof data.exactRestoreEligible === 'boolean' ? data.exactRestoreEligible : undefined,
       canSync: Boolean(data.canSync ?? true),
       requiresDesktopRebuild: Boolean(data.requiresDesktopRebuild ?? false),
       driftStatus: data.driftStatus ? normalizeDriftStatus(data.driftStatus) : undefined,
@@ -1981,6 +2005,15 @@ export const vaultApi = {
       cascadedOutcomes: Array.isArray(data.cascadedOutcomes)
         ? data.cascadedOutcomes.map((c) => normalizePropagateOutcome(c as Record<string, unknown>))
         : [],
+      exactRestoreAttempted: Boolean(data.exactRestoreAttempted ?? false),
+      exactRestoreVerified: Boolean(data.exactRestoreVerified ?? false),
+      sourceBlake3: data.sourceBlake3 ? String(data.sourceBlake3) : null,
+      outputBlake3: data.outputBlake3 ? String(data.outputBlake3) : null,
+      fallbackReason: data.fallbackReason ? String(data.fallbackReason) : null,
+      consistencyReport:
+        data.consistencyReport && typeof data.consistencyReport === 'object'
+          ? (data.consistencyReport as AssemblyConsistencyReport)
+          : null,
     };
   },
 
@@ -2748,8 +2781,107 @@ export const vaultApi = {
   },
 
   // ===========================================================================
-  // M4: Parts Wardrobe Indexing, Bindings & L2 Extraction
+  // M4: Parts Wardrobe Indexing, Dynamic Slot Registry, Bindings & L2 Extraction
   // ===========================================================================
+
+  async getPartSlots(): Promise<PartSlotRegistryResponse> {
+    try {
+      const data = await callBackend<Record<string, unknown>>(
+        'get_part_slots_v2',
+        undefined,
+        'GET',
+        '/api/v2/parts/slots',
+      );
+      const rawSlots = Array.isArray(data?.slots)
+        ? data.slots.map((s) => normalizePartSlotDefinition(s as Record<string, unknown>))
+        : [];
+      const rawDefaults = Array.isArray(data?.defaults)
+        ? data.defaults.map((s) => normalizePartSlotDefinition(s as Record<string, unknown>))
+        : DEFAULT_PART_SLOTS.map((s) => ({ ...s, keywords: [...s.keywords] }));
+      return {
+        slots: ensurePartSlotRegistry(rawSlots),
+        defaults: rawDefaults.length > 0 ? rawDefaults : DEFAULT_PART_SLOTS,
+      };
+    } catch (err) {
+      if (
+        err instanceof ApiHttpError &&
+        (err.status === 404 || err.status === 405 || err.status === 501)
+      ) {
+        const defaults = DEFAULT_PART_SLOTS.map((s) => ({ ...s, keywords: [...s.keywords] }));
+        return { slots: defaults, defaults };
+      }
+      throw err;
+    }
+  },
+
+  async savePartSlots(slots: PartSlotDefinition[]): Promise<PartSlotRegistryResponse> {
+    const payload = { slots };
+    const data = await callBackend<Record<string, unknown>>(
+      'save_part_slots_v2',
+      { request: payload },
+      'PUT',
+      '/api/v2/parts/slots',
+      payload,
+    );
+    const rawSlots = Array.isArray(data?.slots)
+      ? data.slots.map((s) => normalizePartSlotDefinition(s as Record<string, unknown>))
+      : slots;
+    const rawDefaults = Array.isArray(data?.defaults)
+      ? data.defaults.map((s) => normalizePartSlotDefinition(s as Record<string, unknown>))
+      : DEFAULT_PART_SLOTS.map((s) => ({ ...s, keywords: [...s.keywords] }));
+    return {
+      slots: ensurePartSlotRegistry(rawSlots),
+      defaults: rawDefaults.length > 0 ? rawDefaults : DEFAULT_PART_SLOTS,
+    };
+  },
+
+  async verifyCommitAssembly(
+    commitId: string,
+    req: VerifyAssemblyRequest = {},
+  ): Promise<AssemblyConsistencyReport> {
+    const data = await callBackend<Record<string, unknown>>(
+      'verify_commit_assembly_v2',
+      { commitId, request: req },
+      'POST',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/verify-assembly`,
+      req,
+    );
+    return {
+      schemaVersion: Number(data.schemaVersion ?? 1),
+      passed: Boolean(data.passed ?? data.ok ?? false),
+      engine: String(data.engine ?? 'blender-consistency-v1'),
+      blenderVersion: data.blenderVersion ? String(data.blenderVersion) : null,
+      blendPath: data.blendPath ? String(data.blendPath) : null,
+      summary:
+        data.summary && typeof data.summary === 'object'
+          ? (data.summary as AssemblyConsistencyReport['summary'])
+          : null,
+      meshes: Array.isArray(data.meshes)
+        ? (data.meshes as AssemblyConsistencyReport['meshes'])
+        : [],
+      driversChecked: Number(data.driversChecked ?? 0),
+      brokenDrivers: Array.isArray(data.brokenDrivers)
+        ? (data.brokenDrivers as AssemblyConsistencyReport['brokenDrivers'])
+        : [],
+      shapeKeyErrors: Array.isArray(data.shapeKeyErrors)
+        ? (data.shapeKeyErrors as AssemblyConsistencyReport['shapeKeyErrors'])
+        : [],
+      poseChecks: Array.isArray(data.poseChecks)
+        ? (data.poseChecks as AssemblyConsistencyReport['poseChecks'])
+        : [],
+      referenceParity:
+        data.referenceParity && typeof data.referenceParity === 'object'
+          ? (data.referenceParity as AssemblyConsistencyReport['referenceParity'])
+          : null,
+      missingObjects: Array.isArray(data.missingObjects) ? data.missingObjects.map(String) : [],
+      missingImages: Array.isArray(data.missingImages) ? data.missingImages.map(String) : [],
+      missingLibraries: Array.isArray(data.missingLibraries)
+        ? data.missingLibraries.map(String)
+        : [],
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      errors: Array.isArray(data.errors) ? data.errors.map(String) : [],
+    };
+  },
 
   async indexParts(req: IndexPartsRequest): Promise<IndexPartsResponse> {
     const data = await callBackend<Record<string, unknown>>(
@@ -3099,6 +3231,15 @@ export const vaultApi = {
           warnings: Array.isArray(rawReport.warnings) ? rawReport.warnings.map(String) : [],
           errors: Array.isArray(rawReport.errors) ? rawReport.errors.map(String) : [],
           physicsVerified: Boolean(rawReport.physicsVerified ?? false),
+          exactRestoreAttempted: Boolean(rawReport.exactRestoreAttempted ?? false),
+          exactRestoreVerified: Boolean(rawReport.exactRestoreVerified ?? false),
+          sourceBlake3: rawReport.sourceBlake3 ? String(rawReport.sourceBlake3) : null,
+          outputBlake3: rawReport.outputBlake3 ? String(rawReport.outputBlake3) : null,
+          fallbackReason: rawReport.fallbackReason ? String(rawReport.fallbackReason) : null,
+          consistencyReport:
+            rawReport.consistencyReport && typeof rawReport.consistencyReport === 'object'
+              ? (rawReport.consistencyReport as AssemblyConsistencyReport)
+              : null,
         }
       : null;
 
@@ -3864,6 +4005,10 @@ function normalizeBranchCompositionSummary(o: Record<string, unknown>): BranchCo
     branchRole: normalizeBranchRole(o.branchRole),
     autoSync: Boolean(o.autoSync ?? false),
     preserveLocalOverlays: o.preserveLocalOverlays !== false,
+    recipe:
+      o.recipe && typeof o.recipe === 'object'
+        ? (o.recipe as AssemblyRecipeV1)
+        : null,
     driftStatus: normalizeDriftStatus(o.driftStatus),
     outdatedSlots: Array.isArray(o.outdatedSlots) ? o.outdatedSlots.map(String) : [],
     lastSyncStatus: String(o.lastSyncStatus ?? 'idle'),
