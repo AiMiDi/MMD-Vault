@@ -320,6 +320,58 @@ def _mesh_driver_inputs(objects):
                             yield source, target.data_path
 
 
+def _key_inputs(obj):
+    for owner in (obj, obj.data, getattr(obj.data, "shape_keys", None)):
+        anim = getattr(owner, "animation_data", None)
+        for curve in getattr(anim, "drivers", ()):
+            for var in curve.driver.variables:
+                for target in var.targets:
+                    if target.id_type == "KEY":
+                        yield target
+
+
+def _remember_key_sources(keep):
+    """A Key datablock loses its mesh owner when a controller is excluded."""
+    sources = {}
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and obj.data.shape_keys:
+            sources.setdefault(obj.data.shape_keys, []).append(obj)
+    for obj in keep:
+        if obj.type != "MESH":
+            continue
+        names = []
+        for target in _key_inputs(obj):
+            owners = sources.get(target.id, [])
+            if owners and not any(o in keep for o in owners):
+                if len(owners) != 1:
+                    raise ValueError(f"Ambiguous external shape key owner for {obj.name}")
+                names.append(owners[0].name)
+            else:
+                names.append("")
+        if any(names):
+            obj["_mv_key_sources_v1"] = json.dumps(names)
+
+
+def _restore_key_sources(obj, base_by_name):
+    raw = obj.get("_mv_key_sources_v1")
+    if not raw:
+        return
+    names = json.loads(raw)
+    targets = list(_key_inputs(obj))
+    if not isinstance(names, list) or len(names) != len(targets):
+        raise ValueError(f"Shape key driver layout changed on {obj.name}")
+    for name, target in zip(names, targets):
+        if not name:
+            continue
+        base = base_by_name.get(name)
+        keys = base.data.shape_keys if base else None
+        if not keys:
+            raise ValueError(f"Missing base shape keys on {name!r}")
+        keys.path_resolve(target.data_path)
+        target.id = keys
+    del obj["_mv_key_sources_v1"]
+
+
 def _cmd_extract(args: argparse.Namespace) -> int:
     requested = [s.strip() for s in args.objects.split(",") if s.strip()]
     if not requested:
@@ -362,6 +414,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             obj.parent = None
             obj.matrix_world = saved_world[obj.name]
 
+    _remember_key_sources(keep_objs)
     # Remove all non-kept objects (in memory only)
     for obj in list(bpy.data.objects):
         if obj not in keep_objs:
@@ -556,9 +609,17 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 discarded_helpers.append(obj)
 
         part_mesh_entries: List[Dict[str, Any]] = []
+        rebound_rigs = set()
         used_appended_armatures: Set["bpy.types.Object"] = set()
 
         for obj in kept_part_meshes:
+            try:
+                _restore_key_sources(obj, base_by_name)
+            except (TypeError, ValueError) as exc:
+                print("MV_ASSEMBLY_RESULT:" + json.dumps({
+                    "ok": False, "errorCode": "KEY_SOURCE_MISMATCH", "error": str(exc),
+                }, ensure_ascii=False), flush=True)
+                return 2
             # Link cleanly into MV_AssembledParts
             if obj.name not in assembled_col.objects:
                 assembled_col.objects.link(obj)
@@ -578,6 +639,8 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
 
             if base_armature is not None and (len(matched) > 0 or len(vg_names) == 0 or part_orig_arm is not None):
                 # Re-bind mesh to base armature cleanly while preserving world transform
+                if part_orig_arm is not None:
+                    rebound_rigs.add(part_orig_arm)
                 world_mat = obj.matrix_world.copy()
                 obj.parent = base_armature
                 try:
@@ -632,6 +695,10 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 pass
         for arm in appended_armatures:
             if arm not in used_appended_armatures:
+                # Modifiers were rebound above. Bone transform drivers and
+                # constraints also need a live ID before the old rig goes away.
+                if arm in rebound_rigs:
+                    arm.user_remap(base_armature)
                 try:
                     bpy.data.objects.remove(arm, do_unlink=True)
                 except Exception:
