@@ -26,6 +26,61 @@ SHIRT_BLEND = ANCHORAGE_BL_DIR / "安克雷奇_偏肩长上衣_正式版1.blend"
 BODY_BLEND = ANCHORAGE_BL_DIR / "安克雷奇_原头素体_正式版1.blend"
 
 
+def test_rebind_mesh_driver_dependency_without_appending_duplicate_body(tmp_path: Path):
+    exe = find_blender_executable()
+    if not exe:
+        pytest.skip("Blender required")
+
+    def run(code, *files):
+        subprocess.run(
+            [exe, "-b", "--factory-startup", "--disable-autoexec", *map(str, files),
+             "--python-exit-code", "1", "--python-expr", code],
+            cwd=tmp_path, check=True, capture_output=True, timeout=90,
+        )
+
+    run("""
+import bpy, os
+body = bpy.data.objects['Cube']
+body.name = 'Body.001'
+def save(name):
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(name), copy=True)
+save('missing.blend')
+body['enabled'] = 1
+save('base.blend')
+bpy.ops.mesh.primitive_plane_add()
+part = bpy.context.object
+part.name = 'Ribbon'
+driver = part.driver_add('hide_render').driver
+var = driver.variables.new()
+var.name = 'flag'
+var.targets[0].id = body
+var.targets[0].data_path = '["enabled"]'
+driver.expression = '1-flag'
+save('source.blend')
+""")
+    part = tmp_path / "part.blend"
+    dst = tmp_path / "assembled.blend"
+    result = extract_blend_part(tmp_path / "source.blend", part, ["Ribbon"], blender_exe=exe)
+    assert result["ok"], result
+    failed = assemble_blend(tmp_path / "missing.blend", [part], dst, blender_exe=exe)
+    assert failed["errorCode"] == "DRIVER_SOURCE_MISMATCH", failed
+    assert not dst.exists()
+    result = assemble_blend(tmp_path / "base.blend", [part], dst, blender_exe=exe)
+    assert result["ok"] and result["verified"], result
+    run("""
+import bpy
+meshes = {o.name for o in bpy.context.scene.objects if o.type == 'MESH'}
+assert meshes == {'Body.001', 'Ribbon'}, meshes
+base = bpy.data.objects['Body.001']
+part = bpy.data.objects['Ribbon']
+for state in (0, 1):
+    base['enabled'] = state
+    base.update_tag()
+    bpy.context.view_layer.update()
+    assert part.hide_render == (not state)
+""", dst)
+
+
 def test_glb_and_assembly_commands_always_pass_safety_flags(tmp_path: Path):
     src = tmp_path / "base.blend"
     part = tmp_path / "part.blend"

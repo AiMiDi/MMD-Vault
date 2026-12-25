@@ -304,6 +304,22 @@ def _cleanup_empty_collections(root_col: "bpy.types.Collection") -> None:
                     pass
 
 
+_DRIVER_SOURCE = "_mv_driver_source_v1"
+
+
+def _mesh_driver_inputs(objects):
+    """Object-valued driver inputs, including those on shape keys."""
+    for obj in objects:
+        for owner in (obj, obj.data, getattr(obj.data, "shape_keys", None)):
+            anim = getattr(owner, "animation_data", None)
+            for fc in getattr(anim, "drivers", ()):
+                for var in fc.driver.variables:
+                    for target in var.targets:
+                        source = target.id
+                        if isinstance(source, bpy.types.Object) and source.type == "MESH":
+                            yield source, target.data_path
+
+
 def _cmd_extract(args: argparse.Namespace) -> int:
     requested = [s.strip() for s in args.objects.split(",") if s.strip()]
     if not requested:
@@ -329,6 +345,14 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
     roots = [by_name[name] for name in requested]
     keep_objs = _collect_object_dependencies(roots, include_armature=not args.no_armature)
+    # Blender may rename appended objects. Keep the exact pre-append identity
+    # only for implicit controller meshes, never for explicitly requested parts.
+    for obj in keep_objs:
+        if _DRIVER_SOURCE in obj:
+            del obj[_DRIVER_SOURCE]
+    for source, _ in _mesh_driver_inputs(keep_objs):
+        if source in keep_objs and source not in roots:
+            source[_DRIVER_SOURCE] = source.name
 
     # Preserve world transform for any kept object whose parent is NOT kept
     saved_world: Dict[str, Any] = {}
@@ -476,6 +500,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
     assembled_mesh_names: List[str] = []
     warnings: List[str] = []
 
+    base_by_name = {o.name: o for o in scene.objects if o.type == "MESH"}
     for part_path in part_paths:
         if not os.path.isfile(part_path):
             payload = {
@@ -491,6 +516,33 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
             data_to.objects = list(data_from.objects)
 
         appended_objs = [o for o in bpy.data.objects if o not in before_objs]
+        # A driver dependency must not become a second visible copy of the body.
+        # Match against the original base only, never another appended part.
+        inputs = list(_mesh_driver_inputs(appended_objs))
+        for source in list(appended_objs):
+            name = source.get(_DRIVER_SOURCE)
+            if not isinstance(name, str) or source.type != "MESH":
+                continue
+            paths = [path for obj, path in inputs if obj == source]
+            if not paths:
+                continue
+            base = base_by_name.get(name)
+            try:
+                if base is None:
+                    raise ValueError("missing base mesh")
+                for path in paths:
+                    if path:
+                        base.path_resolve(path)
+            except (ValueError, TypeError) as exc:
+                print("MV_ASSEMBLY_RESULT:" + json.dumps({
+                    "ok": False, "errorCode": "DRIVER_SOURCE_MISMATCH",
+                    "error": f"Cannot bind part driver to base mesh {name!r}: {exc}",
+                }, ensure_ascii=False), flush=True)
+                return 2
+            source.user_remap(base)
+            appended_objs.remove(source)
+            bpy.data.objects.remove(source, do_unlink=True)
+            inputs = list(_mesh_driver_inputs(appended_objs))
         kept_part_meshes: List["bpy.types.Object"] = []
         appended_armatures: List["bpy.types.Object"] = []
         discarded_helpers: List["bpy.types.Object"] = []
