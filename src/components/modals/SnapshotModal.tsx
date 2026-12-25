@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   CreateVersionRequest,
+  DependentBranchSummary,
   VariantDetailResponse,
   VariantSummary,
   VersionFile,
@@ -35,6 +36,7 @@ interface SnapshotModalProps {
   variant: VariantSummary | null;
   detail: VariantDetailResponse | null;
   branchHeads?: Record<string, string>;
+  dependentBranches?: DependentBranchSummary[];
   defaultBranchName?: string;
   headConflict?: HeadConflictState | null;
   onRefreshHead?: () => Promise<void>;
@@ -62,6 +64,7 @@ export function SnapshotModal({
   variant,
   detail,
   branchHeads = {},
+  dependentBranches = [],
   defaultBranchName,
   headConflict = null,
   onRefreshHead,
@@ -78,6 +81,8 @@ export function SnapshotModal({
   const [message, setMessage] = useState('');
   const [isRelease, setIsRelease] = useState(false);
   const [pushToNas, setPushToNas] = useState(false);
+  const [autoPropagateDependents, setAutoPropagateDependents] = useState(true);
+  const [autoIndexParts, setAutoIndexParts] = useState(true);
   const [idempotencyKey, setIdempotencyKey] = useState('');
   const [refreshingHead, setRefreshingHead] = useState(false);
 
@@ -103,6 +108,8 @@ export function SnapshotModal({
     setMessage('');
     setIsRelease(false);
     setPushToNas(nasConfigured && defaultAutoPushToNas);
+    setAutoPropagateDependents(true);
+    setAutoIndexParts(true);
     setIdempotencyKey(makeIdempotencyKey());
   }, [open, variant?.id, defaultBranchName, nasConfigured, defaultAutoPushToNas]);
 
@@ -130,6 +137,12 @@ export function SnapshotModal({
 
   const changedCount = filePreview.filter((i) => i.state !== 'unchanged').length;
   const totalSize = filePreview.reduce((s, i) => s + i.file.rawSize, 0);
+  const targetBranchKey = branchName.trim() || 'main';
+  const branchDependents = useMemo(
+    () => dependentBranches.filter((d) => d.baseBranchName === targetBranchKey),
+    [dependentBranches, targetBranchKey],
+  );
+  const autoSyncDepCount = branchDependents.filter((d) => d.autoSync).length;
 
   const handleBranchPick = (b: string) => {
     setBranchName(b);
@@ -164,6 +177,8 @@ export function SnapshotModal({
         branchName: branchName.trim() || 'main',
         message: message.trim() || `快照 ${versionLabel.trim() || '新版本'}`,
         isRelease,
+        autoPropagateDependents: branchDependents.length > 0 ? autoPropagateDependents : undefined,
+        autoIndexParts,
       },
       {
         pushToNas: nasConfigured && pushToNas,
@@ -317,6 +332,52 @@ export function SnapshotModal({
             className="w-full p-3 rounded-lg bg-[#0F1218] border border-[#2A3140] text-[12.5px] text-white placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF] resize-none"
           />
         </div>
+
+        {/* Dependent derivative branch impact banner */}
+        {branchDependents.length > 0 && (
+          <div
+            data-testid="snapshot-dependents-banner"
+            className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/35 space-y-2"
+          >
+            <div className="text-[12px] font-semibold text-emerald-200 flex items-center gap-1.5">
+              <GitBranch className="w-3.5 h-3.5 text-emerald-400" />
+              <span>
+                将影响 {branchDependents.length} 个派生分支（{autoSyncDepCount} 个自动跟随）
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {branchDependents.map((d) => (
+                <span
+                  key={d.compositionId}
+                  className="px-1.5 py-0.5 rounded bg-[#0F1814] border border-emerald-500/30 font-mono-num text-[10.5px] text-emerald-200"
+                >
+                  {d.branchName}
+                  {d.autoSync ? ' · 自动' : ''}
+                </span>
+              ))}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5 text-[11.5px] text-emerald-100/90">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoPropagateDependents}
+                  onChange={(e) => setAutoPropagateDependents(e.target.checked)}
+                  className="accent-emerald-400 cursor-pointer"
+                />
+                <span>提交后自动同步跟随分支</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoIndexParts}
+                  onChange={(e) => setAutoIndexParts(e.target.checked)}
+                  className="accent-emerald-400 cursor-pointer"
+                />
+                <span>同步索引 PMX 部件</span>
+              </label>
+            </div>
+          </div>
+        )}
 
         {/* Release Toggle */}
         <label className="flex items-center justify-between p-3 rounded-xl bg-[#10141C] border border-[#252C3A] cursor-pointer hover:border-[#364054] transition">

@@ -15,6 +15,7 @@ import {
   type DataSourceMode,
 } from './api/vaultApi';
 import { compareCovers, coverKey, coverPaths, groupCharacters, loadCoverChoices } from './utils/gallery';
+import { buildOutfitDerivedBranchInput } from './utils/branchCompose';
 import { legacyTrackIndex, localPairings } from './preview/media';
 import { AuthGate } from './components/AuthGate';
 import { BottomDock } from './components/BottomDock';
@@ -34,6 +35,7 @@ import { TopHeader, type MainViewKey } from './components/TopHeader';
 import { VersionInspector } from './components/VersionInspector';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { AccountSecurityModal } from './components/modals/AccountSecurityModal';
+import { BranchSyncModal, type BranchSyncModalTab } from './components/modals/BranchSyncModal';
 import { CompareModal } from './components/modals/CompareModal';
 import {
   buildChoicesFromManifest,
@@ -71,6 +73,9 @@ import type {
   AuthStatusResponse,
   BuildAssemblyRequest,
   BuildAssemblyResponse,
+  BranchCompositionSummary,
+  BranchSyncExecuteRequest,
+  BranchSyncPreviewRequest,
   CapabilitiesV2,
   CardSizeKey,
   CategoryRecord,
@@ -78,6 +83,7 @@ import type {
   CompatibilityPreviewRequest,
   CreateAdaptationRequest,
   CreateCategoryRequest,
+  CreateCommitV2Result,
   CreateRefRequest,
   CreateReferenceRequest,
   CreateReferenceVersionRequest,
@@ -110,6 +116,7 @@ import type {
   RestorePlanRequest,
   RestoreReferenceVersionRequest,
   SaveAssemblyRequest,
+  SavedAssemblySummary,
   SaveMediaTracksRequest,
   SortKey,
   StorageStatsResponse,
@@ -119,6 +126,7 @@ import type {
   UpdateReferenceRequest,
   UpdateReferenceVersionRequest,
   UploadReferenceImageOptions,
+  UpsertBranchCompositionInput,
   VariantDetailResponse,
   VariantSummary,
   VaultVerifyResponse,
@@ -308,7 +316,19 @@ export function App() {
   const [activeJob, setActiveJob] = useState<JobStatusRecord | null>(null);
   const [lastBuildResult, setLastBuildResult] = useState<BuildAssemblyResponse | null>(null);
   const [outfitPreview3d, setOutfitPreview3d] = useState<Preview3dResponse | null>(null);
+  const [savedAssemblies, setSavedAssemblies] = useState<SavedAssemblySummary[]>([]);
+  const [savedAssembliesLoading, setSavedAssembliesLoading] = useState(false);
   const jobPollTimerRef = useRef<number | null>(null);
+
+  const [branchSyncModal, setBranchSyncModal] = useState<{
+    open: boolean;
+    tab: BranchSyncModalTab;
+    composition: BranchCompositionSummary | null;
+    targetBranchName?: string;
+  }>({ open: false, tab: 'sync', composition: null });
+  const [branchModalInitMode, setBranchModalInitMode] = useState<'plain' | 'composed'>('plain');
+  const [branchModalPreselectedPart, setBranchModalPreselectedPart] = useState<PartItem | null>(null);
+  const [propagatingSync, setPropagatingSync] = useState(false);
 
   // Navigation, search, filter, sort
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
@@ -1458,6 +1478,8 @@ export function App() {
             message: req.message,
             versionLabel: req.versionLabel,
             isRelease: req.isRelease,
+            autoPropagateDependents: req.autoPropagateDependents,
+            autoIndexParts: req.autoIndexParts,
           })
         : await vaultApi.createVersion(selectedVariant.id, req);
 
@@ -1466,10 +1488,15 @@ export function App() {
       await loadLibraryAndSettings(true);
       await loadVariantDetail(selectedVariant);
       setSelectedVersionId(created.id);
+      const prop = v2Enabled ? ((created as CreateCommitV2Result).propagationSummary ?? null) : null;
+      const propNote =
+        prop && prop.totalDependents > 0
+          ? ` · 派生同步：成功 ${prop.syncedCount}，冲突 ${prop.conflictCount}，待桌面重建 ${prop.needsDesktopCount}`
+          : '';
       pushToast(
         'success',
         `快照 ${created.versionLabel} 创建成功`,
-        `${created.fileCount} 个文件已通过 BLAKE3 去重归档`,
+        `${created.fileCount} 个文件已通过 BLAKE3 去重归档${propNote}`,
       );
       if (opts.pushToNas && settings.remoteVaultUrl?.trim()) {
         await handlePushVersionToNas(created);
@@ -2561,6 +2588,234 @@ export function App() {
     }
   }, [offlineDemo, selectedCommit, loadParts, pushToast]);
 
+  const handleIndexSpecificCommitParts = useCallback(
+    async (commitId: string, label?: string) => {
+      if (!commitId) return;
+      if (offlineDemo) {
+        setParts(vaultApi.demo.parts());
+        pushToast('success', `离线演示：已索引 ${label || commitId} 的部件清单`);
+        return;
+      }
+      setPartsIndexing(true);
+      try {
+        const res = await vaultApi.indexParts({
+          commitId,
+          includeBlend: true,
+        });
+        await loadParts();
+        pushToast(
+          'success',
+          `部件索引完成（${res.indexedCount} 项）`,
+          `${label ? `${label} · ` : ''}保留纠偏 ${res.preservedBindings} 项，待复核 ${res.needsRebindCount} 项`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '索引部件失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setPartsIndexing(false);
+      }
+    },
+    [offlineDemo, loadParts, pushToast],
+  );
+
+  // ---------- Composable Derivative Branches & Auto-Propagation ----------
+
+  const loadSavedAssemblies = useCallback(async () => {
+    if (offlineDemo) {
+      setSavedAssemblies(vaultApi.demo.savedAssemblies());
+      return;
+    }
+    setSavedAssembliesLoading(true);
+    try {
+      const list = await vaultApi.listSavedAssemblies();
+      setSavedAssemblies(list);
+    } catch (err) {
+      pushToast(
+        'error',
+        '加载已保存搭配失败',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setSavedAssembliesLoading(false);
+    }
+  }, [offlineDemo, pushToast]);
+
+  const handleUpsertBranchComposition = useCallback(
+    async (targetAssetId: string, req: UpsertBranchCompositionInput) => {
+      if (offlineDemo) {
+        pushToast('success', `离线演示：已配置派生分支 ${req.branchName}`);
+        return undefined;
+      }
+      try {
+        const saved = await vaultApi.upsertBranchComposition(targetAssetId, req);
+        if (selectedVariant && (selectedVariant.assetId || selectedVariant.id) === targetAssetId) {
+          await loadVariantDetail(selectedVariant);
+        }
+        await loadLibraryAndSettings(true);
+        pushToast('success', `已保存派生分支 ${saved.branchName}`, `跟踪上游 ${saved.baseBranchName}`);
+        return saved;
+      } catch (err) {
+        pushToast(
+          'error',
+          `保存派生分支 ${req.branchName} 失败`,
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      }
+    },
+    [offlineDemo, selectedVariant, loadVariantDetail, loadLibraryAndSettings, pushToast],
+  );
+
+  const handleDeleteBranchComposition = useCallback(
+    async (compositionId: string) => {
+      if (!selectedVariant) return;
+      if (offlineDemo) {
+        pushToast('info', '离线演示：已解除分支派生绑定');
+        return;
+      }
+      try {
+        await vaultApi.deleteBranchComposition(activeAssetId || selectedVariant.id, compositionId);
+        await loadVariantDetail(selectedVariant);
+        pushToast('info', '已解除分支派生绑定', '分支指针与历史提交已完整保留');
+      } catch (err) {
+        pushToast(
+          'error',
+          '解除分支派生绑定失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      }
+    },
+    [offlineDemo, selectedVariant, activeAssetId, loadVariantDetail, pushToast],
+  );
+
+  const handlePreviewBranchSync = useCallback(
+    async (compositionId: string, req: BranchSyncPreviewRequest = {}) => {
+      if (offlineDemo) {
+        pushToast('info', '离线演示模式', '演示模式下无法连接后端计算真实同步差异');
+        return {
+          compositionId,
+          assetId: activeAssetId || selectedVariant?.id || 'demo',
+          branchName: 'demo',
+          baseAssetId: activeAssetId || selectedVariant?.id || 'demo',
+          baseBranchName: 'main',
+          effectiveComposeMode: req.overrideComposeMode ?? 'auto',
+          canSync: false,
+          requiresDesktopRebuild: false,
+          fileChanges: [],
+          conflicts: [],
+          slotUpdates: [],
+          warnings: ['离线演示模式：跳过真实后端同步预览'],
+        };
+      }
+      return await vaultApi.previewBranchSync(compositionId, req);
+    },
+    [offlineDemo, activeAssetId, selectedVariant?.id, pushToast],
+  );
+
+  const handleExecuteBranchSync = useCallback(
+    async (compositionId: string, req: BranchSyncExecuteRequest) => {
+      if (offlineDemo) {
+        pushToast('info', '离线演示：已模拟执行分支同步', '演示模式不会写入真实仓库');
+        return {
+          compositionId,
+          branchName: 'demo',
+          status: 'demo',
+          warnings: ['离线演示模式：未写入真实仓库'],
+          message: '离线演示模式：未修改仓库数据',
+        };
+      }
+      try {
+        const res = await vaultApi.executeBranchSync(compositionId, req);
+        if (selectedVariant) {
+          await loadVariantDetail(selectedVariant);
+        }
+        await loadLibraryAndSettings(true);
+        pushToast(
+          res.status === 'conflict' ? 'info' : 'success',
+          `分支 ${res.branchName} 同步：${res.status}`,
+          res.message || (res.commit?.versionLabel ? `已生成 ${res.commit.versionLabel}` : undefined),
+        );
+        return res;
+      } catch (err) {
+        pushToast(
+          'error',
+          '执行分支同步失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      }
+    },
+    [offlineDemo, selectedVariant, loadVariantDetail, loadLibraryAndSettings, pushToast],
+  );
+
+  const handlePropagateBranchSync = useCallback(
+    async (baseBranchName: string) => {
+      if (!selectedVariant) return;
+      if (offlineDemo) {
+        pushToast('info', '离线演示：已跳过真实批量同步', '连接本地或 NAS 后端后可执行下游同步');
+        return;
+      }
+      setPropagatingSync(true);
+      try {
+        const res = await vaultApi.propagateBranchSync(activeAssetId || selectedVariant.id, {
+          baseBranchName,
+        });
+        await loadVariantDetail(selectedVariant);
+        await loadLibraryAndSettings(true);
+        pushToast(
+          res.conflictCount > 0 || res.errorCount > 0 ? 'info' : 'success',
+          `批量同步完成（${res.syncedCount}/${res.totalDependents}）`,
+          `跳过 ${res.skippedCount} · 冲突 ${res.conflictCount} · 待桌面重建 ${res.needsDesktopCount}`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '批量同步派生分支失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setPropagatingSync(false);
+      }
+    },
+    [offlineDemo, selectedVariant, activeAssetId, loadVariantDetail, loadLibraryAndSettings, pushToast],
+  );
+
+  const handleCreateDerivedBranchFromPart = useCallback(
+    (part: PartItem) => {
+      if (!selectedCommit) {
+        pushToast('info', '请先在资产库选择一个基线角色版本');
+        return;
+      }
+      setBranchModalInitMode('composed');
+      setBranchModalPreselectedPart(part);
+      setBranchModalCommit(selectedCommit);
+      if (parts.length === 0) void loadParts();
+    },
+    [selectedCommit, parts.length, loadParts, pushToast],
+  );
+
+  const handleSaveOutfitAsDerivedBranch = useCallback(
+    async (targetAssetId: string, branchName: string, slotsToBind: AssemblySlotInput[]) => {
+      let req: UpsertBranchCompositionInput;
+      try {
+        req = buildOutfitDerivedBranchInput(targetAssetId, branchName, slotsToBind);
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存为派生分支失败',
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      }
+      await handleUpsertBranchComposition(targetAssetId, req);
+    },
+    [handleUpsertBranchComposition, pushToast],
+  );
+
   const handleUpdatePartBinding = useCallback(
     async (partId: string, req: UpdatePartBindingRequest) => {
       if (offlineDemo) {
@@ -2946,6 +3201,8 @@ export function App() {
         slot: part.slot,
         assetId: part.partAssetId || part.assetId,
         commitId: part.partCommitId || part.commitId,
+        occurrenceId: part.occurrenceId ?? (part.partAssetId ? null : part.id),
+        partAssetId: part.partAssetId ?? null,
         assetName: part.displayName || part.name,
         versionLabel: part.versionLabel,
         characterName: part.characterName,
@@ -2957,14 +3214,15 @@ export function App() {
           : [...outfitSlots.filter((s) => s.slot !== part.slot), slotItem];
       setOutfitSlots(nextSlots);
       setActiveView('outfit');
+      const allowBlend = offlineDemo || capabilities.supportsBlendAssembly !== false;
       void handleResolveAssembly({
         name: '自定义换装搭配',
         slots: nextSlots,
-        requestedOutputs: ['sources', 'pmx', 'blend'],
+        requestedOutputs: allowBlend ? ['sources', 'pmx', 'blend'] : ['sources', 'pmx'],
       });
       pushToast('info', `已将「${part.displayName || part.name}」加入换装搭配`);
     },
-    [outfitSlots, handleResolveAssembly, pushToast],
+    [outfitSlots, offlineDemo, capabilities.supportsBlendAssembly, handleResolveAssembly, pushToast],
   );
 
   const handleSaveAssembly = useCallback(
@@ -2981,6 +3239,7 @@ export function App() {
       try {
         const res = await vaultApi.saveAssembly(req);
         await loadLibraryAndSettings(true);
+        await loadSavedAssemblies();
         pushToast(
           'success',
           `已保存${res.kind === 'scene' ? '演出工程' : '换装搭配'} (${res.versionLabel})`,
@@ -3654,6 +3913,7 @@ export function App() {
       }
     } else if (activeView === 'outfit') {
       if (parts.length === 0) void loadParts();
+      if (savedAssemblies.length === 0) void loadSavedAssemblies();
       if (!mediaData) {
         const preferredId = selectedMediaAssetId ?? mediaAssets[0]?.id;
         const key = preferredId || '__auto__';
@@ -3673,6 +3933,29 @@ export function App() {
     loadParts,
     loadMediaTracks,
   ]);
+
+  const indexableCommitOptions = useMemo(() => {
+    return allVariants
+      .filter((v) => Boolean(v.activeVersionId) && v.fileCounts.pmx + v.fileCounts.blend > 0)
+      .map((v) => ({
+        assetId: v.assetId || v.id,
+        assetName: v.name,
+        commitId: v.activeVersionId!,
+        versionLabel: v.currentVersionLabel || 'HEAD',
+      }));
+  }, [allVariants]);
+
+  const targetCharacterAssetOptions = useMemo(() => {
+    return allVariants
+      .filter((v) => {
+        const kind = (v.assetKind || 'model').toLowerCase();
+        return kind === 'model' || kind === 'character';
+      })
+      .map((v) => ({
+        assetId: v.assetId || v.id,
+        name: `${v.characterName ? `${v.characterName} / ` : ''}${v.name}`,
+      }));
+  }, [allVariants]);
 
   const selectedAssignedCategoryIds = useMemo(() => {
     if (!selectedVariant) return [];
@@ -3965,11 +4248,14 @@ export function App() {
                 ? `${selectedVariant.name} ${selectedCommit.versionLabel}`
                 : undefined
             }
+            indexableOptions={indexableCommitOptions}
+            onIndexSpecificCommit={(cid, label) => void handleIndexSpecificCommitParts(cid, label)}
             onRefresh={() => void loadParts()}
             onIndexCurrentCommit={() => void handleIndexCurrentCommitParts()}
             onUpdateBinding={handleUpdatePartBinding}
             onExtractPart={handleExtractPart}
             onSendToOutfit={handleSendPartToOutfit}
+            onCreateDerivedBranchFromPart={v2Enabled ? handleCreateDerivedBranchFromPart : undefined}
             onCopiedAiRef={handleCopiedAiRef}
           />
         ) : activeView === 'media' ? (
@@ -4001,6 +4287,15 @@ export function App() {
             lastBuildResult={lastBuildResult}
             preview3d={outfitPreview3d}
             availableTracks={mediaData?.tracks ?? []}
+            savedAssemblies={savedAssemblies}
+            savedAssembliesLoading={savedAssembliesLoading}
+            targetCharacterAssets={targetCharacterAssetOptions}
+            onRefreshSavedAssemblies={() => void loadSavedAssemblies()}
+            onSaveAsDerivedBranch={v2Enabled ? handleSaveOutfitAsDerivedBranch : undefined}
+            onClearSlots={() => {
+              setOutfitSlots([]);
+              setOutfitResolved(null);
+            }}
             onResolve={handleResolveAssembly}
             onSaveAssembly={handleSaveAssembly}
             onBuildAssembly={handleBuildAssembly}
@@ -4199,6 +4494,19 @@ export function App() {
               assignedCategoryIds={selectedAssignedCategoryIds}
               assetKind={selectedAssetKind}
               onSaveAssetCategories={v2Enabled ? handleSaveAssetCategories : undefined}
+              indexedParts={parts}
+              indexingParts={partsIndexing}
+              propagatingSync={propagatingSync}
+              onQuickIndexParts={(commit) => void handleIndexSpecificCommitParts(commit.id, `${selectedVariant.name} ${commit.versionLabel}`)}
+              onOpenBranchSync={(composition, tab) => {
+                if (parts.length === 0) void loadParts();
+                setBranchSyncModal({ open: true, tab, composition });
+              }}
+              onOpenBindBranch={(branchName) => {
+                if (parts.length === 0) void loadParts();
+                setBranchSyncModal({ open: true, tab: 'config', composition: null, targetBranchName: branchName });
+              }}
+              onPropagateBranch={(baseBranchName) => void handlePropagateBranchSync(baseBranchName)}
             />}
           </>
         )}
@@ -4234,6 +4542,7 @@ export function App() {
         variant={selectedVariant}
         detail={variantDetail}
         branchHeads={branchHeads}
+        dependentBranches={assetGraph?.dependentBranches ?? []}
         defaultBranchName={selectedCommit?.branchName}
         headConflict={headConflict}
         onRefreshHead={async () => {
@@ -4256,12 +4565,60 @@ export function App() {
 
       <CreateBranchModal
         open={Boolean(branchModalCommit)}
-        onClose={() => setBranchModalCommit(null)}
+        onClose={() => {
+          setBranchModalCommit(null);
+          setBranchModalInitMode('plain');
+          setBranchModalPreselectedPart(null);
+        }}
         assetName={selectedVariant?.name ?? ''}
         baseCommit={branchModalCommit}
         existingNames={(assetGraph?.refs ?? []).map((r) => r.name)}
+        availableBaseBranches={(assetGraph?.refs ?? [])
+          .filter((r) => r.kind === 'branch')
+          .map((r) => r.name)}
+        parts={parts}
+        preselectedPart={branchModalPreselectedPart}
+        initialMode={branchModalInitMode}
         submitting={branchSubmitting}
         onSubmit={handleCreateRefSubmit}
+        onSubmitComposed={
+          v2Enabled
+            ? async (req) => {
+                setBranchSubmitting(true);
+                try {
+                  await handleUpsertBranchComposition(activeAssetId || selectedVariant?.id || '', req);
+                  setBranchModalCommit(null);
+                  setBranchModalInitMode('plain');
+                  setBranchModalPreselectedPart(null);
+                } finally {
+                  setBranchSubmitting(false);
+                }
+              }
+            : undefined
+        }
+      />
+
+      <BranchSyncModal
+        open={branchSyncModal.open}
+        initialTab={branchSyncModal.tab}
+        onClose={() =>
+          setBranchSyncModal((prev) => ({ ...prev, open: false, composition: null }))
+        }
+        assetId={activeAssetId || selectedVariant?.id || ''}
+        assetName={selectedVariant?.name ?? ''}
+        composition={branchSyncModal.composition}
+        targetBranchName={branchSyncModal.targetBranchName}
+        availableBaseBranches={(assetGraph?.refs ?? [])
+          .filter((r) => r.kind === 'branch')
+          .map((r) => r.name)}
+        parts={parts}
+        supportsBlendAssembly={offlineDemo || capabilities.supportsBlendAssembly !== false}
+        onPreviewSync={handlePreviewBranchSync}
+        onExecuteSync={handleExecuteBranchSync}
+        onSaveComposition={async (req) => {
+          await handleUpsertBranchComposition(activeAssetId || selectedVariant?.id || '', req);
+        }}
+        onDeleteComposition={handleDeleteBranchComposition}
       />
 
       <DownloadModal

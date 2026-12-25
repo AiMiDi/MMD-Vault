@@ -19,6 +19,9 @@ use crate::v2_airef::ResolveAiRefRequest;
 use crate::v2_assemblies::{
     BuildAssemblyRequest, CreateAdaptationRequest, ResolveAssemblyRequest, SaveAssemblyRequest,
 };
+use crate::v2_branch_compose::{
+    ExecuteBranchSyncRequest, PreviewBranchSyncRequest, PropagateBranchSyncRequest,
+};
 use crate::v2_downloads::{
     build_content_disposition, parse_http_byte_range, read_file_slice, DownloadPlanRequest,
     ExecuteDownloadRequest, ExecuteRestoreV2Request, ParsedRange, RestorePlanRequest,
@@ -302,9 +305,31 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             get(handle_v2_get_preview_3d),
         )
         // Wave 3: M7 + M8 + M9 Outfits, Verified L3 Assembly, Adaptations & Jobs
+        .route("/api/v2/assemblies", get(handle_v2_list_saved_assemblies))
         .route("/api/v2/assemblies/resolve", post(handle_v2_resolve_assembly))
         .route("/api/v2/assemblies/save", post(handle_v2_save_assembly))
         .route("/api/v2/assemblies/build", post(handle_v2_build_assembly))
+        // Parts-Driven Composable Branches & Auto-Propagation (slash-safe routes)
+        .route(
+            "/api/v2/assets/:id/branch-compositions",
+            get(handle_v2_list_branch_compositions).put(handle_v2_upsert_branch_composition),
+        )
+        .route(
+            "/api/v2/assets/:id/branch-compositions/:comp_id",
+            delete(handle_v2_delete_branch_composition),
+        )
+        .route(
+            "/api/v2/branch-compositions/:comp_id/preview-sync",
+            post(handle_v2_preview_branch_sync),
+        )
+        .route(
+            "/api/v2/branch-compositions/:comp_id/sync",
+            post(handle_v2_execute_branch_sync),
+        )
+        .route(
+            "/api/v2/assets/:id/propagate-sync",
+            post(handle_v2_propagate_branch_sync),
+        )
         .route("/api/v2/adaptations", post(handle_v2_create_adaptation))
         .route("/api/v2/jobs", get(handle_v2_list_jobs))
         .route("/api/v2/jobs/:id", get(handle_v2_get_job))
@@ -1549,6 +1574,68 @@ async fn handle_v2_cancel_job(
     AxumPath(id): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.cancel_job_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_list_saved_assemblies(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_saved_assemblies_v2()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_list_branch_compositions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.list_branch_compositions_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_upsert_branch_composition(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<vault_core::UpsertBranchCompositionInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.upsert_branch_composition_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_delete_branch_composition(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, comp_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.delete_branch_composition_v2(&id, &comp_id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_preview_branch_sync(
+    State(state): State<Arc<AppState>>,
+    AxumPath(comp_id): AxumPath<String>,
+    body: Option<Json<PreviewBranchSyncRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.preview_branch_sync_v2(&comp_id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_execute_branch_sync(
+    State(state): State<Arc<AppState>>,
+    AxumPath(comp_id): AxumPath<String>,
+    body: Option<Json<ExecuteBranchSyncRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.execute_branch_sync_v2(&comp_id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_propagate_branch_sync(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<PropagateBranchSyncRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.propagate_branch_sync_v2(&id, req)).await?;
     Ok(Json(res))
 }
 

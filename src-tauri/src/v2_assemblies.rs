@@ -21,7 +21,8 @@ use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
     AppSettings, AssemblySlotRecord, CasStore, CommitEntrySource, DependencyRecord, FileRole,
-    JobRecord, MediaTrackRecord, SynthesizedCommitEntry, VaultEngine, VersionFile,
+    JobRecord, MediaTrackRecord, SavedAssemblySummary, SynthesizedCommitEntry, VaultEngine,
+    VersionFile,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -234,7 +235,7 @@ impl From<JobRecord> for JobStatusDto {
     }
 }
 
-fn sanitize_zip_segment(raw: &str) -> String {
+pub(crate) fn sanitize_zip_segment(raw: &str) -> String {
     let s: String = raw
         .trim()
         .chars()
@@ -252,7 +253,7 @@ fn sanitize_zip_segment(raw: &str) -> String {
     }
 }
 
-fn blender_available_on_host(settings: &AppSettings) -> bool {
+pub(crate) fn blender_available_on_host(settings: &AppSettings) -> bool {
     let p = settings.blender_path.trim();
     if !p.is_empty() && Path::new(p).is_file() {
         return true;
@@ -1090,7 +1091,7 @@ fn build_sources_zip(
     })
 }
 
-fn collect_slot_textures(
+pub(crate) fn collect_slot_textures(
     files: &[VersionFile],
     pmx_rel: &str,
 ) -> (HashMap<String, String>, HashMap<String, VersionFile>) {
@@ -1833,6 +1834,137 @@ pub fn create_adaptation_v2(
 // -----------------------------------------------------------------------------
 // Job Listing, Polling & Cancellation
 // -----------------------------------------------------------------------------
+
+pub fn list_saved_assemblies_v2(
+    engine: &VaultEngine,
+) -> Result<Vec<SavedAssemblySummary>, ApiError> {
+    Ok(engine.list_saved_assemblies()?)
+}
+
+pub(crate) struct LoadedPmxSlotForCompose {
+    pub label: String,
+    pub doc: FullPmxDocument,
+    pub tex_hashes: HashMap<String, String>,
+    pub tex_files_ci: HashMap<String, VersionFile>,
+    pub strip_base_materials: Vec<usize>,
+}
+
+pub(crate) struct AssembledPmxForCompose {
+    pub pmx_bytes: Vec<u8>,
+    pub stats: scanner_pmx::pmx::PmxQuickStats,
+    pub final_textures: BTreeMap<String, VersionFile>,
+    pub rewritten_paths: Vec<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub missing_textures: Vec<String>,
+    pub verification: scanner_pmx::pmx_codec::AssemblyVerificationReport,
+}
+
+/// Shared pure-Rust PMX assembly + texture rewrite + independent re-parse helper used by
+/// branch composition sync (`v2_branch_compose.rs`).
+pub(crate) fn assemble_pmx_from_slot_docs(
+    base_doc: &FullPmxDocument,
+    base_tex_hashes: &HashMap<String, String>,
+    base_tex_files_ci: &HashMap<String, VersionFile>,
+    addons_loaded: Vec<LoadedPmxSlotForCompose>,
+    assembly_name: &str,
+    allow_texture_rewrite: bool,
+) -> Result<AssembledPmxForCompose, ApiError> {
+    let mut addons: Vec<PmxAssemblyInput> = Vec::with_capacity(addons_loaded.len());
+    let mut addon_tex_maps: HashMap<String, HashMap<String, VersionFile>> = HashMap::new();
+    for item in addons_loaded {
+        addon_tex_maps.insert(item.label.clone(), item.tex_files_ci);
+        addons.push(PmxAssemblyInput {
+            label: item.label,
+            doc: item.doc,
+            texture_hashes: item.tex_hashes,
+            strip_base_materials: item.strip_base_materials,
+        });
+    }
+
+    let assembled = assemble_pmx_parts_with_options(
+        base_doc,
+        base_tex_hashes,
+        &addons,
+        assembly_name,
+        &PmxAssemblyOptions {
+            allow_texture_rewrite,
+        },
+    )?;
+
+    let mut final_textures: BTreeMap<String, VersionFile> = BTreeMap::new();
+    for t in &base_doc.referenced_textures() {
+        let norm = normalize_pmx_rel_path(t);
+        if let Some(vf) = base_tex_files_ci.get(&norm.to_ascii_lowercase()) {
+            final_textures.insert(norm, vf.clone());
+        }
+    }
+
+    let mut rewrite_lookup: HashMap<(String, String), String> = HashMap::new();
+    let mut rewritten_paths = Vec::new();
+    for rw in &assembled.verification.texture_rewrites {
+        let rewritten = normalize_pmx_rel_path(&rw.rewritten_path);
+        rewritten_paths.push(rewritten.clone());
+        rewrite_lookup.insert(
+            (
+                rw.source_label.clone(),
+                normalize_pmx_rel_path(&rw.original_path).to_ascii_lowercase(),
+            ),
+            rewritten,
+        );
+    }
+
+    for addon in &addons {
+        if let Some(tmap) = addon_tex_maps.get(&addon.label) {
+            for t in &addon.doc.referenced_textures() {
+                let norm = normalize_pmx_rel_path(t);
+                let ci = norm.to_ascii_lowercase();
+                let target_rel = rewrite_lookup
+                    .get(&(addon.label.clone(), ci.clone()))
+                    .cloned()
+                    .unwrap_or(norm);
+                if let Some(vf) = tmap.get(&ci) {
+                    final_textures
+                        .entry(target_rel)
+                        .or_insert_with(|| vf.clone());
+                }
+            }
+        }
+    }
+
+    let mut errors = assembled.verification.integrity.out_of_bounds_errors.clone();
+    let warnings = assembled.verification.warnings.clone();
+    let mut missing_textures = Vec::new();
+
+    if let Err(e) = parse_pmx_bytes(&assembled.pmx_bytes) {
+        errors.push(format!("独立 Rust 重读校验失败: {e}"));
+    }
+    if !assembled.verification.ok || !assembled.verification.round_trip_verified {
+        errors.push("PMX 装配完整性或往返重读校验未通过".to_string());
+    }
+
+    let final_tex_ci: HashSet<String> = final_textures
+        .keys()
+        .map(|k| normalize_pmx_rel_path(k).to_ascii_lowercase())
+        .collect();
+    for req_tex in &assembled.referenced_textures {
+        let norm_ci = normalize_pmx_rel_path(req_tex).to_ascii_lowercase();
+        if !final_tex_ci.contains(&norm_ci) {
+            missing_textures.push(req_tex.clone());
+        }
+    }
+
+    Ok(AssembledPmxForCompose {
+        pmx_bytes: assembled.pmx_bytes,
+        stats: assembled.stats,
+        final_textures,
+        rewritten_paths,
+        errors,
+        warnings,
+        missing_textures,
+        verification: assembled.verification,
+    })
+}
 
 pub fn list_jobs_v2(engine: &VaultEngine, limit: usize) -> Result<Vec<JobStatusDto>, ApiError> {
     let list = engine.db().list_jobs(limit.clamp(1, 200))?;

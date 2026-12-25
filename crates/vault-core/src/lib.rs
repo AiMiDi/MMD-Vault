@@ -30,7 +30,10 @@ pub use storage_v2::{
     sweep_unreferenced_storage_with_options, StagedM3File, ORPHAN_DISK_GRACE,
 };
 pub use v2_engine::{
-    stage_commit_v2_files, CommitEntrySource, StagedCommitV2File, SynthesizedCommitEntry,
+    build_branch_composition_summary, build_dependent_branch_summary,
+    get_branch_composition_summary, list_branch_compositions_with_drift,
+    list_dependent_branches_with_drift, stage_commit_v2_files, CommitEntrySource,
+    StagedCommitV2File, SynthesizedCommitEntry,
 };
 pub use versioning::{
     collect_directory_files, execute_commit_verify, execute_verify_targets, normalize_rel_path,
@@ -241,6 +244,94 @@ impl VaultEngine {
 
     pub fn get_commit_manifest(&self, commit_id: &str) -> VaultResult<CommitManifestResponse> {
         v2_engine::get_commit_manifest(&self.db, &self.cas, commit_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Parts-Driven Composable Branches & Saved Assemblies
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_branch_composition(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        self.db.upsert_branch_composition(
+            asset_id,
+            branch_name,
+            base_asset_id,
+            base_branch_name,
+            compose_mode,
+            auto_sync,
+            preserve_local_overlays,
+            slots,
+        )
+    }
+
+    pub fn get_branch_composition(
+        &self,
+        composition_id: &str,
+    ) -> VaultResult<Option<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)>> {
+        self.db.get_branch_composition(composition_id)
+    }
+
+    pub fn get_branch_composition_summary(
+        &self,
+        composition_id: &str,
+    ) -> VaultResult<BranchCompositionSummary> {
+        v2_engine::get_branch_composition_summary(&self.db, composition_id)
+    }
+
+    pub fn list_branch_compositions_for_asset(
+        &self,
+        asset_id_or_variant: &str,
+    ) -> VaultResult<Vec<BranchCompositionSummary>> {
+        v2_engine::list_branch_compositions_with_drift(&self.db, asset_id_or_variant)
+    }
+
+    pub fn list_dependent_branch_compositions(
+        &self,
+        base_asset_id_or_variant: &str,
+        base_branch_name: Option<&str>,
+    ) -> VaultResult<Vec<DependentBranchSummary>> {
+        v2_engine::list_dependent_branches_with_drift(
+            &self.db,
+            base_asset_id_or_variant,
+            base_branch_name,
+        )
+    }
+
+    pub fn delete_branch_composition(&self, composition_id: &str) -> VaultResult<bool> {
+        self.db.delete_branch_composition(composition_id)
+    }
+
+    pub fn update_branch_composition_sync_state(
+        &self,
+        composition_id: &str,
+        last_synced_base_commit_id: Option<&str>,
+        last_synced_branch_commit_id: Option<&str>,
+        last_sync_status: &str,
+        last_sync_message: &str,
+        last_sync_report: Option<&serde_json::Value>,
+    ) -> VaultResult<BranchCompositionRecord> {
+        self.db.update_branch_composition_sync_state(
+            composition_id,
+            last_synced_base_commit_id,
+            last_synced_branch_commit_id,
+            last_sync_status,
+            last_sync_message,
+            last_sync_report,
+        )
+    }
+
+    pub fn list_saved_assemblies(&self) -> VaultResult<Vec<SavedAssemblySummary>> {
+        self.db.list_saved_assemblies()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2787,5 +2878,813 @@ mod tests {
             .unwrap();
         assert_eq!(bad_pmx.status, CommitVerifyFileStatus::Corrupted);
         assert!(bad_pmx.error.is_some());
+    }
+
+    #[test]
+    fn branch_composition_crud_cycle_detection_and_delete_ref_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        write_test_file(&work_dir, "body.pmx", b"BODY_V1");
+
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let ch = engine.db().upsert_character("安克雷奇", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "素体", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "基础素体",
+                &work_dir.to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (asset_id, _) = engine.db().resolve_asset_ids(&var.id).unwrap();
+
+        let base_v1 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: None,
+                version_label: Some("v1".to_string()),
+                message: "base v1".to_string(),
+                is_release: true,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&work_dir).unwrap(),
+            })
+            .unwrap();
+
+        // Create derived branch hair/披发 and chained child outfit/睡衣
+        engine
+            .create_ref(
+                &asset_id,
+                RefKind::Branch,
+                "hair/披发",
+                &base_v1.commit.id,
+                false,
+            )
+            .unwrap();
+        engine
+            .create_ref(
+                &asset_id,
+                RefKind::Branch,
+                "outfit/睡衣",
+                &base_v1.commit.id,
+                false,
+            )
+            .unwrap();
+
+        // Main branch cannot be bound as derived composition
+        assert!(engine
+            .upsert_branch_composition(
+                &asset_id,
+                "main",
+                &asset_id,
+                "main",
+                BranchComposeMode::Auto,
+                false,
+                true,
+                &[],
+            )
+            .is_err());
+
+        // Self-cycle rejected
+        assert!(engine
+            .upsert_branch_composition(
+                &asset_id,
+                "hair/披发",
+                &asset_id,
+                "hair/披发",
+                BranchComposeMode::Auto,
+                false,
+                true,
+                &[],
+            )
+            .is_err());
+
+        let (hair_comp, hair_slots) = engine
+            .upsert_branch_composition(
+                &asset_id,
+                "hair/披发",
+                &asset_id,
+                "main",
+                BranchComposeMode::Auto,
+                true,
+                true,
+                &[BranchCompositionSlotInput {
+                    slot: "hair".to_string(),
+                    source_kind: BranchSlotSourceKind::BranchOverlay,
+                    overlay_paths: vec!["hair.pmx".to_string()],
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        assert_eq!(hair_comp.compose_mode, BranchComposeMode::Auto);
+        assert!(hair_comp.auto_sync);
+        assert_eq!(hair_slots.len(), 1);
+
+        let (outfit_comp, _) = engine
+            .upsert_branch_composition(
+                &asset_id,
+                "outfit/睡衣",
+                &asset_id,
+                "hair/披发",
+                BranchComposeMode::FileOverlay,
+                false,
+                true,
+                &[],
+            )
+            .unwrap();
+
+        // Indirect cycle (hair/披发 -> outfit/睡衣 -> hair/披发) rejected
+        assert!(engine
+            .upsert_branch_composition(
+                &asset_id,
+                "hair/披发",
+                &asset_id,
+                "outfit/睡衣",
+                BranchComposeMode::Auto,
+                false,
+                true,
+                &[],
+            )
+            .is_err());
+
+        // Max depth 8 guard: build chain main -> d1 -> d2 -> ... -> d8 (allowed), d9 (rejected)
+        let mut prev_branch = "main".to_string();
+        for i in 1..=8 {
+            let bname = format!("chain/d{i}");
+            engine
+                .upsert_branch_composition(
+                    &asset_id,
+                    &bname,
+                    &asset_id,
+                    &prev_branch,
+                    BranchComposeMode::FileOverlay,
+                    false,
+                    true,
+                    &[],
+                )
+                .unwrap();
+            prev_branch = bname;
+        }
+        assert!(engine
+            .upsert_branch_composition(
+                &asset_id,
+                "chain/d9",
+                &asset_id,
+                &prev_branch,
+                BranchComposeMode::FileOverlay,
+                false,
+                true,
+                &[],
+            )
+            .is_err());
+
+        // Reopen DB to verify schema idempotency and persistence
+        drop(engine);
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        assert!(engine.get_branch_composition(&hair_comp.id).unwrap().is_some());
+        assert_eq!(
+            engine
+                .list_dependent_branch_compositions(&asset_id, Some("main"))
+                .unwrap()
+                .len(),
+            2 // hair/披发 + chain/d1
+        );
+
+        // Delete hair/披发 -> its composition row is deleted (slots cascaded),
+        // while outfit/睡衣 gracefully reports upstream_missing!
+        engine
+            .delete_ref(&asset_id, RefKind::Branch, "hair/披发")
+            .unwrap();
+        assert!(engine.get_branch_composition(&hair_comp.id).unwrap().is_none());
+        let outfit_summary = engine.get_branch_composition_summary(&outfit_comp.id).unwrap();
+        assert_eq!(outfit_summary.drift_status, BranchDriftStatus::UpstreamMissing);
+
+        // Delete composition metadata explicitly
+        assert!(engine.delete_branch_composition(&outfit_comp.id).unwrap());
+        assert!(!engine.delete_branch_composition(&outfit_comp.id).unwrap());
+    }
+
+    #[test]
+    fn branch_composition_drift_transitions_gc_roots_and_saved_assemblies() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let base_dir = tmp.path().join("base");
+        let part_dir = tmp.path().join("part");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&part_dir).unwrap();
+        write_test_file(&base_dir, "body.pmx", b"BASE_BODY_V1");
+        write_test_file(&part_dir, "hair.pmx", b"HAIR_PART_V1");
+
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let ch = engine.db().upsert_character("信浓", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "素体", None, None).unwrap();
+        let base_var = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "信浓素体",
+                &base_dir.to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (base_asset_id, _) = engine.db().resolve_asset_ids(&base_var.id).unwrap();
+
+        let (part_asset_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "信浓长发部件",
+                &part_dir.to_string_lossy(),
+                "extracted",
+                &["hair".to_string()],
+            )
+            .unwrap();
+
+        // Commit base v1 and part p1
+        let base_v1 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: base_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: None,
+                version_label: Some("v1".to_string()),
+                message: "base v1".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&base_dir).unwrap(),
+            })
+            .unwrap();
+        let part_p1 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: part_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: None,
+                version_label: Some("p1".to_string()),
+                message: "part p1".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&part_dir).unwrap(),
+            })
+            .unwrap();
+
+        // Also create a pinned part commit (to test GC root protection for pinned_commit_id)
+        write_test_file(&part_dir, "hair.pmx", b"HAIR_PART_PINNED_V1");
+        let part_pinned = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: part_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(part_p1.commit.id.clone()),
+                idempotency_key: None,
+                version_label: Some("p2".to_string()),
+                message: "part p2".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&part_dir).unwrap(),
+            })
+            .unwrap();
+
+        // Create branch hair/长发 from base v1
+        engine
+            .create_ref(
+                &base_asset_id,
+                RefKind::Branch,
+                "hair/长发",
+                &base_v1.commit.id,
+                false,
+            )
+            .unwrap();
+        let branch_sync_1 = engine
+            .create_commit_from_entries(
+                &base_asset_id,
+                "hair/长发",
+                &[base_v1.commit.id.clone()],
+                Some("h1"),
+                "sync base v1 + part p2",
+                false,
+                Some("branch_sync:main@v1"),
+                vec![SynthesizedCommitEntry {
+                    rel_path: "body.pmx".to_string(),
+                    role: FileRole::Pmx,
+                    source: CommitEntrySource::RawBytes {
+                        bytes: b"ASSEMBLED_H1".to_vec(),
+                    },
+                }],
+            )
+            .unwrap();
+        engine
+            .db()
+            .replace_assembly_slots(
+                &branch_sync_1.commit.id,
+                &[AssemblySlotRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: branch_sync_1.commit.id.clone(),
+                    slot: "hair".to_string(),
+                    ordinal: 0,
+                    target_asset_id: part_asset_id.clone(),
+                    target_commit_id: part_pinned.commit.id.clone(),
+                    parameters: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+
+        let (comp, _) = engine
+            .upsert_branch_composition(
+                &base_asset_id,
+                "hair/长发",
+                &base_asset_id,
+                "main",
+                BranchComposeMode::PmxAssemble,
+                true,
+                true,
+                &[BranchCompositionSlotInput {
+                    slot: "hair".to_string(),
+                    ordinal: 0,
+                    source_kind: BranchSlotSourceKind::PartAsset,
+                    target_asset_id: Some(part_asset_id.clone()),
+                    target_branch_name: Some("main".to_string()),
+                    pinned_commit_id: Some(part_p1.commit.id.clone()),
+                    tracking_mode: BranchSlotTrackingMode::FollowBranch,
+                    strip_base_materials: vec!["旧头发".to_string()],
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        // Synced state -> up_to_date
+        engine
+            .update_branch_composition_sync_state(
+                &comp.id,
+                Some(&base_v1.commit.id),
+                Some(&branch_sync_1.commit.id),
+                "synced",
+                "已同步",
+                None,
+            )
+            .unwrap();
+        let g0 = engine.get_asset_graph(&base_asset_id).unwrap();
+        assert_eq!(g0.branch_compositions.len(), 1);
+        assert_eq!(g0.branch_compositions[0].drift_status, BranchDriftStatus::UpToDate);
+        assert_eq!(g0.dependent_branches.len(), 1);
+        assert_eq!(g0.dependent_branches[0].drift_status, BranchDriftStatus::UpToDate);
+
+        // Verify GC root protection includes BOTH last_synced_base_commit_id and pinned_commit_id!
+        let gc_roots = engine.db().list_all_referenced_target_commits().unwrap();
+        assert!(gc_roots.contains(&base_v1.commit.id));
+        assert!(gc_roots.contains(&part_p1.commit.id));
+
+        // Advance part only -> part_updated
+        write_test_file(&part_dir, "hair.pmx", b"HAIR_PART_V3");
+        let part_p3 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: part_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(part_pinned.commit.id.clone()),
+                idempotency_key: None,
+                version_label: Some("p3".to_string()),
+                message: "part p3".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&part_dir).unwrap(),
+            })
+            .unwrap();
+        let g1 = engine.get_asset_graph(&base_asset_id).unwrap();
+        assert_eq!(g1.branch_compositions[0].drift_status, BranchDriftStatus::PartUpdated);
+        assert_eq!(g1.branch_compositions[0].outdated_slots, vec!["hair".to_string()]);
+
+        // Advance base too -> both_updated
+        write_test_file(&base_dir, "body.pmx", b"BASE_BODY_V2");
+        let base_v2 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: base_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(base_v1.commit.id.clone()),
+                idempotency_key: None,
+                version_label: Some("v2".to_string()),
+                message: "base v2".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&base_dir).unwrap(),
+            })
+            .unwrap();
+        let g2 = engine.get_asset_graph(&base_asset_id).unwrap();
+        assert_eq!(g2.branch_compositions[0].drift_status, BranchDriftStatus::BothUpdated);
+
+        // Simulate syncing part to p3 while keeping base at v1 -> base_updated
+        let branch_sync_2 = engine
+            .create_commit_from_entries(
+                &base_asset_id,
+                "hair/长发",
+                &[branch_sync_1.commit.id.clone()],
+                Some("h2"),
+                "sync part p3",
+                false,
+                Some("branch_sync:part@p3"),
+                vec![SynthesizedCommitEntry {
+                    rel_path: "body.pmx".to_string(),
+                    role: FileRole::Pmx,
+                    source: CommitEntrySource::RawBytes {
+                        bytes: b"ASSEMBLED_H2".to_vec(),
+                    },
+                }],
+            )
+            .unwrap();
+        engine
+            .db()
+            .replace_assembly_slots(
+                &branch_sync_2.commit.id,
+                &[AssemblySlotRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: branch_sync_2.commit.id.clone(),
+                    slot: "hair".to_string(),
+                    ordinal: 0,
+                    target_asset_id: part_asset_id.clone(),
+                    target_commit_id: part_p3.commit.id.clone(),
+                    parameters: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+        engine
+            .update_branch_composition_sync_state(
+                &comp.id,
+                Some(&base_v1.commit.id),
+                Some(&branch_sync_2.commit.id),
+                "synced",
+                "已更新部件",
+                None,
+            )
+            .unwrap();
+        let g3 = engine.get_asset_graph(&base_asset_id).unwrap();
+        assert_eq!(g3.branch_compositions[0].drift_status, BranchDriftStatus::BaseUpdated);
+
+        // Sync base to v2 -> back to up_to_date
+        engine
+            .update_branch_composition_sync_state(
+                &comp.id,
+                Some(&base_v2.commit.id),
+                Some(&branch_sync_2.commit.id),
+                "synced",
+                "已同步素体 v2",
+                None,
+            )
+            .unwrap();
+        let g4 = engine.get_asset_graph(&base_asset_id).unwrap();
+        assert_eq!(g4.branch_compositions[0].drift_status, BranchDriftStatus::UpToDate);
+
+        // Verify saved assemblies helper returns outfit/scene assets with slots & deps
+        let (outfit_asset_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "outfit",
+                "信浓常服搭配",
+                &tmp.path().join("outfit").to_string_lossy(),
+                "assembly",
+                &["daily".to_string()],
+            )
+            .unwrap();
+        let outfit_c1 = engine
+            .create_commit_from_entries(
+                &outfit_asset_id,
+                "main",
+                &[],
+                Some("v1"),
+                "saved outfit",
+                true,
+                None,
+                vec![SynthesizedCommitEntry {
+                    rel_path: "assembly_manifest.json".to_string(),
+                    role: FileRole::Other,
+                    source: CommitEntrySource::RawBytes {
+                        bytes: b"{}".to_vec(),
+                    },
+                }],
+            )
+            .unwrap();
+        engine
+            .db()
+            .replace_assembly_slots(
+                &outfit_c1.commit.id,
+                &[AssemblySlotRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: outfit_c1.commit.id.clone(),
+                    slot: "hair".to_string(),
+                    ordinal: 0,
+                    target_asset_id: part_asset_id.clone(),
+                    target_commit_id: part_p3.commit.id.clone(),
+                    parameters: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+        engine
+            .db()
+            .replace_commit_dependencies(
+                &outfit_c1.commit.id,
+                &[DependencyRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: outfit_c1.commit.id.clone(),
+                    target_asset_id: base_asset_id.clone(),
+                    target_commit_id: base_v2.commit.id.clone(),
+                    role: "base_body".to_string(),
+                    required: true,
+                    rel_path_override: None,
+                    notes: String::new(),
+                }],
+            )
+            .unwrap();
+        let saved = engine.list_saved_assemblies().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].asset_id, outfit_asset_id);
+        assert_eq!(saved[0].kind, "outfit");
+        assert_eq!(saved[0].slots.len(), 1);
+        assert_eq!(saved[0].dependencies.len(), 1);
+
+        // Verify serde JSON camelCase & snake_case enum formatting
+        let json = serde_json::to_value(&g2.branch_compositions[0]).unwrap();
+        assert_eq!(json["driftStatus"], "both_updated");
+        assert_eq!(json["composeMode"], "pmx_assemble");
+        assert_eq!(json["outdatedSlots"], serde_json::json!(["hair"]));
+        assert_eq!(json["slots"][0]["sourceKind"], "part_asset");
+        assert_eq!(json["slots"][0]["trackingMode"], "follow_branch");
+    }
+
+    #[test]
+    fn delete_variant_with_same_asset_derived_provenance_and_protection_reasons() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        write_test_file(&work_dir, "body.pmx", b"CHAR_BODY_V1");
+
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let ch = engine.db().upsert_character("信浓", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "默认", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "主版",
+                &work_dir.to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (asset_id, _) = engine.db().resolve_asset_ids(&var.id).unwrap();
+
+        let base_v1 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: None,
+                version_label: Some("v1".to_string()),
+                message: "base v1".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&work_dir).unwrap(),
+            })
+            .unwrap();
+
+        // Advance main so base_v1 is not HEAD/active, ensuring protection reasons isolate composition locks.
+        write_test_file(&work_dir, "body.pmx", b"CHAR_BODY_V2");
+        let base_v2 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(base_v1.commit.id.clone()),
+                idempotency_key: None,
+                version_label: Some("v2".to_string()),
+                message: "base v2".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&work_dir).unwrap(),
+            })
+            .unwrap();
+
+        // Create a same-asset derived branch commit referencing base_v1 (earlier rowid) via
+        // BOTH dependencies (base_body) and assembly_slots.
+        engine
+            .create_ref(
+                &asset_id,
+                RefKind::Branch,
+                "hair/披发",
+                &base_v1.commit.id,
+                false,
+            )
+            .unwrap();
+        let sync_c1 = engine
+            .create_commit_from_entries(
+                &asset_id,
+                "hair/披发",
+                &[base_v1.commit.id.clone()],
+                Some("h1"),
+                "same-asset derived sync",
+                false,
+                Some("branch_sync:main@v1"),
+                vec![SynthesizedCommitEntry {
+                    rel_path: "body.pmx".to_string(),
+                    role: FileRole::Pmx,
+                    source: CommitEntrySource::RawBytes {
+                        bytes: b"DERIVED_SYNC_H1".to_vec(),
+                    },
+                }],
+            )
+            .unwrap();
+        engine
+            .db()
+            .replace_commit_dependencies(
+                &sync_c1.commit.id,
+                &[DependencyRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: sync_c1.commit.id.clone(),
+                    target_asset_id: asset_id.clone(),
+                    target_commit_id: base_v1.commit.id.clone(),
+                    role: "base_body".to_string(),
+                    required: true,
+                    rel_path_override: None,
+                    notes: String::new(),
+                }],
+            )
+            .unwrap();
+        engine
+            .db()
+            .replace_assembly_slots(
+                &sync_c1.commit.id,
+                &[AssemblySlotRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    owner_commit_id: sync_c1.commit.id.clone(),
+                    slot: "hair".to_string(),
+                    ordinal: 0,
+                    target_asset_id: asset_id.clone(),
+                    target_commit_id: base_v2.commit.id.clone(),
+                    parameters: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+
+        // Separate asset with a composition pinning base_v1 (last_synced_base) and a standalone part commit
+        let part_dir = tmp.path().join("part");
+        fs::create_dir_all(&part_dir).unwrap();
+        write_test_file(&part_dir, "acc.pmx", b"ACC_V1");
+        let (part_asset_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "挂件部件",
+                &part_dir.to_string_lossy(),
+                "extracted",
+                &[],
+            )
+            .unwrap();
+        let part_v1 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: part_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: None,
+                version_label: Some("p1".to_string()),
+                message: "part p1".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&part_dir).unwrap(),
+            })
+            .unwrap();
+        write_test_file(&part_dir, "acc.pmx", b"ACC_V2");
+        let _part_v2 = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: part_asset_id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(part_v1.commit.id.clone()),
+                idempotency_key: None,
+                version_label: Some("p2".to_string()),
+                message: "part p2".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: collect_directory_files(&part_dir).unwrap(),
+            })
+            .unwrap();
+
+        let (comp, _) = engine
+            .upsert_branch_composition(
+                &asset_id,
+                "hair/披发",
+                &asset_id,
+                "main",
+                BranchComposeMode::PmxAssemble,
+                false,
+                true,
+                &[BranchCompositionSlotInput {
+                    slot: "accessory".to_string(),
+                    ordinal: 0,
+                    source_kind: BranchSlotSourceKind::PartAsset,
+                    target_asset_id: Some(part_asset_id.clone()),
+                    target_branch_name: Some("main".to_string()),
+                    pinned_commit_id: Some(part_v1.commit.id.clone()),
+                    tracking_mode: BranchSlotTrackingMode::PinnedCommit,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        engine
+            .update_branch_composition_sync_state(
+                &comp.id,
+                Some(&base_v1.commit.id),
+                Some(&sync_c1.commit.id),
+                "synced",
+                "已同步",
+                None,
+            )
+            .unwrap();
+
+        // list_commit_protection_reasons must protect last_synced_base_commit_id and pinned_commit_id.
+        let base_var_rec = engine.db().get_variant(&var.id).unwrap();
+        let base_v1_ver = engine.db().get_version(&base_v1.commit.id).unwrap();
+        let base_reasons = engine
+            .db()
+            .list_commit_protection_reasons(&asset_id, &base_var_rec, &base_v1_ver)
+            .unwrap();
+        assert!(
+            base_reasons
+                .iter()
+                .any(|r| r.contains("派生分支同步基线")),
+            "expected last_synced_base_commit_id protection reason, got: {base_reasons:?}"
+        );
+        let (_, part_var_id) = engine.db().resolve_asset_ids(&part_asset_id).unwrap();
+        let part_var_rec = engine
+            .db()
+            .get_variant(part_var_id.as_deref().unwrap())
+            .unwrap();
+        let part_v1_ver = engine.db().get_version(&part_v1.commit.id).unwrap();
+        let part_reasons = engine
+            .db()
+            .list_commit_protection_reasons(&part_asset_id, &part_var_rec, &part_v1_ver)
+            .unwrap();
+        assert!(
+            part_reasons
+                .iter()
+                .any(|r| r.contains("派生分支锁定部件提交")),
+            "expected pinned_commit_id protection reason, got: {part_reasons:?}"
+        );
+
+        // Deleting the variant with force=true must succeed cleanly without FK RESTRICT failure.
+        engine.db().delete_variant(&var.id, true).unwrap();
+        assert!(engine.db().get_variant(&var.id).is_err());
+
+        // After variant deletion (which cascaded branch_compositions -> slots), part_v1 is no longer pinned.
+        let part_reasons_after = engine
+            .db()
+            .list_commit_protection_reasons(&part_asset_id, &part_var_rec, &part_v1_ver)
+            .unwrap();
+        assert!(
+            !part_reasons_after
+                .iter()
+                .any(|r| r.contains("派生分支锁定部件提交")),
+            "unexpected pinned protection reason after variant delete: {part_reasons_after:?}"
+        );
     }
 }

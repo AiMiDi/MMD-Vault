@@ -12,12 +12,19 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
-import type { AssetRef, GraphCommitNode, RefKind } from '../types/models';
+import type {
+  AssetRef,
+  BranchCompositionSummary,
+  BranchDriftStatus,
+  GraphCommitNode,
+  RefKind,
+} from '../types/models';
 import { formatBytes, formatExactTime, formatRelativeTime } from '../utils/format';
 
 interface BranchGraphProps {
   commits: GraphCommitNode[];
   refs: AssetRef[];
+  branchCompositions?: BranchCompositionSummary[];
   selectedCommitId: string | null;
   activeVersionId: string | null;
   compareMode: boolean;
@@ -392,6 +399,7 @@ function buildEdgePath(
 export function BranchGraph({
   commits,
   refs,
+  branchCompositions = [],
   selectedCommitId,
   activeVersionId,
   compareMode,
@@ -509,6 +517,31 @@ export function BranchGraph({
 
   const focusCommitId = hoveredCommitId ?? selectedCommit?.id ?? null;
 
+  const compositionByBranch = useMemo(() => {
+    const map = new Map<string, BranchCompositionSummary>();
+    for (const c of branchCompositions) {
+      map.set(c.branchName, c);
+    }
+    return map;
+  }, [branchCompositions]);
+
+  const driftDotColor = (status: BranchDriftStatus): string => {
+    switch (status) {
+      case 'conflict':
+        return '#F43F5E';
+      case 'needs_desktop_rebuild':
+        return '#22D3EE';
+      case 'base_updated':
+      case 'part_updated':
+      case 'both_updated':
+        return '#F59E0B';
+      case 'upstream_missing':
+        return '#94A3B8';
+      default:
+        return '#34D399';
+    }
+  };
+
   const resolveBranchColor = (branchName: string, fallbackColor: string): string =>
     layout.branchColorMap.get(branchName) ?? fallbackColor;
 
@@ -572,12 +605,17 @@ export function BranchGraph({
         >
           {layout.branchLegend.map((item) => {
             const isActiveHead = selectedCommit?.id === item.headCommitId;
+            const comp = compositionByBranch.get(item.name);
             return (
               <button
                 key={item.name}
                 type="button"
                 onClick={() => handleJumpToBranch(item.headCommitId)}
-                title={`定位到分支 ${item.name} 最新提交`}
+                title={
+                  comp
+                    ? `派生分支 ${item.name} ← 跟踪 ${comp.baseBranchName} (${comp.driftStatus})`
+                    : `定位到分支 ${item.name} 最新提交`
+                }
                 className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono-num transition cursor-pointer"
                 style={{
                   backgroundColor: isActiveHead ? `${item.color}26` : '#11141B',
@@ -593,6 +631,15 @@ export function BranchGraph({
                   }}
                 />
                 <span className="truncate max-w-[100px]">{item.name}</span>
+                {comp && (
+                  <>
+                    <span className="text-[9.5px] text-[#8EA6CA]">↳ {comp.baseBranchName}</span>
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: driftDotColor(comp.driftStatus) }}
+                    />
+                  </>
+                )}
               </button>
             );
           })}
@@ -895,13 +942,24 @@ export function BranchGraph({
                       </span>
                     )}
 
-                    {isMerge && (
+                    {isMerge && !commit.sourceRef?.startsWith('branch_sync:') && (
                       <span
                         title={`双父合并提交 (${commit.parents.length} 个父节点)`}
                         className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-purple-500/20 border border-purple-400/35 text-purple-200 text-[9.5px] font-medium"
                       >
                         <GitMerge className="w-2.5 h-2.5" />
                         <span>合并</span>
+                      </span>
+                    )}
+
+                    {commit.sourceRef?.startsWith('branch_sync:') && (
+                      <span
+                        data-testid={`branch-sync-badge-${commit.id}`}
+                        title={`上游素体同步来源：${commit.sourceRef}`}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[9.5px] font-semibold"
+                      >
+                        <GitMerge className="w-2.5 h-2.5" />
+                        <span>素体同步</span>
                       </span>
                     )}
 
@@ -960,6 +1018,7 @@ export function BranchGraph({
                   <div className="flex flex-wrap items-center gap-1 mt-1.5">
                     {branchRefs.map((ref) => {
                       const bColor = resolveBranchColor(ref.name, color);
+                      const comp = compositionByBranch.get(ref.name);
                       return (
                         <span
                           key={`br-${ref.name}`}
@@ -975,6 +1034,18 @@ export function BranchGraph({
                             style={{ color: bColor }}
                           />
                           <span className="truncate max-w-[120px]">{ref.name}</span>
+                          {comp && (
+                            <span
+                              className="inline-flex items-center gap-1 pl-1 border-l border-white/15 text-[9.5px] text-[#B8CAE6]"
+                              title={`派生 · 跟踪 ${comp.baseBranchName} (${comp.driftStatus})`}
+                            >
+                              <span>↳ {comp.baseBranchName}</span>
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: driftDotColor(comp.driftStatus) }}
+                              />
+                            </span>
+                          )}
                           {v2Enabled &&
                             onDeleteRef &&
                             !ref.isProtected &&

@@ -878,6 +878,10 @@ pub struct AssetGraphResponse {
     pub asset: AssetRecord,
     pub refs: Vec<RefRecord>,
     pub commits: Vec<CommitGraphNode>,
+    #[serde(default)]
+    pub branch_compositions: Vec<BranchCompositionSummary>,
+    #[serde(default)]
+    pub dependent_branches: Vec<DependentBranchSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -903,6 +907,8 @@ pub struct CreateCommitV2Result {
     pub commit: CommitGraphNode,
     pub branch_ref: RefRecord,
     pub idempotent_replay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propagation_summary: Option<PropagateSyncResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1633,4 +1639,438 @@ pub struct LeaseRecord {
     pub file_hash: Option<String>,
     pub expires_at: String,
     pub created_at: String,
+}
+
+// -----------------------------------------------------------------------------
+// Parts-Driven Composable Branches & Auto-Propagation Models
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchComposeMode {
+    #[default]
+    Auto,
+    FileOverlay,
+    PmxAssemble,
+    BlendAssemble,
+}
+
+impl BranchComposeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BranchComposeMode::Auto => "auto",
+            BranchComposeMode::FileOverlay => "file_overlay",
+            BranchComposeMode::PmxAssemble => "pmx_assemble",
+            BranchComposeMode::BlendAssemble => "blend_assemble",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "file_overlay" => BranchComposeMode::FileOverlay,
+            "pmx_assemble" => BranchComposeMode::PmxAssemble,
+            "blend_assemble" => BranchComposeMode::BlendAssemble,
+            _ => BranchComposeMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchDriftStatus {
+    #[default]
+    UpToDate,
+    BaseUpdated,
+    PartUpdated,
+    BothUpdated,
+    Conflict,
+    NeedsDesktopRebuild,
+    UpstreamMissing,
+}
+
+impl BranchDriftStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BranchDriftStatus::UpToDate => "up_to_date",
+            BranchDriftStatus::BaseUpdated => "base_updated",
+            BranchDriftStatus::PartUpdated => "part_updated",
+            BranchDriftStatus::BothUpdated => "both_updated",
+            BranchDriftStatus::Conflict => "conflict",
+            BranchDriftStatus::NeedsDesktopRebuild => "needs_desktop_rebuild",
+            BranchDriftStatus::UpstreamMissing => "upstream_missing",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base_updated" => BranchDriftStatus::BaseUpdated,
+            "part_updated" => BranchDriftStatus::PartUpdated,
+            "both_updated" => BranchDriftStatus::BothUpdated,
+            "conflict" => BranchDriftStatus::Conflict,
+            "needs_desktop_rebuild" => BranchDriftStatus::NeedsDesktopRebuild,
+            "upstream_missing" => BranchDriftStatus::UpstreamMissing,
+            _ => BranchDriftStatus::UpToDate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchSlotSourceKind {
+    #[default]
+    PartAsset,
+    PartOccurrence,
+    BranchOverlay,
+}
+
+impl BranchSlotSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BranchSlotSourceKind::PartAsset => "part_asset",
+            BranchSlotSourceKind::PartOccurrence => "part_occurrence",
+            BranchSlotSourceKind::BranchOverlay => "branch_overlay",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "part_occurrence" => BranchSlotSourceKind::PartOccurrence,
+            "branch_overlay" => BranchSlotSourceKind::BranchOverlay,
+            _ => BranchSlotSourceKind::PartAsset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchSlotTrackingMode {
+    #[default]
+    FollowBranch,
+    PinnedCommit,
+}
+
+impl BranchSlotTrackingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BranchSlotTrackingMode::FollowBranch => "follow_branch",
+            BranchSlotTrackingMode::PinnedCommit => "pinned_commit",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pinned_commit" => BranchSlotTrackingMode::PinnedCommit,
+            _ => BranchSlotTrackingMode::FollowBranch,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCompositionRecord {
+    pub id: String,
+    pub asset_id: String,
+    pub branch_name: String,
+    pub base_asset_id: String,
+    pub base_branch_name: String,
+    pub compose_mode: BranchComposeMode,
+    pub auto_sync: bool,
+    pub preserve_local_overlays: bool,
+    pub last_synced_base_commit_id: Option<String>,
+    pub last_synced_branch_commit_id: Option<String>,
+    pub last_sync_status: String,
+    pub last_sync_message: String,
+    pub last_sync_report: Option<serde_json::Value>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCompositionSlotRecord {
+    pub id: String,
+    pub composition_id: String,
+    pub slot: String,
+    pub ordinal: i64,
+    pub source_kind: BranchSlotSourceKind,
+    pub target_asset_id: Option<String>,
+    pub target_branch_name: Option<String>,
+    pub pinned_commit_id: Option<String>,
+    pub tracking_mode: BranchSlotTrackingMode,
+    pub part_occurrence_id: Option<String>,
+    pub overlay_paths: Vec<String>,
+    pub strip_base_materials: Vec<String>,
+    pub allow_texture_rewrite: bool,
+    pub enabled: bool,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCompositionSlotInput {
+    pub slot: String,
+    #[serde(default)]
+    pub ordinal: i64,
+    #[serde(default)]
+    pub source_kind: BranchSlotSourceKind,
+    #[serde(default)]
+    pub target_asset_id: Option<String>,
+    #[serde(default)]
+    pub target_branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned_commit_id: Option<String>,
+    #[serde(default)]
+    pub tracking_mode: BranchSlotTrackingMode,
+    #[serde(default)]
+    pub part_occurrence_id: Option<String>,
+    #[serde(default)]
+    pub overlay_paths: Vec<String>,
+    #[serde(default)]
+    pub strip_base_materials: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub allow_texture_rewrite: bool,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl Default for BranchCompositionSlotInput {
+    fn default() -> Self {
+        Self {
+            slot: String::new(),
+            ordinal: 0,
+            source_kind: BranchSlotSourceKind::default(),
+            target_asset_id: None,
+            target_branch_name: None,
+            pinned_commit_id: None,
+            tracking_mode: BranchSlotTrackingMode::default(),
+            part_occurrence_id: None,
+            overlay_paths: Vec::new(),
+            strip_base_materials: Vec::new(),
+            allow_texture_rewrite: true,
+            enabled: true,
+            notes: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertBranchCompositionInput {
+    pub branch_name: String,
+    #[serde(default)]
+    pub base_asset_id: Option<String>,
+    #[serde(default = "default_main_branch")]
+    pub base_branch_name: String,
+    #[serde(default)]
+    pub compose_mode: BranchComposeMode,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default = "default_true_bool")]
+    pub preserve_local_overlays: bool,
+    #[serde(default)]
+    pub slots: Vec<BranchCompositionSlotInput>,
+    #[serde(default)]
+    pub create_branch_from_base: bool,
+    #[serde(default)]
+    pub from_commit_id: Option<String>,
+    #[serde(default)]
+    pub auto_extract_l1: bool,
+    #[serde(default)]
+    pub run_initial_sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCompositionSlotSummary {
+    pub id: String,
+    pub slot: String,
+    pub ordinal: i64,
+    pub source_kind: BranchSlotSourceKind,
+    pub target_asset_id: Option<String>,
+    pub target_asset_name: Option<String>,
+    pub target_branch_name: Option<String>,
+    pub tracking_mode: BranchSlotTrackingMode,
+    pub pinned_commit_id: Option<String>,
+    pub current_head_commit_id: Option<String>,
+    pub current_head_label: Option<String>,
+    pub last_synced_commit_id: Option<String>,
+    pub part_occurrence_id: Option<String>,
+    pub overlay_paths: Vec<String>,
+    pub strip_base_materials: Vec<String>,
+    pub allow_texture_rewrite: bool,
+    pub enabled: bool,
+    pub notes: String,
+    pub outdated: bool,
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCompositionSummary {
+    pub id: String,
+    pub asset_id: String,
+    pub branch_name: String,
+    pub branch_head_commit_id: Option<String>,
+    pub branch_head_label: Option<String>,
+    pub base_asset_id: String,
+    pub base_asset_name: String,
+    pub base_branch_name: String,
+    pub base_head_commit_id: Option<String>,
+    pub base_head_label: Option<String>,
+    pub last_synced_base_commit_id: Option<String>,
+    pub last_synced_base_label: Option<String>,
+    pub last_synced_branch_commit_id: Option<String>,
+    pub compose_mode: BranchComposeMode,
+    pub auto_sync: bool,
+    pub preserve_local_overlays: bool,
+    pub drift_status: BranchDriftStatus,
+    pub outdated_slots: Vec<String>,
+    pub last_sync_status: String,
+    pub last_sync_message: String,
+    pub last_sync_report: Option<serde_json::Value>,
+    pub slots: Vec<BranchCompositionSlotSummary>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependentBranchSummary {
+    pub composition_id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub branch_name: String,
+    pub branch_head_commit_id: Option<String>,
+    pub branch_head_label: Option<String>,
+    pub base_asset_id: String,
+    pub base_branch_name: String,
+    pub last_synced_base_commit_id: Option<String>,
+    pub last_synced_base_label: Option<String>,
+    pub compose_mode: BranchComposeMode,
+    pub auto_sync: bool,
+    pub drift_status: BranchDriftStatus,
+    pub outdated_slots: Vec<String>,
+    pub slot_count: u64,
+    pub last_sync_status: String,
+    pub last_sync_message: String,
+    pub is_cross_asset: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSyncConflictItem {
+    pub rel_path: String,
+    pub role: FileRole,
+    pub kind: String,
+    pub reason: String,
+    pub base_old_hash: Option<String>,
+    pub base_new_hash: Option<String>,
+    pub branch_hash: Option<String>,
+    pub base_new_size: Option<u64>,
+    pub branch_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSyncFileChange {
+    pub rel_path: String,
+    pub role: FileRole,
+    pub action: String,
+    pub source: String,
+    pub blake3_hash: Option<String>,
+    pub raw_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSyncPreviewResponse {
+    pub composition_id: String,
+    pub asset_id: String,
+    pub branch_name: String,
+    pub base_asset_id: String,
+    pub base_branch_name: String,
+    pub old_base_commit_id: Option<String>,
+    pub old_base_label: Option<String>,
+    pub new_base_commit_id: Option<String>,
+    pub new_base_label: Option<String>,
+    pub effective_compose_mode: BranchComposeMode,
+    pub can_sync: bool,
+    pub requires_desktop_rebuild: bool,
+    pub drift_status: BranchDriftStatus,
+    pub file_changes: Vec<BranchSyncFileChange>,
+    pub conflicts: Vec<BranchSyncConflictItem>,
+    pub slot_updates: Vec<BranchCompositionSlotSummary>,
+    pub unchanged_count: u64,
+    pub warnings: Vec<String>,
+    pub pmx_compatibility: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSyncResult {
+    pub composition_id: String,
+    pub asset_id: String,
+    pub branch_name: String,
+    pub status: String,
+    pub effective_compose_mode: BranchComposeMode,
+    pub commit: Option<CommitGraphNode>,
+    pub branch_ref: Option<RefRecord>,
+    pub requires_desktop_rebuild: bool,
+    pub conflict_count: u64,
+    pub warnings: Vec<String>,
+    pub message: String,
+    pub cascaded_outcomes: Vec<PropagateSyncItemOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PropagateSyncItemOutcome {
+    pub composition_id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub branch_name: String,
+    pub status: String,
+    pub new_commit_id: Option<String>,
+    pub new_version_label: Option<String>,
+    pub conflict_count: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PropagateSyncResponse {
+    pub base_asset_id: String,
+    pub base_branch_name: String,
+    pub base_commit_id: Option<String>,
+    pub total_dependents: u64,
+    pub synced_count: u64,
+    pub skipped_count: u64,
+    pub conflict_count: u64,
+    pub needs_desktop_count: u64,
+    pub error_count: u64,
+    pub outcomes: Vec<PropagateSyncItemOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAssemblySummary {
+    pub asset_id: String,
+    pub name: String,
+    pub kind: String,
+    pub origin: String,
+    pub latest_commit_id: Option<String>,
+    pub latest_version_label: Option<String>,
+    pub branch_name: Option<String>,
+    pub thumbnail_path: Option<String>,
+    pub tags: Vec<String>,
+    pub file_count: u64,
+    pub total_raw_size: u64,
+    pub slots: Vec<AssemblySlotRecord>,
+    pub dependencies: Vec<DependencyRecord>,
+    pub created_at: String,
+    pub updated_at: String,
 }

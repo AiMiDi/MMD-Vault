@@ -1,14 +1,16 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, AssemblySlotRecord, AssetRecord, BlobRecord, CachedAnalysisRecord,
-    CachedCompatibilityRecord, CategoriesListResponse, CategoryRecord, Character, CharacterNode,
-    CharacterStorageBreakdown, ChunkRecord, CompressionKind, CreateCategoryInput, DependencyRecord,
-    FileChunkRef, FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord,
-    LibraryTree, MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord,
-    PartWardrobeItem, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
-    ReferenceMetaRecord, ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun, UpdateCategoryInput,
-    UpdatePartBindingInput, UpdateVariantInput, Variant, VariantSummary, VaultStats, Version,
-    VersionFile, WorkingCopyRecord, WorkspaceFileRecord, WorkspaceRecord,
+    AppSettings, AssemblySlotRecord, AssetRecord, BlobRecord, BranchComposeMode,
+    BranchCompositionRecord, BranchCompositionSlotInput, BranchCompositionSlotRecord,
+    BranchSlotSourceKind, BranchSlotTrackingMode, CachedAnalysisRecord, CachedCompatibilityRecord,
+    CategoriesListResponse, CategoryRecord, Character, CharacterNode, CharacterStorageBreakdown,
+    ChunkRecord, CompressionKind, CreateCategoryInput, DependencyRecord, FileChunkRef,
+    FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord, LibraryTree,
+    MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord, PartWardrobeItem,
+    PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord, ReferenceMetaRecord,
+    SavedAssemblySummary, ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun,
+    UpdateCategoryInput, UpdatePartBindingInput, UpdateVariantInput, Variant, VariantSummary,
+    VaultStats, Version, VersionFile, WorkingCopyRecord, WorkspaceFileRecord, WorkspaceRecord,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -505,6 +507,51 @@ impl VaultDb {
 
             CREATE INDEX IF NOT EXISTS idx_reference_meta_type ON reference_meta(ref_type);
             CREATE INDEX IF NOT EXISTS idx_reference_meta_char ON reference_meta(character_name);
+
+            -- Parts-Driven Composable Branches & Auto-Propagation (100% additive)
+            CREATE TABLE IF NOT EXISTS branch_compositions (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                branch_name TEXT NOT NULL,
+                base_asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                base_branch_name TEXT NOT NULL DEFAULT 'main',
+                compose_mode TEXT NOT NULL DEFAULT 'auto',
+                auto_sync INTEGER NOT NULL DEFAULT 0,
+                preserve_local_overlays INTEGER NOT NULL DEFAULT 1,
+                last_synced_base_commit_id TEXT REFERENCES versions(id) ON DELETE SET NULL,
+                last_synced_branch_commit_id TEXT REFERENCES versions(id) ON DELETE SET NULL,
+                last_sync_status TEXT NOT NULL DEFAULT 'idle',
+                last_sync_message TEXT NOT NULL DEFAULT '',
+                last_sync_report_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(asset_id, branch_name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_branch_comp_asset ON branch_compositions(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_branch_comp_base ON branch_compositions(base_asset_id, base_branch_name);
+
+            CREATE TABLE IF NOT EXISTS branch_composition_slots (
+                id TEXT PRIMARY KEY,
+                composition_id TEXT NOT NULL REFERENCES branch_compositions(id) ON DELETE CASCADE,
+                slot TEXT NOT NULL,
+                ordinal INTEGER NOT NULL DEFAULT 0,
+                source_kind TEXT NOT NULL DEFAULT 'part_asset',
+                target_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+                target_branch_name TEXT DEFAULT 'main',
+                pinned_commit_id TEXT REFERENCES versions(id) ON DELETE SET NULL,
+                tracking_mode TEXT NOT NULL DEFAULT 'follow_branch',
+                part_occurrence_id TEXT REFERENCES part_occurrences(id) ON DELETE SET NULL,
+                overlay_paths_json TEXT NOT NULL DEFAULT '[]',
+                strip_base_materials_json TEXT NOT NULL DEFAULT '[]',
+                allow_texture_rewrite INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_branch_comp_slots_comp ON branch_composition_slots(composition_id);
+            CREATE INDEX IF NOT EXISTS idx_branch_comp_slots_target ON branch_composition_slots(target_asset_id);
             ",
         )?;
 
@@ -1128,9 +1175,20 @@ impl VaultDb {
             )));
         }
         let transaction = self.conn.unchecked_transaction()?;
-        // Remove this asset's refs in the same transaction as its backing variant.
+        // Remove this asset's refs and self-owned provenance rows in the same transaction
+        // as its backing variant (external references were already rejected above).
+        // Deleting self-owned rows upfront avoids immediate ON DELETE RESTRICT failures
+        // when a same-variant commit references an earlier same-variant commit or asset.
         transaction.execute(
             "DELETE FROM refs WHERE asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1)",
+            params![variant_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM dependencies WHERE owner_commit_id IN (SELECT id FROM versions WHERE variant_id = ?1)",
+            params![variant_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM assembly_slots WHERE owner_commit_id IN (SELECT id FROM versions WHERE variant_id = ?1)",
             params![variant_id],
         )?;
         transaction.execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
@@ -3560,6 +3618,24 @@ impl VaultDb {
             reasons.push(format!("被演出轨道锁定 ({media_cnt} 处)"));
         }
 
+        let comp_base_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM branch_compositions WHERE last_synced_base_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if comp_base_cnt > 0 {
+            reasons.push(format!("被派生分支同步基线锁定 ({comp_base_cnt} 处)"));
+        }
+
+        let comp_pin_cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM branch_composition_slots WHERE pinned_commit_id = ?1",
+            params![version.id],
+            |row| row.get(0),
+        )?;
+        if comp_pin_cnt > 0 {
+            reasons.push(format!("被派生分支锁定部件提交 ({comp_pin_cnt} 处)"));
+        }
+
         // 8. Active job leases
         let now = Utc::now().to_rfc3339();
         let lease_cnt: i64 = self.conn.query_row(
@@ -5477,13 +5553,16 @@ impl VaultDb {
         Ok(())
     }
 
-    /// Lists all referenced commit IDs across `dependencies`, `assembly_slots`, and `media_tracks` for GC protection!
+    /// Lists all referenced commit IDs across `dependencies`, `assembly_slots`, `media_tracks`,
+    /// `branch_compositions`, and `branch_composition_slots` for GC protection!
     pub fn list_all_referenced_target_commits(&self) -> VaultResult<Vec<String>> {
         let mut out = Vec::new();
         for sql in [
             "SELECT DISTINCT target_commit_id FROM dependencies WHERE target_commit_id IS NOT NULL",
             "SELECT DISTINCT target_commit_id FROM assembly_slots WHERE target_commit_id IS NOT NULL",
             "SELECT DISTINCT target_commit_id FROM media_tracks WHERE target_commit_id IS NOT NULL",
+            "SELECT DISTINCT last_synced_base_commit_id FROM branch_compositions WHERE last_synced_base_commit_id IS NOT NULL",
+            "SELECT DISTINCT pinned_commit_id FROM branch_composition_slots WHERE pinned_commit_id IS NOT NULL",
         ] {
             let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -5492,6 +5571,631 @@ impl VaultDb {
             }
         }
         Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Parts-Driven Composable Branches & Saved Assemblies Helpers
+    // -------------------------------------------------------------------------
+
+    pub const MAX_BRANCH_COMPOSITION_DEPTH: usize = 8;
+
+    /// Rejects self-references, cycles, and derivation chains deeper than 8 hops.
+    pub fn check_branch_composition_cycle(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        candidate_base_asset_id: &str,
+        candidate_base_branch_name: &str,
+    ) -> VaultResult<()> {
+        let target_key = (asset_id.to_string(), branch_name.trim().to_string());
+        let mut cur_asset = candidate_base_asset_id.to_string();
+        let mut cur_branch = candidate_base_branch_name.trim().to_string();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(target_key.clone());
+
+        for depth in 1..=Self::MAX_BRANCH_COMPOSITION_DEPTH + 1 {
+            let cur_key = (cur_asset.clone(), cur_branch.clone());
+            if cur_key == target_key {
+                return Err(VaultError::InvalidArgument(format!(
+                    "Branch composition cycle detected: '{branch_name}' cannot derive from '{candidate_base_branch_name}'"
+                )));
+            }
+            if !visited.insert(cur_key) {
+                return Err(VaultError::InvalidArgument(
+                    "Branch composition cycle detected in upstream chain".to_string(),
+                ));
+            }
+            if depth > Self::MAX_BRANCH_COMPOSITION_DEPTH {
+                return Err(VaultError::InvalidArgument(format!(
+                    "Branch composition chain exceeds maximum depth of {}",
+                    Self::MAX_BRANCH_COMPOSITION_DEPTH
+                )));
+            }
+            let next: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT base_asset_id, base_branch_name FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
+                    params![cur_asset, cur_branch],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match next {
+                Some((na, nb)) => {
+                    cur_asset = na;
+                    cur_branch = nb;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_branch_composition(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        let (resolved_asset_id, _) = self.resolve_asset_ids(asset_id)?;
+        let (resolved_base_asset_id, _) = self.resolve_asset_ids(base_asset_id)?;
+        let clean_branch = branch_name.trim();
+        let clean_base_branch = if base_branch_name.trim().is_empty() {
+            "main"
+        } else {
+            base_branch_name.trim()
+        };
+
+        if clean_branch.is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "Branch name cannot be empty".to_string(),
+            ));
+        }
+        if clean_branch == "main" {
+            return Err(VaultError::ProtectedRef(
+                "Default branch 'main' cannot be bound as a derived branch composition".to_string(),
+            ));
+        }
+
+        self.check_branch_composition_cycle(
+            &resolved_asset_id,
+            clean_branch,
+            &resolved_base_asset_id,
+            clean_base_branch,
+        )?;
+
+        let now = Utc::now().to_rfc3339();
+        let existing: Option<BranchCompositionRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at
+                 FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
+                params![resolved_asset_id, clean_branch],
+                Self::map_branch_composition,
+            )
+            .optional()?;
+
+        let comp_id = existing
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: VaultResult<()> = (|| {
+            if let Some(ref ex) = existing {
+                let base_changed = ex.base_asset_id != resolved_base_asset_id
+                    || ex.base_branch_name != clean_base_branch;
+                let (next_status, next_msg, next_base_synced) = if base_changed {
+                    ("idle", "", None)
+                } else {
+                    (
+                        ex.last_sync_status.as_str(),
+                        ex.last_sync_message.as_str(),
+                        ex.last_synced_base_commit_id.as_deref(),
+                    )
+                };
+                self.conn.execute(
+                    "UPDATE branch_compositions
+                     SET base_asset_id = ?1, base_branch_name = ?2, compose_mode = ?3,
+                         auto_sync = ?4, preserve_local_overlays = ?5,
+                         last_synced_base_commit_id = ?6, last_sync_status = ?7,
+                         last_sync_message = ?8, updated_at = ?9
+                     WHERE id = ?10",
+                    params![
+                        resolved_base_asset_id,
+                        clean_base_branch,
+                        compose_mode.as_str(),
+                        if auto_sync { 1 } else { 0 },
+                        if preserve_local_overlays { 1 } else { 0 },
+                        next_base_synced,
+                        next_status,
+                        next_msg,
+                        now,
+                        comp_id
+                    ],
+                )?;
+            } else {
+                self.conn.execute(
+                    "INSERT INTO branch_compositions (
+                        id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, 'idle', '', NULL, ?9, ?10)",
+                    params![
+                        comp_id,
+                        resolved_asset_id,
+                        clean_branch,
+                        resolved_base_asset_id,
+                        clean_base_branch,
+                        compose_mode.as_str(),
+                        if auto_sync { 1 } else { 0 },
+                        if preserve_local_overlays { 1 } else { 0 },
+                        now,
+                        now
+                    ],
+                )?;
+            }
+
+            self.conn.execute(
+                "DELETE FROM branch_composition_slots WHERE composition_id = ?1",
+                params![comp_id],
+            )?;
+
+            for (idx, s) in slots.iter().enumerate() {
+                let slot_id = Uuid::new_v4().to_string();
+                let ord = if s.ordinal == 0 && idx > 0 {
+                    idx as i64
+                } else {
+                    s.ordinal
+                };
+                let clean_slot = if s.slot.trim().is_empty() {
+                    "other"
+                } else {
+                    s.slot.trim()
+                };
+                let target_asset_id = match s.target_asset_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(tid) => Some(self.resolve_asset_ids(tid)?.0),
+                    None => None,
+                };
+                let target_branch = s
+                    .target_branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        if s.source_kind == BranchSlotSourceKind::PartAsset {
+                            Some("main".to_string())
+                        } else {
+                            None
+                        }
+                    });
+                let pinned_commit_id = s
+                    .pinned_commit_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned);
+                let occ_id = s
+                    .part_occurrence_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned);
+                let overlay_json = serde_json::to_string(&s.overlay_paths)?;
+                let strip_json = serde_json::to_string(&s.strip_base_materials)?;
+
+                self.conn.execute(
+                    "INSERT INTO branch_composition_slots (
+                        id, composition_id, slot, ordinal, source_kind, target_asset_id,
+                        target_branch_name, pinned_commit_id, tracking_mode, part_occurrence_id,
+                        overlay_paths_json, strip_base_materials_json, allow_texture_rewrite,
+                        enabled, notes, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        slot_id,
+                        comp_id,
+                        clean_slot,
+                        ord,
+                        s.source_kind.as_str(),
+                        target_asset_id,
+                        target_branch,
+                        pinned_commit_id,
+                        s.tracking_mode.as_str(),
+                        occ_id,
+                        overlay_json,
+                        strip_json,
+                        if s.allow_texture_rewrite { 1 } else { 0 },
+                        if s.enabled { 1 } else { 0 },
+                        s.notes,
+                        now
+                    ],
+                )?;
+            }
+            Ok(())
+        })();
+
+        match tx_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                self.get_branch_composition(&comp_id)?.ok_or_else(|| {
+                    VaultError::NotFound(format!("Branch composition not found: {comp_id}"))
+                })
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn list_branch_composition_slots(
+        &self,
+        composition_id: &str,
+    ) -> VaultResult<Vec<BranchCompositionSlotRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, composition_id, slot, ordinal, source_kind, target_asset_id,
+                    target_branch_name, pinned_commit_id, tracking_mode, part_occurrence_id,
+                    overlay_paths_json, strip_base_materials_json, allow_texture_rewrite,
+                    enabled, notes, created_at
+             FROM branch_composition_slots
+             WHERE composition_id = ?1
+             ORDER BY ordinal ASC, created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![composition_id], Self::map_branch_composition_slot)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn get_branch_composition(
+        &self,
+        composition_id: &str,
+    ) -> VaultResult<Option<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)>> {
+        let comp: Option<BranchCompositionRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at
+                 FROM branch_compositions WHERE id = ?1",
+                params![composition_id],
+                Self::map_branch_composition,
+            )
+            .optional()?;
+        match comp {
+            Some(c) => {
+                let slots = self.list_branch_composition_slots(&c.id)?;
+                Ok(Some((c, slots)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_branch_composition_by_branch(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+    ) -> VaultResult<Option<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)>> {
+        let (resolved_asset_id, _) = self.resolve_asset_ids(asset_id)?;
+        let comp: Option<BranchCompositionRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at
+                 FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
+                params![resolved_asset_id, branch_name.trim()],
+                Self::map_branch_composition,
+            )
+            .optional()?;
+        match comp {
+            Some(c) => {
+                let slots = self.list_branch_composition_slots(&c.id)?;
+                Ok(Some((c, slots)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_branch_compositions_for_asset(
+        &self,
+        asset_id: &str,
+    ) -> VaultResult<Vec<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)>> {
+        let (resolved_asset_id, _) = self.resolve_asset_ids(asset_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                    auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                    last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                    last_sync_report_json, created_at, updated_at
+             FROM branch_compositions
+             WHERE asset_id = ?1
+             ORDER BY branch_name ASC",
+        )?;
+        let comps: Vec<BranchCompositionRecord> = stmt
+            .query_map(params![resolved_asset_id], Self::map_branch_composition)?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let mut out = Vec::with_capacity(comps.len());
+        for c in comps {
+            let slots = self.list_branch_composition_slots(&c.id)?;
+            out.push((c, slots));
+        }
+        Ok(out)
+    }
+
+    pub fn list_dependent_branch_compositions(
+        &self,
+        base_asset_id: &str,
+        base_branch_name: Option<&str>,
+    ) -> VaultResult<Vec<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)>> {
+        let (resolved_base_asset_id, _) = self.resolve_asset_ids(base_asset_id)?;
+        let comps: Vec<BranchCompositionRecord> = if let Some(bn) =
+            base_branch_name.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at
+                 FROM branch_compositions
+                 WHERE base_asset_id = ?1 AND base_branch_name = ?2
+                 ORDER BY asset_id ASC, branch_name ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![resolved_base_asset_id, bn],
+                Self::map_branch_composition,
+            )?;
+            rows.collect::<Result<_, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
+                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        last_synced_branch_commit_id, last_sync_status, last_sync_message,
+                        last_sync_report_json, created_at, updated_at
+                 FROM branch_compositions
+                 WHERE base_asset_id = ?1
+                 ORDER BY base_branch_name ASC, asset_id ASC, branch_name ASC",
+            )?;
+            let rows = stmt.query_map(params![resolved_base_asset_id], Self::map_branch_composition)?;
+            rows.collect::<Result<_, _>>()?
+        };
+
+        let mut out = Vec::with_capacity(comps.len());
+        for c in comps {
+            let slots = self.list_branch_composition_slots(&c.id)?;
+            out.push((c, slots));
+        }
+        Ok(out)
+    }
+
+    pub fn delete_branch_composition(&self, composition_id: &str) -> VaultResult<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM branch_compositions WHERE id = ?1",
+            params![composition_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_branch_composition_by_branch(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+    ) -> VaultResult<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
+            params![asset_id, branch_name.trim()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn update_branch_composition_sync_state(
+        &self,
+        composition_id: &str,
+        last_synced_base_commit_id: Option<&str>,
+        last_synced_branch_commit_id: Option<&str>,
+        last_sync_status: &str,
+        last_sync_message: &str,
+        last_sync_report: Option<&serde_json::Value>,
+    ) -> VaultResult<BranchCompositionRecord> {
+        let now = Utc::now().to_rfc3339();
+        let report_json = last_sync_report.map(serde_json::to_string).transpose()?;
+        let affected = self.conn.execute(
+            "UPDATE branch_compositions
+             SET last_synced_base_commit_id = ?1,
+                 last_synced_branch_commit_id = ?2,
+                 last_sync_status = ?3,
+                 last_sync_message = ?4,
+                 last_sync_report_json = ?5,
+                 updated_at = ?6
+             WHERE id = ?7",
+            params![
+                last_synced_base_commit_id,
+                last_synced_branch_commit_id,
+                last_sync_status,
+                last_sync_message,
+                report_json,
+                now,
+                composition_id
+            ],
+        )?;
+        if affected == 0 {
+            return Err(VaultError::NotFound(format!(
+                "Branch composition not found: {composition_id}"
+            )));
+        }
+        self.get_branch_composition(composition_id)?
+            .map(|(c, _)| c)
+            .ok_or_else(|| {
+                VaultError::NotFound(format!("Branch composition not found: {composition_id}"))
+            })
+    }
+
+    /// Upgrades a `part_occurrence` slot to an extracted L2 `part_asset` slot.
+    pub fn upgrade_branch_composition_slot_to_part_asset(
+        &self,
+        slot_id: &str,
+        part_asset_id: &str,
+        target_branch_name: &str,
+        pinned_commit_id: Option<&str>,
+        tracking_mode: BranchSlotTrackingMode,
+    ) -> VaultResult<()> {
+        let (resolved_part_asset_id, _) = self.resolve_asset_ids(part_asset_id)?;
+        let affected = self.conn.execute(
+            "UPDATE branch_composition_slots
+             SET source_kind = 'part_asset',
+                 target_asset_id = ?1,
+                 target_branch_name = ?2,
+                 pinned_commit_id = ?3,
+                 tracking_mode = ?4
+             WHERE id = ?5",
+            params![
+                resolved_part_asset_id,
+                target_branch_name.trim(),
+                pinned_commit_id,
+                tracking_mode.as_str(),
+                slot_id
+            ],
+        )?;
+        if affected == 0 {
+            return Err(VaultError::NotFound(format!(
+                "Branch composition slot not found: {slot_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Lists saved standalone `outfit`/`scene` assemblies with their latest commit's slots and dependencies.
+    pub fn list_saved_assemblies(&self) -> VaultResult<Vec<SavedAssemblySummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM assets WHERE kind IN ('outfit', 'scene') ORDER BY updated_at DESC, name ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let asset = self.get_asset_record(&id)?;
+            let latest_version: Option<Version> = if let Some(ref vid) = asset.legacy_variant_id {
+                let versions = self.list_versions(vid)?;
+                versions.into_iter().next()
+            } else {
+                None
+            };
+            let (latest_commit_id, latest_version_label, branch_name, file_count, total_raw_size, slots, dependencies) =
+                if let Some(v) = latest_version {
+                    let slots = self.list_assembly_slots(&v.id)?;
+                    let deps = self.list_commit_dependencies(&v.id)?;
+                    (
+                        Some(v.id),
+                        Some(v.version_label),
+                        Some(v.branch_name),
+                        v.file_count,
+                        v.total_raw_size,
+                        slots,
+                        deps,
+                    )
+                } else {
+                    (None, None, None, 0, 0, Vec::new(), Vec::new())
+                };
+            out.push(SavedAssemblySummary {
+                asset_id: asset.id,
+                name: asset.name,
+                kind: asset.kind,
+                origin: asset.origin,
+                latest_commit_id,
+                latest_version_label,
+                branch_name,
+                thumbnail_path: asset.thumbnail_path,
+                tags: asset.tags,
+                file_count,
+                total_raw_size,
+                slots,
+                dependencies,
+                created_at: asset.created_at,
+                updated_at: asset.updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn part_occurrence_exists(&self, occurrence_id: &str) -> VaultResult<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM part_occurrences WHERE id = ?1",
+                params![occurrence_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn map_branch_composition(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<BranchCompositionRecord> {
+        let mode_str: String = row.get(5)?;
+        let auto_sync: i64 = row.get(6)?;
+        let preserve_overlays: i64 = row.get(7)?;
+        let report_str: Option<String> = row.get(12)?;
+        Ok(BranchCompositionRecord {
+            id: row.get(0)?,
+            asset_id: row.get(1)?,
+            branch_name: row.get(2)?,
+            base_asset_id: row.get(3)?,
+            base_branch_name: row.get(4)?,
+            compose_mode: BranchComposeMode::from_db_str(&mode_str),
+            auto_sync: auto_sync != 0,
+            preserve_local_overlays: preserve_overlays != 0,
+            last_synced_base_commit_id: row.get(8)?,
+            last_synced_branch_commit_id: row.get(9)?,
+            last_sync_status: row.get(10)?,
+            last_sync_message: row.get(11)?,
+            last_sync_report: report_str.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+        })
+    }
+
+    fn map_branch_composition_slot(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<BranchCompositionSlotRecord> {
+        let kind_str: String = row.get(4)?;
+        let tracking_str: String = row.get(8)?;
+        let overlay_str: String = row.get(10)?;
+        let strip_str: String = row.get(11)?;
+        let allow_rewrite: i64 = row.get(12)?;
+        let enabled: i64 = row.get(13)?;
+        Ok(BranchCompositionSlotRecord {
+            id: row.get(0)?,
+            composition_id: row.get(1)?,
+            slot: row.get(2)?,
+            ordinal: row.get(3)?,
+            source_kind: BranchSlotSourceKind::from_db_str(&kind_str),
+            target_asset_id: row.get(5)?,
+            target_branch_name: row.get(6)?,
+            pinned_commit_id: row.get(7)?,
+            tracking_mode: BranchSlotTrackingMode::from_db_str(&tracking_str),
+            part_occurrence_id: row.get(9)?,
+            overlay_paths: serde_json::from_str(&overlay_str).unwrap_or_default(),
+            strip_base_materials: serde_json::from_str(&strip_str).unwrap_or_default(),
+            allow_texture_rewrite: allow_rewrite != 0,
+            enabled: enabled != 0,
+            notes: row.get(14)?,
+            created_at: row.get(15)?,
+        })
     }
 
     fn map_part_binding(row: &rusqlite::Row<'_>) -> rusqlite::Result<PartBindingRecord> {

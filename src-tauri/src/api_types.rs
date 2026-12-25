@@ -68,6 +68,10 @@ pub struct CreateVersionHttpRequest {
     pub message: Option<String>,
     pub is_release: Option<bool>,
     pub parent_version_id: Option<String>,
+    #[serde(default)]
+    pub auto_propagate_dependents: Option<bool>,
+    #[serde(default)]
+    pub auto_index_parts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -388,6 +392,8 @@ pub struct CapabilitiesV2Response {
     pub supports_history_prune: bool,
     #[serde(default)]
     pub supports_commit_verify: bool,
+    #[serde(default)]
+    pub supports_branch_compose: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
@@ -435,6 +441,10 @@ pub struct CreateCommitV2HttpRequest {
     pub is_release: bool,
     pub include_paths: Option<Vec<String>>,
     pub source_dir: Option<String>,
+    #[serde(default)]
+    pub auto_propagate_dependents: Option<bool>,
+    #[serde(default)]
+    pub auto_index_parts: Option<bool>,
 }
 
 fn default_main_branch_req() -> String {

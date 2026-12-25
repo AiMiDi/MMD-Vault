@@ -35,6 +35,7 @@ import type {
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
   SaveAssemblyRequest,
+  SavedAssemblySummary,
 } from '../types/models';
 import { formatBytes, formatCompactCount, formatNumber, shortHash } from '../utils/format';
 import { slotLabel } from './PartsWardrobeView';
@@ -54,6 +55,12 @@ export interface OutfitBuilderViewProps {
   lastBuildResult: BuildAssemblyResponse | null;
   preview3d?: Preview3dResponse | null;
   availableTracks?: MediaTrackItem[];
+  savedAssemblies?: SavedAssemblySummary[];
+  savedAssembliesLoading?: boolean;
+  targetCharacterAssets?: Array<{ assetId: string; name: string }>;
+  onRefreshSavedAssemblies?: () => void;
+  onSaveAsDerivedBranch?: (assetId: string, branchName: string, slots: AssemblySlotInput[]) => Promise<void> | void;
+  onClearSlots?: () => void;
   onResolve: (req: ResolveAssemblyRequest) => Promise<void> | void;
   onSaveAssembly: (req: SaveAssemblyRequest) => Promise<void> | void;
   onBuildAssembly: (req: BuildAssemblyRequest) => Promise<void> | void;
@@ -147,6 +154,12 @@ export function OutfitBuilderView({
   lastBuildResult,
   preview3d,
   availableTracks = [],
+  savedAssemblies = [],
+  savedAssembliesLoading = false,
+  targetCharacterAssets = [],
+  onRefreshSavedAssemblies,
+  onSaveAsDerivedBranch,
+  onClearSlots,
   onResolve,
   onSaveAssembly,
   onBuildAssembly,
@@ -155,12 +168,18 @@ export function OutfitBuilderView({
   onLoadPreview,
 }: OutfitBuilderViewProps) {
   const [builderMode, setBuilderMode] = useState<'outfit' | 'scene'>('outfit');
-  const [outfitName, setOutfitName] = useState('安克雷奇 · 自定义换装搭配');
+  const [outfitName, setOutfitName] = useState('自定义换装搭配');
   const [saveMessage, setSaveMessage] = useState('');
   const [activeSlot, setActiveSlot] = useState<PartSlot>('body');
   const [candidateQuery, setCandidateQuery] = useState('');
   const [showAllSlotCandidates, setShowAllSlotCandidates] = useState(false);
   const [show3dPreview, setShow3dPreview] = useState(false);
+  const [showSavedDrawer, setShowSavedDrawer] = useState(false);
+  const [showDerivePopover, setShowDerivePopover] = useState(false);
+  const [deriveAssetId, setDeriveAssetId] = useState('');
+  const [deriveBranchName, setDeriveBranchName] = useState('outfit/自定义搭配');
+  const [derivingBranch, setDerivingBranch] = useState(false);
+  const [deriveError, setDeriveError] = useState<string | null>(null);
   const [slots, setSlots] = useState<AssemblySlotInput[]>(() => initialSlots ?? []);
   const [selectedSceneTrackIds, setSelectedSceneTrackIds] = useState<string[]>(() =>
     availableTracks.map((t) => t.id),
@@ -178,17 +197,20 @@ export function OutfitBuilderView({
     }
   }, [availableTracks, selectedSceneTrackIds.length]);
 
-  const buildResolveRequest = (nextSlots: AssemblySlotInput[]): ResolveAssemblyRequest => ({
-    name: outfitName.trim() || '未命名换装搭配',
+  const buildResolveRequest = (
+    nextSlots: AssemblySlotInput[],
+    nameOverride?: string,
+  ): ResolveAssemblyRequest => ({
+    name: (nameOverride ?? outfitName).trim() || '未命名换装搭配',
     slots: nextSlots,
     requestedOutputs: supportsBlendAssembly ? ['sources', 'pmx', 'blend'] : ['sources', 'pmx'],
   });
 
   // Trigger resolve whenever slots change
-  const applySlotsAndResolve = (nextSlots: AssemblySlotInput[]) => {
+  const applySlotsAndResolve = (nextSlots: AssemblySlotInput[], nameOverride?: string) => {
     setSlots(nextSlots);
     if (nextSlots.length > 0) {
-      void onResolve(buildResolveRequest(nextSlots));
+      void onResolve(buildResolveRequest(nextSlots, nameOverride));
     }
   };
 
@@ -197,6 +219,8 @@ export function OutfitBuilderView({
       slot: part.slot,
       assetId: part.partAssetId || part.assetId,
       commitId: part.partCommitId || part.commitId,
+      occurrenceId: part.occurrenceId ?? (part.partAssetId ? null : part.id),
+      partAssetId: part.partAssetId ?? null,
       assetName: part.displayName || part.name,
       versionLabel: part.versionLabel,
       characterName: part.characterName,
@@ -319,7 +343,7 @@ export function OutfitBuilderView({
     void onCreateAdaptation({
       sourceAssetId: targetSlot.assetId,
       sourceCommitId: targetSlot.commitId,
-      targetCharacter: bodySlot?.characterName || '安克雷奇',
+      targetCharacter: bodySlot?.characterName || '目标角色',
       name: `${targetSlot.assetName ?? targetSlot.assetId} (${bodySlot?.characterName || '目标角色'} 适配版)`,
       notes: '由换装搭配器跨角色适配派生，等待骨架比例与权重校验',
     });
@@ -374,13 +398,25 @@ export function OutfitBuilderView({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showSavedDrawer;
+              setShowSavedDrawer(next);
+              if (next && onRefreshSavedAssemblies) onRefreshSavedAssemblies();
+            }}
+            className="h-8 px-2.5 rounded-lg bg-[#1A202C] hover:bg-[#232B3A] border border-[#2C3547] text-[12px] text-[#DCE3F0] flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#8FB7FF]" />
+            <span>已保存搭配 ({savedAssemblies.length})</span>
+          </button>
           <input
             type="text"
             value={outfitName}
             onChange={(e) => setOutfitName(e.target.value)}
             placeholder={builderMode === 'scene' ? '演出工程名称...' : '换装搭配名称...'}
             aria-label="搭配名称"
-            className="h-8 w-56 px-2.5 rounded-lg bg-[#0F1218] border border-[#2A3242] text-[12px] text-[#ECEEF2] placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
+            className="h-8 w-52 px-2.5 rounded-lg bg-[#0F1218] border border-[#2A3242] text-[12px] text-[#ECEEF2] placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
           />
           <button
             type="button"
@@ -391,6 +427,33 @@ export function OutfitBuilderView({
             <RefreshCw className={`w-3.5 h-3.5 text-[#7CA8FF] ${resolving ? 'animate-spin' : ''}`} />
             <span>{resolving ? '校验中...' : '校验兼容性'}</span>
           </button>
+          {onSaveAsDerivedBranch && (
+            <button
+              type="button"
+              disabled={slots.length === 0 || targetCharacterAssets.length === 0}
+              onClick={() => {
+                if (!showDerivePopover) {
+                  const preferredAssetId =
+                    (bodySlot?.assetId &&
+                    targetCharacterAssets.some((a) => a.assetId === bodySlot.assetId)
+                      ? bodySlot.assetId
+                      : undefined) ??
+                    targetCharacterAssets[0]?.assetId ??
+                    '';
+                  setDeriveAssetId(preferredAssetId);
+                  setDeriveBranchName(
+                    `outfit/${(outfitName || '自定义搭配').replace(/[\\/]/g, '-')}`,
+                  );
+                  setDeriveError(null);
+                }
+                setShowDerivePopover((v) => !v);
+              }}
+              className="h-8 px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-40 border border-emerald-500/40 text-[12px] font-medium text-emerald-200 flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <GitFork className="w-3.5 h-3.5 text-emerald-400" />
+              <span>保存为角色派生分支</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={slots.length === 0 || saving}
@@ -402,6 +465,132 @@ export function OutfitBuilderView({
           </button>
         </div>
       </div>
+
+      {/* Inline Saved Outfits Drawer */}
+      {showSavedDrawer && (
+        <div
+          data-testid="saved-assemblies-drawer"
+          className="px-4 py-2.5 bg-[#12161E] border-b border-[#242C3D] space-y-2 shrink-0"
+        >
+          <div className="flex items-center justify-between text-[11.5px] text-[#C5D0E4]">
+            <span className="font-semibold">已保存搭配与演出工程</span>
+            <button
+              type="button"
+              onClick={() => setShowSavedDrawer(false)}
+              className="text-[#8892A6] hover:text-white cursor-pointer"
+            >
+              收起
+            </button>
+          </div>
+          {savedAssembliesLoading ? (
+            <div className="text-[11.5px] text-[#8A94A8] flex items-center gap-1.5 py-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>加载中...</span>
+            </div>
+          ) : savedAssemblies.length === 0 ? (
+            <div className="text-[11.5px] text-[#7D879B] py-1">
+              暂无已保存搭配。选择部件并点击「保存搭配」后即可在此处一键重新载入。
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {savedAssemblies.map((item) => (
+                <button
+                  key={item.assetId}
+                  type="button"
+                  onClick={() => {
+                    const loadedSlots: AssemblySlotInput[] = item.slots.map((s) => ({
+                      slot: s.slot as PartSlot,
+                      assetId: s.assetId,
+                      commitId: s.commitId,
+                      assetName: s.assetName ?? s.assetId,
+                      versionLabel: s.versionLabel ?? undefined,
+                      characterName: s.characterName ?? undefined,
+                      level: s.level ?? undefined,
+                    }));
+                    setOutfitName(item.name);
+                    setBuilderMode(item.kind === 'scene' ? 'scene' : 'outfit');
+                    applySlotsAndResolve(loadedSlots, item.name);
+                    setShowSavedDrawer(false);
+                  }}
+                  className="text-left px-3 py-1.5 rounded-lg bg-[#181D27] hover:bg-[#222B3B] border border-[#2A3346] transition cursor-pointer"
+                >
+                  <div className="text-[12px] font-medium text-[#EEF2F9]">{item.name}</div>
+                  <div className="text-[10.5px] font-mono-num text-[#8792A7]">
+                    {item.latestVersionLabel} · {item.slots.length} 槽位 · {formatBytes(item.totalRawSize)}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Save as character derived branch bar */}
+      {showDerivePopover && onSaveAsDerivedBranch && (
+        <div
+          data-testid="outfit-derive-branch-bar"
+          className="px-4 py-2.5 bg-[#122019] border-b border-emerald-500/35 flex flex-wrap items-center gap-2 shrink-0"
+        >
+          <span className="text-[12px] font-medium text-emerald-200">目标角色：</span>
+          <select
+            value={deriveAssetId}
+            onChange={(e) => setDeriveAssetId(e.target.value)}
+            className="h-7.5 px-2 rounded-lg bg-[#0E1512] border border-emerald-500/35 text-[12px] text-white"
+          >
+            {targetCharacterAssets.map((a) => (
+              <option key={a.assetId} value={a.assetId} className="bg-[#161A22]">
+                {a.name}
+              </option>
+            ))}
+          </select>
+          <span className="text-[12px] font-medium text-emerald-200">派生分支名：</span>
+          <input
+            type="text"
+            value={deriveBranchName}
+            onChange={(e) => setDeriveBranchName(e.target.value)}
+            placeholder="outfit/长上衣"
+            className="h-7.5 w-48 px-2.5 rounded-lg bg-[#0E1512] border border-emerald-500/35 font-mono-num text-[12px] text-white"
+          />
+          <button
+            type="button"
+            disabled={derivingBranch || !deriveAssetId || !deriveBranchName.trim()}
+            onClick={async () => {
+              setDerivingBranch(true);
+              setDeriveError(null);
+              try {
+                await onSaveAsDerivedBranch(deriveAssetId, deriveBranchName.trim(), slots);
+                setShowDerivePopover(false);
+              } catch (err) {
+                setDeriveError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setDerivingBranch(false);
+              }
+            }}
+            className="h-7.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-[12px] font-semibold text-white cursor-pointer"
+          >
+            {derivingBranch ? '创建中...' : '确认创建并绑定'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDeriveError(null);
+              setShowDerivePopover(false);
+            }}
+            className="h-7.5 px-2.5 rounded-lg bg-[#1A2420] text-[12px] text-[#A9BEB5] cursor-pointer"
+          >
+            取消
+          </button>
+          {deriveError && (
+            <div
+              role="alert"
+              className="w-full text-[11.5px] text-rose-300 flex items-center gap-1.5 pt-0.5"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+              <span>{deriveError}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Main 3-Column Studio Body */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
@@ -560,7 +749,10 @@ export function OutfitBuilderView({
                 {slots.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setSlots([])}
+                    onClick={() => {
+                      setSlots([]);
+                      onClearSlots?.();
+                    }}
                     className="h-7 px-2 rounded-lg bg-[#1A1E28] hover:bg-rose-500/15 border border-[#293040] hover:border-rose-500/35 text-[11px] text-[#9AA4B8] hover:text-rose-300 transition cursor-pointer"
                   >
                     清空全部

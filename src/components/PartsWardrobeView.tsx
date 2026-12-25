@@ -5,6 +5,7 @@ import {
   Copy,
   Edit3,
   EyeOff,
+  GitBranch,
   Layers,
   Loader2,
   PackagePlus,
@@ -24,17 +25,27 @@ import type {
 import { copyTextToClipboard, formatPartRef } from '../utils/aiRef';
 import { formatCompactCount } from '../utils/format';
 
+export interface IndexableCommitOption {
+  assetId: string;
+  assetName: string;
+  commitId: string;
+  versionLabel: string;
+}
+
 interface PartsWardrobeViewProps {
   parts: PartItem[];
   loading: boolean;
   indexing: boolean;
   canIndexCurrent: boolean;
   currentCommitLabel?: string;
+  indexableOptions?: IndexableCommitOption[];
+  onIndexSpecificCommit?: (commitId: string, label: string) => void;
   onRefresh: () => void;
   onIndexCurrentCommit: () => void;
   onUpdateBinding: (partId: string, req: UpdatePartBindingRequest) => Promise<void>;
   onExtractPart: (part: PartItem) => Promise<void>;
   onSendToOutfit?: (part: PartItem) => void;
+  onCreateDerivedBranchFromPart?: (part: PartItem) => void;
   onCopiedAiRef?: (refText: string, label: string) => void;
 }
 
@@ -63,11 +74,14 @@ export function PartsWardrobeView({
   indexing,
   canIndexCurrent,
   currentCommitLabel,
+  indexableOptions = [],
+  onIndexSpecificCommit,
   onRefresh,
   onIndexCurrentCommit,
   onUpdateBinding,
   onExtractPart,
   onSendToOutfit,
+  onCreateDerivedBranchFromPart,
   onCopiedAiRef,
 }: PartsWardrobeViewProps) {
   const [slotFilter, setSlotFilter] = useState<PartSlot | 'all'>('all');
@@ -75,6 +89,7 @@ export function PartsWardrobeView({
   const [levelFilter, setLevelFilter] = useState<'all' | PartCapabilityLevel>('all');
   const [query, setQuery] = useState('');
   const [showExcluded, setShowExcluded] = useState(false);
+  const [selectedIndexCommitId, setSelectedIndexCommitId] = useState('');
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -201,14 +216,42 @@ export function PartsWardrobeView({
               />
             </div>
 
+            {indexableOptions.length > 0 && onIndexSpecificCommit && (
+              <select
+                aria-label="选择待索引模型版本"
+                value={selectedIndexCommitId}
+                onChange={(e) => setSelectedIndexCommitId(e.target.value)}
+                className="h-7.5 max-w-[200px] px-2 rounded-lg bg-[#0F1115] border border-[#282F3E] text-[11.5px] text-[#DCE3F0]"
+              >
+                <option value="">
+                  {currentCommitLabel ? `当前：${currentCommitLabel}` : '选择资产版本...'}
+                </option>
+                {indexableOptions.map((opt) => (
+                  <option key={opt.commitId} value={opt.commitId} className="bg-[#161A22]">
+                    {opt.assetName} ({opt.versionLabel})
+                  </option>
+                ))}
+              </select>
+            )}
+
             <button
               type="button"
-              onClick={onIndexCurrentCommit}
-              disabled={!canIndexCurrent || indexing}
+              onClick={() => {
+                if (selectedIndexCommitId && onIndexSpecificCommit) {
+                  const chosen = indexableOptions.find((o) => o.commitId === selectedIndexCommitId);
+                  onIndexSpecificCommit(
+                    selectedIndexCommitId,
+                    chosen ? `${chosen.assetName} ${chosen.versionLabel}` : selectedIndexCommitId,
+                  );
+                  return;
+                }
+                onIndexCurrentCommit();
+              }}
+              disabled={(selectedIndexCommitId ? false : !canIndexCurrent) || indexing}
               title={
-                canIndexCurrent
-                  ? `只读分析当前选中版本 (${currentCommitLabel ?? ''}) 中的 PMX/BL 部件（不改动原文件）`
-                  : '请先在资产库选择一个已归档版本'
+                selectedIndexCommitId || canIndexCurrent
+                  ? `只读分析选中版本 (${currentCommitLabel ?? ''}) 中的 PMX/BL 部件（不改动原文件）`
+                  : '请先在下拉框或资产库选择一个已归档版本'
               }
               className="h-7.5 px-3 rounded-lg bg-[#1C283E] hover:bg-[#253654] disabled:opacity-40 border border-[#345082] text-[12px] font-medium text-[#A9CAFF] flex items-center gap-1.5 cursor-pointer"
             >
@@ -217,7 +260,7 @@ export function PartsWardrobeView({
               ) : (
                 <Sparkles className="w-3.5 h-3.5 text-[#5E9BFF]" />
               )}
-              <span>{indexing ? '索引中...' : '索引当前版本部件'}</span>
+              <span>{indexing ? '索引中...' : '索引部件'}</span>
             </button>
 
             <button
@@ -506,6 +549,16 @@ export function PartsWardrobeView({
                     </button>
 
                     <div className="flex items-center gap-1.5">
+                      {onCreateDerivedBranchFromPart && !part.excluded && (
+                        <button
+                          type="button"
+                          onClick={() => onCreateDerivedBranchFromPart(part)}
+                          className="h-7 px-2 rounded-lg bg-[#152820] hover:bg-[#1D382D] border border-emerald-500/35 text-[11px] text-emerald-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <GitBranch className="w-3 h-3 text-emerald-400" />
+                          <span>新建派生分支</span>
+                        </button>
+                      )}
                       {onSendToOutfit && !part.excluded && (
                         <button
                           type="button"

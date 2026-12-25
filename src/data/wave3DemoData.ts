@@ -13,6 +13,7 @@ import type {
   ReferenceVersionListResponse,
   ResolveAssemblyRequest,
   ResolveAssemblyResponse,
+  SavedAssemblySummary,
 } from '../types/models';
 
 export function buildDemoParts(): PartItem[] {
@@ -888,4 +889,38 @@ export function buildDemoReferenceVersionDetail(
     coverUrl: images[0]?.url ?? refSet.coverUrl,
     images,
   };
+}
+
+export function buildDemoSavedAssemblies(): SavedAssemblySummary[] {
+  return [
+    {
+      assetId: 'demo-outfit-1',
+      kind: 'outfit',
+      name: '默认演示换装组合',
+      latestCommitId: 'demo-outfit-c1',
+      latestVersionLabel: 'v1.0',
+      branchName: 'main',
+      fileCount: 2,
+      totalRawSize: 120_000_000,
+      slots: [
+        {
+          slot: 'body',
+          assetId: 'part-asset-body-ac',
+          assetName: '素体基准',
+          commitId: 'part-c-body-1',
+          versionLabel: 'v2.1',
+          level: 'L2',
+        },
+        {
+          slot: 'hair',
+          assetId: 'part-asset-moon-hair',
+          assetName: '双辫披发',
+          commitId: 'part-c-hair-1',
+          versionLabel: 'v1.2',
+          level: 'L2',
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    },
+  ];
 }

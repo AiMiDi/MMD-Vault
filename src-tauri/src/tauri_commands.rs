@@ -17,6 +17,10 @@ use crate::v2_assemblies::{
     JobStatusDto, ResolveAssemblyRequest, ResolveAssemblyResponse, SaveAssemblyRequest,
     SaveAssemblyResponse,
 };
+use crate::v2_branch_compose::{
+    BranchCompositionsListResponse, DeleteBranchCompositionResponse, ExecuteBranchSyncRequest,
+    PreviewBranchSyncRequest, PropagateBranchSyncRequest, UpsertBranchCompositionResponse,
+};
 use crate::v2_downloads::{
     DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest, ExecuteDownloadResponse,
     ExecuteRestoreV2Request, ExecuteRestoreV2Response, RestorePlanRequest, RestorePlanResponse,
@@ -912,6 +916,73 @@ pub async fn cancel_job_v2(
 ) -> Result<JobStatusDto, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.cancel_job_v2(&job_id)).await
+}
+
+#[tauri::command]
+pub async fn list_saved_assemblies_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<vault_core::SavedAssemblySummary>, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_saved_assemblies_v2()).await
+}
+
+#[tauri::command]
+pub async fn list_branch_compositions_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+) -> Result<BranchCompositionsListResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.list_branch_compositions_v2(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn upsert_branch_composition_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: vault_core::UpsertBranchCompositionInput,
+) -> Result<UpsertBranchCompositionResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.upsert_branch_composition_v2(&asset_id, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_branch_composition_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    comp_id: String,
+) -> Result<DeleteBranchCompositionResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.delete_branch_composition_v2(&asset_id, &comp_id)).await
+}
+
+#[tauri::command]
+pub async fn preview_branch_sync_v2(
+    state: State<'_, Arc<AppState>>,
+    comp_id: String,
+    request: Option<PreviewBranchSyncRequest>,
+) -> Result<vault_core::BranchSyncPreviewResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.preview_branch_sync_v2(&comp_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn execute_branch_sync_v2(
+    state: State<'_, Arc<AppState>>,
+    comp_id: String,
+    request: Option<ExecuteBranchSyncRequest>,
+) -> Result<vault_core::BranchSyncResult, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.execute_branch_sync_v2(&comp_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn propagate_branch_sync_v2(
+    state: State<'_, Arc<AppState>>,
+    asset_id: String,
+    request: Option<PropagateBranchSyncRequest>,
+) -> Result<vault_core::PropagateSyncResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.propagate_branch_sync_v2(&asset_id, request.unwrap_or_default())).await
 }
 
 #[tauri::command]

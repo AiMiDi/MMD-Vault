@@ -1281,6 +1281,193 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                     self._send_json(200, ref)
                     return
 
+            # --- Wave 4 Branch Compositions, Auto-Propagation, Saved Assemblies & Part Binding ---
+            if method == "GET" and self.path == "/api/v2/assets/asset-1/branch-compositions":
+                self._send_json(
+                    200,
+                    {
+                        "compositions": [
+                            {
+                                "id": "comp-1",
+                                "assetId": "asset-1",
+                                "branchName": "hair/披发",
+                                "baseAssetId": "asset-1",
+                                "baseBranchName": "main",
+                                "composeMode": "auto",
+                                "autoSync": True,
+                                "preserveLocalOverlays": True,
+                                "lastSyncedBaseCommitId": "c-1",
+                                "lastSyncedBaseLabel": "v2.0",
+                                "lastSyncedBranchCommitId": "c-3",
+                                "baseHeadCommitId": "c-2",
+                                "baseHeadLabel": "v2.1",
+                                "driftStatus": "base_updated",
+                                "outdatedSlots": ["hair"],
+                                "slots": [
+                                    {
+                                        "id": "slot-1",
+                                        "slot": "hair",
+                                        "ordinal": 0,
+                                        "sourceKind": "part_asset",
+                                        "targetAssetId": "part-hair-1",
+                                        "targetAssetName": "披发部件",
+                                        "targetBranchName": "main",
+                                        "trackingMode": "follow_branch",
+                                        "enabled": True,
+                                        "outdated": True,
+                                    }
+                                ],
+                            }
+                        ],
+                        "dependents": [
+                            {
+                                "compositionId": "comp-2",
+                                "assetId": "asset-child",
+                                "assetName": "睡衣变体",
+                                "branchName": "outfit/睡衣",
+                                "baseBranchName": "main",
+                                "driftStatus": "up_to_date",
+                                "autoSync": False,
+                            }
+                        ],
+                    },
+                )
+                return
+
+            if method == "PUT" and self.path == "/api/v2/assets/asset-1/branch-compositions":
+                self._send_json(
+                    200,
+                    {
+                        "id": "comp-1",
+                        "assetId": "asset-1",
+                        "branchName": body["branchName"],
+                        "baseAssetId": body.get("baseAssetId", "asset-1"),
+                        "baseBranchName": body.get("baseBranchName", "main"),
+                        "composeMode": body.get("composeMode", "auto"),
+                        "autoSync": bool(body.get("autoSync", False)),
+                        "preserveLocalOverlays": bool(body.get("preserveLocalOverlays", True)),
+                        "driftStatus": "up_to_date",
+                        "outdatedSlots": [],
+                        "slots": body.get("slots", []),
+                    },
+                )
+                return
+
+            if method == "DELETE" and self.path == "/api/v2/assets/asset-1/branch-compositions/comp-1":
+                self._send_json(200, {"deleted": True, "compositionId": "comp-1"})
+                return
+
+            if method == "POST" and self.path == "/api/v2/branch-compositions/comp-1/preview-sync":
+                self._send_json(
+                    200,
+                    {
+                        "compositionId": "comp-1",
+                        "oldBaseCommitId": "c-1",
+                        "newBaseCommitId": "c-2",
+                        "effectiveComposeMode": (body or {}).get("overrideComposeMode") or "pmx_assemble",
+                        "fileChanges": [
+                            {"relPath": "PMX/AC_Sleep_v1.pmx", "action": "modified"},
+                            {"relPath": "tex/body.png", "action": "updated"},
+                        ],
+                        "conflicts": [
+                            {"relPath": "tex/shared.png", "reason": "base 与分支同时修改"}
+                        ],
+                        "slotUpdates": [
+                            {"slot": "hair", "targetAssetId": "part-hair-1", "fromCommitId": "ph-1", "toCommitId": "ph-2"}
+                        ],
+                        "requiresDesktopRebuild": True,
+                        "warnings": ["BLEND_NEEDS_DESKTOP_REBUILD: 含 .blend 组合修改，需桌面端 Blender 重建"],
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/branch-compositions/comp-1/sync":
+                self._send_json(
+                    200,
+                    {
+                        "compositionId": "comp-1",
+                        "assetId": "asset-1",
+                        "branchName": "hair/披发",
+                        "status": "synced",
+                        "effectiveComposeMode": (body or {}).get("overrideComposeMode") or "pmx_assemble",
+                        "commit": {
+                            "id": "c-sync-1",
+                            "versionLabel": "v2.2-sync",
+                        },
+                        "appliedResolutions": (body or {}).get("resolutions") or {},
+                        "requiresDesktopRebuild": False,
+                        "conflictCount": 0,
+                        "warnings": [],
+                        "cascadedOutcomes": [
+                            {"branchName": "outfit/睡衣", "status": "synced"}
+                        ]
+                        if (body or {}).get("cascadeAutoSync", True)
+                        else [],
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/assets/asset-1/propagate-sync":
+                self._send_json(
+                    200,
+                    {
+                        "assetId": "asset-1",
+                        "baseBranchName": (body or {}).get("baseBranchName", "main"),
+                        "syncedCount": 1,
+                        "skippedCount": 0,
+                        "conflictCount": 1,
+                        "needsDesktopCount": 0,
+                        "errorCount": 0,
+                        "outcomes": [
+                            {"compositionId": "comp-1", "branchName": "hair/披发", "status": "synced", "newCommitId": "c-sync-1"},
+                            {"compositionId": "comp-2", "branchName": "outfit/睡衣", "status": "conflict", "message": "tex/shared.png 冲突"},
+                        ],
+                    },
+                )
+                return
+
+            if method == "GET" and self.path == "/api/v2/assemblies":
+                self._send_json(
+                    200,
+                    [
+                        {
+                            "assetId": "asm-1",
+                            "name": "睡衣搭配_正式",
+                            "kind": "outfit",
+                            "latestCommitId": "asm-c-1",
+                            "latestVersionLabel": "v1.0",
+                            "slots": [{"slot": "body", "targetAssetId": "asset-1", "targetCommitId": "c-2"}],
+                            "dependencies": [],
+                        },
+                        {
+                            "assetId": "asm-2",
+                            "name": "舞台演出_A",
+                            "kind": "scene",
+                            "latestCommitId": "asm-c-2",
+                            "latestVersionLabel": "v1.0",
+                            "slots": [{"slot": "stage", "targetAssetId": "stage-1", "targetCommitId": "st-1"}],
+                            "dependencies": [],
+                        },
+                    ],
+                )
+                return
+
+            if method == "PATCH" and self.path == "/api/v2/parts/part-occ-1/binding":
+                self._send_json(
+                    200,
+                    {
+                        "id": "part-occ-1",
+                        "displayName": body.get("displayName", "偏肩长上衣"),
+                        "slot": body.get("slot", "top"),
+                        "reviewState": body.get("reviewState", "confirmed"),
+                        "excluded": bool(body.get("excluded", False)),
+                        "compatibleChars": body.get("compatibleChars", []),
+                        "tags": body.get("tags", []),
+                        "notes": body.get("notes", ""),
+                    },
+                )
+                return
+
             self._send_json(404, {"error": f"Unknown route {method} {self.path}"})
 
         def _send_json(self, status: int, obj: Any) -> None:
@@ -1302,6 +1489,9 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
 
         def do_PUT(self) -> None:  # noqa: N802
             self._handle("PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._handle("DELETE")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
@@ -1390,8 +1580,15 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "prune_version_history",
         "run_vault_gc",
         "resolve_ai_ref",
+        "list_branch_compositions",
+        "configure_branch_composition",
+        "preview_branch_sync",
+        "sync_branch_composition",
+        "propagate_base_updates",
+        "list_saved_assemblies",
+        "update_part_binding",
     }
-    assert len(tools) == 42
+    assert len(tools) == 49
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1530,7 +1727,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 42
+    assert len(json.loads(lines[1])["result"]["tools"]) == 49
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -2941,3 +3138,262 @@ def test_mcp_and_cli_verify_commit_integrity(mock_api, capsys):
         assert out["ok"] is True
         assert out["comparison"]["matched"] is True
         assert out["comparison"]["digestMatched"] is True
+
+
+def test_mcp_branch_composition_sync_assemblies_and_part_binding_tools(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    def call_tool(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = call_raw(req_id, name, args)
+        assert "result" in resp, resp
+        assert resp["result"]["isError"] is False, resp["result"]["content"][0]["text"]
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. list_branch_compositions
+    listed = call_tool(1001, "list_branch_compositions", {"assetId": "asset-1"})
+    assert len(listed["compositions"]) == 1
+    assert listed["compositions"][0]["driftStatus"] == "base_updated"
+    assert listed["compositions"][0]["outdatedSlots"] == ["hair"]
+    assert len(listed["dependents"]) == 1
+
+    # 2. configure_branch_composition (PUT upsert + DELETE unbind)
+    upserted = call_tool(
+        1002,
+        "configure_branch_composition",
+        {
+            "assetId": "asset-1",
+            "branchName": "hair/披发",
+            "baseBranchName": "main",
+            "composeMode": "auto",
+            "autoSync": True,
+            "preserveLocalOverlays": True,
+            "createBranchFromBase": True,
+            "autoExtractL1": True,
+            "runInitialSync": False,
+            "slots": [
+                {
+                    "slot": "hair",
+                    "sourceKind": "part_asset",
+                    "targetAssetId": "part-hair-1",
+                    "targetBranchName": "main",
+                    "trackingMode": "follow_branch",
+                }
+            ],
+        },
+    )
+    assert upserted["branchName"] == "hair/披发"
+    assert upserted["autoSync"] is True
+
+    unbound = call_tool(
+        1003,
+        "configure_branch_composition",
+        {"assetId": "asset-1", "deleteCompositionId": "comp-1"},
+    )
+    assert unbound["deleted"] is True
+    assert unbound["compositionId"] == "comp-1"
+
+    # Validation guard: missing branchName without deleteCompositionId -> -32602
+    bad_cfg = call_raw(1004, "configure_branch_composition", {"assetId": "asset-1"})
+    assert bad_cfg["error"]["code"] == -32602
+
+    # 3. preview_branch_sync
+    preview = call_tool(
+        1005,
+        "preview_branch_sync",
+        {"compositionId": "comp-1", "overrideComposeMode": "pmx_assemble", "allowTextureRewrite": True},
+    )
+    assert preview["effectiveComposeMode"] == "pmx_assemble"
+    assert preview["requiresDesktopRebuild"] is True
+    assert len(preview["conflicts"]) == 1
+
+    # 4. sync_branch_composition
+    synced = call_tool(
+        1006,
+        "sync_branch_composition",
+        {
+            "compositionId": "comp-1",
+            "resolutions": {"tex/shared.png": "base"},
+            "message": "同步素体 v2.1",
+            "cascadeAutoSync": True,
+        },
+    )
+    assert synced["status"] == "synced"
+    assert synced["commit"]["id"] == "c-sync-1"
+    assert synced["commit"]["versionLabel"] == "v2.2-sync"
+    assert synced["appliedResolutions"] == {"tex/shared.png": "base"}
+    assert len(synced["cascadedOutcomes"]) == 1
+
+    # Validation guard: invalid resolution choice -> -32602
+    bad_sync = call_raw(
+        1007,
+        "sync_branch_composition",
+        {"compositionId": "comp-1", "resolutions": {"tex/shared.png": "theirs"}},
+    )
+    assert bad_sync["error"]["code"] == -32602
+
+    # 5. propagate_base_updates
+    prop = call_tool(
+        1008,
+        "propagate_base_updates",
+        {"assetId": "asset-1", "baseBranchName": "main", "onlyAutoSync": False, "message": "batch sync"},
+    )
+    assert prop["syncedCount"] == 1
+    assert prop["conflictCount"] == 1
+    assert len(prop["outcomes"]) == 2
+
+    # 6. list_saved_assemblies (all + kind filter)
+    asm_all = call_tool(1009, "list_saved_assemblies", {})
+    assert len(asm_all) == 2
+    asm_outfit = call_tool(1010, "list_saved_assemblies", {"kind": "outfit"})
+    assert len(asm_outfit) == 1
+    assert asm_outfit[0]["assetId"] == "asm-1"
+
+    # 7. update_part_binding
+    bound = call_tool(
+        1011,
+        "update_part_binding",
+        {
+            "partId": "part-occ-1",
+            "displayName": "睡衣长上衣",
+            "slot": "top",
+            "reviewState": "confirmed",
+            "excluded": False,
+            "compatibleChars": ["安克雷奇"],
+            "tags": ["睡衣", "上衣"],
+            "notes": "已人工核验",
+        },
+    )
+    assert bound["displayName"] == "睡衣长上衣"
+    assert bound["reviewState"] == "confirmed"
+    assert bound["compatibleChars"] == ["安克雷奇"]
+
+    # Validation guard: empty update_part_binding -> -32602
+    bad_bind = call_raw(1012, "update_part_binding", {"partId": "part-occ-1"})
+    assert bad_bind["error"]["code"] == -32602
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("GET", "/api/v2/assets/asset-1/branch-compositions") in seen
+    assert ("PUT", "/api/v2/assets/asset-1/branch-compositions") in seen
+    assert ("DELETE", "/api/v2/assets/asset-1/branch-compositions/comp-1") in seen
+    assert ("POST", "/api/v2/branch-compositions/comp-1/preview-sync") in seen
+    assert ("POST", "/api/v2/branch-compositions/comp-1/sync") in seen
+    assert ("POST", "/api/v2/assets/asset-1/propagate-sync") in seen
+    assert ("GET", "/api/v2/assemblies") in seen
+    assert ("PATCH", "/api/v2/parts/part-occ-1/binding") in seen
+
+
+def test_mvault_cli_branch_composition_and_outfits_subcommands(mock_api):
+    url, state = mock_api
+    mv_script = Path(r"f:\blender\.agents\skills\model-vault\scripts\mvault.py")
+    if not mv_script.is_file():
+        pytest.skip("Workspace skill mvault.py not present")
+
+    def run_mv(*mv_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(mv_script), "--url", url, *mv_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=True,
+        )
+
+    # branch-parts (text + json)
+    p_bp = run_mv("branch-parts", "asset-1")
+    assert "hair/披发" in p_bp.stdout
+    assert "main@v2.1" in p_bp.stdout
+    assert "[已更新]" in p_bp.stdout
+    assert "素体已更新" in p_bp.stdout
+    assert "睡衣变体" in p_bp.stdout
+    p_bp_json = run_mv("branch-parts", "asset-1", "--json")
+    assert json.loads(p_bp_json.stdout)["compositions"][0]["id"] == "comp-1"
+
+    # branch-bind (L2 follow + L1 + overlay + unbind)
+    p_bb = run_mv(
+        "branch-bind",
+        "asset-1",
+        "outfit/长上衣",
+        "--base-branch",
+        "main",
+        "--mode",
+        "auto",
+        "--auto-sync",
+        "--slot",
+        "hair:part-hair-1@main",
+        "--slot",
+        "top:l1:part-occ-1",
+        "--slot",
+        "accessory:overlay:tex/ribbon.png,PMX/ribbon.pmx",
+        "--strip-materials",
+        "旧头发,旧上衣",
+        "--create-branch",
+        "--auto-extract-l1",
+        "--json",
+    )
+    bb_obj = json.loads(p_bb.stdout)
+    assert bb_obj["branchName"] == "outfit/长上衣"
+    assert len(bb_obj["slots"]) == 3
+    assert bb_obj["slots"][0]["trackingMode"] == "follow_branch"
+    assert bb_obj["slots"][1]["sourceKind"] == "part_occurrence"
+    assert bb_obj["slots"][2]["sourceKind"] == "branch_overlay"
+    assert bb_obj["slots"][2]["overlayPaths"] == ["tex/ribbon.png", "PMX/ribbon.pmx"]
+    assert bb_obj["slots"][0]["stripBaseMaterials"] == ["旧头发", "旧上衣"]
+
+    p_unbind = run_mv("branch-bind", "asset-1", "--unbind", "comp-1")
+    assert "已解绑分支部件配置" in p_unbind.stdout
+
+    # branch-sync-preview
+    p_prev = run_mv("branch-sync-preview", "comp-1", "--mode", "pmx_assemble", "--allow-texture-rewrite")
+    assert "分支同步预览" in p_prev.stdout
+    assert "需桌面Blender重建" in p_prev.stdout
+    assert "tex/shared.png" in p_prev.stdout
+
+    # branch-sync
+    p_sync = run_mv(
+        "branch-sync",
+        "comp-1",
+        "--resolve",
+        "tex/shared.png=base",
+        "-m",
+        "同步素体",
+    )
+    assert "分支同步完成 [synced]" in p_sync.stdout
+    assert "c-sync-1" in p_sync.stdout
+    assert "v2.2-sync" in p_sync.stdout
+    assert "outfit/睡衣" in p_sync.stdout
+
+    # branch-propagate
+    p_prop = run_mv("branch-propagate", "asset-1", "--base-branch", "main")
+    assert "批量传播同步完成" in p_prop.stdout
+    assert "已同步: 1" in p_prop.stdout
+    assert "冲突: 1" in p_prop.stdout
+
+    # outfits (all + kind filter)
+    p_out = run_mv("outfits")
+    assert "睡衣搭配_正式" in p_out.stdout
+    assert "v1.0, commit `asm-c-1`" in p_out.stdout
+    assert "舞台演出_A" in p_out.stdout
+    p_out_f = run_mv("outfits", "--kind", "outfit", "--json")
+    assert len(json.loads(p_out_f.stdout)) == 1
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("GET", "/api/v2/assets/asset-1/branch-compositions") in seen
+    assert ("PUT", "/api/v2/assets/asset-1/branch-compositions") in seen
+    assert ("DELETE", "/api/v2/assets/asset-1/branch-compositions/comp-1") in seen
+    assert ("POST", "/api/v2/branch-compositions/comp-1/preview-sync") in seen
+    assert ("POST", "/api/v2/branch-compositions/comp-1/sync") in seen
+    assert ("POST", "/api/v2/assets/asset-1/propagate-sync") in seen
+    assert ("GET", "/api/v2/assemblies") in seen

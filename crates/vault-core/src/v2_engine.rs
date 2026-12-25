@@ -3,10 +3,12 @@ use crate::cas::CasStore;
 use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AssetGraphResponse, CommitGraphNode, CommitManifestResponse, CreateCommitV2Input,
-    CreateCommitV2Result, FileRole, ManifestFileEntry, MergeAutoFileItem, MergeCommitInput,
-    MergeCommitResult, MergeConflictItem, MergePreviewResponse, RefKind, RefRecord,
-    SnapshotFileInput, SourceType, Version, VersionFile,
+    AssetGraphResponse, BranchCompositionRecord, BranchCompositionSlotRecord,
+    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus,
+    BranchSlotSourceKind, BranchSlotTrackingMode, CommitGraphNode, CommitManifestResponse,
+    CreateCommitV2Input, CreateCommitV2Result, DependentBranchSummary, FileRole,
+    ManifestFileEntry, MergeAutoFileItem, MergeCommitInput, MergeCommitResult, MergeConflictItem,
+    MergePreviewResponse, RefKind, RefRecord, SnapshotFileInput, SourceType, Version, VersionFile,
 };
 use crate::versioning::{normalize_rel_path, suggest_next_label, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH};
 use chrono::Utc;
@@ -122,6 +124,7 @@ pub fn delete_ref(
     db.delete_ref_record(&asset_id, kind, clean_name)?;
 
     if kind == RefKind::Branch {
+        let _ = db.delete_branch_composition_by_branch(&asset_id, clean_name);
         if let (Some(old_tid), Ok(variant)) = (old_target, db.get_variant(&variant_id)) {
             if variant.active_version_id.as_deref() == Some(old_tid.as_str()) {
                 let remaining_refs = db.list_refs(&asset_id)?;
@@ -209,11 +212,332 @@ pub fn get_asset_graph(
         });
     }
 
+    let branch_compositions = list_branch_compositions_with_drift(db, &asset_id)?;
+    let dependent_branches = list_dependent_branches_with_drift(db, &asset_id, None)?;
+
     Ok(AssetGraphResponse {
         asset,
         refs,
         commits,
+        branch_compositions,
+        dependent_branches,
     })
+}
+
+/// Computes live drift status and enriched slot metadata for a single `branch_compositions` row.
+pub fn build_branch_composition_summary(
+    db: &VaultDb,
+    comp: &BranchCompositionRecord,
+    slots: &[BranchCompositionSlotRecord],
+) -> VaultResult<BranchCompositionSummary> {
+    let branch_ref = db.get_ref(&comp.asset_id, RefKind::Branch, &comp.branch_name)?;
+    let branch_head_commit_id = branch_ref.as_ref().map(|r| r.target_version_id.clone());
+    let branch_head_label = branch_head_commit_id
+        .as_deref()
+        .and_then(|cid| db.get_version(cid).ok())
+        .map(|v| v.version_label);
+
+    let (base_asset_name, base_asset_exists) = match db.get_asset_record(&comp.base_asset_id) {
+        Ok(a) => (a.name, true),
+        Err(_) => (comp.base_asset_id.clone(), false),
+    };
+    let base_ref = if base_asset_exists {
+        db.get_ref(&comp.base_asset_id, RefKind::Branch, &comp.base_branch_name)?
+    } else {
+        None
+    };
+    let base_missing = !base_asset_exists || base_ref.is_none();
+    let base_head_commit_id = base_ref.as_ref().map(|r| r.target_version_id.clone());
+    let base_head_label = base_head_commit_id
+        .as_deref()
+        .and_then(|cid| db.get_version(cid).ok())
+        .map(|v| v.version_label);
+    let last_synced_base_label = comp
+        .last_synced_base_commit_id
+        .as_deref()
+        .and_then(|cid| db.get_version(cid).ok())
+        .map(|v| v.version_label);
+
+    let base_updated = base_head_commit_id.is_some()
+        && comp.last_synced_base_commit_id != base_head_commit_id;
+
+    // Load recorded assembly_slots & part_slot dependencies from last_synced_branch_commit_id
+    let (recorded_asm_slots, recorded_deps) = if let Some(ref synced_bid) =
+        comp.last_synced_branch_commit_id
+    {
+        (
+            db.list_assembly_slots(synced_bid).unwrap_or_default(),
+            db.list_commit_dependencies(synced_bid).unwrap_or_default(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let mut slot_summaries = Vec::with_capacity(slots.len());
+    let mut outdated_slots = Vec::new();
+    let mut any_slot_missing = false;
+    let mut any_slot_outdated = false;
+
+    for s in slots {
+        let mut target_asset_name: Option<String> = None;
+        let mut current_head_commit_id: Option<String> = None;
+        let mut current_head_label: Option<String> = None;
+        let mut last_synced_commit_id: Option<String> = None;
+        let mut missing = false;
+        let mut outdated = false;
+
+        match s.source_kind {
+            BranchSlotSourceKind::PartAsset => {
+                if let Some(ref tid) = s.target_asset_id {
+                    match db.get_asset_record(tid) {
+                        Ok(pa) => {
+                            target_asset_name = Some(pa.name);
+                            last_synced_commit_id = recorded_asm_slots
+                                .iter()
+                                .find(|a| {
+                                    a.target_asset_id == *tid
+                                        && a.slot == s.slot
+                                        && a.ordinal == s.ordinal
+                                })
+                                .or_else(|| {
+                                    recorded_asm_slots
+                                        .iter()
+                                        .find(|a| a.target_asset_id == *tid && a.slot == s.slot)
+                                })
+                                .or_else(|| {
+                                    recorded_asm_slots.iter().find(|a| a.target_asset_id == *tid)
+                                })
+                                .map(|a| a.target_commit_id.clone())
+                                .or_else(|| {
+                                    recorded_deps
+                                        .iter()
+                                        .find(|d| {
+                                            d.role == "part_slot" && d.target_asset_id == *tid
+                                        })
+                                        .map(|d| d.target_commit_id.clone())
+                                })
+                                .or_else(|| {
+                                    if comp.last_synced_branch_commit_id.is_some()
+                                        && s.tracking_mode == BranchSlotTrackingMode::FollowBranch
+                                    {
+                                        s.pinned_commit_id.clone()
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                            match s.tracking_mode {
+                                BranchSlotTrackingMode::FollowBranch => {
+                                    let target_branch =
+                                        s.target_branch_name.as_deref().unwrap_or(DEFAULT_BRANCH);
+                                    if let Some(tref) =
+                                        db.get_ref(tid, RefKind::Branch, target_branch)?
+                                    {
+                                        current_head_label = db
+                                            .get_version(&tref.target_version_id)
+                                            .ok()
+                                            .map(|v| v.version_label);
+                                        current_head_commit_id = Some(tref.target_version_id);
+                                        if s.enabled
+                                            && last_synced_commit_id != current_head_commit_id
+                                        {
+                                            outdated = true;
+                                        }
+                                    } else {
+                                        missing = true;
+                                    }
+                                }
+                                BranchSlotTrackingMode::PinnedCommit => {
+                                    if let Some(ref pid) = s.pinned_commit_id {
+                                        match db.get_version(pid) {
+                                            Ok(pv) => {
+                                                current_head_commit_id = Some(pv.id);
+                                                current_head_label = Some(pv.version_label);
+                                                if s.enabled
+                                                    && comp.last_synced_branch_commit_id.is_some()
+                                                    && last_synced_commit_id
+                                                        != current_head_commit_id
+                                                {
+                                                    outdated = true;
+                                                }
+                                            }
+                                            Err(_) => {
+                                                missing = true;
+                                            }
+                                        }
+                                    } else {
+                                        missing = true;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            missing = true;
+                        }
+                    }
+                } else {
+                    missing = true;
+                }
+            }
+            BranchSlotSourceKind::PartOccurrence => {
+                if let Some(ref occ_id) = s.part_occurrence_id {
+                    if !db.part_occurrence_exists(occ_id)? {
+                        missing = true;
+                    }
+                } else {
+                    missing = true;
+                }
+            }
+            BranchSlotSourceKind::BranchOverlay => {}
+        }
+
+        if s.enabled && missing {
+            any_slot_missing = true;
+        }
+        if s.enabled && outdated {
+            any_slot_outdated = true;
+            if !outdated_slots.contains(&s.slot) {
+                outdated_slots.push(s.slot.clone());
+            }
+        }
+
+        slot_summaries.push(BranchCompositionSlotSummary {
+            id: s.id.clone(),
+            slot: s.slot.clone(),
+            ordinal: s.ordinal,
+            source_kind: s.source_kind,
+            target_asset_id: s.target_asset_id.clone(),
+            target_asset_name,
+            target_branch_name: s.target_branch_name.clone(),
+            tracking_mode: s.tracking_mode,
+            pinned_commit_id: s.pinned_commit_id.clone(),
+            current_head_commit_id,
+            current_head_label,
+            last_synced_commit_id,
+            part_occurrence_id: s.part_occurrence_id.clone(),
+            overlay_paths: s.overlay_paths.clone(),
+            strip_base_materials: s.strip_base_materials.clone(),
+            allow_texture_rewrite: s.allow_texture_rewrite,
+            enabled: s.enabled,
+            notes: s.notes.clone(),
+            outdated,
+            missing,
+        });
+    }
+
+    let drift_status = if base_missing || any_slot_missing {
+        BranchDriftStatus::UpstreamMissing
+    } else if comp.last_sync_status == "conflict" {
+        BranchDriftStatus::Conflict
+    } else if comp.last_sync_status == "needs_desktop_rebuild" {
+        BranchDriftStatus::NeedsDesktopRebuild
+    } else if base_updated && any_slot_outdated {
+        BranchDriftStatus::BothUpdated
+    } else if base_updated {
+        BranchDriftStatus::BaseUpdated
+    } else if any_slot_outdated {
+        BranchDriftStatus::PartUpdated
+    } else {
+        BranchDriftStatus::UpToDate
+    };
+
+    Ok(BranchCompositionSummary {
+        id: comp.id.clone(),
+        asset_id: comp.asset_id.clone(),
+        branch_name: comp.branch_name.clone(),
+        branch_head_commit_id,
+        branch_head_label,
+        base_asset_id: comp.base_asset_id.clone(),
+        base_asset_name,
+        base_branch_name: comp.base_branch_name.clone(),
+        base_head_commit_id,
+        base_head_label,
+        last_synced_base_commit_id: comp.last_synced_base_commit_id.clone(),
+        last_synced_base_label,
+        last_synced_branch_commit_id: comp.last_synced_branch_commit_id.clone(),
+        compose_mode: comp.compose_mode,
+        auto_sync: comp.auto_sync,
+        preserve_local_overlays: comp.preserve_local_overlays,
+        drift_status,
+        outdated_slots,
+        last_sync_status: comp.last_sync_status.clone(),
+        last_sync_message: comp.last_sync_message.clone(),
+        last_sync_report: comp.last_sync_report.clone(),
+        slots: slot_summaries,
+        created_at: comp.created_at.clone(),
+        updated_at: comp.updated_at.clone(),
+    })
+}
+
+/// Computes a lightweight dependent branch summary with live drift status.
+pub fn build_dependent_branch_summary(
+    db: &VaultDb,
+    comp: &BranchCompositionRecord,
+    slots: &[BranchCompositionSlotRecord],
+) -> VaultResult<DependentBranchSummary> {
+    let full = build_branch_composition_summary(db, comp, slots)?;
+    let asset_name = db
+        .get_asset_record(&comp.asset_id)
+        .map(|a| a.name)
+        .unwrap_or_else(|_| comp.asset_id.clone());
+    Ok(DependentBranchSummary {
+        composition_id: full.id,
+        asset_id: full.asset_id.clone(),
+        asset_name,
+        branch_name: full.branch_name,
+        branch_head_commit_id: full.branch_head_commit_id,
+        branch_head_label: full.branch_head_label,
+        base_asset_id: full.base_asset_id.clone(),
+        base_branch_name: full.base_branch_name,
+        last_synced_base_commit_id: full.last_synced_base_commit_id,
+        last_synced_base_label: full.last_synced_base_label,
+        compose_mode: full.compose_mode,
+        auto_sync: full.auto_sync,
+        drift_status: full.drift_status,
+        outdated_slots: full.outdated_slots,
+        slot_count: slots.len() as u64,
+        last_sync_status: full.last_sync_status,
+        last_sync_message: full.last_sync_message,
+        is_cross_asset: full.asset_id != full.base_asset_id,
+        updated_at: full.updated_at,
+    })
+}
+
+pub fn get_branch_composition_summary(
+    db: &VaultDb,
+    composition_id: &str,
+) -> VaultResult<BranchCompositionSummary> {
+    let (comp, slots) = db
+        .get_branch_composition(composition_id)?
+        .ok_or_else(|| {
+            VaultError::NotFound(format!("Branch composition not found: {composition_id}"))
+        })?;
+    build_branch_composition_summary(db, &comp, &slots)
+}
+
+pub fn list_branch_compositions_with_drift(
+    db: &VaultDb,
+    asset_id_or_variant: &str,
+) -> VaultResult<Vec<BranchCompositionSummary>> {
+    let rows = db.list_branch_compositions_for_asset(asset_id_or_variant)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (comp, slots) in rows {
+        out.push(build_branch_composition_summary(db, &comp, &slots)?);
+    }
+    Ok(out)
+}
+
+pub fn list_dependent_branches_with_drift(
+    db: &VaultDb,
+    base_asset_id_or_variant: &str,
+    base_branch_name: Option<&str>,
+) -> VaultResult<Vec<DependentBranchSummary>> {
+    let rows = db.list_dependent_branch_compositions(base_asset_id_or_variant, base_branch_name)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (comp, slots) in rows {
+        out.push(build_dependent_branch_summary(db, &comp, &slots)?);
+    }
+    Ok(out)
 }
 
 /// Builds a deterministic single commit node for responses.
@@ -472,6 +796,7 @@ pub fn commit_staged_v2(
                 commit,
                 branch_ref,
                 idempotent_replay: replay,
+                propagation_summary: None,
             })
         }
         Err(err) => {
@@ -510,6 +835,7 @@ pub fn create_commit_v2(
                     commit,
                     branch_ref,
                     idempotent_replay: true,
+                    propagation_summary: None,
                 });
             }
         }
@@ -1288,6 +1614,7 @@ pub fn create_commit_from_entries(
                 commit,
                 branch_ref,
                 idempotent_replay: false,
+                propagation_summary: None,
             })
         }
         Err(err) => {

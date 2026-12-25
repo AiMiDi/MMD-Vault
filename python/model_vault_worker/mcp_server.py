@@ -1872,6 +1872,329 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_branch_compositions",
+        "description": (
+            "List composable derivative branch bindings and downstream dependent branches for an asset "
+            "(including live driftStatus, base labels, bound slots, and outdatedSlots) "
+            "(GET /api/v2/assets/:id/branch-compositions)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Stable asset ID or legacy variant ID.",
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "configure_branch_composition",
+        "description": (
+            "Create or update a branch composition binding that links a non-main branch to an "
+            "upstream base branch and ordered part layers/overlays (PUT /api/v2/assets/:id/branch-compositions), "
+            "or unbind composition metadata while preserving the branch and commits when "
+            "deleteCompositionId is provided (DELETE /api/v2/assets/:id/branch-compositions/:comp_id)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Target asset ID owning the derivative branch.",
+                },
+                "deleteCompositionId": {
+                    "type": "string",
+                    "description": (
+                        "Optional composition ID to unbind/delete via DELETE "
+                        "/api/v2/assets/:id/branch-compositions/:comp_id (preserves branch ref and commits)."
+                    ),
+                },
+                "branchName": {
+                    "type": "string",
+                    "description": "Derivative branch name (e.g. 'hair/披发' or 'outfit/睡衣'); required when not deleting.",
+                },
+                "baseAssetId": {
+                    "type": "string",
+                    "description": "Upstream base asset ID (defaults to same assetId when omitted).",
+                },
+                "baseBranchName": {
+                    "type": "string",
+                    "description": "Upstream base branch name to track (default: 'main').",
+                    "default": "main",
+                },
+                "composeMode": {
+                    "type": "string",
+                    "enum": ["auto", "file_overlay", "pmx_assemble", "blend_assemble"],
+                    "description": "Composition engine mode (default: 'auto').",
+                    "default": "auto",
+                },
+                "autoSync": {
+                    "type": "boolean",
+                    "description": "Automatically propagate conflict-free updates when the base branch advances (default: false).",
+                    "default": False,
+                },
+                "preserveLocalOverlays": {
+                    "type": "boolean",
+                    "description": "Preserve branch-local file overlays during 3-way composition (default: true).",
+                    "default": True,
+                },
+                "slots": {
+                    "type": "array",
+                    "description": (
+                        "Ordered composable part layers/slots attached to this branch "
+                        "(L2 part_asset, L1 part_occurrence, or branch_overlay)."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "slot": {"type": "string"},
+                            "ordinal": {"type": "integer"},
+                            "sourceKind": {
+                                "type": "string",
+                                "enum": ["part_asset", "part_occurrence", "branch_overlay"],
+                            },
+                            "targetAssetId": {"type": "string"},
+                            "targetBranchName": {"type": "string"},
+                            "pinnedCommitId": {"type": "string"},
+                            "trackingMode": {
+                                "type": "string",
+                                "enum": ["follow_branch", "pinned_commit"],
+                            },
+                            "partOccurrenceId": {"type": "string"},
+                            "overlayPaths": {"type": "array", "items": {"type": "string"}},
+                            "stripBaseMaterials": {"type": "array", "items": {"type": "string"}},
+                            "allowTextureRewrite": {"type": "boolean"},
+                            "enabled": {"type": "boolean"},
+                            "notes": {"type": "string"},
+                        },
+                        "required": ["slot"],
+                    },
+                },
+                "createBranchFromBase": {
+                    "type": "boolean",
+                    "description": "Create the branch pointer from base head (or fromCommitId) if it does not exist yet.",
+                    "default": False,
+                },
+                "fromCommitId": {
+                    "type": "string",
+                    "description": "Optional starting commit ID when creating the branch.",
+                },
+                "autoExtractL1": {
+                    "type": "boolean",
+                    "description": "Automatically extract L1 part_occurrence slots into reusable L2 part assets.",
+                    "default": True,
+                },
+                "runInitialSync": {
+                    "type": "boolean",
+                    "description": "Immediately synthesize and commit an initial composed snapshot after binding.",
+                    "default": False,
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preview_branch_sync",
+        "description": (
+            "Dry-run an upstream base/part sync for a composed derivative branch, returning "
+            "old/new base commits, effective compose mode, file changes, 3-way conflicts, "
+            "slot updates, PMX compatibility checks, requiresDesktopRebuild, and warnings "
+            "(POST /api/v2/branch-compositions/:comp_id/preview-sync)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "compositionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Branch composition ID.",
+                },
+                "overrideComposeMode": {
+                    "type": "string",
+                    "enum": ["auto", "file_overlay", "pmx_assemble", "blend_assemble"],
+                    "description": "Optional compose mode override for this preview.",
+                },
+                "allowTextureRewrite": {
+                    "type": "boolean",
+                    "description": "Allow renaming colliding texture paths during PMX assembly preview.",
+                },
+            },
+            "required": ["compositionId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sync_branch_composition",
+        "description": (
+            "Execute a branch composition sync, synthesizing a new commit on the derivative branch "
+            "(with 2-parent DAG merge edge for same-asset base tracking), optionally applying "
+            "per-file conflict resolutions and cascading to downstream autoSync child branches "
+            "(POST /api/v2/branch-compositions/:comp_id/sync)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "compositionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Branch composition ID.",
+                },
+                "resolutions": {
+                    "type": "object",
+                    "description": "Optional per-file conflict resolutions mapping relPath -> 'base' or 'branch'.",
+                    "additionalProperties": {
+                        "type": "string",
+                        "enum": ["base", "branch"],
+                    },
+                },
+                "overrideComposeMode": {
+                    "type": "string",
+                    "enum": ["auto", "file_overlay", "pmx_assemble", "blend_assemble"],
+                    "description": "Optional compose mode override for this sync.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional commit message for the synthesized sync commit.",
+                },
+                "allowTextureRewrite": {
+                    "type": "boolean",
+                    "description": "Allow renaming colliding texture paths during PMX assembly.",
+                },
+                "cascadeAutoSync": {
+                    "type": "boolean",
+                    "description": "Cascade sync to downstream child branches with autoSync=true (default: true).",
+                    "default": True,
+                },
+            },
+            "required": ["compositionId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "propagate_base_updates",
+        "description": (
+            "Batch-propagate upstream base branch updates topologically across all or selected "
+            "outdated dependent branches, returning per-branch outcomes "
+            "(synced/skipped/conflict/needs_desktop_rebuild/error) "
+            "(POST /api/v2/assets/:id/propagate-sync)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assetId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Base asset ID whose dependent branches should sync.",
+                },
+                "baseBranchName": {
+                    "type": "string",
+                    "description": "Upstream base branch name (default: 'main').",
+                    "default": "main",
+                },
+                "compositionIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of composition IDs to sync.",
+                },
+                "onlyAutoSync": {
+                    "type": "boolean",
+                    "description": "Restrict batch sync to dependents with autoSync=true (default: false).",
+                    "default": False,
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional commit message prefix for generated sync commits.",
+                },
+            },
+            "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_saved_assemblies",
+        "description": (
+            "List saved standalone outfit/scene assemblies together with their latest commit's "
+            "assembly_slots and dependencies (GET /api/v2/assemblies)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["outfit", "scene"],
+                    "description": "Optional filter by standalone assembly kind ('outfit' or 'scene').",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_part_binding",
+        "description": (
+            "Update manual curation metadata for an indexed M4 wardrobe part occurrence "
+            "(displayName, slot, groupKey, excluded, reviewState, compatibleChars, tags, notes, "
+            "or linked partAssetId) (PATCH /api/v2/parts/:id/binding)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "partId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Indexed part occurrence or wardrobe item ID.",
+                },
+                "partAssetId": {
+                    "type": "string",
+                    "description": "Optional linked standalone L2 part asset ID.",
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional display name override.",
+                },
+                "slot": {
+                    "type": "string",
+                    "enum": ["body", "hair", "top", "bottom", "outfit", "shoes", "accessory", "other"],
+                    "description": "Optional wardrobe slot reassignment.",
+                },
+                "groupKey": {
+                    "type": "string",
+                    "description": "Optional grouping key.",
+                },
+                "excluded": {
+                    "type": "boolean",
+                    "description": "Whether to exclude this part from wardrobe searches.",
+                },
+                "reviewState": {
+                    "type": "string",
+                    "enum": ["auto", "confirmed", "excluded", "needs_rebind"],
+                    "description": "Optional manual review state.",
+                },
+                "compatibleChars": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement list of compatible character names.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement list of part tags.",
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "Optional curation notes.",
+                },
+            },
+            "required": ["partId"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -2823,6 +3146,167 @@ class ModelVaultMcpServer:
             return self.api.request_json(
                 "POST", "/api/v2/refs/resolve", payload={"ref": raw_ref.strip()}
             )
+
+        if name == "list_branch_compositions":
+            asset_id = args.get("assetId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            return self.api.request_json("GET", f"/api/v2/assets/{encoded_aid}/branch-compositions")
+
+        if name == "configure_branch_composition":
+            asset_id = args.get("assetId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+
+            delete_comp_id = args.get("deleteCompositionId")
+            if delete_comp_id is not None and str(delete_comp_id).strip():
+                del_id = str(delete_comp_id).strip()
+                if del_id in (".", ".."):
+                    raise ValueError("Invalid argument: deleteCompositionId")
+                encoded_cid = urllib.parse.quote(del_id, safe="")
+                return self.api.request_json(
+                    "DELETE", f"/api/v2/assets/{encoded_aid}/branch-compositions/{encoded_cid}"
+                )
+
+            branch_name = args.get("branchName")
+            if not isinstance(branch_name, str) or not branch_name.strip():
+                raise ValueError("Missing required argument: branchName (or provide deleteCompositionId)")
+            valid_modes = ("auto", "file_overlay", "pmx_assemble", "blend_assemble")
+            compose_mode = str(args.get("composeMode", "auto")).strip().lower()
+            if compose_mode not in valid_modes:
+                raise ValueError(f"Invalid composeMode '{compose_mode}' (expected one of {', '.join(valid_modes)})")
+
+            body: Dict[str, Any] = {
+                "branchName": branch_name.strip(),
+                "baseBranchName": str(args.get("baseBranchName") or "main").strip() or "main",
+                "composeMode": compose_mode,
+                "autoSync": bool(args.get("autoSync", False)),
+                "preserveLocalOverlays": bool(args.get("preserveLocalOverlays", True)),
+            }
+            if args.get("baseAssetId") is not None and str(args["baseAssetId"]).strip():
+                body["baseAssetId"] = str(args["baseAssetId"]).strip()
+            if args.get("slots") is not None:
+                if not isinstance(args["slots"], list):
+                    raise ValueError("'slots' must be a list of slot objects")
+                body["slots"] = list(args["slots"])
+            for bool_field in ("createBranchFromBase", "autoExtractL1", "runInitialSync"):
+                if args.get(bool_field) is not None:
+                    body[bool_field] = bool(args[bool_field])
+            if args.get("fromCommitId") is not None and str(args["fromCommitId"]).strip():
+                body["fromCommitId"] = str(args["fromCommitId"]).strip()
+            return self.api.request_json(
+                "PUT", f"/api/v2/assets/{encoded_aid}/branch-compositions", payload=body
+            )
+
+        if name == "preview_branch_sync":
+            comp_id = args.get("compositionId")
+            if not isinstance(comp_id, str) or comp_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: compositionId")
+            encoded_cid = urllib.parse.quote(comp_id.strip(), safe="")
+            body = {}
+            if args.get("overrideComposeMode") is not None:
+                mode = str(args["overrideComposeMode"]).strip().lower()
+                if mode not in ("auto", "file_overlay", "pmx_assemble", "blend_assemble"):
+                    raise ValueError(f"Invalid overrideComposeMode '{mode}'")
+                body["overrideComposeMode"] = mode
+            if args.get("allowTextureRewrite") is not None:
+                body["allowTextureRewrite"] = bool(args["allowTextureRewrite"])
+            return self.api.request_json(
+                "POST", f"/api/v2/branch-compositions/{encoded_cid}/preview-sync", payload=body
+            )
+
+        if name == "sync_branch_composition":
+            comp_id = args.get("compositionId")
+            if not isinstance(comp_id, str) or comp_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: compositionId")
+            encoded_cid = urllib.parse.quote(comp_id.strip(), safe="")
+            body = {}
+            if args.get("resolutions") is not None:
+                raw_res = args["resolutions"]
+                if not isinstance(raw_res, dict):
+                    raise ValueError("'resolutions' must be an object mapping relPath -> 'base' or 'branch'")
+                norm_res: Dict[str, str] = {}
+                for k, v in raw_res.items():
+                    choice = str(v).strip().lower()
+                    if choice not in ("base", "branch"):
+                        raise ValueError(f"Invalid resolution '{v}' for '{k}' (expected 'base' or 'branch')")
+                    norm_res[str(k)] = choice
+                body["resolutions"] = norm_res
+            if args.get("overrideComposeMode") is not None:
+                mode = str(args["overrideComposeMode"]).strip().lower()
+                if mode not in ("auto", "file_overlay", "pmx_assemble", "blend_assemble"):
+                    raise ValueError(f"Invalid overrideComposeMode '{mode}'")
+                body["overrideComposeMode"] = mode
+            if args.get("message") is not None:
+                body["message"] = str(args["message"])
+            if args.get("allowTextureRewrite") is not None:
+                body["allowTextureRewrite"] = bool(args["allowTextureRewrite"])
+            if args.get("cascadeAutoSync") is not None:
+                body["cascadeAutoSync"] = bool(args["cascadeAutoSync"])
+            return self.api.request_json(
+                "POST", f"/api/v2/branch-compositions/{encoded_cid}/sync", payload=body
+            )
+
+        if name == "propagate_base_updates":
+            asset_id = args.get("assetId")
+            if not isinstance(asset_id, str) or asset_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: assetId")
+            encoded_aid = urllib.parse.quote(asset_id.strip(), safe="")
+            body = {
+                "baseBranchName": str(args.get("baseBranchName") or "main").strip() or "main",
+            }
+            if args.get("compositionIds") is not None:
+                if not isinstance(args["compositionIds"], list):
+                    raise ValueError("'compositionIds' must be a list of strings")
+                body["compositionIds"] = [str(c).strip() for c in args["compositionIds"] if str(c).strip()]
+            if args.get("onlyAutoSync") is not None:
+                body["onlyAutoSync"] = bool(args["onlyAutoSync"])
+            if args.get("message") is not None:
+                body["message"] = str(args["message"])
+            return self.api.request_json(
+                "POST", f"/api/v2/assets/{encoded_aid}/propagate-sync", payload=body
+            )
+
+        if name == "list_saved_assemblies":
+            data = self.api.request_json("GET", "/api/v2/assemblies")
+            kind_filter = str(args.get("kind") or "").strip().lower()
+            if kind_filter:
+                if isinstance(data, list):
+                    return [a for a in data if str(a.get("kind") or a.get("assetKind") or "").lower() == kind_filter]
+                if isinstance(data, dict) and isinstance(data.get("assemblies"), list):
+                    out = dict(data)
+                    out["assemblies"] = [
+                        a
+                        for a in data["assemblies"]
+                        if str(a.get("kind") or a.get("assetKind") or "").lower() == kind_filter
+                    ]
+                    return out
+            return data
+
+        if name == "update_part_binding":
+            part_id = args.get("partId")
+            if not isinstance(part_id, str) or part_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: partId")
+            encoded_pid = urllib.parse.quote(part_id.strip(), safe="")
+            body = {}
+            for str_field in ("partAssetId", "displayName", "slot", "groupKey", "reviewState", "notes"):
+                if args.get(str_field) is not None:
+                    body[str_field] = str(args[str_field])
+            if args.get("excluded") is not None:
+                body["excluded"] = bool(args["excluded"])
+            for list_field in ("compatibleChars", "tags"):
+                if args.get(list_field) is not None:
+                    if not isinstance(args[list_field], list):
+                        raise ValueError(f"'{list_field}' must be a list of strings")
+                    body[list_field] = [str(x) for x in args[list_field]]
+            if not body:
+                raise ValueError(
+                    "Provide at least one field to update "
+                    "(partAssetId, displayName, slot, groupKey, excluded, reviewState, compatibleChars, tags, notes)"
+                )
+            return self.api.request_json("PATCH", f"/api/v2/parts/{encoded_pid}/binding", payload=body)
 
         if name == "get_reference_image":
             raw_ai_ref = args.get("ref")

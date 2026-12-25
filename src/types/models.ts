@@ -345,6 +345,7 @@ export interface CapabilitiesV2 {
   supportsReferences?: boolean;
   supportsHistoryPrune?: boolean;
   supportsCommitVerify?: boolean;
+  supportsBranchCompose?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -409,6 +410,8 @@ export interface AssetGraphResponse {
   asset: AssetRecord;
   refs: AssetRef[];
   commits: GraphCommitNode[];
+  branchCompositions?: BranchCompositionSummary[];
+  dependentBranches?: DependentBranchSummary[];
 }
 
 export interface CreateRefRequest {
@@ -427,6 +430,12 @@ export interface CreateCommitV2Request {
   isRelease?: boolean;
   includePaths?: string[];
   sourceDir?: string;
+  autoPropagateDependents?: boolean;
+  autoIndexParts?: boolean;
+}
+
+export interface CreateCommitV2Result extends VersionRecord {
+  propagationSummary?: PropagateSyncResponse | null;
 }
 
 export type MergeResolutionChoice = 'ours' | 'theirs';
@@ -1256,6 +1265,8 @@ export interface AssemblySlotInput {
   slot: PartSlot;
   assetId: string;
   commitId: string;
+  occurrenceId?: string | null;
+  partAssetId?: string | null;
   assetName?: string;
   versionLabel?: string;
   characterName?: string;
@@ -1609,6 +1620,284 @@ export interface CreateVersionRequest {
   branchName: string;
   message: string;
   isRelease: boolean;
+  autoPropagateDependents?: boolean;
+  autoIndexParts?: boolean;
+}
+
+// =============================================================================
+// Composable Derivative Branches & Upstream Auto-Propagation
+// =============================================================================
+
+export type BranchComposeMode = 'auto' | 'file_overlay' | 'pmx_assemble' | 'blend_assemble';
+
+export type BranchDriftStatus =
+  | 'up_to_date'
+  | 'base_updated'
+  | 'part_updated'
+  | 'both_updated'
+  | 'conflict'
+  | 'needs_desktop_rebuild'
+  | 'upstream_missing';
+
+export type BranchSlotSourceKind = 'part_asset' | 'part_occurrence' | 'branch_overlay';
+
+export type BranchSlotTrackingMode = 'follow_branch' | 'pinned_commit';
+
+export interface BranchCompositionSlotInput {
+  slot: PartSlot | string;
+  ordinal?: number;
+  sourceKind: BranchSlotSourceKind;
+  targetAssetId?: string | null;
+  targetBranchName?: string | null;
+  pinnedCommitId?: string | null;
+  trackingMode?: BranchSlotTrackingMode;
+  partOccurrenceId?: string | null;
+  overlayPaths?: string[];
+  stripBaseMaterials?: string[];
+  allowTextureRewrite?: boolean;
+  enabled?: boolean;
+  notes?: string;
+}
+
+export interface UpsertBranchCompositionInput {
+  branchName: string;
+  baseAssetId?: string | null;
+  baseBranchName?: string;
+  composeMode?: BranchComposeMode;
+  autoSync?: boolean;
+  preserveLocalOverlays?: boolean;
+  slots: BranchCompositionSlotInput[];
+  createBranchFromBase?: boolean;
+  fromCommitId?: string | null;
+  autoExtractL1?: boolean;
+  runInitialSync?: boolean;
+}
+
+export interface BranchCompositionSlotSummary {
+  id: string;
+  slot: string;
+  ordinal: number;
+  sourceKind: BranchSlotSourceKind;
+  targetAssetId?: string | null;
+  targetAssetName?: string | null;
+  targetBranchName?: string | null;
+  trackingMode: BranchSlotTrackingMode;
+  pinnedCommitId?: string | null;
+  currentHeadCommitId?: string | null;
+  currentHeadLabel?: string | null;
+  lastSyncedCommitId?: string | null;
+  partOccurrenceId?: string | null;
+  overlayPaths: string[];
+  stripBaseMaterials: string[];
+  allowTextureRewrite: boolean;
+  enabled: boolean;
+  notes: string;
+  outdated?: boolean;
+  missing?: boolean;
+}
+
+export interface BranchCompositionSummary {
+  id: string;
+  assetId: string;
+  branchName: string;
+  branchHeadCommitId?: string | null;
+  branchHeadLabel?: string | null;
+  baseAssetId: string;
+  baseAssetName?: string | null;
+  baseBranchName: string;
+  baseHeadCommitId?: string | null;
+  baseHeadLabel?: string | null;
+  lastSyncedBaseCommitId?: string | null;
+  lastSyncedBaseLabel?: string | null;
+  lastSyncedBranchCommitId?: string | null;
+  composeMode: BranchComposeMode;
+  autoSync: boolean;
+  preserveLocalOverlays: boolean;
+  driftStatus: BranchDriftStatus;
+  outdatedSlots: string[];
+  lastSyncStatus: string;
+  lastSyncMessage: string;
+  lastSyncReport?: Record<string, unknown> | null;
+  slots: BranchCompositionSlotSummary[];
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface DependentBranchSummary {
+  compositionId: string;
+  assetId: string;
+  assetName?: string | null;
+  branchName: string;
+  branchHeadCommitId?: string | null;
+  branchHeadLabel?: string | null;
+  baseAssetId?: string;
+  baseBranchName: string;
+  lastSyncedBaseCommitId?: string | null;
+  lastSyncedBaseLabel?: string | null;
+  composeMode: BranchComposeMode;
+  autoSync: boolean;
+  driftStatus: BranchDriftStatus;
+  outdatedSlots: string[];
+  slotCount: number;
+  lastSyncStatus?: string;
+  lastSyncMessage?: string;
+  isCrossAsset?: boolean;
+  updatedAt?: string;
+}
+
+export interface BranchCompositionListResponse {
+  compositions: BranchCompositionSummary[];
+  dependents: DependentBranchSummary[];
+}
+
+export interface BranchSyncConflictItem {
+  relPath: string;
+  role?: FileRole;
+  kind?: string;
+  baseHash?: string | null;
+  oldBaseHash?: string | null;
+  baseOldHash?: string | null;
+  baseNewHash?: string | null;
+  branchHash?: string | null;
+  reason?: string;
+}
+
+export interface BranchSyncFileChange {
+  relPath: string;
+  role?: FileRole;
+  action: 'add' | 'update' | 'remove' | 'conflict' | 'added' | 'modified' | 'removed' | 'preserved_overlay' | 'assembled' | string;
+  source?: string;
+  blake3Hash?: string | null;
+  rawSize?: number | null;
+  beforeHash?: string | null;
+  afterHash?: string | null;
+}
+
+export interface BranchSyncSlotUpdate {
+  slotId?: string;
+  id?: string;
+  slot: string;
+  targetAssetId?: string | null;
+  targetAssetName?: string | null;
+  previousCommitId?: string | null;
+  lastSyncedCommitId?: string | null;
+  previousVersionLabel?: string | null;
+  nextCommitId?: string | null;
+  currentHeadCommitId?: string | null;
+  nextVersionLabel?: string | null;
+  currentHeadLabel?: string | null;
+  outdated?: boolean;
+  changed: boolean;
+}
+
+export interface BranchSyncPreviewRequest {
+  overrideComposeMode?: BranchComposeMode;
+  allowTextureRewrite?: boolean;
+}
+
+export interface BranchSyncPreviewResponse {
+  compositionId: string;
+  assetId: string;
+  branchName: string;
+  baseAssetId: string;
+  baseBranchName: string;
+  oldBaseCommitId?: string | null;
+  oldBaseLabel?: string | null;
+  newBaseCommitId?: string | null;
+  newBaseLabel?: string | null;
+  effectiveComposeMode: BranchComposeMode;
+  canSync: boolean;
+  requiresDesktopRebuild: boolean;
+  driftStatus?: BranchDriftStatus;
+  fileChanges: BranchSyncFileChange[];
+  conflicts: BranchSyncConflictItem[];
+  slotUpdates: BranchSyncSlotUpdate[];
+  unchangedCount?: number;
+  warnings: string[];
+  pmxCompatibility?: Record<string, unknown> | null;
+}
+
+export interface BranchSyncExecuteRequest {
+  resolutions?: Record<string, 'base' | 'branch'>;
+  overrideComposeMode?: BranchComposeMode;
+  message?: string;
+  allowTextureRewrite?: boolean;
+  cascadeAutoSync?: boolean;
+}
+
+export interface BranchSyncResult {
+  compositionId: string;
+  assetId?: string;
+  branchName: string;
+  status: string;
+  effectiveComposeMode?: BranchComposeMode;
+  commit?: VersionRecord | null;
+  branchRef?: AssetRef | null;
+  requiresDesktopRebuild?: boolean;
+  conflictCount?: number;
+  warnings: string[];
+  message: string;
+  cascadedOutcomes?: PropagateSyncItemOutcome[];
+}
+
+export interface PropagateSyncRequest {
+  baseBranchName?: string;
+  compositionIds?: string[];
+  onlyAutoSync?: boolean;
+  allowTextureRewrite?: boolean;
+}
+
+export interface PropagateSyncItemOutcome {
+  compositionId: string;
+  assetId: string;
+  assetName?: string | null;
+  branchName: string;
+  status: 'synced' | 'skipped' | 'conflict' | 'needs_desktop_rebuild' | 'error' | string;
+  newCommitId?: string | null;
+  newVersionLabel?: string | null;
+  conflictCount?: number;
+  message: string;
+}
+
+export interface PropagateSyncResponse {
+  baseAssetId: string;
+  baseBranchName: string;
+  baseCommitId?: string | null;
+  totalDependents: number;
+  syncedCount: number;
+  skippedCount: number;
+  conflictCount: number;
+  needsDesktopCount: number;
+  errorCount: number;
+  outcomes: PropagateSyncItemOutcome[];
+}
+
+export interface SavedAssemblySlotSummary {
+  slot: string;
+  assetId: string;
+  assetName?: string | null;
+  commitId: string;
+  versionLabel?: string | null;
+  characterName?: string | null;
+  level?: PartCapabilityLevel | null;
+}
+
+export interface SavedAssemblySummary {
+  assetId: string;
+  name: string;
+  kind: 'outfit' | 'scene' | string;
+  origin?: string;
+  latestCommitId: string;
+  latestVersionLabel: string;
+  branchName?: string;
+  thumbnailPath?: string | null;
+  tags?: string[];
+  fileCount?: number;
+  totalRawSize: number;
+  slots: SavedAssemblySlotSummary[];
+  dependencies?: AssemblyDependencyItem[];
+  createdAt?: string;
+  updatedAt: string;
 }
 
 export interface RestoreVersionRequest {

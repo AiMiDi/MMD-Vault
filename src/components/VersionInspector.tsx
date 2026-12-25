@@ -15,11 +15,15 @@ import {
   GitMerge,
   History,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Maximize2,
   Plus,
+  RefreshCw,
   RotateCcw,
   ScanLine,
+  SlidersHorizontal,
+  Sparkles,
   Star,
   Tag,
   Trash2,
@@ -32,16 +36,20 @@ import { buildRawFileUrl } from '../api/vaultApi';
 import type {
   AssetAvailability,
   AssetGraphResponse,
+  BranchCompositionSummary,
   CategoryRecord,
   FileRole,
   GraphCommitNode,
   NasPushTelemetry,
+  PartItem,
   RefKind,
   VariantDetailResponse,
   VariantSummary,
   VersionFile,
   VersionRecord,
 } from '../types/models';
+import { driftStatusMeta } from './modals/BranchSyncModal';
+import { slotLabel } from './PartsWardrobeView';
 import {
   assetKindLabel,
   FILE_ROLE_META,
@@ -93,6 +101,13 @@ interface VersionInspectorProps {
   assignedCategoryIds?: string[];
   assetKind?: string;
   onSaveAssetCategories?: (categoryIds: string[], assetKind?: string) => Promise<void>;
+  indexedParts?: PartItem[];
+  indexingParts?: boolean;
+  propagatingSync?: boolean;
+  onQuickIndexParts?: (commit: GraphCommitNode) => void;
+  onOpenBranchSync?: (composition: BranchCompositionSummary, tab: 'sync' | 'config') => void;
+  onOpenBindBranch?: (branchName: string) => void;
+  onPropagateBranch?: (baseBranchName: string) => void;
 }
 
 const FILE_GROUP_ORDER: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd', 'thumbnail', 'other'];
@@ -163,6 +178,13 @@ export function VersionInspector({
   assignedCategoryIds = [],
   assetKind = 'model',
   onSaveAssetCategories,
+  indexedParts = [],
+  indexingParts = false,
+  propagatingSync = false,
+  onQuickIndexParts,
+  onOpenBranchSync,
+  onOpenBindBranch,
+  onPropagateBranch,
 }: VersionInspectorProps) {
   const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [compareMode, setCompareMode] = useState(false);
@@ -254,6 +276,8 @@ export function VersionInspector({
   }, [graph, versions, variant?.availability, detail?.variant.activeVersionId]);
 
   const refs = graph?.refs ?? [];
+  const branchCompositions = graph?.branchCompositions ?? [];
+  const dependentBranches = graph?.dependentBranches ?? [];
   const branchRefs = useMemo(() => refs.filter((r) => r.kind === 'branch'), [refs]);
 
   const branches = useMemo(() => {
@@ -408,6 +432,40 @@ export function VersionInspector({
       </aside>
     );
   }
+
+  const activeBranchName =
+    effectiveBranch !== 'ALL'
+      ? effectiveBranch
+      : (selectedCommit?.branchName || 'main');
+
+  const activeComposition = useMemo(
+    () => branchCompositions.find((c) => c.branchName === activeBranchName) ?? null,
+    [branchCompositions, activeBranchName],
+  );
+
+  const activeBranchDependents = useMemo(
+    () => dependentBranches.filter((d) => d.baseBranchName === activeBranchName),
+    [dependentBranches, activeBranchName],
+  );
+
+  const pendingDependentCount = useMemo(
+    () => activeBranchDependents.filter((d) => d.driftStatus !== 'up_to_date').length,
+    [activeBranchDependents],
+  );
+
+  const selectedCommitParts = useMemo(() => {
+    if (!selectedCommit) return [];
+    return indexedParts.filter((p) => p.commitId === selectedCommit.id && !p.excluded);
+  }, [indexedParts, selectedCommit]);
+
+  const showPartsComposePanel =
+    v2Enabled &&
+    Boolean(
+      onQuickIndexParts ||
+        activeComposition ||
+        activeBranchDependents.length > 0 ||
+        (activeBranchName !== 'main' && onOpenBindBranch),
+    );
 
   const savePointsAvailable = detail?.savePoints.length ?? variant.savePointsCount ?? 0;
   const effectiveAvailability: AssetAvailability =
@@ -891,6 +949,173 @@ export function VersionInspector({
             </div>
           </div>
         )}
+        {/* Inline Parts & Derivative Branch Status Panel */}
+        {showPartsComposePanel && (
+          <div
+            data-testid="inspector-parts-compose-panel"
+            className="rounded-xl bg-[#10141C] border border-[#242C3D] p-2.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#C9D4E8] min-w-0">
+                <Layers className="w-3.5 h-3.5 text-[#5E9BFF] shrink-0" />
+                <span className="truncate">部件与派生状态</span>
+                {selectedCommit && (
+                  <span className="font-mono-num text-[10px] px-1.5 py-0.2 rounded bg-[#182030] text-[#98ACD0]">
+                    {selectedCommitParts.length} 部件
+                  </span>
+                )}
+              </div>
+              {onQuickIndexParts && selectedCommit && (
+                <button
+                  type="button"
+                  disabled={indexingParts}
+                  onClick={() => onQuickIndexParts(selectedCommit)}
+                  className="h-6 px-2 rounded-md bg-[#182438] hover:bg-[#223452] disabled:opacity-45 border border-[#324D7D] text-[10.5px] font-medium text-[#A4C7FF] flex items-center gap-1 transition cursor-pointer shrink-0"
+                >
+                  {indexingParts ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  <span>{indexingParts ? '索引中' : '索引部件'}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Active branch is a composed derivative branch */}
+            {activeComposition && (() => {
+              const meta = driftStatusMeta(activeComposition.driftStatus);
+              const needsSync = activeComposition.driftStatus !== 'up_to_date';
+              return (
+                <div className="space-y-1.5 pt-1 border-t border-[#1D2433]">
+                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#16253A] border border-[#2C4770] text-[10.5px] text-[#9FC4FF] font-mono-num">
+                      <GitBranch className="w-2.5 h-2.5" />
+                      <span>派生 · 跟踪 {activeComposition.baseBranchName}</span>
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${meta.badgeClass}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
+                        <span>{meta.label}</span>
+                      </span>
+                      {onOpenBranchSync && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenBranchSync(activeComposition, 'config')}
+                          className="h-5.5 px-1.5 rounded bg-[#1A202D] hover:bg-[#242D40] border border-[#2D384F] text-[10px] text-[#CBD5E8] flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <SlidersHorizontal className="w-2.5 h-2.5" />
+                          <span>配置部件</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {activeComposition.slots.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {activeComposition.slots.map((slot) => (
+                        <span
+                          key={slot.id}
+                          className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                            slot.outdated
+                              ? 'bg-amber-500/12 border-amber-500/35 text-amber-200'
+                              : 'bg-[#141A24] border-[#263044] text-[#AEBBD1]'
+                          }`}
+                        >
+                          {slotLabel(slot.slot as PartItem['slot'])}
+                          {slot.targetAssetName ? ` · ${slot.targetAssetName}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {needsSync && onOpenBranchSync && (
+                    <div
+                      data-testid="inspector-base-updated-banner"
+                      className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/35 flex items-center justify-between gap-2"
+                    >
+                      <span className="text-[10.5px] text-amber-200 font-medium truncate">
+                        {meta.label}
+                        {activeComposition.lastSyncedBaseLabel &&
+                        activeComposition.baseHeadLabel
+                          ? ` ${activeComposition.lastSyncedBaseLabel} → ${activeComposition.baseHeadLabel}`
+                          : ''}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onOpenBranchSync(activeComposition, 'sync')}
+                          className="h-6 px-2 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-[10.5px] font-semibold text-amber-100 cursor-pointer"
+                        >
+                          预览同步
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenBranchSync(activeComposition, 'sync')}
+                          className="h-6 px-2 rounded bg-emerald-600 hover:bg-emerald-500 text-[10.5px] font-semibold text-white cursor-pointer"
+                        >
+                          同步素体
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Active branch is a base branch with derived dependents */}
+            {activeBranchDependents.length > 0 && (
+              <div
+                data-testid="inspector-dependents-strip"
+                className="flex items-center justify-between gap-2 pt-1 border-t border-[#1D2433]"
+              >
+                <span className="text-[11px] text-[#B8C6DF] truncate">
+                  {activeBranchDependents.length} 个派生分支
+                  {pendingDependentCount > 0 && (
+                    <span className="text-amber-300 font-medium">
+                      （{pendingDependentCount} 个待同步）
+                    </span>
+                  )}
+                </span>
+                {pendingDependentCount > 0 && onPropagateBranch && (
+                  <button
+                    type="button"
+                    disabled={propagatingSync}
+                    onClick={() => onPropagateBranch(activeBranchName)}
+                    className="h-6 px-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-[10.5px] font-semibold text-white flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    {propagatingSync ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    <span>全部同步 ({pendingDependentCount})</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Plain non-main branch: offer in-place upgrade to derived branch */}
+            {!activeComposition &&
+              activeBranchName !== 'main' &&
+              onOpenBindBranch && (
+                <div className="pt-1 border-t border-[#1D2433] flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] text-[#7E889E] truncate">
+                    当前分支 {activeBranchName} 尚未绑定上游素体
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onOpenBindBranch(activeBranchName)}
+                    className="h-6 px-2 rounded-md bg-[#182234] hover:bg-[#22304A] border border-[#2F466E] text-[10.5px] text-[#9BC0FF] cursor-pointer shrink-0"
+                  >
+                    绑定素体与部件
+                  </button>
+                </div>
+              )}
+          </div>
+        )}
       </div>
 
       {/* Main Scrollable Branch Graph + Associated Files */}
@@ -951,6 +1176,7 @@ export function VersionInspector({
                 <BranchGraph
                   commits={visibleCommits}
                   refs={refs}
+                  branchCompositions={branchCompositions}
                   selectedCommitId={selectedCommit?.id ?? null}
                   activeVersionId={detail?.variant.activeVersionId ?? null}
                   compareMode={compareMode}

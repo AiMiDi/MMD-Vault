@@ -27,9 +27,16 @@ use crate::security::validate_allowed_file_path;
 use crate::v2_airef::{resolve_ai_ref_v2 as core_resolve_ai_ref_v2, ResolvedAiRefResponse};
 use crate::v2_assemblies::{
     build_assembly_v2, cancel_job_v2, create_adaptation_v2, get_job_v2, list_jobs_v2,
-    resolve_assembly_v2, save_assembly_v2, BuildAssemblyRequest, BuildAssemblyResponse,
-    CreateAdaptationRequest, CreateAdaptationResponse, JobStatusDto, ResolveAssemblyRequest,
-    ResolveAssemblyResponse, SaveAssemblyRequest, SaveAssemblyResponse,
+    list_saved_assemblies_v2, resolve_assembly_v2, save_assembly_v2, BuildAssemblyRequest,
+    BuildAssemblyResponse, CreateAdaptationRequest, CreateAdaptationResponse, JobStatusDto,
+    ResolveAssemblyRequest, ResolveAssemblyResponse, SaveAssemblyRequest, SaveAssemblyResponse,
+};
+use crate::v2_branch_compose::{
+    delete_branch_composition_v2, execute_branch_sync_v2, list_branch_compositions_v2,
+    preview_branch_sync_v2, propagate_branch_sync_v2, try_auto_propagate_after_commit,
+    upsert_branch_composition_v2, BranchCompositionsListResponse, DeleteBranchCompositionResponse,
+    ExecuteBranchSyncRequest, PreviewBranchSyncRequest, PropagateBranchSyncRequest,
+    UpsertBranchCompositionResponse,
 };
 use crate::v2_downloads::{
     build_download_plan, build_restore_plan, execute_download_plan_with_handles,
@@ -1151,9 +1158,12 @@ impl AppState {
 
         // Heavy hashing, Zstd compression & CAS disk writes happen 100% OUTSIDE `self.engine` lock!
         // Hold shared storage IO read guard from staging through commit so concurrent GC/delete cannot race.
+        let auto_propagate = req.auto_propagate_dependents.unwrap_or(true);
+        let auto_index = req.auto_index_parts.unwrap_or(false);
         let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let staged = stage_version_files(&cas, files)?;
+        let settings = self.lock_settings()?.clone();
 
         let engine = self.lock_engine()?;
         let (version, _stored_files) = engine.commit_staged_version(
@@ -1172,6 +1182,24 @@ impl AppState {
             },
             staged,
         )?;
+
+        if auto_index {
+            let _ = index_parts_v2(
+                &engine,
+                &settings,
+                IndexPartsRequest {
+                    commit_id: version.id.clone(),
+                    file_id: None,
+                    include_blend: false,
+                },
+            );
+        }
+        if auto_propagate {
+            if let Ok((aid, _)) = engine.db().resolve_asset_ids(variant_id) {
+                let _ =
+                    try_auto_propagate_after_commit(&engine, &settings, &aid, &version.branch_name);
+            }
+        }
 
         Ok(version)
     }
@@ -2201,6 +2229,7 @@ impl AppState {
             supports_references: true,
             supports_history_prune: true,
             supports_commit_verify: true,
+            supports_branch_compose: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -2345,21 +2374,25 @@ impl AppState {
                         commit,
                         branch_ref,
                         idempotent_replay: true,
+                        propagation_summary: None,
                     });
                 }
             }
         }
 
         // Heavy hashing, M3 chunking, Zstd compression & verification happen 100% LOCK-FREE!
+        let auto_propagate = req.auto_propagate_dependents.unwrap_or(true);
+        let auto_index = req.auto_index_parts.unwrap_or(false);
         let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let empty_known = HashSet::new();
         let staged = stage_commit_v2_files(&cas, files, &empty_known)?;
+        let settings = self.lock_settings()?.clone();
 
         let engine = self.lock_engine()?;
-        Ok(engine.commit_staged_v2(
+        let mut res = engine.commit_staged_v2(
             CreateCommitV2Input {
-                asset_id,
+                asset_id: asset_id.clone(),
                 branch_name: req.branch_name,
                 expected_head_id: req.expected_head_id,
                 idempotency_key: req.idempotency_key,
@@ -2373,7 +2406,29 @@ impl AppState {
                 files: Vec::new(),
             },
             staged,
-        )?)
+        )?;
+
+        if auto_index {
+            let _ = index_parts_v2(
+                &engine,
+                &settings,
+                IndexPartsRequest {
+                    commit_id: res.commit.id.clone(),
+                    file_id: None,
+                    include_blend: false,
+                },
+            );
+        }
+        if auto_propagate {
+            res.propagation_summary = try_auto_propagate_after_commit(
+                &engine,
+                &settings,
+                &asset_id,
+                &res.branch_ref.name,
+            );
+        }
+
+        Ok(res)
     }
 
     pub fn preview_merge_v2(
@@ -2389,8 +2444,14 @@ impl AppState {
     }
 
     pub fn commit_merge_v2(&self, req: MergeCommitInput) -> Result<MergeCommitResult, ApiError> {
+        let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
-        Ok(engine.commit_merge(req)?)
+        let asset_hint = req.asset_id.clone();
+        let res = engine.commit_merge(req)?;
+        if let Ok((aid, _)) = engine.db().resolve_asset_ids(&asset_hint) {
+            let _ = try_auto_propagate_after_commit(&engine, &settings, &aid, &res.target_branch);
+        }
+        Ok(res)
     }
 
     pub fn get_commit_manifest_v2(
@@ -3153,6 +3214,7 @@ impl AppState {
         deleted_paths.extend(req.explicit_deletes);
         let selected_count = req.selected_paths.len() as u64;
 
+        let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
         let res = engine.submit_workspace_changes(
             target,
@@ -3172,6 +3234,15 @@ impl AppState {
             remote_ctx,
             |db, cas, path| vault_core::storage_v2::store_file_default_chunked(db, cas, path),
         )?;
+
+        if !res.idempotent_replay {
+            let _ = try_auto_propagate_after_commit(
+                &engine,
+                &settings,
+                &res.commit.asset_id,
+                &res.commit.branch_name,
+            );
+        }
 
         let total_files = res.commit.file_count;
         let baseline_reused = total_files.saturating_sub(selected_count);
@@ -3609,6 +3680,74 @@ impl AppState {
     pub fn cancel_job_v2(&self, job_id: &str) -> Result<JobStatusDto, ApiError> {
         let engine = self.lock_engine()?;
         cancel_job_v2(&engine, &self.job_cancel, job_id)
+    }
+
+    pub fn list_saved_assemblies_v2(
+        &self,
+    ) -> Result<Vec<vault_core::SavedAssemblySummary>, ApiError> {
+        let engine = self.lock_engine()?;
+        list_saved_assemblies_v2(&engine)
+    }
+
+    // -------------------------------------------------------------------------
+    // Parts-Driven Composable Branches & Auto-Propagation
+    // -------------------------------------------------------------------------
+
+    pub fn list_branch_compositions_v2(
+        &self,
+        asset_id: &str,
+    ) -> Result<BranchCompositionsListResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        list_branch_compositions_v2(&engine, asset_id)
+    }
+
+    pub fn upsert_branch_composition_v2(
+        &self,
+        asset_id: &str,
+        req: vault_core::UpsertBranchCompositionInput,
+    ) -> Result<UpsertBranchCompositionResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        upsert_branch_composition_v2(&engine, &settings, asset_id, req)
+    }
+
+    pub fn delete_branch_composition_v2(
+        &self,
+        asset_id: &str,
+        comp_id: &str,
+    ) -> Result<DeleteBranchCompositionResponse, ApiError> {
+        let engine = self.lock_engine()?;
+        delete_branch_composition_v2(&engine, asset_id, comp_id)
+    }
+
+    pub fn preview_branch_sync_v2(
+        &self,
+        comp_id: &str,
+        req: PreviewBranchSyncRequest,
+    ) -> Result<vault_core::BranchSyncPreviewResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        preview_branch_sync_v2(&engine, &settings, comp_id, req)
+    }
+
+    pub fn execute_branch_sync_v2(
+        &self,
+        comp_id: &str,
+        req: ExecuteBranchSyncRequest,
+    ) -> Result<vault_core::BranchSyncResult, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        execute_branch_sync_v2(&engine, &settings, comp_id, req)
+    }
+
+    pub fn propagate_branch_sync_v2(
+        &self,
+        asset_id: &str,
+        req: PropagateBranchSyncRequest,
+    ) -> Result<vault_core::PropagateSyncResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let engine = self.lock_engine()?;
+        propagate_branch_sync_v2(&engine, &settings, asset_id, req)
     }
 
     /// Creates a running `nas_push` job row (`progress: 0.0`, `stage: "prepare"`) for async push tracking.

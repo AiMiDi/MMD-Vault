@@ -9,6 +9,7 @@ pub mod service;
 pub mod sync_client;
 pub mod v2_airef;
 pub mod v2_assemblies;
+pub mod v2_branch_compose;
 pub mod v2_downloads;
 pub mod v2_jobs;
 pub mod v2_m4l;
@@ -162,6 +163,13 @@ pub fn run_tauri_desktop(
             tauri_commands::list_jobs_v2,
             tauri_commands::get_job_v2,
             tauri_commands::cancel_job_v2,
+            tauri_commands::list_saved_assemblies_v2,
+            tauri_commands::list_branch_compositions_v2,
+            tauri_commands::upsert_branch_composition_v2,
+            tauri_commands::delete_branch_composition_v2,
+            tauri_commands::preview_branch_sync_v2,
+            tauri_commands::execute_branch_sync_v2,
+            tauri_commands::propagate_branch_sync_v2,
             tauri_commands::list_categories_v2,
             tauri_commands::create_category_v2,
             tauri_commands::update_category_v2,
@@ -5456,5 +5464,1135 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(strict_lan_blocked.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn build_two_part_synthetic_pmx(body_x_offset: f32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PMX ");
+        buf.extend_from_slice(&2.0f32.to_le_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&[1, 0, 2, 1, 1, 1, 1, 1]);
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            b.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+
+        write_str(&mut buf, "TwoPartModel");
+        write_str(&mut buf, "TwoPartModelEn");
+        write_str(&mut buf, "Test");
+        write_str(&mut buf, "TestEn");
+
+        // 6 vertices: 0..3 body, 3..6 hair
+        buf.extend_from_slice(&6i32.to_le_bytes());
+        let coords = [
+            [body_x_offset, 0.0, 0.0],
+            [body_x_offset + 1.0, 0.0, 0.0],
+            [body_x_offset, 1.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ];
+        for c in coords {
+            for v in c {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.push(0); // BDEF1
+            buf.push(0); // bone 0
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+
+        // 6 indices (2 triangles)
+        buf.extend_from_slice(&6i32.to_le_bytes());
+        for idx in [0u16, 1, 2, 3, 4, 5] {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        // 2 textures
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        write_str(&mut buf, "TEX/body.png");
+        write_str(&mut buf, "TEX/hair.png");
+
+        // 2 materials: body + hair
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        for (name, tex_idx) in [("体_Body", 0u8), ("髪_Hair", 1u8)] {
+            write_str(&mut buf, name);
+            write_str(&mut buf, name);
+            for _ in 0..4 {
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.5f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&5.0f32.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.2f32.to_le_bytes());
+            }
+            buf.push(0);
+            for _ in 0..4 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.push(tex_idx);
+            buf.push(0xFF);
+            buf.push(0);
+            buf.push(1);
+            buf.push(0);
+            write_str(&mut buf, "");
+            buf.extend_from_slice(&3i32.to_le_bytes());
+        }
+
+        // 1 bone
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        write_str(&mut buf, "センター");
+        write_str(&mut buf, "Center");
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        buf.push(0xFF);
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+
+        // 0 morphs, 0 frames, 0 rigid bodies, 0 joints
+        for _ in 0..4 {
+            buf.extend_from_slice(&0i32.to_le_bytes());
+        }
+        buf
+    }
+
+    #[tokio::test]
+    async fn branch_compose_l1_auto_extract_pmx_sync_drift_auto_propagate_and_dag() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+        let variant_dir = workspace.join("测试素体_PMX");
+        let tex_dir = variant_dir.join("TEX");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(tex_dir.join("body.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(tex_dir.join("hair.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(variant_dir.join("Base.pmx"), build_two_part_synthetic_pmx(0.0)).unwrap();
+        fs::write(variant_dir.join("notes.txt"), "base-v1").unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let (s, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(caps["supportsBranchCompose"], true);
+
+        let (s, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let asset_id = assets.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+
+        // Snapshot main v1
+        let (s, v1_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "message": "素体 v1",
+                "autoIndexParts": true
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "commit v1 failed: {v1_res}");
+        let v1_id = v1_res["commit"]["id"].as_str().unwrap().to_string();
+
+        // Verify autoIndexParts populated part occurrences on main v1
+        let (s, parts) = json_request(&app, "GET", "/api/v2/parts", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let parts_arr = parts.as_array().unwrap();
+        assert!(!parts_arr.is_empty(), "expected indexed parts from autoIndexParts");
+        let hair_occ = parts_arr
+            .iter()
+            .find(|p| p["slot"] == "hair" || p["name"].as_str().unwrap_or("").contains("Hair"))
+            .expect("expected hair part occurrence");
+        let hair_occ_id = hair_occ["occurrenceId"].as_str().unwrap().to_string();
+
+        // Bind derived branch `hair/披发` with L1 auto-extract + initial sync + autoSync=true
+        let (s, comp_hair) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "hair/披发",
+                "baseBranchName": "main",
+                "composeMode": "auto",
+                "autoSync": true,
+                "preserveLocalOverlays": true,
+                "createBranchFromBase": true,
+                "autoExtractL1": true,
+                "runInitialSync": true,
+                "slots": [{
+                    "slot": "hair",
+                    "sourceKind": "part_occurrence",
+                    "partOccurrenceId": hair_occ_id,
+                    "stripBaseMaterials": ["髪_Hair"],
+                    "trackingMode": "follow_branch"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "upsert hair comp failed: {comp_hair}");
+        let hair_comp_id = comp_hair["id"].as_str().unwrap().to_string();
+        assert_eq!(comp_hair["slots"][0]["sourceKind"], "part_asset");
+        assert_eq!(comp_hair["initialSync"]["status"], "synced");
+        assert_eq!(comp_hair["initialSync"]["effectiveComposeMode"], "pmx_assemble");
+        let hair_sync1_id = comp_hair["initialSync"]["commit"]["id"].as_str().unwrap().to_string();
+        assert!(comp_hair["initialSync"]["commit"]["sourceRef"]
+            .as_str()
+            .unwrap()
+            .starts_with("branch_sync:main@"));
+
+        // Re-parse synced PMX from CAS to prove binary integrity
+        let (s, hair_manifest) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{hair_sync1_id}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let pmx_file_id = hair_manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relPath"] == "Base.pmx")
+            .unwrap()["fileId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pmx_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v2/commits/{hair_sync1_id}/files/{pmx_file_id}/content"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pmx_resp.status(), StatusCode::OK);
+        let pmx_bytes = pmx_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(scanner_pmx::pmx::parse_pmx_bytes(&pmx_bytes).is_ok());
+
+        // Bind a second branch `outfit/长上衣` with autoSync=false (manual batch propagate test)
+        let extracted_hair_asset_id = comp_hair["slots"][0]["targetAssetId"].as_str().unwrap().to_string();
+        let (s, comp_outfit) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "outfit/长上衣",
+                "baseBranchName": "main",
+                "composeMode": "file_overlay",
+                "autoSync": false,
+                "preserveLocalOverlays": true,
+                "createBranchFromBase": true,
+                "runInitialSync": true,
+                "slots": [{
+                    "slot": "hair",
+                    "sourceKind": "part_asset",
+                    "targetAssetId": extracted_hair_asset_id,
+                    "targetBranchName": "main",
+                    "trackingMode": "follow_branch"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "upsert outfit comp failed: {comp_outfit}");
+        assert_eq!(comp_outfit["initialSync"]["status"], "synced");
+
+        // Advance `main` (素体 v1 -> v2) with autoPropagateDependents=true
+        fs::write(variant_dir.join("Base.pmx"), build_two_part_synthetic_pmx(2.0)).unwrap();
+        fs::write(variant_dir.join("notes.txt"), "base-v2").unwrap();
+        let (s, v2_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "message": "素体 v2",
+                "autoPropagateDependents": true
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "commit v2 failed: {v2_res}");
+        let v2_id = v2_res["commit"]["id"].as_str().unwrap().to_string();
+        assert_ne!(v1_id, v2_id);
+        assert_eq!(v2_res["propagationSummary"]["syncedCount"], 1);
+        assert_eq!(v2_res["propagationSummary"]["skippedCount"], 1);
+
+        // Check live graph enrichment & 2-parent DAG on auto-propagated `hair/披发`
+        let (s, graph) = json_request(&app, "GET", &format!("/api/v2/assets/{asset_id}/graph"), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let comps = graph["branchCompositions"].as_array().unwrap();
+        let hair_g = comps.iter().find(|c| c["branchName"] == "hair/披发").unwrap();
+        let outfit_g = comps.iter().find(|c| c["branchName"] == "outfit/长上衣").unwrap();
+        assert_eq!(hair_g["driftStatus"], "up_to_date");
+        assert_eq!(outfit_g["driftStatus"], "base_updated");
+
+        let hair_v2_id = hair_g["branchHeadCommitId"].as_str().unwrap();
+        let hair_v2_node = graph["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == hair_v2_id)
+            .unwrap();
+        let parents = hair_v2_node["parents"].as_array().unwrap();
+        assert_eq!(parents.len(), 2, "expected 2-parent DAG [prev_branch_head, new_base_commit]: {parents:?}");
+        assert!(parents.iter().any(|p| p == &hair_sync1_id));
+        assert!(parents.iter().any(|p| p == &v2_id));
+
+        // Batch propagate remaining manual branch `outfit/长上衣`
+        let (s, prop_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/propagate-sync"),
+            Some(json!({ "baseBranchName": "main" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "propagate-sync failed: {prop_res}");
+        assert_eq!(prop_res["syncedCount"], 1);
+
+        // Verify list endpoint & metadata-only delete preserves branch ref
+        let (s, list_res) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/assets/{asset_id}/branch-compositions"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(list_res["compositions"].as_array().unwrap().len(), 2);
+
+        let (s, del_res) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v2/assets/{asset_id}/branch-compositions/{hair_comp_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(del_res["deleted"], true);
+
+        let (s, graph_after) = json_request(&app, "GET", &format!("/api/v2/assets/{asset_id}/graph"), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(graph_after["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "hair/披发"));
+    }
+
+    #[tokio::test]
+    async fn branch_compose_conflict_preview_resolution_and_saved_assemblies() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+        let variant_dir = workspace.join("冲突角色_PMX");
+        fs::create_dir_all(variant_dir.join("TEX")).unwrap();
+        fs::write(variant_dir.join("TEX/body.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(variant_dir.join("Base.pmx"), build_synthetic_pmx("TEX/body.png", 1.0, false)).unwrap();
+        fs::write(variant_dir.join("shared.txt"), "v1").unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let (s, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let asset_id = assets.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+
+        let (s, v1_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "v1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let v1_id = v1_res["commit"]["id"].as_str().unwrap().to_string();
+
+        // Save an outfit assembly and verify GET /api/v2/assemblies
+        let (s, saved_asm) = json_request(
+            &app,
+            "POST",
+            "/api/v2/assemblies/save",
+            Some(json!({
+                "kind": "outfit",
+                "name": "测试锁定套装",
+                "slots": [{
+                    "slot": "body",
+                    "assetId": asset_id,
+                    "commitId": v1_id
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "save assembly failed: {saved_asm}");
+
+        let (s, assemblies) = json_request(&app, "GET", "/api/v2/assemblies", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let asm_list = assemblies.as_array().unwrap();
+        assert_eq!(asm_list.len(), 1);
+        assert_eq!(asm_list[0]["name"], "测试锁定套装");
+        assert_eq!(asm_list[0]["slots"].as_array().unwrap().len(), 1);
+
+        // Bind derived branch `outfit/冲突测试` with autoSync=true
+        let (s, comp) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "outfit/冲突测试",
+                "baseBranchName": "main",
+                "composeMode": "file_overlay",
+                "autoSync": true,
+                "preserveLocalOverlays": true,
+                "createBranchFromBase": true,
+                "runInitialSync": true,
+                "slots": []
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let comp_id = comp["id"].as_str().unwrap().to_string();
+
+        // Modify shared.txt on derivative branch
+        fs::write(variant_dir.join("shared.txt"), "branch-edit").unwrap();
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "outfit/冲突测试", "message": "branch edit" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+
+        // Modify shared.txt on main -> base commit MUST succeed (non-fatal) and mark dependent conflict!
+        fs::write(variant_dir.join("shared.txt"), "base-v2").unwrap();
+        let (s, main_v2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "main v2" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(main_v2["propagationSummary"]["conflictCount"], 1);
+
+        // Preview conflict
+        let (s, preview) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/preview-sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(preview["canSync"], false);
+        assert_eq!(preview["driftStatus"], "conflict");
+        assert_eq!(preview["conflicts"][0]["relPath"], "shared.txt");
+        assert_eq!(preview["conflicts"][0]["kind"], "modify_modify");
+
+        // Sync without resolution stays conflict
+        let (s, unresolved) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(unresolved["status"], "conflict");
+        assert_eq!(unresolved["conflictCount"], 1);
+
+        // Resolve choosing "branch"
+        let (s, resolved_branch) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/sync"),
+            Some(json!({ "resolutions": { "shared.txt": "branch" } })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(resolved_branch["status"], "synced");
+        let cid_b = resolved_branch["commit"]["id"].as_str().unwrap();
+        let (_, m_b) = json_request(&app, "GET", &format!("/api/v2/commits/{cid_b}/manifest"), None).await;
+        let fid_b = m_b["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relPath"] == "shared.txt")
+            .unwrap()["fileId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let resp_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v2/commits/{cid_b}/files/{fid_b}/content"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes_b = resp_b.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes_b.as_ref(), b"branch-edit");
+
+        // Trigger a second conflict and resolve choosing "base"
+        fs::write(variant_dir.join("shared.txt"), "branch-edit-2").unwrap();
+        let _ = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "outfit/冲突测试", "message": "branch edit 2" })),
+        )
+        .await;
+        fs::write(variant_dir.join("shared.txt"), "base-v3").unwrap();
+        let _ = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "main v3" })),
+        )
+        .await;
+        let (s, resolved_base) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/sync"),
+            Some(json!({ "resolutions": { "shared.txt": "base" } })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(resolved_base["status"], "synced");
+        let cid_base = resolved_base["commit"]["id"].as_str().unwrap();
+        let (_, m_base) = json_request(&app, "GET", &format!("/api/v2/commits/{cid_base}/manifest"), None).await;
+        let fid_base = m_base["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relPath"] == "shared.txt")
+            .unwrap()["fileId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let resp_base = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v2/commits/{cid_base}/files/{fid_base}/content"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes_base = resp_base.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes_base.as_ref(), b"base-v3");
+    }
+
+    #[tokio::test]
+    async fn branch_compose_headless_blend_degradation() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+        let base_dir = workspace.join("素体角色_PMX");
+        let part_dir = workspace.join("发饰部件_PMX");
+        fs::create_dir_all(base_dir.join("TEX")).unwrap();
+        fs::create_dir_all(part_dir.join("TEX")).unwrap();
+        fs::write(base_dir.join("TEX/body.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(base_dir.join("Base.pmx"), build_synthetic_pmx("TEX/body.png", 1.0, false)).unwrap();
+        fs::write(base_dir.join("Base.blend"), b"BLENDER-v400-dummy-base").unwrap();
+
+        fs::write(part_dir.join("TEX/hair.png"), minimal_png_bytes(64, 64)).unwrap();
+        fs::write(part_dir.join("Part.pmx"), build_synthetic_pmx("TEX/hair.png", 1.0, false)).unwrap();
+        fs::write(part_dir.join("Part.blend"), b"BLENDER-v400-dummy-part").unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        // Ensure blender_path is empty so host behaves as headless NAS without Blender
+        {
+            let mut s = state.get_settings().unwrap();
+            s.blender_path = String::new();
+            let _ = state.update_settings(s).unwrap();
+        }
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let (s, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let arr = assets.as_array().unwrap();
+        let base_id = arr
+            .iter()
+            .find(|a| a["name"].as_str().unwrap().contains("素体"))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let part_id = arr
+            .iter()
+            .find(|a| a["name"].as_str().unwrap().contains("发饰"))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{base_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "base v1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{part_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "part v1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+
+        // Explicit blend_assemble on headless host -> requiresDesktopRebuild=true, no commit created
+        let (s, comp_blend) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{base_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "blend/only",
+                "baseBranchName": "main",
+                "composeMode": "blend_assemble",
+                "createBranchFromBase": true,
+                "runInitialSync": false,
+                "slots": [{
+                    "slot": "hair",
+                    "sourceKind": "part_asset",
+                    "targetAssetId": part_id,
+                    "targetBranchName": "main"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let comp_blend_id = comp_blend["id"].as_str().unwrap().to_string();
+
+        let (s, preview_b) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_blend_id}/preview-sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(preview_b["requiresDesktopRebuild"], true);
+        assert_eq!(preview_b["canSync"], false);
+        assert!(preview_b["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("BLEND_NEEDS_DESKTOP_REBUILD")));
+
+        let (s, sync_b) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_blend_id}/sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(sync_b["status"], "needs_desktop_rebuild");
+        assert_eq!(sync_b["requiresDesktopRebuild"], true);
+        assert!(sync_b["commit"].is_null());
+
+        // Auto mode with both .pmx and .blend on headless host -> syncs PMX + emits warning!
+        let (s, comp_auto) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{base_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "blend/auto",
+                "baseBranchName": "main",
+                "composeMode": "auto",
+                "createBranchFromBase": true,
+                "runInitialSync": true,
+                "slots": [{
+                    "slot": "hair",
+                    "sourceKind": "part_asset",
+                    "targetAssetId": part_id,
+                    "targetBranchName": "main"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "auto blend+pmx failed: {comp_auto}");
+        assert_eq!(comp_auto["initialSync"]["status"], "synced");
+        assert_eq!(comp_auto["initialSync"]["effectiveComposeMode"], "pmx_assemble");
+        assert!(comp_auto["initialSync"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("BLEND_NEEDS_DESKTOP_REBUILD")));
+    }
+
+    #[tokio::test]
+    async fn branch_compose_subdir_pmx_textures_and_ci_dedup() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+
+        // Subdirectory base PMX (`PMX/Base.pmx` references `TEX/body.png` & `TEX/hair.png`),
+        // while files on disk use lowercase `PMX/tex/...` to test case-insensitive dedup.
+        let base_dir = workspace.join("子目录素体_PMX");
+        let base_pmx_dir = base_dir.join("PMX");
+        let base_tex_dir = base_pmx_dir.join("tex");
+        fs::create_dir_all(&base_tex_dir).unwrap();
+        let body_v1 = minimal_png_bytes(64, 64);
+        let body_v2 = minimal_png_bytes(96, 96);
+        let base_hair = minimal_png_bytes(32, 32);
+        fs::write(base_tex_dir.join("body.png"), &body_v1).unwrap();
+        fs::write(base_tex_dir.join("hair.png"), &base_hair).unwrap();
+        fs::write(
+            base_pmx_dir.join("Base.pmx"),
+            build_two_part_synthetic_pmx(0.0),
+        )
+        .unwrap();
+
+        // Addon part with colliding `TEX/hair.png` (triggers rewrite to `parts/hair_1/TEX/hair.png`),
+        // a unique unrewritten `TEX/ribbon.png`, and a case-variant `TEX/body.png` for file_overlay test.
+        let addon_dir = workspace.join("子目录发件_Addon");
+        let addon_tex_dir = addon_dir.join("TEX");
+        fs::create_dir_all(&addon_tex_dir).unwrap();
+        let addon_hair = minimal_png_bytes(48, 48);
+        let addon_ribbon = minimal_png_bytes(16, 16);
+        let addon_body_override = minimal_png_bytes(80, 80);
+        fs::write(addon_tex_dir.join("hair.png"), &addon_hair).unwrap();
+        fs::write(addon_tex_dir.join("ribbon.png"), &addon_ribbon).unwrap();
+        fs::write(addon_tex_dir.join("body.png"), &addon_body_override).unwrap();
+        let build_two_tex_addon_pmx = |tex_a: &str, tex_b: &str| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"PMX ");
+            buf.extend_from_slice(&2.0f32.to_le_bytes());
+            buf.push(8);
+            buf.extend_from_slice(&[1, 0, 2, 1, 1, 1, 1, 1]);
+            let write_str = |b: &mut Vec<u8>, s: &str| {
+                let bytes = s.as_bytes();
+                b.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+                b.extend_from_slice(bytes);
+            };
+            write_str(&mut buf, "AddonHair");
+            write_str(&mut buf, "AddonHairEn");
+            write_str(&mut buf, "Test");
+            write_str(&mut buf, "TestEn");
+            buf.extend_from_slice(&6i32.to_le_bytes());
+            for c in [
+                [0.0f32, 2.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, 3.0, 0.0],
+                [0.0, 4.0, 0.0],
+            ] {
+                for v in c {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                for n in [0.0f32, 0.0, 1.0, 0.0, 0.0] {
+                    buf.extend_from_slice(&n.to_le_bytes());
+                }
+                buf.push(0); // BDEF1
+                buf.push(0); // bone 0
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&6i32.to_le_bytes());
+            for idx in [0u16, 1, 2, 3, 4, 5] {
+                buf.extend_from_slice(&idx.to_le_bytes());
+            }
+            buf.extend_from_slice(&2i32.to_le_bytes());
+            write_str(&mut buf, tex_a);
+            write_str(&mut buf, tex_b);
+            buf.extend_from_slice(&2i32.to_le_bytes());
+            for (name, tex_idx) in [("発_AddonHair", 0u8), ("リボン_Ribbon", 1u8)] {
+                write_str(&mut buf, name);
+                write_str(&mut buf, name);
+                for _ in 0..4 {
+                    buf.extend_from_slice(&1.0f32.to_le_bytes());
+                }
+                for _ in 0..3 {
+                    buf.extend_from_slice(&0.5f32.to_le_bytes());
+                }
+                buf.extend_from_slice(&5.0f32.to_le_bytes());
+                for _ in 0..3 {
+                    buf.extend_from_slice(&0.2f32.to_le_bytes());
+                }
+                buf.push(0);
+                for _ in 0..4 {
+                    buf.extend_from_slice(&0.0f32.to_le_bytes());
+                }
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+                buf.push(tex_idx);
+                buf.push(0xFF);
+                buf.push(0);
+                buf.push(1);
+                buf.push(0);
+                write_str(&mut buf, "");
+                buf.extend_from_slice(&3i32.to_le_bytes());
+            }
+            buf.extend_from_slice(&1i32.to_le_bytes());
+            write_str(&mut buf, "センター");
+            write_str(&mut buf, "Center");
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            buf.push(0xFF);
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            for _ in 0..4 {
+                buf.extend_from_slice(&0i32.to_le_bytes());
+            }
+            buf
+        };
+        fs::write(
+            addon_dir.join("HairAddon.pmx"),
+            build_two_tex_addon_pmx("TEX/hair.png", "TEX/ribbon.png"),
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let (s, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let arr = assets.as_array().unwrap();
+        let base_id = arr
+            .iter()
+            .find(|a| a["name"] == "子目录素体_PMX")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let addon_id = arr
+            .iter()
+            .find(|a| a["name"] == "子目录发件_Addon")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{base_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "base v1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{addon_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "addon v1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+
+        // 1. PmxAssemble into derived branch `hair/subdir`
+        let (s, comp) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{base_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "hair/subdir",
+                "baseBranchName": "main",
+                "composeMode": "pmx_assemble",
+                "autoSync": false,
+                "preserveLocalOverlays": true,
+                "createBranchFromBase": true,
+                "runInitialSync": true,
+                "slots": [{
+                    "slot": "hair",
+                    "sourceKind": "part_asset",
+                    "targetAssetId": addon_id,
+                    "targetBranchName": "main",
+                    "stripBaseMaterials": ["髪_Hair"],
+                    "trackingMode": "follow_branch"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "upsert subdir comp failed: {comp}");
+        let comp_id = comp["id"].as_str().unwrap().to_string();
+        assert_eq!(comp["initialSync"]["status"], "synced");
+        let sync1_id = comp["initialSync"]["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (s, manifest1) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{sync1_id}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let files1 = manifest1["files"].as_array().unwrap();
+        let mut seen_ci = std::collections::HashSet::new();
+        for f in files1 {
+            let rel = f["relPath"].as_str().unwrap();
+            assert!(
+                seen_ci.insert(rel.to_ascii_lowercase()),
+                "duplicate case-insensitive path in commit manifest: {rel}"
+            );
+            assert!(
+                !rel.to_ascii_lowercase().starts_with("tex/")
+                    && !rel.to_ascii_lowercase().starts_with("parts/"),
+                "texture leaked to commit root instead of PMX/ subdirectory: {rel}"
+            );
+        }
+
+        // Verify assembled PMX references all resolve under `PMX/`
+        let pmx_entry = files1
+            .iter()
+            .find(|f| f["relPath"] == "PMX/Base.pmx")
+            .expect("assembled PMX missing at PMX/Base.pmx");
+        let pmx_file_id = pmx_entry["fileId"].as_str().unwrap();
+        let pmx_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v2/commits/{sync1_id}/files/{pmx_file_id}/content"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pmx_resp.status(), StatusCode::OK);
+        let pmx_bytes = pmx_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed = scanner_pmx::pmx::parse_pmx_bytes(&pmx_bytes).unwrap();
+        for tex_ref in parsed.referenced_textures() {
+            let expected_ci = format!(
+                "pmx/{}",
+                scanner_pmx::pmx::normalize_pmx_rel_path(&tex_ref).to_ascii_lowercase()
+            );
+            assert!(
+                seen_ci.contains(&expected_ci),
+                "missing prefixed texture '{expected_ci}' for PMX ref '{tex_ref}'"
+            );
+        }
+        assert!(seen_ci.contains("pmx/parts/hair_1/tex/hair.png"));
+        assert!(seen_ci.contains("pmx/tex/ribbon.png"));
+
+        // 2. Immediate preview-sync must report up_to_date with zero false overlay conflicts
+        let (s, prev_idle) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/preview-sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(prev_idle["driftStatus"], "up_to_date");
+        assert!(prev_idle["conflicts"].as_array().unwrap().is_empty());
+
+        // 3. Advance base `PMX/tex/body.png` to v2 and re-sync: must NOT conflict or keep stale v1
+        fs::write(base_tex_dir.join("body.png"), &body_v2).unwrap();
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{base_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "base v2" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+
+        let (s, prev_v2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/preview-sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            prev_v2["driftStatus"], "base_updated",
+            "expected clean base_updated, got: {prev_v2}"
+        );
+        assert!(prev_v2["conflicts"].as_array().unwrap().is_empty());
+
+        let (s, sync2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(sync2["status"], "synced");
+        let sync2_id = sync2["commit"]["id"].as_str().unwrap();
+        let (s, manifest2) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{sync2_id}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let files2 = manifest2["files"].as_array().unwrap();
+        let mut seen_ci2 = std::collections::HashSet::new();
+        for f in files2 {
+            let rel = f["relPath"].as_str().unwrap();
+            assert!(
+                seen_ci2.insert(rel.to_ascii_lowercase()),
+                "duplicate case-insensitive path after re-sync: {rel}"
+            );
+            assert!(
+                !rel.to_ascii_lowercase().starts_with("tex/")
+                    && !rel.to_ascii_lowercase().starts_with("parts/"),
+                "texture leaked to commit root after re-sync: {rel}"
+            );
+        }
+        let synced_body = files2
+            .iter()
+            .find(|f| f["relPath"].as_str().unwrap().eq_ignore_ascii_case("PMX/TEX/body.png"))
+            .expect("PMX/TEX/body.png missing after re-sync");
+        let synced_body_fid = synced_body["fileId"].as_str().unwrap();
+        let synced_body_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v2/commits/{sync2_id}/files/{synced_body_fid}/content"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced_body_resp.status(), StatusCode::OK);
+        let synced_body_bytes = synced_body_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&synced_body_bytes[..], &body_v2[..]);
+
+        // 4. FileOverlay case-insensitive collision: addon `TEX/body.png` must replace base `tex/body.png`
+        let overlay_base_dir = workspace.join("覆盖素体_Overlay");
+        fs::create_dir_all(overlay_base_dir.join("tex")).unwrap();
+        fs::write(overlay_base_dir.join("tex").join("body.png"), &body_v1).unwrap();
+        fs::write(
+            overlay_base_dir.join("Overlay.pmx"),
+            build_synthetic_pmx("tex/body.png", 1.0, false),
+        )
+        .unwrap();
+        let (s, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, assets2) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let overlay_base_id = assets2
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "覆盖素体_Overlay")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (s, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{overlay_base_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "overlay base v1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+
+        let (s, comp_ov) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{overlay_base_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "overlay/ci",
+                "baseBranchName": "main",
+                "composeMode": "file_overlay",
+                "createBranchFromBase": true,
+                "runInitialSync": true,
+                "slots": [{
+                    "slot": "body_override",
+                    "sourceKind": "part_asset",
+                    "targetAssetId": addon_id,
+                    "targetBranchName": "main",
+                    "trackingMode": "follow_branch"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "file_overlay upsert failed: {comp_ov}");
+        assert_eq!(comp_ov["initialSync"]["status"], "synced");
+        let ov_commit_id = comp_ov["initialSync"]["commit"]["id"].as_str().unwrap();
+        let (s, ov_manifest) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{ov_commit_id}/manifest"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let ov_files = ov_manifest["files"].as_array().unwrap();
+        let mut ov_seen_ci = std::collections::HashSet::new();
+        for f in ov_files {
+            let rel = f["relPath"].as_str().unwrap();
+            assert!(
+                ov_seen_ci.insert(rel.to_ascii_lowercase()),
+                "duplicate case-insensitive path in file_overlay manifest: {rel}"
+            );
+        }
+        let ov_body = ov_files
+            .iter()
+            .find(|f| f["relPath"].as_str().unwrap().eq_ignore_ascii_case("TEX/body.png"))
+            .expect("TEX/body.png missing in file_overlay manifest");
+        assert_eq!(ov_body["relPath"], "TEX/body.png");
+        let ov_body_fid = ov_body["fileId"].as_str().unwrap();
+        let ov_body_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v2/commits/{ov_commit_id}/files/{ov_body_fid}/content"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ov_body_resp.status(), StatusCode::OK);
+        let ov_body_bytes = ov_body_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&ov_body_bytes[..], &addon_body_override[..]);
     }
 }

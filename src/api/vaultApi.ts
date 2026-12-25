@@ -24,6 +24,7 @@ import {
   buildDemoReferenceVersionDetail,
   buildDemoReferenceVersions,
   buildDemoResolveAssembly,
+  buildDemoSavedAssemblies,
 } from '../data/wave3DemoData';
 import type {
   AppSettings,
@@ -41,6 +42,17 @@ import type {
   AuthStatusResponse,
   BatchAssignCategoryRequest,
   BindOrFetchWorkspaceRequest,
+  BranchComposeMode,
+  BranchCompositionListResponse,
+  BranchCompositionSlotSummary,
+  BranchCompositionSummary,
+  BranchDriftStatus,
+  BranchSlotSourceKind,
+  BranchSlotTrackingMode,
+  BranchSyncExecuteRequest,
+  BranchSyncPreviewRequest,
+  BranchSyncPreviewResponse,
+  BranchSyncResult,
   BuildAssemblyRequest,
   BuildAssemblyResponse,
   CapabilitiesV2,
@@ -55,6 +67,7 @@ import type {
   CreateAdaptationResponse,
   CreateCategoryRequest,
   CreateCommitV2Request,
+  CreateCommitV2Result,
   CreateRefRequest,
   CreateReferenceRequest,
   CreateReferenceVersionRequest,
@@ -62,6 +75,7 @@ import type {
   CreateVersionRequest,
   DeleteVersionsReport,
   DeleteVersionsRequest,
+  DependentBranchSummary,
   DownloadPlanEntry,
   DownloadPlanRequest,
   DownloadPlanResponse,
@@ -98,6 +112,9 @@ import type {
   PmxDiffReport,
   PmxQuickStats,
   Preview3dResponse,
+  PropagateSyncItemOutcome,
+  PropagateSyncRequest,
+  PropagateSyncResponse,
   RefKind,
   ReferenceImageDto,
   ReferenceListQuery,
@@ -115,6 +132,8 @@ import type {
   RestoreVersionResponse,
   SaveAssemblyRequest,
   SaveAssemblyResponse,
+  SavedAssemblySlotSummary,
+  SavedAssemblySummary,
   SaveMediaTracksRequest,
   SaveMediaTracksResponse,
   SavePointEntry,
@@ -132,6 +151,7 @@ import type {
   UpdateReferenceVersionRequest,
   UploadReferenceImageOptions,
   UploadThumbnailResponse,
+  UpsertBranchCompositionInput,
   VariantDetailResponse,
   VariantSummary,
   VaultStats,
@@ -227,6 +247,9 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supportsOutfitAssembly: false,
   supportsBlendAssembly: false,
   supportsReferences: false,
+  supportsHistoryPrune: false,
+  supportsCommitVerify: false,
+  supportsBranchCompose: false,
 };
 
 export type DataSourceMode = 'local' | 'nas';
@@ -1553,6 +1576,8 @@ export const vaultApi = {
         supportsBlendAssembly: Boolean(data.supportsBlendAssembly ?? false),
         supportsReferences: Boolean(data.supportsReferences ?? false),
         supportsHistoryPrune: Boolean(data.supportsHistoryPrune ?? false),
+        supportsCommitVerify: Boolean(data.supportsCommitVerify ?? false),
+        supportsBranchCompose: Boolean(data.supportsBranchCompose ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1681,7 +1706,14 @@ export const vaultApi = {
         })
       : [];
 
-    return { asset, refs, commits };
+    const branchCompositions = Array.isArray(data.branchCompositions)
+      ? data.branchCompositions.map((item) => normalizeBranchCompositionSummary(item as Record<string, unknown>))
+      : [];
+    const dependentBranches = Array.isArray(data.dependentBranches)
+      ? data.dependentBranches.map((item) => normalizeDependentBranchSummary(item as Record<string, unknown>))
+      : [];
+
+    return { asset, refs, commits, branchCompositions, dependentBranches };
   },
 
   async createRef(assetOrVariantId: string, req: CreateRefRequest): Promise<AssetRef> {
@@ -1723,7 +1755,7 @@ export const vaultApi = {
   async createCommitV2(
     assetOrVariantId: string,
     req: CreateCommitV2Request,
-  ): Promise<VersionRecord> {
+  ): Promise<CreateCommitV2Result> {
     const data = await callBackend<Record<string, unknown>>(
       'create_commit_v2',
       { assetId: assetOrVariantId, request: req },
@@ -1731,11 +1763,260 @@ export const vaultApi = {
       `/api/v2/assets/${encodeURIComponent(assetOrVariantId)}/commits`,
       req,
     );
-    return normalizeVersion(
+    const version = normalizeVersion(
       (data.commit as Record<string, unknown>) ??
         (data.version as Record<string, unknown>) ??
         data,
     );
+    const rawProp = data.propagationSummary;
+    const propagationSummary =
+      rawProp && typeof rawProp === 'object'
+        ? normalizePropagateSyncResponse(rawProp as Record<string, unknown>)
+        : null;
+    return propagationSummary ? { ...version, propagationSummary } : version;
+  },
+
+  // ===========================================================================
+  // Composable Derivative Branches & Auto-Propagation
+  // ===========================================================================
+
+  async listBranchCompositions(assetId: string): Promise<BranchCompositionListResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'list_branch_compositions_v2',
+      { assetId },
+      'GET',
+      `/api/v2/assets/${encodeURIComponent(assetId)}/branch-compositions`,
+    );
+    const compositions = Array.isArray(data.compositions)
+      ? data.compositions.map((item) => normalizeBranchCompositionSummary(item as Record<string, unknown>))
+      : [];
+    const dependents = Array.isArray(data.dependents)
+      ? data.dependents.map((item) => normalizeDependentBranchSummary(item as Record<string, unknown>))
+      : [];
+    return { compositions, dependents };
+  },
+
+  async upsertBranchComposition(
+    assetId: string,
+    req: UpsertBranchCompositionInput,
+  ): Promise<BranchCompositionSummary> {
+    const data = await callBackend<Record<string, unknown>>(
+      'upsert_branch_composition_v2',
+      { assetId, request: req },
+      'PUT',
+      `/api/v2/assets/${encodeURIComponent(assetId)}/branch-compositions`,
+      req,
+    );
+    const raw = (data.composition as Record<string, unknown>) ?? data;
+    return normalizeBranchCompositionSummary(raw);
+  },
+
+  async deleteBranchComposition(
+    assetId: string,
+    compositionId: string,
+  ): Promise<{ deleted: boolean }> {
+    const data = await callBackend<Record<string, unknown> | undefined>(
+      'delete_branch_composition_v2',
+      { assetId, compId: compositionId },
+      'DELETE',
+      `/api/v2/assets/${encodeURIComponent(assetId)}/branch-compositions/${encodeURIComponent(compositionId)}`,
+    );
+    return { deleted: data?.deleted !== false };
+  },
+
+  async previewBranchSync(
+    compositionId: string,
+    req: BranchSyncPreviewRequest = {},
+  ): Promise<BranchSyncPreviewResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'preview_branch_sync_v2',
+      { compId: compositionId, request: req },
+      'POST',
+      `/api/v2/branch-compositions/${encodeURIComponent(compositionId)}/preview-sync`,
+      req,
+    );
+    const slotUpdates = Array.isArray(data.slotUpdates)
+      ? data.slotUpdates.map((raw) => {
+          const su = raw as Record<string, unknown>;
+          return {
+            slotId: su.slotId ? String(su.slotId) : su.id ? String(su.id) : undefined,
+            id: su.id ? String(su.id) : undefined,
+            slot: String(su.slot ?? 'other'),
+            targetAssetId: su.targetAssetId ? String(su.targetAssetId) : null,
+            targetAssetName: su.targetAssetName ? String(su.targetAssetName) : null,
+            previousCommitId: su.previousCommitId
+              ? String(su.previousCommitId)
+              : su.lastSyncedCommitId
+                ? String(su.lastSyncedCommitId)
+                : null,
+            lastSyncedCommitId: su.lastSyncedCommitId ? String(su.lastSyncedCommitId) : null,
+            previousVersionLabel: su.previousVersionLabel ? String(su.previousVersionLabel) : null,
+            nextCommitId: su.nextCommitId
+              ? String(su.nextCommitId)
+              : su.currentHeadCommitId
+                ? String(su.currentHeadCommitId)
+                : null,
+            currentHeadCommitId: su.currentHeadCommitId ? String(su.currentHeadCommitId) : null,
+            nextVersionLabel: su.nextVersionLabel
+              ? String(su.nextVersionLabel)
+              : su.currentHeadLabel
+                ? String(su.currentHeadLabel)
+                : null,
+            currentHeadLabel: su.currentHeadLabel ? String(su.currentHeadLabel) : null,
+            outdated: su.outdated != null ? Boolean(su.outdated) : undefined,
+            changed: Boolean(su.changed ?? su.outdated ?? false),
+          };
+        })
+      : [];
+    return {
+      compositionId: String(data.compositionId ?? compositionId),
+      assetId: String(data.assetId ?? ''),
+      branchName: String(data.branchName ?? ''),
+      baseAssetId: String(data.baseAssetId ?? ''),
+      baseBranchName: String(data.baseBranchName ?? 'main'),
+      oldBaseCommitId: data.oldBaseCommitId ? String(data.oldBaseCommitId) : null,
+      oldBaseLabel: data.oldBaseLabel ? String(data.oldBaseLabel) : null,
+      newBaseCommitId: data.newBaseCommitId ? String(data.newBaseCommitId) : null,
+      newBaseLabel: data.newBaseLabel ? String(data.newBaseLabel) : null,
+      effectiveComposeMode: normalizeComposeMode(data.effectiveComposeMode),
+      canSync: Boolean(data.canSync ?? true),
+      requiresDesktopRebuild: Boolean(data.requiresDesktopRebuild ?? false),
+      driftStatus: data.driftStatus ? normalizeDriftStatus(data.driftStatus) : undefined,
+      fileChanges: Array.isArray(data.fileChanges)
+        ? (data.fileChanges as BranchSyncPreviewResponse['fileChanges'])
+        : [],
+      conflicts: Array.isArray(data.conflicts)
+        ? (data.conflicts as BranchSyncPreviewResponse['conflicts'])
+        : [],
+      slotUpdates,
+      unchangedCount: data.unchangedCount != null ? Number(data.unchangedCount) : undefined,
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      pmxCompatibility:
+        data.pmxCompatibility && typeof data.pmxCompatibility === 'object'
+          ? (data.pmxCompatibility as Record<string, unknown>)
+          : null,
+    };
+  },
+
+  async executeBranchSync(
+    compositionId: string,
+    req: BranchSyncExecuteRequest = {},
+  ): Promise<BranchSyncResult> {
+    const data = await callBackend<Record<string, unknown>>(
+      'execute_branch_sync_v2',
+      { compId: compositionId, request: req },
+      'POST',
+      `/api/v2/branch-compositions/${encodeURIComponent(compositionId)}/sync`,
+      req,
+    );
+    return {
+      compositionId: String(data.compositionId ?? compositionId),
+      assetId: data.assetId ? String(data.assetId) : undefined,
+      branchName: String(data.branchName ?? ''),
+      status: String(data.status ?? 'synced'),
+      effectiveComposeMode: data.effectiveComposeMode
+        ? normalizeComposeMode(data.effectiveComposeMode)
+        : undefined,
+      commit:
+        data.commit && typeof data.commit === 'object'
+          ? normalizeVersion(data.commit as Record<string, unknown>)
+          : null,
+      branchRef:
+        data.branchRef && typeof data.branchRef === 'object'
+          ? (data.branchRef as AssetRef)
+          : null,
+      requiresDesktopRebuild: Boolean(data.requiresDesktopRebuild ?? false),
+      conflictCount: data.conflictCount != null ? Number(data.conflictCount) : 0,
+      warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      message: String(data.message ?? ''),
+      cascadedOutcomes: Array.isArray(data.cascadedOutcomes)
+        ? data.cascadedOutcomes.map((c) => normalizePropagateOutcome(c as Record<string, unknown>))
+        : [],
+    };
+  },
+
+  async propagateBranchSync(
+    assetId: string,
+    req: PropagateSyncRequest = {},
+  ): Promise<PropagateSyncResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'propagate_branch_sync_v2',
+      { assetId, request: req },
+      'POST',
+      `/api/v2/assets/${encodeURIComponent(assetId)}/propagate-sync`,
+      req,
+    );
+    return normalizePropagateSyncResponse(data);
+  },
+
+  async listSavedAssemblies(): Promise<SavedAssemblySummary[]> {
+    const data = await callBackend<unknown>(
+      'list_saved_assemblies_v2',
+      {},
+      'GET',
+      '/api/v2/assemblies',
+    );
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray((data as Record<string, unknown>)?.assemblies)
+        ? ((data as Record<string, unknown>).assemblies as unknown[])
+        : [];
+    return list.map((raw) => {
+      const o = raw as Record<string, unknown>;
+      const slots: SavedAssemblySlotSummary[] = Array.isArray(o.slots)
+        ? o.slots.map((s) => {
+            const so = s as Record<string, unknown>;
+            const params =
+              so.parameters && typeof so.parameters === 'object'
+                ? (so.parameters as Record<string, unknown>)
+                : null;
+            return {
+              slot: String(so.slot ?? 'other'),
+              assetId: String(so.targetAssetId ?? so.assetId ?? ''),
+              assetName: so.assetName
+                ? String(so.assetName)
+                : params?.assetName
+                  ? String(params.assetName)
+                  : null,
+              commitId: String(so.targetCommitId ?? so.commitId ?? ''),
+              versionLabel: so.versionLabel
+                ? String(so.versionLabel)
+                : params?.versionLabel
+                  ? String(params.versionLabel)
+                  : null,
+              characterName: so.characterName
+                ? String(so.characterName)
+                : params?.characterName
+                  ? String(params.characterName)
+                  : null,
+              level: so.level
+                ? (String(so.level) as SavedAssemblySlotSummary['level'])
+                : params?.level
+                  ? (String(params.level) as SavedAssemblySlotSummary['level'])
+                  : null,
+            };
+          })
+        : [];
+      return {
+        assetId: String(o.assetId ?? o.id ?? ''),
+        name: String(o.name ?? ''),
+        kind: String(o.kind ?? 'outfit'),
+        origin: o.origin ? String(o.origin) : undefined,
+        latestCommitId: String(o.latestCommitId ?? o.commitId ?? ''),
+        latestVersionLabel: String(o.latestVersionLabel ?? o.versionLabel ?? 'v1.0'),
+        branchName: o.branchName ? String(o.branchName) : 'main',
+        thumbnailPath: o.thumbnailPath ? String(o.thumbnailPath) : null,
+        tags: Array.isArray(o.tags) ? o.tags.map(String) : [],
+        fileCount: o.fileCount != null ? Number(o.fileCount) : undefined,
+        totalRawSize: Number(o.totalRawSize ?? o.totalBytes ?? 0),
+        slots,
+        dependencies: Array.isArray(o.dependencies)
+          ? (o.dependencies as SavedAssemblySummary['dependencies'])
+          : [],
+        createdAt: o.createdAt ? String(o.createdAt) : undefined,
+        updatedAt: String(o.updatedAt ?? o.createdAt ?? new Date().toISOString()),
+      };
+    });
   },
 
   async previewMerge(
@@ -3278,6 +3559,7 @@ export const vaultApi = {
     preview3d: (commitId: string, compareCommitId?: string) =>
       buildDemoPreview3d(commitId, compareCommitId),
     resolveAssembly: (req: ResolveAssemblyRequest) => buildDemoResolveAssembly(req),
+    savedAssemblies: () => buildDemoSavedAssemblies(),
     buildAssembly: (req: BuildAssemblyRequest) => buildDemoAssemblyBuild(req),
     categories: () => buildDemoCategories(),
     references: () => buildDemoReferences(),
@@ -3288,6 +3570,155 @@ export const vaultApi = {
     textures: () => buildDemoTextures(),
   },
 };
+
+function normalizeComposeMode(raw: unknown): BranchComposeMode {
+  const s = String(raw ?? 'auto').toLowerCase();
+  if (s === 'file_overlay' || s === 'pmx_assemble' || s === 'blend_assemble') return s;
+  return 'auto';
+}
+
+function normalizeDriftStatus(raw: unknown): BranchDriftStatus {
+  const s = String(raw ?? 'up_to_date').toLowerCase();
+  if (
+    s === 'base_updated' ||
+    s === 'part_updated' ||
+    s === 'both_updated' ||
+    s === 'conflict' ||
+    s === 'needs_desktop_rebuild' ||
+    s === 'upstream_missing'
+  ) {
+    return s;
+  }
+  return 'up_to_date';
+}
+
+function normalizeBranchCompositionSlotSummary(
+  o: Record<string, unknown>,
+): BranchCompositionSlotSummary {
+  const sourceRaw = String(o.sourceKind ?? 'part_asset').toLowerCase();
+  const sourceKind: BranchSlotSourceKind =
+    sourceRaw === 'part_occurrence' || sourceRaw === 'branch_overlay' ? sourceRaw : 'part_asset';
+  const trackRaw = String(o.trackingMode ?? 'follow_branch').toLowerCase();
+  const trackingMode: BranchSlotTrackingMode =
+    trackRaw === 'pinned_commit' ? 'pinned_commit' : 'follow_branch';
+  return {
+    id: String(o.id ?? ''),
+    slot: String(o.slot ?? 'other'),
+    ordinal: Number(o.ordinal ?? 0),
+    sourceKind,
+    targetAssetId: o.targetAssetId ? String(o.targetAssetId) : null,
+    targetAssetName: o.targetAssetName ? String(o.targetAssetName) : null,
+    targetBranchName: o.targetBranchName ? String(o.targetBranchName) : null,
+    trackingMode,
+    pinnedCommitId: o.pinnedCommitId ? String(o.pinnedCommitId) : null,
+    currentHeadCommitId: o.currentHeadCommitId ? String(o.currentHeadCommitId) : null,
+    currentHeadLabel: o.currentHeadLabel ? String(o.currentHeadLabel) : null,
+    lastSyncedCommitId: o.lastSyncedCommitId ? String(o.lastSyncedCommitId) : null,
+    partOccurrenceId: o.partOccurrenceId ? String(o.partOccurrenceId) : null,
+    overlayPaths: Array.isArray(o.overlayPaths) ? o.overlayPaths.map(String) : [],
+    stripBaseMaterials: Array.isArray(o.stripBaseMaterials)
+      ? o.stripBaseMaterials.map(String)
+      : [],
+    allowTextureRewrite: o.allowTextureRewrite !== false,
+    enabled: o.enabled !== false,
+    notes: String(o.notes ?? ''),
+    outdated: Boolean(o.outdated ?? false),
+    missing: Boolean(o.missing ?? false),
+  };
+}
+
+function normalizeBranchCompositionSummary(o: Record<string, unknown>): BranchCompositionSummary {
+  const slots = Array.isArray(o.slots)
+    ? o.slots.map((s) => normalizeBranchCompositionSlotSummary(s as Record<string, unknown>))
+    : [];
+  return {
+    id: String(o.id ?? ''),
+    assetId: String(o.assetId ?? ''),
+    branchName: String(o.branchName ?? ''),
+    branchHeadCommitId: o.branchHeadCommitId ? String(o.branchHeadCommitId) : null,
+    branchHeadLabel: o.branchHeadLabel ? String(o.branchHeadLabel) : null,
+    baseAssetId: String(o.baseAssetId ?? o.assetId ?? ''),
+    baseAssetName: o.baseAssetName ? String(o.baseAssetName) : null,
+    baseBranchName: String(o.baseBranchName ?? 'main'),
+    baseHeadCommitId: o.baseHeadCommitId ? String(o.baseHeadCommitId) : null,
+    baseHeadLabel: o.baseHeadLabel ? String(o.baseHeadLabel) : null,
+    lastSyncedBaseCommitId: o.lastSyncedBaseCommitId ? String(o.lastSyncedBaseCommitId) : null,
+    lastSyncedBaseLabel: o.lastSyncedBaseLabel ? String(o.lastSyncedBaseLabel) : null,
+    lastSyncedBranchCommitId: o.lastSyncedBranchCommitId
+      ? String(o.lastSyncedBranchCommitId)
+      : null,
+    composeMode: normalizeComposeMode(o.composeMode),
+    autoSync: Boolean(o.autoSync ?? false),
+    preserveLocalOverlays: o.preserveLocalOverlays !== false,
+    driftStatus: normalizeDriftStatus(o.driftStatus),
+    outdatedSlots: Array.isArray(o.outdatedSlots) ? o.outdatedSlots.map(String) : [],
+    lastSyncStatus: String(o.lastSyncStatus ?? 'idle'),
+    lastSyncMessage: String(o.lastSyncMessage ?? ''),
+    lastSyncReport:
+      o.lastSyncReport && typeof o.lastSyncReport === 'object'
+        ? (o.lastSyncReport as Record<string, unknown>)
+        : null,
+    slots,
+    createdAt: o.createdAt ? String(o.createdAt) : undefined,
+    updatedAt: String(o.updatedAt ?? o.createdAt ?? new Date().toISOString()),
+  };
+}
+
+function normalizeDependentBranchSummary(o: Record<string, unknown>): DependentBranchSummary {
+  return {
+    compositionId: String(o.compositionId ?? o.id ?? ''),
+    assetId: String(o.assetId ?? ''),
+    assetName: o.assetName ? String(o.assetName) : null,
+    branchName: String(o.branchName ?? ''),
+    branchHeadCommitId: o.branchHeadCommitId ? String(o.branchHeadCommitId) : null,
+    branchHeadLabel: o.branchHeadLabel ? String(o.branchHeadLabel) : null,
+    baseAssetId: o.baseAssetId ? String(o.baseAssetId) : undefined,
+    baseBranchName: String(o.baseBranchName ?? 'main'),
+    lastSyncedBaseCommitId: o.lastSyncedBaseCommitId ? String(o.lastSyncedBaseCommitId) : null,
+    lastSyncedBaseLabel: o.lastSyncedBaseLabel ? String(o.lastSyncedBaseLabel) : null,
+    composeMode: normalizeComposeMode(o.composeMode),
+    autoSync: Boolean(o.autoSync ?? false),
+    driftStatus: normalizeDriftStatus(o.driftStatus),
+    outdatedSlots: Array.isArray(o.outdatedSlots) ? o.outdatedSlots.map(String) : [],
+    slotCount: Number(o.slotCount ?? 0),
+    lastSyncStatus: o.lastSyncStatus ? String(o.lastSyncStatus) : undefined,
+    lastSyncMessage: o.lastSyncMessage ? String(o.lastSyncMessage) : undefined,
+    isCrossAsset: o.isCrossAsset != null ? Boolean(o.isCrossAsset) : undefined,
+    updatedAt: o.updatedAt ? String(o.updatedAt) : undefined,
+  };
+}
+
+function normalizePropagateOutcome(o: Record<string, unknown>): PropagateSyncItemOutcome {
+  return {
+    compositionId: String(o.compositionId ?? ''),
+    assetId: String(o.assetId ?? ''),
+    assetName: o.assetName ? String(o.assetName) : null,
+    branchName: String(o.branchName ?? ''),
+    status: String(o.status ?? 'skipped'),
+    newCommitId: o.newCommitId ? String(o.newCommitId) : null,
+    newVersionLabel: o.newVersionLabel ? String(o.newVersionLabel) : null,
+    conflictCount: o.conflictCount != null ? Number(o.conflictCount) : 0,
+    message: String(o.message ?? ''),
+  };
+}
+
+function normalizePropagateSyncResponse(o: Record<string, unknown>): PropagateSyncResponse {
+  const outcomes = Array.isArray(o.outcomes)
+    ? o.outcomes.map((item) => normalizePropagateOutcome(item as Record<string, unknown>))
+    : [];
+  return {
+    baseAssetId: String(o.baseAssetId ?? ''),
+    baseBranchName: String(o.baseBranchName ?? 'main'),
+    baseCommitId: o.baseCommitId ? String(o.baseCommitId) : null,
+    totalDependents: Number(o.totalDependents ?? outcomes.length),
+    syncedCount: Number(o.syncedCount ?? 0),
+    skippedCount: Number(o.skippedCount ?? 0),
+    conflictCount: Number(o.conflictCount ?? 0),
+    needsDesktopCount: Number(o.needsDesktopCount ?? 0),
+    errorCount: Number(o.errorCount ?? 0),
+    outcomes,
+  };
+}
 
 function normalizeReferenceImages(rawImages: unknown[]): ReferenceImageDto[] {
   return rawImages.map((img, idx) => {
