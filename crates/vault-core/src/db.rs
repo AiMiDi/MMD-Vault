@@ -1,16 +1,17 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, AssemblySlotRecord, AssetRecord, BlobRecord, BranchComposeMode,
+    AppSettings, AssemblySlotRecord, AssetRecord, BlobImageMetaRecord, BlobRecord, BranchComposeMode,
     BranchCompositionRecord, BranchCompositionSlotInput, BranchCompositionSlotRecord,
     BranchSlotSourceKind, BranchSlotTrackingMode, CachedAnalysisRecord, CachedCompatibilityRecord,
     CategoriesListResponse, CategoryRecord, Character, CharacterNode, CharacterStorageBreakdown,
     ChunkRecord, CompressionKind, CreateCategoryInput, DependencyRecord, FileChunkRef,
     FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord, LibraryTree,
-    MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord, PartWardrobeItem,
-    PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord, ReferenceMetaRecord,
-    SavedAssemblySummary, ShelfFileEntry, ShelfRecord, Skin, SkinNode, SourceType, TestRun,
-    UpdateCategoryInput, UpdatePartBindingInput, UpdateVariantInput, Variant, VariantSummary,
-    VaultStats, Version, VersionFile, WorkingCopyRecord, WorkspaceFileRecord, WorkspaceRecord,
+    MediaTrackRecord, OutboxRecord, PartBindingRecord, PartOccurrenceRecord, PartWardrobeFilter,
+    PartWardrobeItem, PmxQuickStats, PruneEmptyReport, RefKind, RefLogRecord, RefRecord,
+    ReferenceMetaRecord, SavedAssemblySummary, ShelfFileEntry, ShelfRecord, Skin, SkinNode,
+    SourceType, TestRun, UpdateCategoryInput, UpdatePartBindingInput, UpdateVariantInput, Variant,
+    VariantSummary, VaultStats, Version, VersionFile, WorkingCopyRecord, WorkspaceFileRecord,
+    WorkspaceRecord,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -66,6 +67,9 @@ impl VaultDb {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 10000;
+            PRAGMA cache_size = -16384;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA wal_autocheckpoint = 1000;
             "
         );
         self.conn.execute_batch(&pragmas)?;
@@ -552,6 +556,15 @@ impl VaultDb {
 
             CREATE INDEX IF NOT EXISTS idx_branch_comp_slots_comp ON branch_composition_slots(composition_id);
             CREATE INDEX IF NOT EXISTS idx_branch_comp_slots_target ON branch_composition_slots(target_asset_id);
+
+            CREATE TABLE IF NOT EXISTS blob_image_meta (
+                blake3_hash TEXT PRIMARY KEY,
+                width INTEGER,
+                height INTEGER,
+                format TEXT,
+                mime TEXT,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -1346,6 +1359,51 @@ impl VaultDb {
                 .push(sk);
         }
 
+        // Precompute version counts, active/latest version info, and thumbnail fallback hashes
+        // in 3 grouped SQL queries instead of 2–3 queries per variant.
+        let variant_stats_map = self.load_variant_version_stats_map()?;
+        let (version_info_by_id, latest_info_by_variant) = self.load_version_active_info_maps()?;
+        let mut needed_thumb_vids: Vec<String> = Vec::new();
+        let mut needed_thumb_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for ch in &characters {
+            if ch.name.starts_with('_') {
+                continue;
+            }
+            if let Some(ch_skins) = skins_by_char.get(&ch.id) {
+                for sk in ch_skins {
+                    if let Some(sk_variants) = variants_by_skin.get(&sk.id) {
+                        for v in sk_variants {
+                            let existing_count = usize::from(
+                                v.thumbnail_path
+                                    .as_deref()
+                                    .map(|s| !s.trim().is_empty())
+                                    .unwrap_or(false),
+                            ) + usize::from(
+                                v.secondary_thumbnail_path
+                                    .as_deref()
+                                    .map(|s| !s.trim().is_empty())
+                                    .unwrap_or(false),
+                            );
+                            if existing_count < 2 {
+                                let resolved_vid = v
+                                    .active_version_id
+                                    .as_deref()
+                                    .and_then(|aid| version_info_by_id.get(aid).map(|i| i.0.as_str()))
+                                    .or_else(|| latest_info_by_variant.get(&v.id).map(|i| i.0.as_str()));
+                                if let Some(vid) = resolved_vid {
+                                    if needed_thumb_seen.insert(vid.to_string()) {
+                                        needed_thumb_vids.push(vid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let thumb_hashes_by_vid = self.load_thumbnail_hashes_by_version(&needed_thumb_vids)?;
+
         let mut character_nodes = Vec::with_capacity(characters.len());
         for ch in characters {
             // Keep internal standalone asset containers (`_部件库`, `_动作与音频`, `_换装搭配`, `_演出工程`)
@@ -1359,12 +1417,16 @@ impl VaultDb {
                 let sk_variants = variants_by_skin.remove(&sk.id).unwrap_or_default();
                 let mut variant_summaries = Vec::with_capacity(sk_variants.len());
                 for v in sk_variants {
-                    let summary = self.build_variant_summary(
+                    let summary = Self::assemble_variant_summary(
                         v,
                         ch.id.clone(),
                         ch.name.clone(),
                         sk.name.clone(),
-                    )?;
+                        &variant_stats_map,
+                        &version_info_by_id,
+                        &latest_info_by_variant,
+                        &thumb_hashes_by_vid,
+                    );
                     variant_summaries.push(summary);
                 }
                 skin_nodes.push(SkinNode {
@@ -1393,6 +1455,188 @@ impl VaultDb {
             characters: character_nodes,
             stats,
         })
+    }
+
+    fn load_variant_version_stats_map(&self) -> VaultResult<HashMap<String, (u64, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT variant_id, COUNT(*), COALESCE(MAX(is_release), 0)
+             FROM versions
+             GROUP BY variant_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (vid, cnt, has_rel) = r?;
+            map.insert(vid, (cnt, has_rel));
+        }
+        Ok(map)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_version_active_info_maps(
+        &self,
+    ) -> VaultResult<(
+        HashMap<String, (String, String, bool, String)>,
+        HashMap<String, (String, String, bool, String)>,
+    )> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, variant_id, version_label, is_release, message
+             FROM versions
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut by_id = HashMap::new();
+        let mut latest_by_variant = HashMap::new();
+        for r in rows {
+            let (id, variant_id, label, is_rel, msg) = r?;
+            let tuple = (id.clone(), label, is_rel, msg);
+            latest_by_variant.entry(variant_id).or_insert_with(|| tuple.clone());
+            by_id.insert(id, tuple);
+        }
+        Ok((by_id, latest_by_variant))
+    }
+
+    fn load_thumbnail_hashes_by_version(
+        &self,
+        version_ids: &[String],
+    ) -> VaultResult<HashMap<String, Vec<String>>> {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        if version_ids.is_empty() {
+            return Ok(map);
+        }
+        for chunk in version_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT version_id, blake3_hash FROM version_files
+                 WHERE role = 'thumbnail' AND version_id IN ({placeholders})
+                 ORDER BY version_id ASC, rel_path ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_refs: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(params_refs.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (vid, hash) = r?;
+                let list = map.entry(vid).or_default();
+                if list.len() < 4 {
+                    list.push(hash);
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_variant_summary(
+        v: Variant,
+        character_id: String,
+        character_name: String,
+        skin_name: String,
+        variant_stats_map: &HashMap<String, (u64, bool)>,
+        version_info_by_id: &HashMap<String, (String, String, bool, String)>,
+        latest_info_by_variant: &HashMap<String, (String, String, bool, String)>,
+        thumb_hashes_by_vid: &HashMap<String, Vec<String>>,
+    ) -> VariantSummary {
+        let (version_count, has_release) = variant_stats_map
+            .get(&v.id)
+            .copied()
+            .unwrap_or((0, false));
+
+        let active_info = if let Some(ref active_id) = v.active_version_id {
+            version_info_by_id.get(active_id)
+        } else {
+            latest_info_by_variant.get(&v.id)
+        };
+
+        let (resolved_ver_id, current_version_label, is_release, latest_message) = match active_info
+        {
+            Some((vid, label, rel, msg)) => (
+                Some(vid.as_str()),
+                Some(label.clone()),
+                *rel,
+                if msg.is_empty() {
+                    None
+                } else {
+                    Some(msg.clone())
+                },
+            ),
+            None => (None, None, false, None),
+        };
+
+        let mut preview_images: Vec<String> = Vec::with_capacity(2);
+        if let Some(ref p) = v.thumbnail_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !preview_images.iter().any(|x| x == trimmed) {
+                preview_images.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref p) = v.secondary_thumbnail_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !preview_images.iter().any(|x| x == trimmed) {
+                preview_images.push(trimmed.to_string());
+            }
+        }
+        if preview_images.len() < 2 {
+            if let Some(vid) = resolved_ver_id {
+                if let Some(hashes) = thumb_hashes_by_vid.get(vid) {
+                    for hash in hashes {
+                        let h = hash.trim();
+                        if h.is_empty() {
+                            continue;
+                        }
+                        let url = format!("/api/blobs/{h}");
+                        if !preview_images.iter().any(|x| x == &url) {
+                            preview_images.push(url);
+                        }
+                        if preview_images.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        VariantSummary {
+            id: v.id,
+            skin_id: v.skin_id,
+            character_id,
+            character_name,
+            skin_name,
+            name: v.name,
+            work_dir: v.work_dir,
+            active_version_id: v.active_version_id,
+            current_version_label,
+            is_release,
+            has_release,
+            version_count,
+            thumbnail_path: v.thumbnail_path,
+            secondary_thumbnail_path: v.secondary_thumbnail_path,
+            preview_images,
+            tags: v.tags,
+            pmx_stats: v.pmx_stats,
+            file_counts: v.file_counts,
+            has_save_points: v.savepoints_count > 0,
+            save_points_count: v.savepoints_count,
+            latest_message,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
     }
 
     fn build_variant_summary(
@@ -2080,16 +2324,295 @@ impl VaultDb {
     }
 
     pub fn list_assets(&self) -> VaultResult<Vec<AssetRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM assets ORDER BY updated_at DESC, name ASC")?;
-        let ids: Vec<String> = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+        self.list_assets_internal(None)
+    }
+
+    pub fn list_assets_by_kind(&self, kind: &str) -> VaultResult<Vec<AssetRecord>> {
+        self.list_assets_internal(Some(kind))
+    }
+
+    fn list_assets_internal(&self, kind_filter: Option<&str>) -> VaultResult<Vec<AssetRecord>> {
+        // 1. Grouped ref counts across all assets
+        let mut ref_stmt = self.conn.prepare(
+            "SELECT asset_id,
+                    COALESCE(SUM(CASE WHEN kind = 'branch' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'tag' THEN 1 ELSE 0 END), 0)
+             FROM refs
+             GROUP BY asset_id",
+        )?;
+        let mut ref_counts: HashMap<String, (u64, u64)> = HashMap::new();
+        for r in ref_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+                row.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })? {
+            let (aid, b, t) = r?;
+            ref_counts.insert(aid, (b, t));
+        }
+        drop(ref_stmt);
+
+        // 2. Grouped asset categories
+        let mut cat_stmt = self.conn.prepare(
+            "SELECT asset_id, category_id
+             FROM asset_categories
+             ORDER BY asset_id ASC, category_id ASC",
+        )?;
+        let mut categories_by_asset: HashMap<String, Vec<String>> = HashMap::new();
+        for r in cat_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (aid, cid) = r?;
+            categories_by_asset.entry(aid).or_default().push(cid);
+        }
+        drop(cat_stmt);
+
+        // 3. Batch version stats, active/latest version info
+        let variant_stats_map = self.load_variant_version_stats_map()?;
+        let (version_info_by_id, latest_info_by_variant) = self.load_version_active_info_maps()?;
+
+        // 4. Single joined query for assets + variant + skin + character + reference_meta
+        let sql = if kind_filter.is_some() {
+            "SELECT a.id, a.kind, a.name, a.legacy_variant_id, a.origin, a.status,
+                    a.workspace_id, a.created_at, a.updated_at,
+                    v.id, v.skin_id, v.name, v.work_dir, v.active_version_id, v.thumbnail_path,
+                    v.tags_json, v.pmx_stats_json, v.file_counts_json, v.savepoints_count,
+                    v.created_at, v.updated_at, v.secondary_thumbnail_path,
+                    c.id, c.name, s.name,
+                    rm.character_name, rm.skin_name
+             FROM assets a
+             LEFT JOIN variants v ON v.id = a.legacy_variant_id
+             LEFT JOIN skins s ON s.id = v.skin_id
+             LEFT JOIN characters c ON c.id = s.character_id
+             LEFT JOIN reference_meta rm ON rm.asset_id = a.id
+             WHERE a.kind = ?1
+             ORDER BY a.updated_at DESC, a.name ASC"
+        } else {
+            "SELECT a.id, a.kind, a.name, a.legacy_variant_id, a.origin, a.status,
+                    a.workspace_id, a.created_at, a.updated_at,
+                    v.id, v.skin_id, v.name, v.work_dir, v.active_version_id, v.thumbnail_path,
+                    v.tags_json, v.pmx_stats_json, v.file_counts_json, v.savepoints_count,
+                    v.created_at, v.updated_at, v.secondary_thumbnail_path,
+                    c.id, c.name, s.name,
+                    rm.character_name, rm.skin_name
+             FROM assets a
+             LEFT JOIN variants v ON v.id = a.legacy_variant_id
+             LEFT JOIN skins s ON s.id = v.skin_id
+             LEFT JOIN characters c ON c.id = s.character_id
+             LEFT JOIN reference_meta rm ON rm.asset_id = a.id
+             ORDER BY a.updated_at DESC, a.name ASC"
+        };
+
+        struct RawAssetRow {
+            id: String,
+            kind: String,
+            name: String,
+            legacy_variant_id: Option<String>,
+            origin: String,
+            status: String,
+            workspace_id: Option<String>,
+            created_at: String,
+            updated_at: String,
+            variant: Option<(Variant, String, String, String)>,
+            ref_char_name: Option<String>,
+            ref_skin_name: Option<String>,
+        }
+
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawAssetRow> {
+            let var_id: Option<String> = row.get(9)?;
+            let variant = if let Some(vid) = var_id {
+                let tags_json: String = row.get(15)?;
+                let pmx_stats_json: Option<String> = row.get(16)?;
+                let file_counts_json: String = row.get(17)?;
+                let savepoints_count: i64 = row.get(18)?;
+                let v = Variant {
+                    id: vid,
+                    skin_id: row.get(10)?,
+                    name: row.get(11)?,
+                    work_dir: row.get(12)?,
+                    active_version_id: row.get(13)?,
+                    thumbnail_path: row.get(14)?,
+                    secondary_thumbnail_path: row.get(21)?,
+                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    pmx_stats: pmx_stats_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
+                    file_counts: serde_json::from_str(&file_counts_json).unwrap_or_default(),
+                    savepoints_count: savepoints_count.max(0) as u64,
+                    created_at: row.get(19)?,
+                    updated_at: row.get(20)?,
+                };
+                Some((v, row.get(22)?, row.get(23)?, row.get(24)?))
+            } else {
+                None
+            };
+            Ok(RawAssetRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                name: row.get(2)?,
+                legacy_variant_id: row.get(3)?,
+                origin: row.get(4)?,
+                status: row.get(5)?,
+                workspace_id: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+                variant,
+                ref_char_name: row.get(25)?,
+                ref_skin_name: row.get(26)?,
+            })
+        };
+
+        let raw_rows: Vec<RawAssetRow> = if let Some(k) = kind_filter {
+            stmt.query_map(params![k], map_row)?
+                .collect::<Result<_, _>>()?
+        } else {
+            stmt.query_map([], map_row)?.collect::<Result<_, _>>()?
+        };
         drop(stmt);
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(self.get_asset_record(&id)?);
+
+        // 5. Batch thumbnail fallback hashes ONLY for versions that need < 2 preview images
+        let mut needed_thumb_vids: Vec<String> = Vec::new();
+        let mut needed_thumb_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for raw in &raw_rows {
+            if let Some((ref v, _, _, _)) = raw.variant {
+                let existing_count = usize::from(
+                    v.thumbnail_path
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false),
+                ) + usize::from(
+                    v.secondary_thumbnail_path
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false),
+                );
+                if existing_count < 2 {
+                    let resolved_vid = v
+                        .active_version_id
+                        .as_deref()
+                        .and_then(|aid| version_info_by_id.get(aid).map(|i| i.0.as_str()))
+                        .or_else(|| latest_info_by_variant.get(&v.id).map(|i| i.0.as_str()));
+                    if let Some(vid) = resolved_vid {
+                        if needed_thumb_seen.insert(vid.to_string()) {
+                            needed_thumb_vids.push(vid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let thumb_hashes_by_vid = self.load_thumbnail_hashes_by_version(&needed_thumb_vids)?;
+
+        // 6. Assemble AssetRecords with per-call work_dir `is_dir()` cache
+        let mut dir_exists_cache: HashMap<String, bool> = HashMap::new();
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            let (branch_count, tag_count) = ref_counts.get(&raw.id).copied().unwrap_or((0, 0));
+            let (
+                mut character_name,
+                mut skin_name,
+                work_dir,
+                thumbnail_path,
+                secondary_thumbnail_path,
+                preview_images,
+                tags,
+                pmx_stats,
+                version_count,
+            ) = if let Some((v, ch_id, ch_name, sk_name)) = raw.variant {
+                let summary = Self::assemble_variant_summary(
+                    v,
+                    ch_id,
+                    ch_name,
+                    sk_name,
+                    &variant_stats_map,
+                    &version_info_by_id,
+                    &latest_info_by_variant,
+                    &thumb_hashes_by_vid,
+                );
+                (
+                    Some(summary.character_name),
+                    Some(summary.skin_name),
+                    Some(summary.work_dir),
+                    summary.thumbnail_path,
+                    summary.secondary_thumbnail_path,
+                    summary.preview_images,
+                    summary.tags,
+                    summary.pmx_stats,
+                    summary.version_count,
+                )
+            } else {
+                (None, None, None, None, None, Vec::new(), Vec::new(), None, 0)
+            };
+
+            if raw.kind == "reference" {
+                if raw.ref_char_name.is_some() || raw.ref_skin_name.is_some() {
+                    let c = raw.ref_char_name.as_deref().unwrap_or("").trim();
+                    character_name = if c.is_empty() {
+                        None
+                    } else {
+                        Some(c.to_string())
+                    };
+                    let s = raw.ref_skin_name.as_deref().unwrap_or("").trim();
+                    skin_name = if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    };
+                } else {
+                    if character_name.as_deref() == Some("_参考图库") {
+                        character_name = None;
+                    }
+                    if skin_name.as_deref() == Some("参考图集") {
+                        skin_name = None;
+                    }
+                }
+            }
+
+            let availability = if version_count > 0 {
+                let wd_exists = work_dir
+                    .as_deref()
+                    .map(|p| {
+                        *dir_exists_cache
+                            .entry(p.to_string())
+                            .or_insert_with(|| Path::new(p).is_dir())
+                    })
+                    .unwrap_or(false);
+                if wd_exists {
+                    "archived".to_string()
+                } else {
+                    "source_offline".to_string()
+                }
+            } else {
+                "scanned_only".to_string()
+            };
+
+            let category_ids = categories_by_asset.remove(&raw.id).unwrap_or_default();
+            out.push(AssetRecord {
+                id: raw.id,
+                kind: raw.kind,
+                name: raw.name,
+                legacy_variant_id: raw.legacy_variant_id,
+                origin: raw.origin,
+                status: raw.status,
+                workspace_id: raw.workspace_id,
+                character_name,
+                skin_name,
+                work_dir,
+                thumbnail_path,
+                secondary_thumbnail_path,
+                preview_images,
+                tags,
+                pmx_stats,
+                version_count,
+                branch_count,
+                tag_count,
+                availability,
+                category_ids,
+                created_at: raw.created_at,
+                updated_at: raw.updated_at,
+            });
         }
         Ok(out)
     }
@@ -3000,6 +3523,153 @@ impl VaultDb {
             }
         }
         Ok(parents)
+    }
+
+    /// Batched parent lookup for every commit belonging to `variant_id`.
+    pub fn list_commit_parents_for_variant(
+        &self,
+        variant_id: &str,
+    ) -> VaultResult<HashMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cp.version_id, cp.parent_version_id
+             FROM commit_parents cp
+             JOIN versions v ON v.id = cp.version_id
+             WHERE v.variant_id = ?1
+             ORDER BY cp.version_id ASC, cp.ordinal ASC",
+        )?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for r in stmt.query_map(params![variant_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (vid, pid) = r?;
+            map.entry(vid).or_default().push(pid);
+        }
+        Ok(map)
+    }
+
+    /// Batched `(version_id -> Vec<blake3_hash>)` lookup for every commit belonging to `variant_id`.
+    pub fn list_version_file_hashes_for_variant(
+        &self,
+        variant_id: &str,
+    ) -> VaultResult<HashMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT vf.version_id, vf.blake3_hash
+             FROM version_files vf
+             JOIN versions v ON v.id = vf.version_id
+             WHERE v.variant_id = ?1",
+        )?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for r in stmt.query_map(params![variant_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (vid, hash) = r?;
+            map.entry(vid).or_default().push(hash);
+        }
+        Ok(map)
+    }
+
+    // -------------------------------------------------------------------------
+    // Cached Blob Image Metadata
+    // -------------------------------------------------------------------------
+
+    pub fn get_blob_image_meta(
+        &self,
+        blake3_hash: &str,
+    ) -> VaultResult<Option<BlobImageMetaRecord>> {
+        let hash = blake3_hash.trim().to_ascii_lowercase();
+        self.conn
+            .query_row(
+                "SELECT blake3_hash, width, height, format, mime, updated_at
+                 FROM blob_image_meta WHERE blake3_hash = ?1",
+                params![hash],
+                |row| {
+                    Ok(BlobImageMetaRecord {
+                        blake3_hash: row.get(0)?,
+                        width: row.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u32),
+                        height: row.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u32),
+                        format: row.get(3)?,
+                        mime: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_blob_image_meta_batch(
+        &self,
+        blake3_hashes: &[String],
+    ) -> VaultResult<HashMap<String, BlobImageMetaRecord>> {
+        let mut out = HashMap::new();
+        if blake3_hashes.is_empty() {
+            return Ok(out);
+        }
+        let mut normalized: Vec<String> = blake3_hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+
+        for chunk in normalized.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT blake3_hash, width, height, format, mime, updated_at
+                 FROM blob_image_meta
+                 WHERE blake3_hash IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_refs: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(params_refs.as_slice(), |row| {
+                Ok(BlobImageMetaRecord {
+                    blake3_hash: row.get(0)?,
+                    width: row.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u32),
+                    height: row.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u32),
+                    format: row.get(3)?,
+                    mime: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })?;
+            for r in rows {
+                let rec = r?;
+                out.insert(rec.blake3_hash.clone(), rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_blob_image_meta(
+        &self,
+        blake3_hash: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: Option<&str>,
+        mime: Option<&str>,
+    ) -> VaultResult<()> {
+        let hash = blake3_hash.trim().to_ascii_lowercase();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO blob_image_meta (blake3_hash, width, height, format, mime, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(blake3_hash) DO UPDATE SET
+                width = excluded.width,
+                height = excluded.height,
+                format = excluded.format,
+                mime = excluded.mime,
+                updated_at = excluded.updated_at",
+            params![
+                hash,
+                width.map(|v| v as i64),
+                height.map(|v| v as i64),
+                format,
+                mime,
+                now
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn get_idempotent_commit(
@@ -5090,21 +5760,6 @@ impl VaultDb {
     }
 
     pub fn get_part_wardrobe_item(&self, part_or_occ_id: &str) -> VaultResult<PartWardrobeItem> {
-        let list = self.list_parts_wardrobe(None, None, None, None, None, true)?;
-        list.into_iter()
-            .find(|p| p.id == part_or_occ_id || p.occurrence_id == part_or_occ_id)
-            .ok_or_else(|| VaultError::NotFound(format!("Part not found: {part_or_occ_id}")))
-    }
-
-    pub fn list_parts_wardrobe(
-        &self,
-        query: Option<&str>,
-        slot_filter: Option<&str>,
-        character_filter: Option<&str>,
-        format_filter: Option<&str>,
-        level_filter: Option<&str>,
-        include_excluded: bool,
-    ) -> VaultResult<Vec<PartWardrobeItem>> {
         let mut stmt = self.conn.prepare(
             "SELECT
                 po.id, po.asset_id, a.name, c.name, po.commit_id, ver.version_label,
@@ -5123,157 +5778,263 @@ impl VaultDb {
              LEFT JOIN characters c ON c.id = s.character_id
              LEFT JOIN part_bindings pb ON pb.occurrence_id = po.id
              LEFT JOIN variants pv ON pv.id = pb.part_asset_id
-             ORDER BY po.created_at DESC, po.name ASC",
+             WHERE po.id = ?1
+             LIMIT 1",
         )?;
+        stmt.query_row(params![part_or_occ_id], Self::map_part_wardrobe_row)
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("Part not found: {part_or_occ_id}")))
+    }
 
-        let q_low = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-        let slot_low = slot_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "all");
-        let char_low = character_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-        let fmt_low = format_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "all");
-        let lvl_low = level_filter.map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty() && s != "ALL");
+    pub fn list_parts_wardrobe(
+        &self,
+        query: Option<&str>,
+        slot_filter: Option<&str>,
+        character_filter: Option<&str>,
+        format_filter: Option<&str>,
+        level_filter: Option<&str>,
+        include_excluded: bool,
+    ) -> VaultResult<Vec<PartWardrobeItem>> {
+        self.list_parts_wardrobe_filtered(&PartWardrobeFilter {
+            query,
+            slot_filter,
+            character_filter,
+            format_filter,
+            level_filter,
+            asset_id: None,
+            commit_id: None,
+            include_excluded,
+            limit: None,
+            offset: None,
+        })
+    }
 
-        let rows = stmt.query_map([], |row| {
-            let occ_id: String = row.get(0)?;
-            let raw_name: String = row.get(9)?;
-            let raw_slot: String = row.get(10)?;
-            let locator_str: String = row.get(11)?;
-            let mats_str: String = row.get(15)?;
-            let tex_str: String = row.get(16)?;
-            let bones_str: String = row.get(17)?;
-            let deps_str: String = row.get(18)?;
-            let needs_rev_i: i64 = row.get(20)?;
-            let warn_str: String = row.get(21)?;
-            let created_at: String = row.get(22)?;
+    pub fn list_parts_wardrobe_filtered(
+        &self,
+        filter: &PartWardrobeFilter<'_>,
+    ) -> VaultResult<Vec<PartWardrobeItem>> {
+        let q_low = filter
+            .query
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let slot_low = filter
+            .slot_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let char_low = filter
+            .character_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let fmt_low = filter
+            .format_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let lvl_low = filter
+            .level_filter
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s != "ALL");
+        let asset_id_clean = filter.asset_id.map(str::trim).filter(|s| !s.is_empty());
+        let commit_id_clean = filter.commit_id.map(str::trim).filter(|s| !s.is_empty());
 
-            let part_asset_id: Option<String> = row.get(23)?;
-            let disp_opt: Option<String> = row.get(24)?;
-            let slot_opt: Option<String> = row.get(25)?;
-            let group_key: Option<String> = row.get(26)?;
-            let excl_i: Option<i64> = row.get(27)?;
-            let rstate_opt: Option<String> = row.get(28)?;
-            let cchars_str: Option<String> = row.get(29)?;
-            let tags_str: Option<String> = row.get(30)?;
-            let notes_opt: Option<String> = row.get(31)?;
-            let upd_opt: Option<String> = row.get(32)?;
-            let part_commit_id: Option<String> = row.get(33)?;
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
 
-            let level = if part_asset_id.is_some() {
-                "L2".to_string()
+        if !filter.include_excluded {
+            where_clauses.push("COALESCE(pb.excluded, 0) = 0".to_string());
+        }
+        if let Some(ref sl) = slot_low {
+            bound.push(rusqlite::types::Value::Text(sl.clone()));
+            where_clauses.push(format!(
+                "LOWER(COALESCE(NULLIF(TRIM(pb.slot), ''), po.slot)) = ?{}",
+                bound.len()
+            ));
+        }
+        if let Some(ref fm) = fmt_low {
+            bound.push(rusqlite::types::Value::Text(fm.clone()));
+            where_clauses.push(format!("LOWER(po.source_format) = ?{}", bound.len()));
+        }
+        if let Some(ref lv) = lvl_low {
+            if lv == "L2" {
+                where_clauses.push("pb.part_asset_id IS NOT NULL".to_string());
+            } else if lv == "L1" {
+                where_clauses.push("pb.part_asset_id IS NULL".to_string());
             } else {
-                "L1".to_string()
-            };
-            let display_name = disp_opt
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| raw_name.clone());
-            let slot = slot_opt
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(raw_slot);
-            let excluded = excl_i.unwrap_or(0) != 0;
+                return Ok(Vec::new());
+            }
+        }
+        if let Some(aid) = asset_id_clean {
+            bound.push(rusqlite::types::Value::Text(aid.to_string()));
+            where_clauses.push(format!("po.asset_id = ?{}", bound.len()));
+        }
+        if let Some(cid) = commit_id_clean {
+            bound.push(rusqlite::types::Value::Text(cid.to_string()));
+            where_clauses.push(format!("po.commit_id = ?{}", bound.len()));
+        }
+        if let Some(ref ch) = char_low {
+            let escaped = format!(
+                "%{}%",
+                ch.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            );
+            bound.push(rusqlite::types::Value::Text(escaped));
+            let idx = bound.len();
+            where_clauses.push(format!(
+                "(LOWER(COALESCE(c.name, '')) LIKE ?{idx} ESCAPE '\\' \
+                  OR LOWER(COALESCE(pb.compatible_chars_json, '')) LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
+        if let Some(ref q) = q_low {
+            let escaped = format!(
+                "%{}%",
+                q.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            );
+            bound.push(rusqlite::types::Value::Text(escaped));
+            let idx = bound.len();
+            where_clauses.push(format!(
+                "(LOWER(COALESCE(NULLIF(TRIM(pb.display_name), ''), po.name)) LIKE ?{idx} ESCAPE '\\' \
+                  OR LOWER(po.name) LIKE ?{idx} ESCAPE '\\' \
+                  OR LOWER(a.name) LIKE ?{idx} ESCAPE '\\' \
+                  OR LOWER(COALESCE(pb.group_key, '')) LIKE ?{idx} ESCAPE '\\' \
+                  OR LOWER(po.materials_json) LIKE ?{idx} ESCAPE '\\' \
+                  OR LOWER(COALESCE(pb.tags_json, '')) LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
 
-            Ok(PartWardrobeItem {
-                id: occ_id.clone(),
-                occurrence_id: occ_id,
-                asset_id: row.get(1)?,
-                asset_name: row.get(2)?,
-                character_name: row.get(3)?,
-                commit_id: row.get(4)?,
-                version_label: row.get(5)?,
-                file_id: row.get(6)?,
-                file_hash: row.get(7)?,
-                source_format: row.get(8)?,
-                name: raw_name,
-                display_name,
-                slot,
-                level,
-                part_asset_id,
-                part_commit_id,
-                group_key,
-                excluded,
-                review_state: rstate_opt.unwrap_or_else(|| "auto".to_string()),
-                locator: serde_json::from_str(&locator_str).unwrap_or_else(|_| serde_json::json!({})),
-                fingerprint: row.get(12)?,
-                vertex_count: row.get::<_, i64>(13)?.max(0) as u64,
-                face_count: row.get::<_, i64>(14)?.max(0) as u64,
-                materials: serde_json::from_str(&mats_str).unwrap_or_default(),
-                textures: serde_json::from_str(&tex_str).unwrap_or_default(),
-                bones: serde_json::from_str(&bones_str).unwrap_or_default(),
-                dependencies: serde_json::from_str(&deps_str).unwrap_or_default(),
-                compatible_chars: cchars_str
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default(),
-                tags: tags_str
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default(),
-                notes: notes_opt.unwrap_or_default(),
-                confidence: row.get(19)?,
-                needs_review: needs_rev_i != 0,
-                warnings: serde_json::from_str(&warn_str).unwrap_or_default(),
-                created_at: created_at.clone(),
-                updated_at: upd_opt.unwrap_or(created_at),
-            })
-        })?;
+        let mut sql = String::from(
+            "SELECT
+                po.id, po.asset_id, a.name, c.name, po.commit_id, ver.version_label,
+                po.file_id, po.file_hash, po.source_format, po.name, po.slot,
+                po.locator_json, po.fingerprint, po.vertex_count, po.face_count,
+                po.materials_json, po.textures_json, po.bones_json, po.dependencies_json,
+                po.confidence, po.needs_review, po.warnings_json, po.created_at,
+                pb.part_asset_id, pb.display_name, pb.slot, pb.group_key, pb.excluded,
+                pb.review_state, pb.compatible_chars_json, pb.tags_json, pb.notes, pb.updated_at,
+                pv.active_version_id
+             FROM part_occurrences po
+             JOIN assets a ON a.id = po.asset_id
+             JOIN versions ver ON ver.id = po.commit_id
+             LEFT JOIN variants v ON v.id = a.legacy_variant_id
+             LEFT JOIN skins s ON s.id = v.skin_id
+             LEFT JOIN characters c ON c.id = s.character_id
+             LEFT JOIN part_bindings pb ON pb.occurrence_id = po.id
+             LEFT JOIN variants pv ON pv.id = pb.part_asset_id",
+        );
+        if !where_clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&where_clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY po.created_at DESC, po.name ASC");
 
+        if let Some(lim) = filter.limit {
+            bound.push(rusqlite::types::Value::Integer(lim as i64));
+            sql.push_str(&format!(" LIMIT ?{}", bound.len()));
+            if let Some(off) = filter.offset {
+                bound.push(rusqlite::types::Value::Integer(off as i64));
+                sql.push_str(&format!(" OFFSET ?{}", bound.len()));
+            }
+        } else if let Some(off) = filter.offset {
+            if off > 0 {
+                bound.push(rusqlite::types::Value::Integer(off as i64));
+                sql.push_str(&format!(" LIMIT -1 OFFSET ?{}", bound.len()));
+            }
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(bound.iter()),
+            Self::map_part_wardrobe_row,
+        )?;
         let mut out = Vec::new();
         for item_res in rows {
-            let item = item_res?;
-            if !include_excluded && item.excluded {
-                continue;
-            }
-            if let Some(ref sl) = slot_low {
-                if item.slot.to_ascii_lowercase() != *sl {
-                    continue;
-                }
-            }
-            if let Some(ref fm) = fmt_low {
-                if item.source_format.to_ascii_lowercase() != *fm {
-                    continue;
-                }
-            }
-            if let Some(ref lv) = lvl_low {
-                if item.level != *lv {
-                    continue;
-                }
-            }
-            if let Some(ref ch) = char_low {
-                let char_hit = item
-                    .character_name
-                    .as_deref()
-                    .map(|c| c.to_ascii_lowercase().contains(ch))
-                    .unwrap_or(false)
-                    || item
-                        .compatible_chars
-                        .iter()
-                        .any(|c| c.to_ascii_lowercase().contains(ch));
-                if !char_hit {
-                    continue;
-                }
-            }
-            if let Some(ref q) = q_low {
-                let hit = item.display_name.to_ascii_lowercase().contains(q)
-                    || item.name.to_ascii_lowercase().contains(q)
-                    || item.asset_name.to_ascii_lowercase().contains(q)
-                    || item
-                        .group_key
-                        .as_deref()
-                        .map(|g| g.to_ascii_lowercase().contains(q))
-                        .unwrap_or(false)
-                    || item
-                        .materials
-                        .iter()
-                        .any(|m| m.to_ascii_lowercase().contains(q))
-                    || item
-                        .tags
-                        .iter()
-                        .any(|t| t.to_ascii_lowercase().contains(q));
-                if !hit {
-                    continue;
-                }
-            }
-            out.push(item);
+            out.push(item_res?);
         }
         Ok(out)
+    }
+
+    fn map_part_wardrobe_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PartWardrobeItem> {
+        let occ_id: String = row.get(0)?;
+        let raw_name: String = row.get(9)?;
+        let raw_slot: String = row.get(10)?;
+        let locator_str: String = row.get(11)?;
+        let mats_str: String = row.get(15)?;
+        let tex_str: String = row.get(16)?;
+        let bones_str: String = row.get(17)?;
+        let deps_str: String = row.get(18)?;
+        let needs_rev_i: i64 = row.get(20)?;
+        let warn_str: String = row.get(21)?;
+        let created_at: String = row.get(22)?;
+
+        let part_asset_id: Option<String> = row.get(23)?;
+        let disp_opt: Option<String> = row.get(24)?;
+        let slot_opt: Option<String> = row.get(25)?;
+        let group_key: Option<String> = row.get(26)?;
+        let excl_i: Option<i64> = row.get(27)?;
+        let rstate_opt: Option<String> = row.get(28)?;
+        let cchars_str: Option<String> = row.get(29)?;
+        let tags_str: Option<String> = row.get(30)?;
+        let notes_opt: Option<String> = row.get(31)?;
+        let upd_opt: Option<String> = row.get(32)?;
+        let part_commit_id: Option<String> = row.get(33)?;
+
+        let level = if part_asset_id.is_some() {
+            "L2".to_string()
+        } else {
+            "L1".to_string()
+        };
+        let display_name = disp_opt
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| raw_name.clone());
+        let slot = slot_opt
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(raw_slot);
+        let excluded = excl_i.unwrap_or(0) != 0;
+
+        Ok(PartWardrobeItem {
+            id: occ_id.clone(),
+            occurrence_id: occ_id,
+            asset_id: row.get(1)?,
+            asset_name: row.get(2)?,
+            character_name: row.get(3)?,
+            commit_id: row.get(4)?,
+            version_label: row.get(5)?,
+            file_id: row.get(6)?,
+            file_hash: row.get(7)?,
+            source_format: row.get(8)?,
+            name: raw_name,
+            display_name,
+            slot,
+            level,
+            part_asset_id,
+            part_commit_id,
+            group_key,
+            excluded,
+            review_state: rstate_opt.unwrap_or_else(|| "auto".to_string()),
+            locator: serde_json::from_str(&locator_str).unwrap_or_else(|_| serde_json::json!({})),
+            fingerprint: row.get(12)?,
+            vertex_count: row.get::<_, i64>(13)?.max(0) as u64,
+            face_count: row.get::<_, i64>(14)?.max(0) as u64,
+            materials: serde_json::from_str(&mats_str).unwrap_or_default(),
+            textures: serde_json::from_str(&tex_str).unwrap_or_default(),
+            bones: serde_json::from_str(&bones_str).unwrap_or_default(),
+            dependencies: serde_json::from_str(&deps_str).unwrap_or_default(),
+            compatible_chars: cchars_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            tags: tags_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            notes: notes_opt.unwrap_or_default(),
+            confidence: row.get(19)?,
+            needs_review: needs_rev_i != 0,
+            warnings: serde_json::from_str(&warn_str).unwrap_or_default(),
+            created_at: created_at.clone(),
+            updated_at: upd_opt.unwrap_or(created_at),
+        })
     }
 
     pub fn replace_commit_dependencies(

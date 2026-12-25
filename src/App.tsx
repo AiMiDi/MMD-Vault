@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HardDrive, RefreshCw, Server, WifiOff } from 'lucide-react';
 import {
   ApiHttpError,
@@ -34,31 +34,66 @@ import { ToastHost, type ToastMessage } from './components/ToastHost';
 import { TopHeader, type MainViewKey } from './components/TopHeader';
 import { VersionInspector } from './components/VersionInspector';
 import { WorkspacePanel } from './components/WorkspacePanel';
-import { AccountSecurityModal } from './components/modals/AccountSecurityModal';
-import { BranchSyncModal, type BranchSyncModalTab } from './components/modals/BranchSyncModal';
-import { CompareModal } from './components/modals/CompareModal';
+import type { BranchSyncModalTab } from './components/modals/BranchSyncModal';
+import type { PruneHistoryVersionItem } from './components/modals/PruneHistoryModal';
+import type { RestoreSubmitPayload } from './components/modals/RestoreModal';
+import type {
+  HeadConflictState,
+  SnapshotSubmitOptions,
+} from './components/modals/SnapshotModal';
 import {
   buildChoicesFromManifest,
-  CompatibilityModal,
   type CompatFileChoice,
-} from './components/modals/CompatibilityModal';
-import { CreateBranchModal } from './components/modals/CreateBranchModal';
-import { DownloadModal } from './components/modals/DownloadModal';
-import { ExportModal } from './components/modals/ExportModal';
-import { MergeModal } from './components/modals/MergeModal';
-import { Preview3DModal } from './components/modals/Preview3DModal';
-import {
-  PruneHistoryModal,
-  type PruneHistoryVersionItem,
-} from './components/modals/PruneHistoryModal';
-import { RestoreModal, type RestoreSubmitPayload } from './components/modals/RestoreModal';
-import { SettingsModal } from './components/modals/SettingsModal';
-import {
-  SnapshotModal,
-  type HeadConflictState,
-  type SnapshotSubmitOptions,
-} from './components/modals/SnapshotModal';
-import { TextureBrowserModal } from './components/modals/TextureBrowserModal';
+} from './utils/compatibility';
+
+const AccountSecurityModal = lazy(() =>
+  import('./components/modals/AccountSecurityModal').then((m) => ({
+    default: m.AccountSecurityModal,
+  })),
+);
+const BranchSyncModal = lazy(() =>
+  import('./components/modals/BranchSyncModal').then((m) => ({ default: m.BranchSyncModal })),
+);
+const CompareModal = lazy(() =>
+  import('./components/modals/CompareModal').then((m) => ({ default: m.CompareModal })),
+);
+const CompatibilityModal = lazy(() =>
+  import('./components/modals/CompatibilityModal').then((m) => ({
+    default: m.CompatibilityModal,
+  })),
+);
+const CreateBranchModal = lazy(() =>
+  import('./components/modals/CreateBranchModal').then((m) => ({ default: m.CreateBranchModal })),
+);
+const DownloadModal = lazy(() =>
+  import('./components/modals/DownloadModal').then((m) => ({ default: m.DownloadModal })),
+);
+const ExportModal = lazy(() =>
+  import('./components/modals/ExportModal').then((m) => ({ default: m.ExportModal })),
+);
+const MergeModal = lazy(() =>
+  import('./components/modals/MergeModal').then((m) => ({ default: m.MergeModal })),
+);
+const Preview3DModal = lazy(() =>
+  import('./components/modals/Preview3DModal').then((m) => ({ default: m.Preview3DModal })),
+);
+const PruneHistoryModal = lazy(() =>
+  import('./components/modals/PruneHistoryModal').then((m) => ({ default: m.PruneHistoryModal })),
+);
+const RestoreModal = lazy(() =>
+  import('./components/modals/RestoreModal').then((m) => ({ default: m.RestoreModal })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/modals/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const SnapshotModal = lazy(() =>
+  import('./components/modals/SnapshotModal').then((m) => ({ default: m.SnapshotModal })),
+);
+const TextureBrowserModal = lazy(() =>
+  import('./components/modals/TextureBrowserModal').then((m) => ({
+    default: m.TextureBrowserModal,
+  })),
+);
 import { copyTextToClipboard } from './utils/aiRef';
 import { assetKindLabel, formatBytes } from './utils/format';
 import type {
@@ -248,6 +283,10 @@ export function App() {
   const [capabilities, setCapabilities] = useState<CapabilitiesV2>(V1_FALLBACK_CAPABILITIES);
   const [activeView, setActiveView] = useState<MainViewKey>('library');
   const [libraryScope, setLibraryScope] = useState<LibraryScopeKey>('models');
+  const activeViewRef = useRef<MainViewKey>(activeView);
+  activeViewRef.current = activeView;
+  const libraryScopeRef = useRef<LibraryScopeKey>(libraryScope);
+  libraryScopeRef.current = libraryScope;
 
   // M2W Personal Workspace, M3G Storage Stats, M4L Compatibility states
   const [workspaceStatus, setWorkspaceStatus] = useState<WorkspaceStatusResponse | null>(null);
@@ -276,6 +315,8 @@ export function App() {
 
   // Wave 3: M4 Parts Wardrobe, M5 Media Studio, M6 3D Preview, M7-M9 Outfit Builder, References (#203)
   const [references, setReferences] = useState<ReferenceSetDto[]>([]);
+  const [referenceAssetIds, setReferenceAssetIds] = useState<string[]>([]);
+  const [referencesLoaded, setReferencesLoaded] = useState(false);
   const [refTypeLabels, setRefTypeLabels] = useState<Record<string, string>>({});
   const [referencesLoading, setReferencesLoading] = useState(false);
   const referencesLoadedRef = useRef(false);
@@ -288,6 +329,8 @@ export function App() {
   const [parts, setParts] = useState<PartItem[]>([]);
   const [partsLoading, setPartsLoading] = useState(false);
   const [partsIndexing, setPartsIndexing] = useState(false);
+  const partsLoadedRef = useRef(false);
+  const savedAssembliesLoadedRef = useRef(false);
 
   const [mediaData, setMediaData] = useState<MediaTracksResponse | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
@@ -551,6 +594,8 @@ export function App() {
             return;
           }
         }
+        const shouldLoadRefs =
+          activeViewRef.current === 'references' || libraryScopeRef.current === 'references';
         const [lib, cfg, health, caps, catRes, assetsV2, refRes] = await Promise.all([
           vaultApi.getLibrary(),
           vaultApi.getSettings().catch(() => null),
@@ -558,14 +603,18 @@ export function App() {
           vaultApi.getCapabilities().catch(() => ({ ...V1_FALLBACK_CAPABILITIES })),
           vaultApi.listCategories().catch(() => null),
           vaultApi.listAssetsV2().catch(() => []),
-          vaultApi.listReferences().catch(() => null),
+          shouldLoadRefs ? vaultApi.listReferences().catch(() => null) : Promise.resolve(null),
         ]);
         setOfflineDemo(false);
         setLibrary(lib);
+        setReferenceAssetIds(
+          assetsV2.filter((a) => a.kind === 'reference').map((a) => a.id),
+        );
         if (refRes) {
           setReferences(refRes.references);
           setRefTypeLabels(refRes.refTypeLabels ?? {});
           referencesLoadedRef.current = true;
+          setReferencesLoaded(true);
         }
         if (cfg) {
           setSettings(cfg);
@@ -685,18 +734,22 @@ export function App() {
             supportsBlendAssembly: true,
             supportsReferences: true,
           });
-          const demoLib = vaultApi.demo.library();
-          const demoCats = vaultApi.demo.categories();
-          const demoMedia = vaultApi.demo.mediaTracks();
-          const demoRefs = vaultApi.demo.references();
+          const [demoLib, demoCats, demoMedia, demoRefs] = await Promise.all([
+            vaultApi.demo.library(),
+            vaultApi.demo.categories(),
+            vaultApi.demo.mediaTracks(),
+            vaultApi.demo.references(),
+          ]);
           setLibrary(demoLib);
           // Never overwrite settings with fake Windows DEMO_SETTINGS when offline (#145)
           setCategories(demoCats.categories);
           setAssetCategories(demoCats.assetCategories);
           setAssetKinds(demoCats.assetKinds ?? {});
           setReferences(demoRefs.references);
+          setReferenceAssetIds(demoRefs.references.map((r) => r.assetId));
           setRefTypeLabels(demoRefs.refTypeLabels ?? {});
           referencesLoadedRef.current = true;
+          setReferencesLoaded(true);
           setMediaAssets([
             {
               id: demoMedia.assetId,
@@ -732,6 +785,17 @@ export function App() {
     void loadLibraryAndSettings(true);
   }, [loadLibraryAndSettings]);
 
+  // Lightweight slice reloader for single-slice mutations (avoids firing all 7 endpoints)
+  const reloadLibrarySlice = useCallback(async () => {
+    if (offlineDemo) return;
+    try {
+      const lib = await vaultApi.getLibrary();
+      setLibrary(lib);
+    } catch {
+      // Non-fatal background slice refresh
+    }
+  }, [offlineDemo]);
+
   // Fetch variant detail + v2 DAG graph whenever selectedVariantId changes
   const loadVariantDetail = useCallback(
     async (variant: VariantSummary | null) => {
@@ -745,8 +809,10 @@ export function App() {
       }
 
       if (offlineDemo) {
-        const demo = vaultApi.demo.variantDetail(variant.id);
-        const demoGraph = vaultApi.demo.assetGraph(variant.id);
+        const [demo, demoGraph] = await Promise.all([
+          vaultApi.demo.variantDetail(variant.id),
+          vaultApi.demo.assetGraph(variant.id),
+        ]);
         setVariantDetail(demo);
         setAssetGraph(demoGraph);
         setSelectedVersionId(demo?.variant.activeVersionId ?? demo?.versions[0]?.id ?? null);
@@ -819,7 +885,9 @@ export function App() {
   const scopeCounts = useMemo(() => {
     let models = 0;
     let scenes = 0;
-    const refIds = new Set<string>(references.map((r) => r.assetId));
+    const refIds = new Set<string>(
+      referencesLoaded ? references.map((r) => r.assetId) : referenceAssetIds,
+    );
     for (const v of allVariants) {
       const k = getEffectiveVariantKind(v);
       if (matchesLibraryScope(k, 'scenes')) scenes += 1;
@@ -827,7 +895,7 @@ export function App() {
       if (matchesLibraryScope(k, 'references')) refIds.add(v.assetId ?? v.id);
     }
     return { models, scenes, references: refIds.size, all: allVariants.length };
-  }, [allVariants, references, getEffectiveVariantKind]);
+  }, [allVariants, references, referenceAssetIds, referencesLoaded, getEffectiveVariantKind]);
 
   const scopedCharacters = useMemo(() => {
     if (libraryScope === 'all') return groupCharacters(library.characters);
@@ -1032,7 +1100,7 @@ export function App() {
     setGeneratingThumbs(true);
     try {
       const res = await vaultApi.generateThumbnails();
-      await loadLibraryAndSettings(true);
+      await reloadLibrarySlice();
       pushToast(
         'success',
         '缩略图刷新完成',
@@ -1089,7 +1157,7 @@ export function App() {
           return;
         }
         await vaultApi.uploadVariantThumbnail(variantId, file, slot);
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         if (selectedVariant && selectedVariant.id === variantId) {
           await loadVariantDetail(selectedVariant);
         }
@@ -1104,7 +1172,7 @@ export function App() {
         setUploadingThumbSlot(null);
       }
     },
-    [offlineDemo, loadLibraryAndSettings, loadVariantDetail, selectedVariant, pushToast],
+    [offlineDemo, reloadLibrarySlice, loadVariantDetail, selectedVariant, pushToast],
   );
 
   const handleDeleteVariantThumbnail = useCallback(
@@ -1136,7 +1204,7 @@ export function App() {
           return;
         }
         await vaultApi.deleteVariantThumbnail(variantId, slot);
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         pushToast('info', `已清除预览图 ${slot + 1}`);
       } catch (err) {
         pushToast(
@@ -1148,7 +1216,7 @@ export function App() {
         setUploadingThumbSlot(null);
       }
     },
-    [offlineDemo, loadLibraryAndSettings, pushToast],
+    [offlineDemo, reloadLibrarySlice, pushToast],
   );
 
   const handleCancelNasPush = useCallback(
@@ -1485,7 +1553,7 @@ export function App() {
 
       setSnapshotOpen(false);
       setHeadConflict(null);
-      await loadLibraryAndSettings(true);
+      await reloadLibrarySlice();
       await loadVariantDetail(selectedVariant);
       setSelectedVersionId(created.id);
       const prop = v2Enabled ? ((created as CreateCommitV2Result).propagationSummary ?? null) : null;
@@ -1656,7 +1724,8 @@ export function App() {
     setManifestFiles([]);
     setDownloadModalCommit(commit);
     if (offlineDemo && selectedVariant) {
-      setManifestFiles(vaultApi.demo.manifest(selectedVariant.id, commit.id).files);
+      const m = await vaultApi.demo.manifest(selectedVariant.id, commit.id);
+      setManifestFiles(m.files);
       return;
     }
     setManifestLoading(true);
@@ -1725,7 +1794,7 @@ export function App() {
       }
       const res = await vaultApi.commitMerge(req);
       setMergeOpen(false);
-      await loadLibraryAndSettings(true);
+      await reloadLibrarySlice();
       await loadVariantDetail(selectedVariant);
       setSelectedVersionId(res.versionId);
       pushToast(
@@ -1772,7 +1841,7 @@ export function App() {
         const a = versions.find((v) => v.id === fromId);
         const b = versions.find((v) => v.id === toId);
         if (a && b) {
-          setCompareResult(vaultApi.demo.compare(a, b));
+          setCompareResult(await vaultApi.demo.compare(a, b));
         }
         return;
       }
@@ -1825,7 +1894,7 @@ export function App() {
           })
         : await vaultApi.restoreVersion(restoreTarget.id, req);
       setRestoreTarget(null);
-      await loadLibraryAndSettings(true);
+      await reloadLibrarySlice();
       if (selectedVariant) await loadVariantDetail(selectedVariant);
       pushToast(
         'success',
@@ -1867,7 +1936,7 @@ export function App() {
       }
 
       await vaultApi.setVersionRelease(version.id, nextState);
-      await loadLibraryAndSettings(true);
+      await reloadLibrarySlice();
       if (selectedVariant) await loadVariantDetail(selectedVariant);
       pushToast(
         'success',
@@ -1891,7 +1960,7 @@ export function App() {
     setImportingSavePoints(true);
     try {
       const res = await vaultApi.importSavePoints(selectedVariant.id);
-      await loadLibraryAndSettings(true);
+      await reloadLibrarySlice();
       await loadVariantDetail(selectedVariant);
       pushToast(
         'success',
@@ -1912,7 +1981,7 @@ export function App() {
   const handleOpenTextures = async () => {
     setTexturesOpen(true);
     if (offlineDemo) {
-      setTextures(vaultApi.demo.textures());
+      setTextures(await vaultApi.demo.textures());
       return;
     }
 
@@ -2074,7 +2143,9 @@ export function App() {
         setRemoteSourceConfig(url, token);
       }
       setSettingsOpen(false);
-      await loadLibraryAndSettings(true);
+      if (saved.vaultRoot !== settings.vaultRoot || saved.workspaceRoot !== settings.workspaceRoot) {
+        await loadLibraryAndSettings(true);
+      }
       pushToast('success', '仓库与软件设置已保存');
     } catch (err) {
       pushToast(
@@ -2139,7 +2210,7 @@ export function App() {
   const loadWorkspaceStatus = useCallback(
     async (refresh = false) => {
       if (offlineDemo) {
-        setWorkspaceStatus(vaultApi.demo.workspaceStatus());
+        setWorkspaceStatus(await vaultApi.demo.workspaceStatus());
         return;
       }
       if (refresh) setWorkspaceRefreshing(true);
@@ -2167,7 +2238,7 @@ export function App() {
 
   const loadStorageStats = useCallback(async () => {
     if (offlineDemo) {
-      setStorageStats(vaultApi.demo.storageStats());
+      setStorageStats(await vaultApi.demo.storageStats());
       return;
     }
     setStorageLoading(true);
@@ -2264,7 +2335,7 @@ export function App() {
       try {
         const res = await vaultApi.submitWorkspaceChanges(wsId, req);
         await loadWorkspaceStatus(true);
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         pushToast(
           res.outboxStatus === 'conflict' ? 'error' : 'success',
           `工作区提交 ${res.versionLabel} (${res.outboxStatus === 'confirmed' ? 'NAS 已确认' : '已入待推队列'})`,
@@ -2278,7 +2349,7 @@ export function App() {
         );
       }
     },
-    [offlineDemo, workspaceStatus?.workspace.id, loadWorkspaceStatus, loadLibraryAndSettings, pushToast],
+    [offlineDemo, workspaceStatus?.workspace.id, loadWorkspaceStatus, reloadLibrarySlice, pushToast],
   );
 
   const handleWorkspaceCreateShelf = useCallback(
@@ -2313,7 +2384,7 @@ export function App() {
     if (!selectedVariant || !selectedCommit) return;
     setCompatOpen(true);
     if (offlineDemo) {
-      const m = vaultApi.demo.manifest(selectedVariant.id, selectedCommit.id);
+      const m = await vaultApi.demo.manifest(selectedVariant.id, selectedCommit.id);
       const { pmx, vmd } = buildChoicesFromManifest(
         selectedVariant.name,
         selectedCommit.id,
@@ -2540,13 +2611,15 @@ export function App() {
 
   const loadParts = useCallback(async () => {
     if (offlineDemo) {
-      setParts(vaultApi.demo.parts());
+      setParts(await vaultApi.demo.parts());
+      partsLoadedRef.current = true;
       return;
     }
     setPartsLoading(true);
     try {
       const list = await vaultApi.searchParts({ includeExcluded: true });
       setParts(list);
+      partsLoadedRef.current = true;
     } catch (err) {
       pushToast(
         'error',
@@ -2561,7 +2634,8 @@ export function App() {
   const handleIndexCurrentCommitParts = useCallback(async () => {
     if (!selectedCommit) return;
     if (offlineDemo) {
-      setParts(vaultApi.demo.parts());
+      setParts(await vaultApi.demo.parts());
+      partsLoadedRef.current = true;
       pushToast('success', `离线演示：已索引 ${selectedCommit.versionLabel} 的部件清单`);
       return;
     }
@@ -2592,7 +2666,8 @@ export function App() {
     async (commitId: string, label?: string) => {
       if (!commitId) return;
       if (offlineDemo) {
-        setParts(vaultApi.demo.parts());
+        setParts(await vaultApi.demo.parts());
+        partsLoadedRef.current = true;
         pushToast('success', `离线演示：已索引 ${label || commitId} 的部件清单`);
         return;
       }
@@ -2625,13 +2700,15 @@ export function App() {
 
   const loadSavedAssemblies = useCallback(async () => {
     if (offlineDemo) {
-      setSavedAssemblies(vaultApi.demo.savedAssemblies());
+      setSavedAssemblies(await vaultApi.demo.savedAssemblies());
+      savedAssembliesLoadedRef.current = true;
       return;
     }
     setSavedAssembliesLoading(true);
     try {
       const list = await vaultApi.listSavedAssemblies();
       setSavedAssemblies(list);
+      savedAssembliesLoadedRef.current = true;
     } catch (err) {
       pushToast(
         'error',
@@ -2654,7 +2731,7 @@ export function App() {
         if (selectedVariant && (selectedVariant.assetId || selectedVariant.id) === targetAssetId) {
           await loadVariantDetail(selectedVariant);
         }
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         pushToast('success', `已保存派生分支 ${saved.branchName}`, `跟踪上游 ${saved.baseBranchName}`);
         return saved;
       } catch (err) {
@@ -2666,7 +2743,7 @@ export function App() {
         throw err;
       }
     },
-    [offlineDemo, selectedVariant, loadVariantDetail, loadLibraryAndSettings, pushToast],
+    [offlineDemo, selectedVariant, loadVariantDetail, reloadLibrarySlice, pushToast],
   );
 
   const handleDeleteBranchComposition = useCallback(
@@ -2733,7 +2810,7 @@ export function App() {
         if (selectedVariant) {
           await loadVariantDetail(selectedVariant);
         }
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         pushToast(
           res.status === 'conflict' ? 'info' : 'success',
           `分支 ${res.branchName} 同步：${res.status}`,
@@ -2749,7 +2826,7 @@ export function App() {
         throw err;
       }
     },
-    [offlineDemo, selectedVariant, loadVariantDetail, loadLibraryAndSettings, pushToast],
+    [offlineDemo, selectedVariant, loadVariantDetail, reloadLibrarySlice, pushToast],
   );
 
   const handlePropagateBranchSync = useCallback(
@@ -2765,7 +2842,7 @@ export function App() {
           baseBranchName,
         });
         await loadVariantDetail(selectedVariant);
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         pushToast(
           res.conflictCount > 0 || res.errorCount > 0 ? 'info' : 'success',
           `批量同步完成（${res.syncedCount}/${res.totalDependents}）`,
@@ -2781,7 +2858,7 @@ export function App() {
         setPropagatingSync(false);
       }
     },
-    [offlineDemo, selectedVariant, activeAssetId, loadVariantDetail, loadLibraryAndSettings, pushToast],
+    [offlineDemo, selectedVariant, activeAssetId, loadVariantDetail, reloadLibrarySlice, pushToast],
   );
 
   const handleCreateDerivedBranchFromPart = useCallback(
@@ -2793,9 +2870,9 @@ export function App() {
       setBranchModalInitMode('composed');
       setBranchModalPreselectedPart(part);
       setBranchModalCommit(selectedCommit);
-      if (parts.length === 0) void loadParts();
+      if (!partsLoadedRef.current) void loadParts();
     },
-    [selectedCommit, parts.length, loadParts, pushToast],
+    [selectedCommit, loadParts, pushToast],
   );
 
   const handleSaveOutfitAsDerivedBranch = useCallback(
@@ -2903,9 +2980,14 @@ export function App() {
       setDataSource(nextMode);
       // Clear cached views so every tab reloads fresh from the selected source
       setParts([]);
+      partsLoadedRef.current = false;
+      setSavedAssemblies([]);
+      savedAssembliesLoadedRef.current = false;
       setReferences([]);
+      setReferenceAssetIds([]);
       setRefTypeLabels({});
       referencesLoadedRef.current = false;
+      setReferencesLoaded(false);
       setMediaData(null);
       setMediaAssets([]);
       setSelectedMediaAssetId(null);
@@ -2963,7 +3045,7 @@ export function App() {
       const request = new AbortController();
       mediaRequest.current = request;
       if (offlineDemo) {
-        setMediaData(vaultApi.demo.mediaTracks());
+        setMediaData(await vaultApi.demo.mediaTracks());
         return;
       }
       let currentMediaAssets = mediaAssets;
@@ -3103,7 +3185,7 @@ export function App() {
       setPreview3dError(null);
       setPreview3dSubtitle(`${selectedVariant?.name ?? ''} · ${commit.versionLabel}`);
       if (offlineDemo) {
-        setPreview3dData(vaultApi.demo.preview3d(commit.id));
+        setPreview3dData(await vaultApi.demo.preview3d(commit.id));
         return;
       }
       previewRequest.current?.abort();
@@ -3137,7 +3219,7 @@ export function App() {
         `${selectedVariant?.name ?? ''} · ${toVer?.versionLabel ?? 'B'} 对比 ${fromVer?.versionLabel ?? 'A'}`,
       );
       if (offlineDemo) {
-        setPreview3dData(vaultApi.demo.preview3d(toId, fromId));
+        setPreview3dData(await vaultApi.demo.preview3d(toId, fromId));
         return;
       }
       previewRequest.current?.abort();
@@ -3175,7 +3257,7 @@ export function App() {
   const handleResolveAssembly = useCallback(
     async (req: ResolveAssemblyRequest) => {
       if (offlineDemo) {
-        setOutfitResolved(vaultApi.demo.resolveAssembly(req));
+        setOutfitResolved(await vaultApi.demo.resolveAssembly(req));
         return;
       }
       setOutfitResolving(true);
@@ -3238,7 +3320,7 @@ export function App() {
       setOutfitSaving(true);
       try {
         const res = await vaultApi.saveAssembly(req);
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         await loadSavedAssemblies();
         pushToast(
           'success',
@@ -3255,7 +3337,7 @@ export function App() {
         setOutfitSaving(false);
       }
     },
-    [offlineDemo, loadLibraryAndSettings, pushToast],
+    [offlineDemo, reloadLibrarySlice, loadSavedAssemblies, pushToast],
   );
 
   const handleBuildAssembly = useCallback(
@@ -3263,7 +3345,7 @@ export function App() {
       stopJobPolling();
       setLastBuildResult(null);
       if (offlineDemo) {
-        const res = vaultApi.demo.buildAssembly(req);
+        const res = await vaultApi.demo.buildAssembly(req);
         setLastBuildResult(res);
         setActiveJob({
           id: res.jobId,
@@ -3379,7 +3461,7 @@ export function App() {
       setOutfitAdapting(true);
       try {
         const res = await vaultApi.createAdaptation(req);
-        await loadLibraryAndSettings(true);
+        await reloadLibrarySlice();
         pushToast(
           'success',
           `已创建跨角色适配版 (${res.versionLabel})`,
@@ -3395,14 +3477,14 @@ export function App() {
         setOutfitAdapting(false);
       }
     },
-    [offlineDemo, loadLibraryAndSettings, pushToast],
+    [offlineDemo, reloadLibrarySlice, pushToast],
   );
 
   const handleLoadOutfitPreview = useCallback(async () => {
     const bodyCommitId = outfitSlots.find((s) => s.slot === 'body')?.commitId ?? selectedCommit?.id;
     if (!bodyCommitId) return;
     if (offlineDemo) {
-      setOutfitPreview3d(vaultApi.demo.preview3d(bodyCommitId));
+      setOutfitPreview3d(await vaultApi.demo.preview3d(bodyCommitId));
       return;
     }
     try {
@@ -3418,20 +3500,24 @@ export function App() {
   const loadReferences = useCallback(
     async (silent = false) => {
       if (offlineDemo) {
-        const demoRefs = vaultApi.demo.references();
+        const demoRefs = await vaultApi.demo.references();
         setReferences(demoRefs.references);
         setRefTypeLabels((prev) =>
           Object.keys(prev).length > 0 ? prev : (demoRefs.refTypeLabels ?? {}),
         );
+        setReferenceAssetIds(demoRefs.references.map((r) => r.assetId));
         referencesLoadedRef.current = true;
+        setReferencesLoaded(true);
         return;
       }
       setReferencesLoading(true);
       try {
         const res = await vaultApi.listReferences();
         setReferences(res.references);
+        setReferenceAssetIds(res.references.map((r) => r.assetId));
         setRefTypeLabels(res.refTypeLabels ?? {});
         referencesLoadedRef.current = true;
+        setReferencesLoaded(true);
       } catch (err) {
         if (!silent) {
           pushToast(
@@ -3814,7 +3900,7 @@ export function App() {
       if (offlineDemo) {
         const found = references.find((r) => r.assetId === assetId);
         if (!found) return null;
-        const baseDetail = vaultApi.demo.referenceVersionDetail(found, versionId);
+        const baseDetail = await vaultApi.demo.referenceVersionDetail(found, versionId);
         pushToast('success', '离线演示：已更新参考图版本信息');
         return {
           ...baseDetail,
@@ -3848,7 +3934,7 @@ export function App() {
       if (offlineDemo) {
         const found = references.find((r) => r.assetId === assetId);
         if (!found) return null;
-        const hist = vaultApi.demo.referenceVersionDetail(found, versionId);
+        const hist = await vaultApi.demo.referenceVersionDetail(found, versionId);
         const nextCount = Math.max(1, found.versionCount) + 1;
         const restored: ReferenceSetDto = {
           ...found,
@@ -3898,11 +3984,14 @@ export function App() {
     return map;
   }, [library.characters]);
 
-  // Lazy load Wave 3 tabs when activated
+  // Lazy load Wave 3 tabs when activated (guarded by *LoadedRef so empty results don't refetch-loop)
   useEffect(() => {
-    if (activeView === 'references' && !referencesLoadedRef.current) {
+    if (
+      (activeView === 'references' || libraryScope === 'references') &&
+      !referencesLoadedRef.current
+    ) {
       void loadReferences(false);
-    } else if (activeView === 'parts' && parts.length === 0) {
+    } else if (activeView === 'parts' && !partsLoadedRef.current) {
       void loadParts();
     } else if (activeView === 'media') {
       const preferredId = selectedMediaAssetId ?? mediaAssets[0]?.id;
@@ -3912,8 +4001,8 @@ export function App() {
         void loadMediaTracks(preferredId, mediaAssets.length === 0);
       }
     } else if (activeView === 'outfit') {
-      if (parts.length === 0) void loadParts();
-      if (savedAssemblies.length === 0) void loadSavedAssemblies();
+      if (!partsLoadedRef.current) void loadParts();
+      if (!savedAssembliesLoadedRef.current) void loadSavedAssemblies();
       if (!mediaData) {
         const preferredId = selectedMediaAssetId ?? mediaAssets[0]?.id;
         const key = preferredId || '__auto__';
@@ -3925,12 +4014,13 @@ export function App() {
     }
   }, [
     activeView,
-    parts.length,
+    libraryScope,
     mediaData,
     mediaAssets,
     selectedMediaAssetId,
     loadReferences,
     loadParts,
+    loadSavedAssemblies,
     loadMediaTracks,
   ]);
 
@@ -4022,8 +4112,14 @@ export function App() {
       );
     }
     setReferences([]);
+    setReferenceAssetIds([]);
     setRefTypeLabels({});
+    referencesLoadedRef.current = false;
+    setReferencesLoaded(false);
     setParts([]);
+    partsLoadedRef.current = false;
+    setSavedAssemblies([]);
+    savedAssembliesLoadedRef.current = false;
     setMediaData(null);
     setMediaAssets([]);
     setVariantDetail(null);
@@ -4170,7 +4266,7 @@ export function App() {
           setActiveView(view);
         }}
         workspacePendingCount={workspacePendingCount}
-        referenceCount={references.length}
+        referenceCount={scopeCounts.references}
         v2Enabled={v2Enabled}
         showDataSourceSwitcher={isDesktopTauri}
         dataSource={dataSource}
@@ -4361,7 +4457,7 @@ export function App() {
               categories={categories}
               assetCategories={assetCategories}
               assetKinds={assetKinds}
-              extraKindCounts={{ reference: references.length }}
+              extraKindCounts={{ reference: scopeCounts.references }}
               onCreateCategory={v2Enabled ? async req => { await handleCreateCategory(req); } : undefined}
               onUpdateCategory={v2Enabled ? handleUpdateCategory : undefined}
               onDeleteCategory={v2Enabled ? handleDeleteCategory : undefined}
@@ -4499,11 +4595,11 @@ export function App() {
               propagatingSync={propagatingSync}
               onQuickIndexParts={(commit) => void handleIndexSpecificCommitParts(commit.id, `${selectedVariant.name} ${commit.versionLabel}`)}
               onOpenBranchSync={(composition, tab) => {
-                if (parts.length === 0) void loadParts();
+                if (!partsLoadedRef.current) void loadParts();
                 setBranchSyncModal({ open: true, tab, composition });
               }}
               onOpenBindBranch={(branchName) => {
-                if (parts.length === 0) void loadParts();
+                if (!partsLoadedRef.current) void loadParts();
                 setBranchSyncModal({ open: true, tab: 'config', composition: null, targetBranchName: branchName });
               }}
               onPropagateBranch={(baseBranchName) => void handlePropagateBranchSync(baseBranchName)}
@@ -4532,258 +4628,286 @@ export function App() {
         onOpenCompatibility={() => void handleOpenCompatibilityModal()}
       />}
 
-      {/* 6. Rich Modals */}
-      <SnapshotModal
-        open={snapshotOpen}
-        onClose={() => {
-          setSnapshotOpen(false);
-          setHeadConflict(null);
-        }}
-        variant={selectedVariant}
-        detail={variantDetail}
-        branchHeads={branchHeads}
-        dependentBranches={assetGraph?.dependentBranches ?? []}
-        defaultBranchName={selectedCommit?.branchName}
-        headConflict={headConflict}
-        onRefreshHead={async () => {
-          if (selectedVariant) await loadVariantDetail(selectedVariant);
-        }}
-        onBranchFromBaseline={(fromCommitId) => {
-          setSnapshotOpen(false);
-          setHeadConflict(null);
-          const target =
-            assetGraph?.commits.find((c) => c.id === fromCommitId) ?? selectedCommit;
-          if (target) setBranchModalCommit(target);
-        }}
-        onClearConflict={() => setHeadConflict(null)}
-        submitting={snapshotSubmitting}
-        nasConfigured={nasConfigured}
-        nasUrl={settings.remoteVaultUrl}
-        defaultAutoPushToNas={Boolean(settings.autoPushToNas)}
-        onSubmit={handleCreateSnapshot}
-      />
+      {/* 6. Rich Modals (lazy-loaded & mounted only when opened) */}
+      <Suspense fallback={null}>
+        {snapshotOpen && (
+          <SnapshotModal
+            open={snapshotOpen}
+            onClose={() => {
+              setSnapshotOpen(false);
+              setHeadConflict(null);
+            }}
+            variant={selectedVariant}
+            detail={variantDetail}
+            branchHeads={branchHeads}
+            dependentBranches={assetGraph?.dependentBranches ?? []}
+            defaultBranchName={selectedCommit?.branchName}
+            headConflict={headConflict}
+            onRefreshHead={async () => {
+              if (selectedVariant) await loadVariantDetail(selectedVariant);
+            }}
+            onBranchFromBaseline={(fromCommitId) => {
+              setSnapshotOpen(false);
+              setHeadConflict(null);
+              const target =
+                assetGraph?.commits.find((c) => c.id === fromCommitId) ?? selectedCommit;
+              if (target) setBranchModalCommit(target);
+            }}
+            onClearConflict={() => setHeadConflict(null)}
+            submitting={snapshotSubmitting}
+            nasConfigured={nasConfigured}
+            nasUrl={settings.remoteVaultUrl}
+            defaultAutoPushToNas={Boolean(settings.autoPushToNas)}
+            onSubmit={handleCreateSnapshot}
+          />
+        )}
 
-      <CreateBranchModal
-        open={Boolean(branchModalCommit)}
-        onClose={() => {
-          setBranchModalCommit(null);
-          setBranchModalInitMode('plain');
-          setBranchModalPreselectedPart(null);
-        }}
-        assetName={selectedVariant?.name ?? ''}
-        baseCommit={branchModalCommit}
-        existingNames={(assetGraph?.refs ?? []).map((r) => r.name)}
-        availableBaseBranches={(assetGraph?.refs ?? [])
-          .filter((r) => r.kind === 'branch')
-          .map((r) => r.name)}
-        parts={parts}
-        preselectedPart={branchModalPreselectedPart}
-        initialMode={branchModalInitMode}
-        submitting={branchSubmitting}
-        onSubmit={handleCreateRefSubmit}
-        onSubmitComposed={
-          v2Enabled
-            ? async (req) => {
-                setBranchSubmitting(true);
-                try {
-                  await handleUpsertBranchComposition(activeAssetId || selectedVariant?.id || '', req);
-                  setBranchModalCommit(null);
-                  setBranchModalInitMode('plain');
-                  setBranchModalPreselectedPart(null);
-                } finally {
-                  setBranchSubmitting(false);
-                }
-              }
-            : undefined
-        }
-      />
-
-      <BranchSyncModal
-        open={branchSyncModal.open}
-        initialTab={branchSyncModal.tab}
-        onClose={() =>
-          setBranchSyncModal((prev) => ({ ...prev, open: false, composition: null }))
-        }
-        assetId={activeAssetId || selectedVariant?.id || ''}
-        assetName={selectedVariant?.name ?? ''}
-        composition={branchSyncModal.composition}
-        targetBranchName={branchSyncModal.targetBranchName}
-        availableBaseBranches={(assetGraph?.refs ?? [])
-          .filter((r) => r.kind === 'branch')
-          .map((r) => r.name)}
-        parts={parts}
-        supportsBlendAssembly={offlineDemo || capabilities.supportsBlendAssembly !== false}
-        onPreviewSync={handlePreviewBranchSync}
-        onExecuteSync={handleExecuteBranchSync}
-        onSaveComposition={async (req) => {
-          await handleUpsertBranchComposition(activeAssetId || selectedVariant?.id || '', req);
-        }}
-        onDeleteComposition={handleDeleteBranchComposition}
-      />
-
-      <DownloadModal
-        open={Boolean(downloadModalCommit)}
-        onClose={() => { downloadRequest.current++; setDownloadModalCommit(null); }}
-        assetId={downloadGraph?.asset.id ?? activeAssetId}
-        assetName={downloadGraph?.asset.name ?? selectedVariant?.name ?? ''}
-        mediaCategory={downloadCategory}
-        commit={downloadModalCommit}
-        allCommits={downloadGraph?.commits ?? assetGraph?.commits ?? []}
-        manifestFiles={manifestFiles}
-        manifestLoading={manifestLoading}
-        onRequestPlan={handleRequestDownloadPlan}
-        onExecuteDownload={handleExecuteDownload}
-      />
-
-      <MergeModal
-        open={mergeOpen}
-        onClose={() => setMergeOpen(false)}
-        assetId={activeAssetId}
-        assetName={selectedVariant?.name ?? ''}
-        branchRefs={(assetGraph?.refs ?? []).filter((r) => r.kind === 'branch')}
-        defaultSourceBranch={
-          selectedCommit?.branchName && selectedCommit.branchName !== 'main'
-            ? selectedCommit.branchName
-            : undefined
-        }
-        onPreviewMerge={handlePreviewMerge}
-        onCommitMerge={handleCommitMerge}
-      />
-
-      <CompareModal
-        open={compareOpen}
-        onClose={() => setCompareOpen(false)}
-        variantName={selectedVariant?.name ?? ''}
-        versions={variantDetail?.versions ?? []}
-        fromVersionId={comparePair.fromId}
-        toVersionId={comparePair.toId}
-        onChangePair={(a, b) => void runCompare(a, b)}
-        compareResult={compareResult}
-        loading={compareLoading}
-        error={compareError}
-        onOpenPreview3dCompare={
-          v2Enabled ? (a, b) => void handleOpenPreview3dCompare(a, b) : undefined
-        }
-      />
-
-      <Preview3DModal
-        open={preview3dOpen}
-        onClose={() => {
-          previewRequest.current?.abort();
-          setPreview3dLoading(false);
-          setPreview3dData(null);
-          setPreview3dOpen(false);
-        }}
-        titleSubtitle={preview3dSubtitle}
-        data={preview3dData}
-        loading={preview3dLoading}
-        error={preview3dError}
-      />
-
-      <RestoreModal
-        open={Boolean(restoreTarget)}
-        onClose={() => setRestoreTarget(null)}
-        variant={selectedVariant}
-        assetId={activeAssetId}
-        version={restoreTarget}
-        defaultAutoBackup={settings.autoSafetyBackup}
-        v2Enabled={v2Enabled}
-        submitting={restoreSubmitting}
-        onRequestPlan={handleRequestRestorePlan}
-        onSubmit={handleRestoreSubmit}
-      />
-
-      <TextureBrowserModal
-        open={texturesOpen}
-        onClose={() => setTexturesOpen(false)}
-        titleSubtitle={
-          selectedVariant
-            ? `${selectedVariant.name}${selectedVersion ? ` · ${selectedVersion.versionLabel}` : ''}`
-            : ''
-        }
-        textures={textures}
-        loading={texturesLoading}
-      />
-
-      <ExportModal
-        open={exportOpen}
-        onClose={() => setExportOpen(false)}
-        variant={selectedVariant}
-        version={selectedVersion}
-        files={activeFiles}
-        vaultRoot={settings.vaultRoot}
-        submitting={exportSubmitting}
-        result={exportResult}
-        onSubmit={handleExportSubmit}
-        onOpenFolder={(p) => handleLaunchApp('explorer', p)}
-      />
-
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        stats={library.stats}
-        saving={settingsSaving}
-        verifying={vaultVerifying}
-        verifyResult={verifyResult}
-        testingNas={testingNas}
-        nasTestResult={nasTestResult}
-        offlineMode={offlineDemo}
-        settingsLoaded={settingsLoaded}
-        loadingSettings={settingsLoading}
-        loadError={settingsLoadError}
-        isNasServer={isNasServer}
-        onReconnect={handleReconnect}
-        onSave={handleSaveSettings}
-        onVerifyVault={handleVerifyVault}
-        onTestNas={handleTestNasConnection}
-      />
-
-      <CompatibilityModal
-        open={compatOpen}
-        onClose={() => setCompatOpen(false)}
-        pmxChoices={compatPmxChoices}
-        vmdChoices={compatVmdChoices}
-        onPreview={handlePreviewCompatibility}
-      />
-
-      {pruneHistoryTarget && (
-        <PruneHistoryModal
-          open={Boolean(pruneHistoryTarget)}
-          onClose={() => setPruneHistoryTarget(null)}
-          assetId={pruneHistoryTarget.assetId}
-          assetTitle={pruneHistoryTarget.assetTitle}
-          versions={pruneHistoryTarget.versions}
-          anchorVersionId={pruneHistoryTarget.anchorVersionId}
-          onDeleteVersions={handleDeleteVersions}
-          onCompleted={async (report) => {
-            pushToast(
-              'success',
-              `已删除 ${report.deletedVersionIds.length} 个旧版本`,
-              `实际释放 ${formatBytes(report.reclaimedBytes)}（回收 ${report.removedBlobs} 对象 / ${report.removedChunks} 分块）`,
-            );
-            pruneHistoryTarget.onAfterComplete?.();
-            if (pruneHistoryTarget.isReference) {
-              await loadReferences(false);
-            } else if (selectedVariant) {
-              await loadVariantDetail(selectedVariant);
+        {Boolean(branchModalCommit) && (
+          <CreateBranchModal
+            open={Boolean(branchModalCommit)}
+            onClose={() => {
+              setBranchModalCommit(null);
+              setBranchModalInitMode('plain');
+              setBranchModalPreselectedPart(null);
+            }}
+            assetName={selectedVariant?.name ?? ''}
+            baseCommit={branchModalCommit}
+            existingNames={(assetGraph?.refs ?? []).map((r) => r.name)}
+            availableBaseBranches={(assetGraph?.refs ?? [])
+              .filter((r) => r.kind === 'branch')
+              .map((r) => r.name)}
+            parts={parts}
+            preselectedPart={branchModalPreselectedPart}
+            initialMode={branchModalInitMode}
+            submitting={branchSubmitting}
+            onSubmit={handleCreateRefSubmit}
+            onSubmitComposed={
+              v2Enabled
+                ? async (req) => {
+                    setBranchSubmitting(true);
+                    try {
+                      await handleUpsertBranchComposition(activeAssetId || selectedVariant?.id || '', req);
+                      setBranchModalCommit(null);
+                      setBranchModalInitMode('plain');
+                      setBranchModalPreselectedPart(null);
+                    } finally {
+                      setBranchSubmitting(false);
+                    }
+                  }
+                : undefined
             }
-            await loadLibraryAndSettings(true);
-            await loadStorageStats();
-          }}
-        />
-      )}
+          />
+        )}
 
-      <AccountSecurityModal
-        open={accountSecurityOpen}
-        onClose={() => setAccountSecurityOpen(false)}
-        status={authStatus}
-        onChangePassword={handleAuthChangePassword}
-        onRotateApiToken={handleRotateAuthApiToken}
-        onRevokeApiToken={handleRevokeAuthApiToken}
-        onRevokeOtherSessions={handleRevokeOtherSessions}
-        onLogout={handleAuthLogout}
-      />
+        {branchSyncModal.open && (
+          <BranchSyncModal
+            open={branchSyncModal.open}
+            initialTab={branchSyncModal.tab}
+            onClose={() =>
+              setBranchSyncModal((prev) => ({ ...prev, open: false, composition: null }))
+            }
+            assetId={activeAssetId || selectedVariant?.id || ''}
+            assetName={selectedVariant?.name ?? ''}
+            composition={branchSyncModal.composition}
+            targetBranchName={branchSyncModal.targetBranchName}
+            availableBaseBranches={(assetGraph?.refs ?? [])
+              .filter((r) => r.kind === 'branch')
+              .map((r) => r.name)}
+            parts={parts}
+            supportsBlendAssembly={offlineDemo || capabilities.supportsBlendAssembly !== false}
+            onPreviewSync={handlePreviewBranchSync}
+            onExecuteSync={handleExecuteBranchSync}
+            onSaveComposition={async (req) => {
+              await handleUpsertBranchComposition(activeAssetId || selectedVariant?.id || '', req);
+            }}
+            onDeleteComposition={handleDeleteBranchComposition}
+          />
+        )}
+
+        {Boolean(downloadModalCommit) && (
+          <DownloadModal
+            open={Boolean(downloadModalCommit)}
+            onClose={() => { downloadRequest.current++; setDownloadModalCommit(null); }}
+            assetId={downloadGraph?.asset.id ?? activeAssetId}
+            assetName={downloadGraph?.asset.name ?? selectedVariant?.name ?? ''}
+            mediaCategory={downloadCategory}
+            commit={downloadModalCommit}
+            allCommits={downloadGraph?.commits ?? assetGraph?.commits ?? []}
+            manifestFiles={manifestFiles}
+            manifestLoading={manifestLoading}
+            onRequestPlan={handleRequestDownloadPlan}
+            onExecuteDownload={handleExecuteDownload}
+          />
+        )}
+
+        {mergeOpen && (
+          <MergeModal
+            open={mergeOpen}
+            onClose={() => setMergeOpen(false)}
+            assetId={activeAssetId}
+            assetName={selectedVariant?.name ?? ''}
+            branchRefs={(assetGraph?.refs ?? []).filter((r) => r.kind === 'branch')}
+            defaultSourceBranch={
+              selectedCommit?.branchName && selectedCommit.branchName !== 'main'
+                ? selectedCommit.branchName
+                : undefined
+            }
+            onPreviewMerge={handlePreviewMerge}
+            onCommitMerge={handleCommitMerge}
+          />
+        )}
+
+        {compareOpen && (
+          <CompareModal
+            open={compareOpen}
+            onClose={() => setCompareOpen(false)}
+            variantName={selectedVariant?.name ?? ''}
+            versions={variantDetail?.versions ?? []}
+            fromVersionId={comparePair.fromId}
+            toVersionId={comparePair.toId}
+            onChangePair={(a, b) => void runCompare(a, b)}
+            compareResult={compareResult}
+            loading={compareLoading}
+            error={compareError}
+            onOpenPreview3dCompare={
+              v2Enabled ? (a, b) => void handleOpenPreview3dCompare(a, b) : undefined
+            }
+          />
+        )}
+
+        {preview3dOpen && (
+          <Preview3DModal
+            open={preview3dOpen}
+            onClose={() => {
+              previewRequest.current?.abort();
+              setPreview3dLoading(false);
+              setPreview3dData(null);
+              setPreview3dOpen(false);
+            }}
+            titleSubtitle={preview3dSubtitle}
+            data={preview3dData}
+            loading={preview3dLoading}
+            error={preview3dError}
+          />
+        )}
+
+        {Boolean(restoreTarget) && (
+          <RestoreModal
+            open={Boolean(restoreTarget)}
+            onClose={() => setRestoreTarget(null)}
+            variant={selectedVariant}
+            assetId={activeAssetId}
+            version={restoreTarget}
+            defaultAutoBackup={settings.autoSafetyBackup}
+            v2Enabled={v2Enabled}
+            submitting={restoreSubmitting}
+            onRequestPlan={handleRequestRestorePlan}
+            onSubmit={handleRestoreSubmit}
+          />
+        )}
+
+        {texturesOpen && (
+          <TextureBrowserModal
+            open={texturesOpen}
+            onClose={() => setTexturesOpen(false)}
+            titleSubtitle={
+              selectedVariant
+                ? `${selectedVariant.name}${selectedVersion ? ` · ${selectedVersion.versionLabel}` : ''}`
+                : ''
+            }
+            textures={textures}
+            loading={texturesLoading}
+          />
+        )}
+
+        {exportOpen && (
+          <ExportModal
+            open={exportOpen}
+            onClose={() => setExportOpen(false)}
+            variant={selectedVariant}
+            version={selectedVersion}
+            files={activeFiles}
+            vaultRoot={settings.vaultRoot}
+            submitting={exportSubmitting}
+            result={exportResult}
+            onSubmit={handleExportSubmit}
+            onOpenFolder={(p) => handleLaunchApp('explorer', p)}
+          />
+        )}
+
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            settings={settings}
+            stats={library.stats}
+            saving={settingsSaving}
+            verifying={vaultVerifying}
+            verifyResult={verifyResult}
+            testingNas={testingNas}
+            nasTestResult={nasTestResult}
+            offlineMode={offlineDemo}
+            settingsLoaded={settingsLoaded}
+            loadingSettings={settingsLoading}
+            loadError={settingsLoadError}
+            isNasServer={isNasServer}
+            onReconnect={handleReconnect}
+            onSave={handleSaveSettings}
+            onVerifyVault={handleVerifyVault}
+            onTestNas={handleTestNasConnection}
+          />
+        )}
+
+        {compatOpen && (
+          <CompatibilityModal
+            open={compatOpen}
+            onClose={() => setCompatOpen(false)}
+            pmxChoices={compatPmxChoices}
+            vmdChoices={compatVmdChoices}
+            onPreview={handlePreviewCompatibility}
+          />
+        )}
+
+        {pruneHistoryTarget && (
+          <PruneHistoryModal
+            open={Boolean(pruneHistoryTarget)}
+            onClose={() => setPruneHistoryTarget(null)}
+            assetId={pruneHistoryTarget.assetId}
+            assetTitle={pruneHistoryTarget.assetTitle}
+            versions={pruneHistoryTarget.versions}
+            anchorVersionId={pruneHistoryTarget.anchorVersionId}
+            onDeleteVersions={handleDeleteVersions}
+            onCompleted={async (report) => {
+              pushToast(
+                'success',
+                `已删除 ${report.deletedVersionIds.length} 个旧版本`,
+                `实际释放 ${formatBytes(report.reclaimedBytes)}（回收 ${report.removedBlobs} 对象 / ${report.removedChunks} 分块）`,
+              );
+              pruneHistoryTarget.onAfterComplete?.();
+              if (pruneHistoryTarget.isReference) {
+                await loadReferences(false);
+              } else if (selectedVariant) {
+                await loadVariantDetail(selectedVariant);
+              }
+              await loadLibraryAndSettings(true);
+              await loadStorageStats();
+            }}
+          />
+        )}
+
+        {accountSecurityOpen && (
+          <AccountSecurityModal
+            open={accountSecurityOpen}
+            onClose={() => setAccountSecurityOpen(false)}
+            status={authStatus}
+            onChangePassword={handleAuthChangePassword}
+            onRotateApiToken={handleRotateAuthApiToken}
+            onRevokeApiToken={handleRevokeAuthApiToken}
+            onRevokeOtherSessions={handleRevokeOtherSessions}
+            onLogout={handleAuthLogout}
+          />
+        )}
+      </Suspense>
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </div>

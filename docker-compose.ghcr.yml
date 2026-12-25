@@ -32,6 +32,7 @@ services:
 
     environment:
       TZ: Asia/Shanghai
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       MODEL_VAULT_HOST: "0.0.0.0"
       MODEL_VAULT_PORT: "17420"
       MODEL_VAULT_VAULT_ROOT: "/data/vault"

@@ -12,8 +12,8 @@ pub mod workspace;
 use std::path::{Path, PathBuf};
 
 pub use archive_reader::{
-    is_archived_file_available, open_archived_file, ArchivedFileHandle, ArchivedStreamReader,
-    ResolvedChunkSlice, VerifyScratch,
+    is_archived_file_available, open_archived_file, ArchivedFileHandle, ArchivedRangeReader,
+    ArchivedStreamReader, ResolvedChunkSlice, VerifyScratch,
 };
 pub use auth::{
     constant_time_eq, AuthAdminRecord, AuthApiTokenRecord, AuthSessionRecord,
@@ -180,6 +180,43 @@ impl VaultEngine {
 
     pub fn list_assets(&self) -> VaultResult<Vec<AssetRecord>> {
         self.db.list_assets()
+    }
+
+    pub fn list_assets_by_kind(&self, kind: &str) -> VaultResult<Vec<AssetRecord>> {
+        self.db.list_assets_by_kind(kind)
+    }
+
+    pub fn get_blob_image_meta(
+        &self,
+        blake3_hash: &str,
+    ) -> VaultResult<Option<BlobImageMetaRecord>> {
+        self.db.get_blob_image_meta(blake3_hash)
+    }
+
+    pub fn get_blob_image_meta_batch(
+        &self,
+        blake3_hashes: &[String],
+    ) -> VaultResult<std::collections::HashMap<String, BlobImageMetaRecord>> {
+        self.db.get_blob_image_meta_batch(blake3_hashes)
+    }
+
+    pub fn upsert_blob_image_meta(
+        &self,
+        blake3_hash: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: Option<&str>,
+        mime: Option<&str>,
+    ) -> VaultResult<()> {
+        self.db
+            .upsert_blob_image_meta(blake3_hash, width, height, format, mime)
+    }
+
+    pub fn list_parts_wardrobe_filtered(
+        &self,
+        filter: &PartWardrobeFilter<'_>,
+    ) -> VaultResult<Vec<PartWardrobeItem>> {
+        self.db.list_parts_wardrobe_filtered(filter)
     }
 
     pub fn get_asset(&self, id_or_variant: &str) -> VaultResult<AssetRecord> {
@@ -603,6 +640,31 @@ impl VaultEngine {
         data: &[u8],
     ) -> VaultResult<(StoredBlobInfo, bool)> {
         let info = self.cas.put_bytes_verified(expected_hash, data)?;
+        let db_existed = self.db.ensure_blob_present(
+            &info.blake3_hash,
+            info.raw_size,
+            info.stored_size,
+            info.compression,
+        )?;
+        let existed = info.deduplicated && db_existed;
+        Ok((info, existed))
+    }
+
+    /// Streams and verifies a staged temp file into CAS, recording metadata in SQLite `blobs`.
+    /// Returns `(StoredBlobInfo, existed_before)`.
+    pub fn put_verified_blob_file(
+        &self,
+        expected_hash: &str,
+        source_path: &Path,
+        precompressed_zstd: bool,
+        expected_raw_size: Option<u64>,
+    ) -> VaultResult<(StoredBlobInfo, bool)> {
+        let info = self.cas.put_blob_file_verified(
+            expected_hash,
+            source_path,
+            precompressed_zstd,
+            expected_raw_size,
+        )?;
         let db_existed = self.db.ensure_blob_present(
             &info.blake3_hash,
             info.raw_size,
@@ -3686,5 +3748,243 @@ mod tests {
                 .any(|r| r.contains("派生分支锁定部件提交")),
             "unexpected pinned protection reason after variant delete: {part_reasons_after:?}"
         );
+    }
+
+    #[test]
+    fn open_range_reader_streams_whole_blob_and_chunked_across_boundaries() {
+        use std::io::Read;
+
+        fn assert_send_static<T: Read + Send + 'static>() {}
+        assert_send_static::<ArchivedRangeReader>();
+
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. WholeBlob::None (PNG magic header)
+        let mut raw_data = b"\x89PNG\r\n\x1a\n".to_vec();
+        for i in 0..40_000u32 {
+            raw_data.push((i.wrapping_mul(31) & 0xFF) as u8);
+        }
+        let raw_path = write_test_file(&src_dir, "tex.png", &raw_data);
+        let raw_info = engine.cas().put_file(&raw_path).unwrap();
+        assert_eq!(raw_info.compression, CompressionKind::None);
+        engine
+            .db()
+            .ensure_blob_present(
+                &raw_info.blake3_hash,
+                raw_info.raw_size,
+                raw_info.stored_size,
+                raw_info.compression,
+            )
+            .unwrap();
+        let raw_handle =
+            open_archived_file(engine.db(), engine.cas(), &raw_info.blake3_hash).unwrap();
+        for (start, end) in [(0, 0), (0, 63), (500, 12345), (0, raw_data.len() as u64 - 1)] {
+            let mut reader = raw_handle.open_range_reader(start, end).unwrap();
+            let mut out = Vec::new();
+            // Small read buffer exercises multi-read loop
+            let mut buf = [0u8; 257];
+            loop {
+                let n = reader.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(out, raw_data[start as usize..=end as usize]);
+        }
+        assert!(raw_handle.open_range_reader(10, 5).is_err());
+        assert!(raw_handle
+            .open_range_reader(0, raw_data.len() as u64)
+            .is_err());
+
+        // 2. WholeBlob::Zstd (compressible payload)
+        let zstd_data = b"MODEL_VAULT_ZSTD_RANGE_TEST_BLOCK_".repeat(5000);
+        let zstd_path = write_test_file(&src_dir, "notes.txt", &zstd_data);
+        let zstd_info = engine.cas().put_file(&zstd_path).unwrap();
+        assert_eq!(zstd_info.compression, CompressionKind::Zstd);
+        engine
+            .db()
+            .ensure_blob_present(
+                &zstd_info.blake3_hash,
+                zstd_info.raw_size,
+                zstd_info.stored_size,
+                zstd_info.compression,
+            )
+            .unwrap();
+        let zstd_handle =
+            open_archived_file(engine.db(), engine.cas(), &zstd_info.blake3_hash).unwrap();
+        for (start, end) in [
+            (0, 100),
+            (70_000, 120_000),
+            (zstd_data.len() as u64 - 17, zstd_data.len() as u64 - 1),
+        ] {
+            let mut reader = zstd_handle.open_range_reader(start, end).unwrap();
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap();
+            assert_eq!(out, zstd_data[start as usize..=end as usize]);
+        }
+
+        // 3. Chunked file across chunk boundaries (FastCDC uncompressed .pmx)
+        let mut pmx = b"PMX ".to_vec();
+        let mut s: u64 = 0xCAFE_BABE_1234_5678;
+        while pmx.len() < 1_400_000 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            pmx.push((s >> 33) as u8);
+        }
+        let pmx_path = write_test_file(&src_dir, "char.pmx", &pmx);
+        let staged =
+            stage_file_default_chunked(engine.cas(), &pmx_path, &std::collections::HashSet::new())
+                .unwrap();
+        let (pmx_hash, _, _) = commit_staged_m3_file(engine.db(), &staged).unwrap();
+        let chunks = engine.db().list_file_chunks(&pmx_hash).unwrap();
+        assert!(chunks.len() >= 2, "expected multi-chunk layout");
+        let boundary = chunks[1].offset;
+        let ch_handle = open_archived_file(engine.db(), engine.cas(), &pmx_hash).unwrap();
+
+        for (start, end) in [
+            (0, 99),
+            (boundary - 500, boundary + 500),
+            (boundary, boundary + 100),
+            (boundary - 100, boundary - 1),
+            (0, pmx.len() as u64 - 1),
+        ] {
+            let mut reader = ch_handle.open_range_reader(start, end).unwrap();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 1021];
+            loop {
+                let n = reader.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(out, pmx[start as usize..=end as usize]);
+        }
+    }
+
+    #[test]
+    fn blob_image_meta_crud_and_batched_lookup_over_500_items() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+
+        assert!(engine.get_blob_image_meta("deadbeef").unwrap().is_none());
+        engine
+            .upsert_blob_image_meta("DEADBEEF", Some(1920), Some(1080), Some("png"), Some("image/png"))
+            .unwrap();
+        let rec = engine.get_blob_image_meta("deadbeef").unwrap().unwrap();
+        assert_eq!(rec.width, Some(1920));
+        assert_eq!(rec.height, Some(1080));
+        assert_eq!(rec.format.as_deref(), Some("png"));
+        assert_eq!(rec.mime.as_deref(), Some("image/png"));
+
+        // Overwrite via upsert
+        engine
+            .upsert_blob_image_meta("deadbeef", Some(2048), Some(2048), Some("webp"), Some("image/webp"))
+            .unwrap();
+        let rec2 = engine.get_blob_image_meta("deadbeef").unwrap().unwrap();
+        assert_eq!(rec2.width, Some(2048));
+        assert_eq!(rec2.mime.as_deref(), Some("image/webp"));
+
+        // Test batched lookup spanning > 500 items (exercises SQL IN chunking)
+        let mut keys = Vec::with_capacity(510);
+        for i in 0..510usize {
+            let h = format!("{i:064x}");
+            if i % 2 == 0 {
+                engine
+                    .upsert_blob_image_meta(&h, Some(i as u32), Some((i + 1) as u32), Some("png"), Some("image/png"))
+                    .unwrap();
+            }
+            keys.push(h.to_ascii_uppercase());
+        }
+        let batch = engine.get_blob_image_meta_batch(&keys).unwrap();
+        assert_eq!(batch.len(), 255);
+        let sample_key = format!("{:064x}", 508usize);
+        let sample = batch.get(&sample_key).unwrap();
+        assert_eq!(sample.width, Some(508));
+        assert_eq!(sample.height, Some(509));
+    }
+
+    #[test]
+    fn put_blob_file_verified_streams_raw_png_and_precompressed_zstd() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("upload");
+        fs::create_dir_all(&src).unwrap();
+
+        // 1. Compressible raw temp file -> stored as Zstd, deduplicates on retry, leaves source intact
+        let payload = b"STREAMING_PUT_BLOB_FILE_TEST_".repeat(4000);
+        let expected_hash = CasStore::hash_bytes(&payload);
+        let raw_file = write_test_file(&src, "model.bin", &payload);
+
+        let (info1, existed1) = engine
+            .put_verified_blob_file(&expected_hash, &raw_file, false, Some(payload.len() as u64))
+            .unwrap();
+        assert!(!existed1);
+        assert_eq!(info1.compression, CompressionKind::Zstd);
+        assert!(info1.stored_size < info1.raw_size);
+        assert!(raw_file.is_file(), "source temp file must remain untouched");
+        assert_eq!(
+            engine
+                .cas()
+                .read_blob_bytes(&expected_hash, Some(CompressionKind::Zstd))
+                .unwrap(),
+            payload
+        );
+
+        let (info2, existed2) = engine
+            .put_verified_blob_file(&expected_hash, &raw_file, false, None)
+            .unwrap();
+        assert!(existed2);
+        assert!(info2.deduplicated);
+
+        // Wrong hash & wrong expected_raw_size must fail
+        assert!(engine
+            .put_verified_blob_file(&"0".repeat(64), &raw_file, false, None)
+            .is_err());
+        assert!(engine
+            .put_verified_blob_file(&expected_hash, &raw_file, false, Some(123))
+            .is_err());
+
+        // 2. PNG magic bytes -> stored raw without wasted Zstd compression
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![0xAA; 1024]].concat();
+        let png_hash = CasStore::hash_bytes(&png);
+        let png_file = write_test_file(&src, "upload.tmp", &png);
+        let (png_info, png_existed) = engine
+            .put_verified_blob_file(&png_hash, &png_file, false, Some(png.len() as u64))
+            .unwrap();
+        assert!(!png_existed);
+        assert_eq!(png_info.compression, CompressionKind::None);
+
+        // 3. Pre-compressed Zstd file -> verified by streaming decompress & stored verbatim as .zst
+        let raw_z = b"PRECOMPRESSED_STREAM_TEST_".repeat(5000);
+        let raw_z_hash = CasStore::hash_bytes(&raw_z);
+        let zstd_bytes = zstd::bulk::compress(&raw_z, 3).unwrap();
+        let zstd_file = write_test_file(&src, "payload.zst", &zstd_bytes);
+        let (z_info, z_existed) = engine
+            .put_verified_blob_file(&raw_z_hash, &zstd_file, true, Some(raw_z.len() as u64))
+            .unwrap();
+        assert!(!z_existed);
+        assert_eq!(z_info.compression, CompressionKind::Zstd);
+        assert_eq!(z_info.raw_size, raw_z.len() as u64);
+        assert_eq!(z_info.stored_size, zstd_bytes.len() as u64);
+        assert_eq!(
+            engine
+                .cas()
+                .read_blob_bytes(&raw_z_hash, Some(CompressionKind::Zstd))
+                .unwrap(),
+            raw_z
+        );
+
+        // Reject corrupt / wrong hash precompressed file
+        let bad_z = write_test_file(&src, "bad.zst", b"not-zstd-data");
+        assert!(engine
+            .put_verified_blob_file(&raw_z_hash, &bad_z, true, None)
+            .is_err());
+        assert!(engine
+            .put_verified_blob_file(&"f".repeat(64), &zstd_file, true, None)
+            .is_err());
     }
 }

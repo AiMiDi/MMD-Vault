@@ -171,16 +171,26 @@ pub fn get_asset_graph(
         }
     }
 
+    let mut parents_by_ver = db.list_commit_parents_for_variant(&variant_id)?;
+    let mut hashes_by_ver = db.list_version_file_hashes_for_variant(&variant_id)?;
+    let mut availability_cache: HashMap<String, bool> = HashMap::new();
+
     let mut commits = Vec::with_capacity(versions.len());
     for v in versions {
-        let parents = db.list_commit_parents(&v.id)?;
-        let files = db.list_version_files(&v.id)?;
-        let availability = if files.is_empty() {
+        let mut parents = parents_by_ver.remove(&v.id).unwrap_or_default();
+        if parents.is_empty() {
+            if let Some(ref p) = v.parent_version_id {
+                parents.push(p.clone());
+            }
+        }
+        let file_hashes = hashes_by_ver.remove(&v.id).unwrap_or_default();
+        let availability = if file_hashes.is_empty() {
             "archived".to_string()
-        } else if files
-            .iter()
-            .all(|f| is_archived_file_available(db, cas, &f.blake3_hash))
-        {
+        } else if file_hashes.iter().all(|h| {
+            *availability_cache
+                .entry(h.clone())
+                .or_insert_with(|| is_archived_file_available(db, cas, h))
+        }) {
             "archived".to_string()
         } else {
             "missing_blobs".to_string()
@@ -561,10 +571,12 @@ pub fn build_commit_graph_node(
         }
     }
     let files = db.list_version_files(&v.id)?;
-    let availability = if files
-        .iter()
-        .all(|f| is_archived_file_available(db, cas, &f.blake3_hash))
-    {
+    let mut availability_cache: HashMap<String, bool> = HashMap::new();
+    let availability = if files.iter().all(|f| {
+        *availability_cache
+            .entry(f.blake3_hash.clone())
+            .or_insert_with(|| is_archived_file_available(db, cas, &f.blake3_hash))
+    }) {
         "archived".to_string()
     } else {
         "missing_blobs".to_string()

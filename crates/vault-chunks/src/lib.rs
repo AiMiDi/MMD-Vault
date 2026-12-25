@@ -14,8 +14,10 @@ pub use error::{ChunkError, Result};
 pub use fastcdc::FastCdcChunker;
 pub use pipeline::{
     chunk_bytes, chunk_file, decode_chunk, decode_chunk_payload, encode_raw_chunk,
-    reconstruct_bytes, reconstruct_range, stream_reconstruct, verify_layout_invariants, ChunkRef,
-    ChunkedFileResult, EncodedChunk,
+    reconstruct_bytes, reconstruct_range, stream_chunk_file, stream_reconstruct,
+    verify_layout_invariants, ChunkRef, ChunkedFileResult, EncodedChunk, StreamedChunkSummary,
 };
 pub use vmd_chunker::{split_vmd_sections, VmdByteRange, VmdSectionKind};
-pub use zstd_frames::{split_zstd_frames, ZstdSegment, ZstdSegmentKind};
+pub use zstd_frames::{
+    scan_zstd_frames_reader, split_zstd_frames, ZstdFileSegment, ZstdSegment, ZstdSegmentKind,
+};

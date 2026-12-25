@@ -45,9 +45,6 @@ export default defineConfig({
           if (id.includes('node_modules/lucide-react')) {
             return 'icons';
           }
-          if (id.includes('/src/components/modals/')) {
-            return 'modals';
-          }
           return undefined;
         },
       },

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -10,7 +10,19 @@ use crate::classifier::{classify_file, ChunkCodec, ChunkStrategy, ChunkingConfig
 use crate::error::{ChunkError, Result};
 use crate::fastcdc::FastCdcChunker;
 use crate::vmd_chunker::split_vmd_sections;
-use crate::zstd_frames::{split_zstd_frames, ZstdSegmentKind};
+use crate::zstd_frames::{scan_zstd_frames_reader, split_zstd_frames, ZstdSegmentKind};
+
+const STREAM_READ_BUF_SIZE: usize = 128 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct StreamedChunkSummary {
+    pub file_hash: String,
+    pub raw_size: u64,
+    pub strategy: ChunkStrategy,
+    pub algorithm_id: String,
+    pub fell_back_from: Option<ChunkStrategy>,
+    pub refs: Vec<ChunkRef>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +79,288 @@ impl ChunkedFileResult {
 pub fn chunk_file(path: &Path, config: &ChunkingConfig) -> Result<ChunkedFileResult> {
     let data = fs::read(path).map_err(|e| ChunkError::io_path(path, e))?;
     chunk_bytes(path, &data, config)
+}
+
+/// Streams `path` through the M3/M3G chunking pipeline in bounded memory (never retains the
+/// whole file alongside all `EncodedChunk` payloads!).
+/// Calls `on_unique_chunk(chunk_hash, raw_bytes, try_zstd, zstd_level)` ONCE per unique chunk hash
+/// encountered during the pass so callers can deduplicate/persist and immediately drop payloads.
+/// For `WholeFileRaw` / `WholeFileZstd`, returns immediately with empty `refs` (no payload read)
+/// so the caller can stream the file straight into whole-blob CAS storage.
+pub fn stream_chunk_file<F>(
+    path: &Path,
+    config: &ChunkingConfig,
+    mut on_unique_chunk: F,
+) -> Result<StreamedChunkSummary>
+where
+    F: FnMut(&str, &[u8], bool, i32) -> Result<()>,
+{
+    let raw_size = fs::metadata(path)
+        .map_err(|e| ChunkError::io_path(path, e))?
+        .len();
+    if raw_size == 0 {
+        return Ok(StreamedChunkSummary {
+            file_hash: blake3::hash(&[]).to_hex().to_string(),
+            raw_size: 0,
+            strategy: ChunkStrategy::WholeFileRaw,
+            algorithm_id: ChunkStrategy::WholeFileRaw.algorithm_id().to_string(),
+            fell_back_from: None,
+            refs: Vec::new(),
+        });
+    }
+
+    let mut head_buf = [0u8; 64];
+    let head_len = {
+        let mut f = File::open(path).map_err(|e| ChunkError::io_path(path, e))?;
+        f.read(&mut head_buf)
+            .map_err(|e| ChunkError::io_path(path, e))?
+    };
+    let initial_strategy = classify_file(path, &head_buf[..head_len], raw_size, config);
+
+    match initial_strategy {
+        ChunkStrategy::WholeFileRaw | ChunkStrategy::WholeFileZstd => Ok(StreamedChunkSummary {
+            file_hash: String::new(),
+            raw_size,
+            strategy: initial_strategy,
+            algorithm_id: initial_strategy.algorithm_id().to_string(),
+            fell_back_from: None,
+            refs: Vec::new(),
+        }),
+        ChunkStrategy::FastCdcZstd => {
+            stream_fastcdc_file(path, raw_size, config, None, &mut on_unique_chunk)
+        }
+        ChunkStrategy::ZstdFrameSplitter => {
+            let mut file = File::open(path).map_err(|e| ChunkError::io_path(path, e))?;
+            let scan_res = {
+                let mut reader = BufReader::with_capacity(STREAM_READ_BUF_SIZE, &mut file);
+                scan_zstd_frames_reader(&mut reader, raw_size)
+            };
+            match scan_res {
+                Ok(segments) => {
+                    let fastcdc = FastCdcChunker::new(
+                        config.min_chunk_size,
+                        config.target_chunk_size,
+                        config.max_chunk_size,
+                    );
+                    let mut file_hasher = blake3::Hasher::new();
+                    let mut refs = Vec::with_capacity(segments.len());
+                    let mut seen: HashSet<String> = HashSet::with_capacity(segments.len());
+                    let mut chunk_buf: Vec<u8> = Vec::new();
+                    let mut ordinal: u32 = 0;
+
+                    for seg in segments {
+                        let seg_len = seg.end - seg.start;
+                        file.seek(SeekFrom::Start(seg.start))
+                            .map_err(|e| ChunkError::io_path(path, e))?;
+                        if seg.kind == ZstdSegmentKind::TrailingBytes
+                            && seg_len > fastcdc.max_size as u64
+                        {
+                            let limited = (&mut file).take(seg_len);
+                            let base_offset = seg.start;
+                            fastcdc.stream_chunks(
+                                limited,
+                                STREAM_READ_BUF_SIZE,
+                                |local_off, slice| {
+                                    file_hasher.update(slice);
+                                    let chunk_hash = blake3::hash(slice).to_hex().to_string();
+                                    refs.push(ChunkRef {
+                                        ordinal,
+                                        offset: base_offset + local_off,
+                                        chunk_hash: chunk_hash.clone(),
+                                        raw_size: slice.len() as u64,
+                                    });
+                                    ordinal += 1;
+                                    if seen.insert(chunk_hash.clone()) {
+                                        on_unique_chunk(
+                                            &chunk_hash,
+                                            slice,
+                                            false,
+                                            config.zstd_level,
+                                        )?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        } else {
+                            chunk_buf.clear();
+                            chunk_buf.reserve(seg_len.min(16 * 1024 * 1024) as usize);
+                            (&mut file)
+                                .take(seg_len)
+                                .read_to_end(&mut chunk_buf)
+                                .map_err(|e| ChunkError::io_path(path, e))?;
+                            if chunk_buf.len() as u64 != seg_len {
+                                return Err(ChunkError::InvalidLayout(format!(
+                                    "Short read at Zstd segment {}..{}: got {} bytes",
+                                    seg.start,
+                                    seg.end,
+                                    chunk_buf.len()
+                                )));
+                            }
+                            file_hasher.update(&chunk_buf);
+                            let chunk_hash = blake3::hash(&chunk_buf).to_hex().to_string();
+                            refs.push(ChunkRef {
+                                ordinal,
+                                offset: seg.start,
+                                chunk_hash: chunk_hash.clone(),
+                                raw_size: seg_len,
+                            });
+                            ordinal += 1;
+                            if seen.insert(chunk_hash.clone()) {
+                                on_unique_chunk(
+                                    &chunk_hash,
+                                    &chunk_buf,
+                                    false,
+                                    config.zstd_level,
+                                )?;
+                            }
+                        }
+                    }
+
+                    verify_layout_invariants(&refs, raw_size)?;
+                    Ok(StreamedChunkSummary {
+                        file_hash: file_hasher.finalize().to_hex().to_string(),
+                        raw_size,
+                        strategy: ChunkStrategy::ZstdFrameSplitter,
+                        algorithm_id: ChunkStrategy::ZstdFrameSplitter.algorithm_id().to_string(),
+                        fell_back_from: None,
+                        refs,
+                    })
+                }
+                Err(_) => stream_fastcdc_file(
+                    path,
+                    raw_size,
+                    config,
+                    Some(ChunkStrategy::ZstdFrameSplitter),
+                    &mut on_unique_chunk,
+                ),
+            }
+        }
+        ChunkStrategy::VmdFormatAware => {
+            // Opt-in G3 experimental VMD splitter: compute ranges over buffer then stream-emit
+            // chunks immediately via callback without retaining EncodedChunk payloads.
+            let data = fs::read(path).map_err(|e| ChunkError::io_path(path, e))?;
+            let file_hash = blake3::hash(&data).to_hex().to_string();
+            let fastcdc = FastCdcChunker::new(
+                config.min_chunk_size,
+                config.target_chunk_size,
+                config.max_chunk_size,
+            );
+            let (effective_strategy, fell_back_from, ranges, try_zstd) =
+                match split_vmd_sections(&data, Some(&fastcdc)) {
+                    Ok(sections) => {
+                        let sec_ranges: Vec<Range<usize>> =
+                            sections.into_iter().map(|s| s.range).collect();
+                        let mut verify_hasher = blake3::Hasher::new();
+                        let mut covered = 0usize;
+                        let mut ok = true;
+                        for r in &sec_ranges {
+                            if r.start != covered || r.end <= r.start || r.end > data.len() {
+                                ok = false;
+                                break;
+                            }
+                            verify_hasher.update(&data[r.clone()]);
+                            covered = r.end;
+                        }
+                        if ok
+                            && covered == data.len()
+                            && verify_hasher.finalize().to_hex().as_str() == file_hash
+                        {
+                            (ChunkStrategy::VmdFormatAware, None, sec_ranges, true)
+                        } else {
+                            fallback_generic_vmd(&data, raw_size, config, &fastcdc)
+                        }
+                    }
+                    Err(_) => fallback_generic_vmd(&data, raw_size, config, &fastcdc),
+                };
+
+            let mut refs = Vec::with_capacity(ranges.len());
+            let mut seen: HashSet<String> = HashSet::with_capacity(ranges.len());
+            if matches!(
+                effective_strategy,
+                ChunkStrategy::WholeFileRaw | ChunkStrategy::WholeFileZstd
+            ) {
+                return Ok(StreamedChunkSummary {
+                    file_hash,
+                    raw_size,
+                    strategy: effective_strategy,
+                    algorithm_id: effective_strategy.algorithm_id().to_string(),
+                    fell_back_from,
+                    refs: Vec::new(),
+                });
+            }
+
+            for (idx, range) in ranges.into_iter().enumerate() {
+                let slice = &data[range.clone()];
+                let chunk_hash = blake3::hash(slice).to_hex().to_string();
+                refs.push(ChunkRef {
+                    ordinal: idx as u32,
+                    offset: range.start as u64,
+                    chunk_hash: chunk_hash.clone(),
+                    raw_size: slice.len() as u64,
+                });
+                if seen.insert(chunk_hash.clone()) {
+                    on_unique_chunk(&chunk_hash, slice, try_zstd, config.zstd_level)?;
+                }
+            }
+            verify_layout_invariants(&refs, raw_size)?;
+            Ok(StreamedChunkSummary {
+                file_hash,
+                raw_size,
+                strategy: effective_strategy,
+                algorithm_id: effective_strategy.algorithm_id().to_string(),
+                fell_back_from,
+                refs,
+            })
+        }
+    }
+}
+
+fn stream_fastcdc_file<F>(
+    path: &Path,
+    raw_size: u64,
+    config: &ChunkingConfig,
+    fell_back_from: Option<ChunkStrategy>,
+    on_unique_chunk: &mut F,
+) -> Result<StreamedChunkSummary>
+where
+    F: FnMut(&str, &[u8], bool, i32) -> Result<()>,
+{
+    let fastcdc = FastCdcChunker::new(
+        config.min_chunk_size,
+        config.target_chunk_size,
+        config.max_chunk_size,
+    );
+    let file = File::open(path).map_err(|e| ChunkError::io_path(path, e))?;
+    let mut file_hasher = blake3::Hasher::new();
+    let mut refs = Vec::with_capacity((raw_size as usize / fastcdc.target_size).saturating_add(1));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ordinal: u32 = 0;
+
+    fastcdc.stream_chunks(file, STREAM_READ_BUF_SIZE, |offset, slice| {
+        file_hasher.update(slice);
+        let chunk_hash = blake3::hash(slice).to_hex().to_string();
+        refs.push(ChunkRef {
+            ordinal,
+            offset,
+            chunk_hash: chunk_hash.clone(),
+            raw_size: slice.len() as u64,
+        });
+        ordinal += 1;
+        if seen.insert(chunk_hash.clone()) {
+            on_unique_chunk(&chunk_hash, slice, true, config.zstd_level)?;
+        }
+        Ok(())
+    })?;
+
+    verify_layout_invariants(&refs, raw_size)?;
+    Ok(StreamedChunkSummary {
+        file_hash: file_hasher.finalize().to_hex().to_string(),
+        raw_size,
+        strategy: ChunkStrategy::FastCdcZstd,
+        algorithm_id: ChunkStrategy::FastCdcZstd.algorithm_id().to_string(),
+        fell_back_from,
+        refs,
+    })
 }
 
 /// Splits and encodes an in-memory file buffer according to the M3/M3G format classifier & config.
@@ -711,5 +1005,95 @@ mod tests {
             assert_eq!(cs.verify_and_reconstruct().unwrap(), fs::read(&cam_sleep).unwrap());
             assert_eq!(cr.verify_and_reconstruct().unwrap(), fs::read(&cam_race).unwrap());
         }
+    }
+
+    #[test]
+    fn stream_chunk_file_matches_chunk_file_for_zstd_and_fastcdc_and_fallback() {
+        let cfg = ChunkingConfig::default();
+        let tmp_dir = std::env::temp_dir().join(format!("mv-stream-chunk-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Multi-frame Zstd .blend with duplicate frame + skippable + trailing
+        let f0 = zstd::bulk::compress(&b"BlendFrameA".repeat(4000), 3).unwrap();
+        let f1 = zstd::bulk::compress(&b"BlendFrameB".repeat(4000), 3).unwrap();
+        let mut skip = Vec::new();
+        skip.extend_from_slice(&0x184D_2A5Eu32.to_le_bytes());
+        skip.extend_from_slice(&8u32.to_le_bytes());
+        skip.extend_from_slice(b"SEEKIDX!");
+        let mut blend = Vec::new();
+        blend.extend_from_slice(&f0);
+        blend.extend_from_slice(&f1);
+        blend.extend_from_slice(&f0);
+        blend.extend_from_slice(&skip);
+        blend.extend_from_slice(b"TAIL_BYTES");
+        let blend_path = tmp_dir.join("multi.blend");
+        fs::write(&blend_path, &blend).unwrap();
+
+        let ref_blend = chunk_file(&blend_path, &cfg).unwrap();
+        let mut emitted: HashMap<String, Vec<u8>> = HashMap::new();
+        let st_blend = stream_chunk_file(&blend_path, &cfg, |h, raw, try_zstd, lvl| {
+            let ec = encode_raw_chunk(h.to_string(), raw, try_zstd, lvl)?;
+            emitted.insert(h.to_string(), decode_chunk(&ec)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(st_blend.strategy, ref_blend.strategy);
+        assert_eq!(st_blend.file_hash, ref_blend.file_hash);
+        assert_eq!(st_blend.raw_size, ref_blend.raw_size);
+        assert_eq!(st_blend.refs, ref_blend.refs);
+        assert_eq!(emitted.len(), ref_blend.unique_chunks.len());
+        let rebuilt = reconstruct_bytes(&st_blend.refs, &st_blend.file_hash, st_blend.raw_size, |h| {
+            Ok(emitted[h].clone())
+        })
+        .unwrap();
+        assert_eq!(rebuilt, blend);
+
+        // 2. Corrupt Zstd .blend falls back cleanly to FastCDC
+        let mut bad_blend = Vec::new();
+        bad_blend.extend_from_slice(&f0);
+        bad_blend.extend_from_slice(&f1[..f1.len() - 5]);
+        let bad_path = tmp_dir.join("corrupt.blend");
+        fs::write(&bad_path, &bad_blend).unwrap();
+        let ref_bad = chunk_file(&bad_path, &cfg).unwrap();
+        let mut emitted_bad: HashMap<String, Vec<u8>> = HashMap::new();
+        let st_bad = stream_chunk_file(&bad_path, &cfg, |h, raw, try_zstd, lvl| {
+            let ec = encode_raw_chunk(h.to_string(), raw, try_zstd, lvl)?;
+            emitted_bad.insert(h.to_string(), decode_chunk(&ec)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(st_bad.strategy, ChunkStrategy::FastCdcZstd);
+        assert_eq!(st_bad.fell_back_from, Some(ChunkStrategy::ZstdFrameSplitter));
+        assert_eq!(st_bad.file_hash, ref_bad.file_hash);
+        assert_eq!(st_bad.refs, ref_bad.refs);
+
+        // 3. Large uncompressed .pmx (~1.3 MiB) FastCDC streaming
+        let mut pmx = b"PMX ".to_vec();
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        while pmx.len() < 1_300_000 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            pmx.push((s >> 33) as u8);
+        }
+        let pmx_path = tmp_dir.join("large.pmx");
+        fs::write(&pmx_path, &pmx).unwrap();
+        let ref_pmx = chunk_file(&pmx_path, &cfg).unwrap();
+        let mut emitted_pmx: HashMap<String, Vec<u8>> = HashMap::new();
+        let st_pmx = stream_chunk_file(&pmx_path, &cfg, |h, raw, try_zstd, lvl| {
+            let ec = encode_raw_chunk(h.to_string(), raw, try_zstd, lvl)?;
+            emitted_pmx.insert(h.to_string(), decode_chunk(&ec)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(st_pmx.strategy, ChunkStrategy::FastCdcZstd);
+        assert_eq!(st_pmx.file_hash, ref_pmx.file_hash);
+        assert_eq!(st_pmx.refs, ref_pmx.refs);
+        let rebuilt_pmx =
+            reconstruct_bytes(&st_pmx.refs, &st_pmx.file_hash, st_pmx.raw_size, |h| {
+                Ok(emitted_pmx[h].clone())
+            })
+            .unwrap();
+        assert_eq!(rebuilt_pmx, pmx);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

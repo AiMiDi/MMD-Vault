@@ -48,7 +48,7 @@ import type {
   VersionFile,
   VersionRecord,
 } from '../types/models';
-import { driftStatusMeta } from './modals/BranchSyncModal';
+import { driftStatusMeta } from '../utils/branchDrift';
 import { slotLabel } from './PartsWardrobeView';
 import {
   assetKindLabel,

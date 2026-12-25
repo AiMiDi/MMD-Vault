@@ -426,15 +426,24 @@ pub async fn vault_auth_middleware(
     let method = req.method().clone();
     let headers_snapshot = req.headers().clone();
 
-    let state_bg = Arc::clone(&state);
-    let auth_res = tokio::task::spawn_blocking(move || {
-        state_bg.authorize_request(
-            session_cookie.as_deref(),
-            api_token.as_deref(),
-            is_direct_lan,
-        )
-    })
-    .await;
+    let auth_res = match state.try_authorize_request_cached(
+        session_cookie.as_deref(),
+        api_token.as_deref(),
+        is_direct_lan,
+    ) {
+        Some(res) => Ok(res),
+        None => {
+            let state_bg = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                state_bg.authorize_request(
+                    session_cookie.as_deref(),
+                    api_token.as_deref(),
+                    is_direct_lan,
+                )
+            })
+            .await
+        }
+    };
 
     match auth_res {
         Ok(Ok(RequestAuthKind::Open))

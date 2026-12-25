@@ -30,7 +30,7 @@ import {
   type ReferenceIndex,
   type ReferenceSort,
 } from '../utils/references';
-import { ModalShell } from './modals/ModalShell';
+import { ModalShell } from './ModalShell';
 import './reference-directory.css';
 
 type DirectoryProps = {

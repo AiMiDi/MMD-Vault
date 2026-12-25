@@ -2074,3 +2074,28 @@ pub struct SavedAssemblySummary {
     pub created_at: String,
     pub updated_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobImageMetaRecord {
+    pub blake3_hash: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub format: Option<String>,
+    pub mime: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PartWardrobeFilter<'a> {
+    pub query: Option<&'a str>,
+    pub slot_filter: Option<&'a str>,
+    pub character_filter: Option<&'a str>,
+    pub format_filter: Option<&'a str>,
+    pub level_filter: Option<&'a str>,
+    pub asset_id: Option<&'a str>,
+    pub commit_id: Option<&'a str>,
+    pub include_excluded: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}

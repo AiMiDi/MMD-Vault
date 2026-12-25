@@ -1,11 +1,11 @@
-use crate::image_meta::probe_image_bytes;
+use crate::image_meta::{content_type_for_path, probe_image_bytes};
 use crate::service::ApiError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use vault_core::{
-    normalize_rel_path, stage_version_files, ArchivedFileHandle, AssetRecord, CasStore,
-    CommitEntrySource, CreateVersionInput, FileRole, SnapshotFileInput, SourceType,
+    normalize_rel_path, stage_version_files, ArchivedFileHandle, AssetRecord, BlobImageMetaRecord,
+    CasStore, CommitEntrySource, CreateVersionInput, FileRole, SnapshotFileInput, SourceType,
     StagedVersionFile, SynthesizedCommitEntry, VaultDb, VaultEngine, Version, VersionFile,
     DEFAULT_BRANCH,
 };
@@ -229,6 +229,7 @@ pub struct RawReferenceSnapshot {
     pub version_count: u64,
     pub preview_images: Vec<String>,
     pub files: Vec<(VersionFile, Option<ArchivedFileHandle>)>,
+    pub image_meta_cache: HashMap<String, BlobImageMetaRecord>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -243,6 +244,7 @@ pub struct RawReferenceVersionDetailSnapshot {
     pub version: Version,
     pub is_current: bool,
     pub files: Vec<(VersionFile, Option<ArchivedFileHandle>)>,
+    pub image_meta_cache: HashMap<String, BlobImageMetaRecord>,
 }
 
 fn is_supported_image_path(path: &Path) -> bool {
@@ -519,17 +521,27 @@ pub fn snapshot_single_reference(
         .clone()
         .or_else(|| versions.first().map(|v| v.id.clone()));
 
-    let active_files: Vec<(VersionFile, Option<ArchivedFileHandle>)> = match active_ver_id {
-        Some(ref vid) => db
-            .list_version_files(vid)?
-            .into_iter()
-            .map(|vf| {
-                let handle = engine.open_archived_file(&vf.blake3_hash).ok();
-                (vf, handle)
-            })
-            .collect(),
+    let raw_files: Vec<VersionFile> = match active_ver_id {
+        Some(ref vid) => db.list_version_files(vid)?,
         None => Vec::new(),
     };
+    let hashes: Vec<String> = raw_files.iter().map(|vf| vf.blake3_hash.clone()).collect();
+    let image_meta_cache = if hashes.is_empty() {
+        HashMap::new()
+    } else {
+        db.get_blob_image_meta_batch(&hashes).unwrap_or_default()
+    };
+    let active_files: Vec<(VersionFile, Option<ArchivedFileHandle>)> = raw_files
+        .into_iter()
+        .map(|vf| {
+            let handle = if image_meta_cache.contains_key(&vf.blake3_hash) {
+                None
+            } else {
+                engine.open_archived_file(&vf.blake3_hash).ok()
+            };
+            (vf, handle)
+        })
+        .collect();
 
     let ref_type = meta
         .as_ref()
@@ -560,26 +572,42 @@ pub fn snapshot_single_reference(
         version_count: summary.version_count,
         preview_images: summary.preview_images,
         files: active_files,
+        image_meta_cache,
         created_at: asset.created_at,
         updated_at: asset.updated_at,
     })
 }
 
-/// Snapshots ALL `kind = 'reference'` assets, known character names, and custom type labels under a brief SQLite lock.
+/// Snapshots ALL `kind = 'reference'` assets, known character names, custom type labels,
+/// and cached `blob_image_meta` entries under a brief SQLite lock.
 pub fn snapshot_all_references(
     engine: &VaultEngine,
-) -> Result<(Vec<RawReferenceSnapshot>, Vec<String>, BTreeMap<String, String>), ApiError> {
+) -> Result<
+    (
+        Vec<RawReferenceSnapshot>,
+        Vec<String>,
+        BTreeMap<String, String>,
+        HashMap<String, BlobImageMetaRecord>,
+    ),
+    ApiError,
+> {
     let db = engine.db();
-    let all_assets = db.list_assets()?;
+    let ref_assets = db.list_assets_by_kind("reference")?;
     let meta_map = db.list_all_reference_meta()?;
     let known_chars = db.list_character_names()?;
     let type_labels = db.get_reference_type_labels()?;
 
-    let mut out = Vec::new();
-    for asset in all_assets {
-        if asset.kind != "reference" {
-            continue;
-        }
+    struct PendingRefSnapshot {
+        asset: AssetRecord,
+        variant_id: String,
+        summary: vault_core::VariantSummary,
+        active_ver_id: Option<String>,
+        raw_files: Vec<VersionFile>,
+    }
+
+    let mut pending = Vec::with_capacity(ref_assets.len());
+    let mut all_hashes = Vec::new();
+    for asset in ref_assets {
         let Some(variant_id) = asset.legacy_variant_id.clone() else {
             continue;
         };
@@ -592,72 +620,123 @@ pub fn snapshot_all_references(
             .clone()
             .or_else(|| versions.first().map(|v| v.id.clone()));
 
-        let active_files: Vec<(VersionFile, Option<ArchivedFileHandle>)> = match active_ver_id {
-            Some(ref vid) => db
-                .list_version_files(vid)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|vf| {
-                    let handle = engine.open_archived_file(&vf.blake3_hash).ok();
-                    (vf, handle)
-                })
-                .collect(),
+        let raw_files: Vec<VersionFile> = match active_ver_id {
+            Some(ref vid) => db.list_version_files(vid).unwrap_or_default(),
             None => Vec::new(),
         };
-
-        let meta = meta_map.get(&asset.id);
-        out.push(RawReferenceSnapshot {
-            asset_id: asset.id,
+        for vf in &raw_files {
+            all_hashes.push(vf.blake3_hash.clone());
+        }
+        pending.push(PendingRefSnapshot {
+            asset,
             variant_id,
-            title: asset.name,
+            summary,
+            active_ver_id,
+            raw_files,
+        });
+    }
+
+    // Batch-fetch image metadata BEFORE opening CAS handles so warm cache hits skip SQLite + HDD stat().
+    let meta_cache = if all_hashes.is_empty() {
+        HashMap::new()
+    } else {
+        db.get_blob_image_meta_batch(&all_hashes).unwrap_or_default()
+    };
+
+    let mut out = Vec::with_capacity(pending.len());
+    for item in pending {
+        let active_files: Vec<(VersionFile, Option<ArchivedFileHandle>)> = item
+            .raw_files
+            .into_iter()
+            .map(|vf| {
+                let handle = if meta_cache.contains_key(&vf.blake3_hash) {
+                    None
+                } else {
+                    engine.open_archived_file(&vf.blake3_hash).ok()
+                };
+                (vf, handle)
+            })
+            .collect();
+
+        let meta = meta_map.get(&item.asset.id);
+        out.push(RawReferenceSnapshot {
+            asset_id: item.asset.id,
+            variant_id: item.variant_id,
+            title: item.asset.name,
             character_name: meta.map(|m| m.character_name.clone()).unwrap_or_default(),
             skin_name: meta.map(|m| m.skin_name.clone()).unwrap_or_default(),
             ref_type: meta
                 .map(|m| m.ref_type.clone())
                 .unwrap_or_else(|| "concept".to_string()),
-            tags: summary.tags,
+            tags: item.summary.tags,
             notes: meta.map(|m| m.notes.clone()).unwrap_or_default(),
-            category_ids: asset.category_ids,
-            active_version_id: active_ver_id,
-            active_version_label: summary.current_version_label,
-            version_count: summary.version_count,
-            preview_images: summary.preview_images,
+            category_ids: item.asset.category_ids,
+            active_version_id: item.active_ver_id,
+            active_version_label: item.summary.current_version_label,
+            version_count: item.summary.version_count,
+            preview_images: item.summary.preview_images,
             files: active_files,
-            created_at: asset.created_at,
-            updated_at: asset.updated_at,
+            image_meta_cache: HashMap::new(),
+            created_at: item.asset.created_at,
+            updated_at: item.asset.updated_at,
         });
     }
 
-    Ok((out, known_chars, type_labels))
+    Ok((out, known_chars, type_labels, meta_cache))
 }
 
-/// Lock-free hydration of reference image files (reads at most 64 KiB header per image!).
+/// Lock-free hydration of reference image files using cached `blob_image_meta` first,
+/// and reading at most the first 64 KiB header on cache miss!
 fn hydrate_reference_images(
     files: Vec<(VersionFile, Option<ArchivedFileHandle>)>,
-) -> (Vec<ReferenceImageDto>, u64) {
+    meta_cache: &HashMap<String, BlobImageMetaRecord>,
+) -> (Vec<ReferenceImageDto>, u64, Vec<BlobImageMetaRecord>) {
     let mut images = Vec::with_capacity(files.len());
+    let mut newly_probed = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for (vf, handle_opt) in files {
         total_bytes += vf.raw_size;
         let file_name = rel_path_file_name(&vf.rel_path);
 
-        // Read at most the first 64 KiB via `read_range` so 8K reference sheets probe dimensions in <0.1ms!
-        let meta = handle_opt.and_then(|h| {
-            if h.raw_size == 0 {
-                return None;
-            }
-            let end = (h.raw_size - 1).min(64 * 1024 - 1);
-            h.read_range(0, end)
-                .ok()
-                .and_then(|head| probe_image_bytes(&head, &vf.rel_path))
-        });
-
         let fallback_fmt = Path::new(&vf.rel_path)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_else(|| "IMAGE".to_string());
+
+        let (width, height, format) = if let Some(cached) = meta_cache.get(&vf.blake3_hash) {
+            (
+                cached.width,
+                cached.height,
+                cached.format.clone().unwrap_or(fallback_fmt),
+            )
+        } else {
+            // Read at most the first 64 KiB via `read_range` so 8K reference sheets probe dimensions in <0.1ms!
+            let probed = handle_opt.and_then(|h| {
+                if h.raw_size == 0 {
+                    return None;
+                }
+                let end = (h.raw_size - 1).min(64 * 1024 - 1);
+                h.read_range(0, end)
+                    .ok()
+                    .and_then(|head| probe_image_bytes(&head, &vf.rel_path))
+            });
+            if let Some(m) = probed {
+                let fmt = m.format.to_string();
+                newly_probed.push(BlobImageMetaRecord {
+                    blake3_hash: vf.blake3_hash.clone(),
+                    width: Some(m.width),
+                    height: Some(m.height),
+                    format: Some(fmt.clone()),
+                    mime: Some(content_type_for_path(&vf.rel_path).to_string()),
+                    updated_at: String::new(),
+                });
+                (Some(m.width), Some(m.height), fmt)
+            } else {
+                (None, None, fallback_fmt)
+            }
+        };
 
         let url = format!("/api/blobs/{}", vf.blake3_hash);
         images.push(ReferenceImageDto {
@@ -666,19 +745,29 @@ fn hydrate_reference_images(
             file_name,
             blake3_hash: vf.blake3_hash,
             raw_size: vf.raw_size,
-            width: meta.map(|m| m.width),
-            height: meta.map(|m| m.height),
-            format: meta.map(|m| m.format.to_string()).unwrap_or(fallback_fmt),
+            width,
+            height,
+            format,
             url,
         });
     }
 
-    (images, total_bytes)
+    (images, total_bytes, newly_probed)
 }
 
-/// Lock-free hydration of a `RawReferenceSnapshot` into `ReferenceSetDto` (reads at most 64 KiB header per image!).
-pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
-    let (images, total_bytes) = hydrate_reference_images(raw.files);
+/// Lock-free hydration of a `RawReferenceSnapshot` into `ReferenceSetDto` + any newly probed image metadata.
+pub fn hydrate_reference_dto(
+    raw: RawReferenceSnapshot,
+) -> (ReferenceSetDto, Vec<BlobImageMetaRecord>) {
+    hydrate_reference_dto_with_cache(raw, None)
+}
+
+fn hydrate_reference_dto_with_cache(
+    raw: RawReferenceSnapshot,
+    shared_cache: Option<&HashMap<String, BlobImageMetaRecord>>,
+) -> (ReferenceSetDto, Vec<BlobImageMetaRecord>) {
+    let cache_ref = shared_cache.unwrap_or(&raw.image_meta_cache);
+    let (images, total_bytes, newly_probed) = hydrate_reference_images(raw.files, cache_ref);
 
     let mut preview_images = Vec::with_capacity(2);
     for p in raw.preview_images {
@@ -704,52 +793,59 @@ pub fn hydrate_reference_dto(raw: RawReferenceSnapshot) -> ReferenceSetDto {
         .cloned()
         .or_else(|| images.first().map(|i| i.url.clone()));
 
-    ReferenceSetDto {
-        asset_id: raw.asset_id,
-        variant_id: raw.variant_id,
-        title: raw.title,
-        character_name: raw.character_name,
-        skin_name: raw.skin_name,
-        ref_type: raw.ref_type,
-        tags: raw.tags,
-        notes: raw.notes,
-        category_ids: raw.category_ids,
-        active_version_id: raw.active_version_id,
-        active_version_label: raw.active_version_label,
-        version_count: raw.version_count,
-        image_count: images.len() as u64,
-        total_bytes,
-        cover_url,
-        preview_images,
-        images,
-        created_at: raw.created_at,
-        updated_at: raw.updated_at,
-    }
+    (
+        ReferenceSetDto {
+            asset_id: raw.asset_id,
+            variant_id: raw.variant_id,
+            title: raw.title,
+            character_name: raw.character_name,
+            skin_name: raw.skin_name,
+            ref_type: raw.ref_type,
+            tags: raw.tags,
+            notes: raw.notes,
+            category_ids: raw.category_ids,
+            active_version_id: raw.active_version_id,
+            active_version_label: raw.active_version_label,
+            version_count: raw.version_count,
+            image_count: images.len() as u64,
+            total_bytes,
+            cover_url,
+            preview_images,
+            images,
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+        },
+        newly_probed,
+    )
 }
 
 /// Lock-free hydration of a historical `RawReferenceVersionDetailSnapshot` into `ReferenceVersionDetailDto`.
 pub fn hydrate_reference_version_detail(
     raw: RawReferenceVersionDetailSnapshot,
-) -> ReferenceVersionDetailDto {
-    let (images, total_bytes) = hydrate_reference_images(raw.files);
+) -> (ReferenceVersionDetailDto, Vec<BlobImageMetaRecord>) {
+    let (images, total_bytes, newly_probed) =
+        hydrate_reference_images(raw.files, &raw.image_meta_cache);
     let cover_url = images.first().map(|i| i.url.clone());
-    ReferenceVersionDetailDto {
-        asset_id: raw.asset_id,
-        variant_id: raw.variant_id,
-        title: raw.title,
-        character_name: raw.character_name,
-        skin_name: raw.skin_name,
-        version_id: raw.version.id,
-        version_label: raw.version.version_label,
-        message: raw.version.message,
-        is_current: raw.is_current,
-        is_release: raw.version.is_release,
-        image_count: images.len() as u64,
-        total_bytes,
-        created_at: raw.version.created_at,
-        cover_url,
-        images,
-    }
+    (
+        ReferenceVersionDetailDto {
+            asset_id: raw.asset_id,
+            variant_id: raw.variant_id,
+            title: raw.title,
+            character_name: raw.character_name,
+            skin_name: raw.skin_name,
+            version_id: raw.version.id,
+            version_label: raw.version.version_label,
+            message: raw.version.message,
+            is_current: raw.is_current,
+            is_release: raw.version.is_release,
+            image_count: images.len() as u64,
+            total_bytes,
+            created_at: raw.version.created_at,
+            cover_url,
+            images,
+        },
+        newly_probed,
+    )
 }
 
 /// Applies query filters & builds facet arrays (`characters`, `skins`, `skinsByCharacter`, `refTypes`, `refTypeLabels`, `allTags`) lock-free.
@@ -757,10 +853,21 @@ pub fn filter_and_build_reference_list(
     raw_sets: Vec<RawReferenceSnapshot>,
     known_characters: Vec<String>,
     ref_type_labels: BTreeMap<String, String>,
+    shared_meta_cache: &HashMap<String, BlobImageMetaRecord>,
     query: &ListReferencesQuery,
-) -> ReferenceListResponse {
-    let mut all_hydrated: Vec<ReferenceSetDto> =
-        raw_sets.into_iter().map(hydrate_reference_dto).collect();
+) -> (ReferenceListResponse, Vec<BlobImageMetaRecord>) {
+    let mut all_hydrated: Vec<ReferenceSetDto> = Vec::with_capacity(raw_sets.len());
+    let mut newly_probed_all: Vec<BlobImageMetaRecord> = Vec::new();
+    let mut seen_probed: HashSet<String> = HashSet::new();
+    for raw in raw_sets {
+        let (dto, probed) = hydrate_reference_dto_with_cache(raw, Some(shared_meta_cache));
+        for p in probed {
+            if seen_probed.insert(p.blake3_hash.clone()) {
+                newly_probed_all.push(p);
+            }
+        }
+        all_hydrated.push(dto);
+    }
     all_hydrated.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -928,16 +1035,19 @@ pub fn filter_and_build_reference_list(
         .collect();
 
     let total = filtered.len();
-    ReferenceListResponse {
-        references: filtered,
-        total,
-        characters: char_set.into_iter().collect(),
-        skins: skin_set.into_iter().collect(),
-        skins_by_character,
-        ref_types,
-        ref_type_labels,
-        all_tags: tag_set.into_iter().collect(),
-    }
+    (
+        ReferenceListResponse {
+            references: filtered,
+            total,
+            characters: char_set.into_iter().collect(),
+            skins: skin_set.into_iter().collect(),
+            skins_by_character,
+            ref_types,
+            ref_type_labels,
+            all_tags: tag_set.into_iter().collect(),
+        },
+        newly_probed_all,
+    )
 }
 
 /// Persists a newly created reference set + optional staged source images under a brief SQLite lock.
@@ -1306,11 +1416,21 @@ pub fn snapshot_reference_version_detail(
         .or_else(|| versions.first().map(|v| v.id.clone()));
     let is_current = active_ver_id.as_deref() == Some(version.id.as_str());
     let meta = db.get_reference_meta(&asset.id)?;
-    let files = db
-        .list_version_files(&version.id)?
+    let raw_files: Vec<VersionFile> = db.list_version_files(&version.id)?;
+    let hashes: Vec<String> = raw_files.iter().map(|vf| vf.blake3_hash.clone()).collect();
+    let image_meta_cache = if hashes.is_empty() {
+        HashMap::new()
+    } else {
+        db.get_blob_image_meta_batch(&hashes).unwrap_or_default()
+    };
+    let files: Vec<(VersionFile, Option<ArchivedFileHandle>)> = raw_files
         .into_iter()
         .map(|vf| {
-            let handle = engine.open_archived_file(&vf.blake3_hash).ok();
+            let handle = if image_meta_cache.contains_key(&vf.blake3_hash) {
+                None
+            } else {
+                engine.open_archived_file(&vf.blake3_hash).ok()
+            };
             (vf, handle)
         })
         .collect();
@@ -1324,6 +1444,7 @@ pub fn snapshot_reference_version_detail(
         version,
         is_current,
         files,
+        image_meta_cache,
     })
 }
 

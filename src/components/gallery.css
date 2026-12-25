@@ -109,6 +109,12 @@
   border-radius: 14px;
   min-width: 0;
   background: #171b23;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+.mv-grid-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
 }
 .mv-covers article:hover {
   box-shadow: 0 0 0 1px #536784;

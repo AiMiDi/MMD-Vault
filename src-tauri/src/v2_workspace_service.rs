@@ -1469,17 +1469,29 @@ pub fn check_sync_finalize_idempotent(
     Ok(None)
 }
 
-/// Phase 1 of lock-free `sync_finalize`: locates all chunks/blobs on disk and streams every chunked
-/// file to verify byte-exact BLAKE3 reconstruction completely WITHOUT holding `VaultEngine`!
+/// Phase 1 of lock-free `sync_finalize`: locates all chunks/blobs on disk and verifies newly
+/// uploaded chunked files via single-pass `verify_with_scratch` completely WITHOUT holding `VaultEngine`.
+/// Unchanged `file_hash` entries already present in `existing_chunked_layouts` skip full re-hashing
+/// (still validating contiguous chunk offsets, sum of raw sizes, and physical chunk presence).
 pub fn preverify_sync_finalize_files(
     cas: &vault_core::CasStore,
     req: &SyncFinalizeRequest,
+) -> Result<Vec<PreverifiedSyncFile>, ApiError> {
+    let empty = HashMap::new();
+    preverify_sync_finalize_files_with_existing(cas, req, &empty)
+}
+
+pub fn preverify_sync_finalize_files_with_existing(
+    cas: &vault_core::CasStore,
+    req: &SyncFinalizeRequest,
+    existing_chunked_layouts: &HashMap<String, (u64, Vec<vault_core::FileChunkRef>)>,
 ) -> Result<Vec<PreverifiedSyncFile>, ApiError> {
     if req.commit_id.trim().is_empty() {
         return Err(ApiError::bad_request("commitId cannot be empty"));
     }
     let _ = vault_core::v2_engine::validate_ref_name(&req.branch_name)?;
 
+    let mut scratch: Option<vault_core::VerifyScratch> = None;
     let mut verified = Vec::with_capacity(req.files.len());
     for f in &req.files {
         let _ = vault_core::normalize_rel_path(&f.rel_path)?;
@@ -1523,19 +1535,39 @@ pub fn preverify_sync_finalize_files(
                 )));
             }
 
-            // Stream & verify full reconstructed file BLAKE3 completely lock-free!
-            let handle = vault_core::ArchivedFileHandle::from_resolved_chunks(
-                fh.clone(),
-                f.raw_size,
-                resolved_slices,
-            );
-            let mut sink = std::io::sink();
-            let (_len, actual) = handle.stream_to_writer(&mut sink)?;
-            if actual != fh {
-                return Err(ApiError::from(vault_core::VaultError::IntegrityMismatch {
-                    hash: fh,
-                    actual,
-                }));
+            // Only skip re-hashing when `raw_size` and every `(ordinal, offset, chunk_hash, raw_size)`
+            // match the DB's authoritative `file_chunks` layout 1:1 (and all chunks exist on disk).
+            let matches_existing = existing_chunked_layouts
+                .get(&fh)
+                .map(|(db_raw_size, db_chunks)| {
+                    f.raw_size == *db_raw_size
+                        && f.chunks.len() == db_chunks.len()
+                        && f.chunks.iter().zip(db_chunks.iter()).all(|(req_c, db_c)| {
+                            req_c.ordinal == db_c.ordinal
+                                && req_c.offset == db_c.offset
+                                && req_c.raw_size == db_c.raw_size
+                                && req_c
+                                    .chunk_hash
+                                    .trim()
+                                    .eq_ignore_ascii_case(&db_c.chunk_hash)
+                        })
+                })
+                .unwrap_or(false);
+
+            if !matches_existing {
+                let handle = vault_core::ArchivedFileHandle::from_resolved_chunks(
+                    fh.clone(),
+                    f.raw_size,
+                    resolved_slices,
+                );
+                let s = scratch.get_or_insert_with(vault_core::VerifyScratch::new);
+                let (_len, actual) = handle.verify_with_scratch(s)?;
+                if actual != fh {
+                    return Err(ApiError::from(vault_core::VaultError::IntegrityMismatch {
+                        hash: fh,
+                        actual,
+                    }));
+                }
             }
 
             verified.push(PreverifiedSyncFile::Chunked {
@@ -1563,6 +1595,39 @@ pub fn preverify_sync_finalize_files(
     }
 
     Ok(verified)
+}
+
+/// Collects chunked `file_layouts` + authoritative `file_chunks` already present in DB so
+/// `sync_finalize` can skip full re-hashing ONLY when the incoming chunk manifest matches 1:1.
+pub fn collect_existing_chunked_layouts(
+    engine: &VaultEngine,
+    req: &SyncFinalizeRequest,
+) -> HashMap<String, (u64, Vec<vault_core::FileChunkRef>)> {
+    let mut existing = HashMap::new();
+    for f in &req.files {
+        let is_chunked = f
+            .layout_kind
+            .as_deref()
+            .map(|k| k.eq_ignore_ascii_case("chunked"))
+            .unwrap_or(!f.chunks.is_empty());
+        if !is_chunked {
+            continue;
+        }
+        let fh = f.file_hash.trim().to_ascii_lowercase();
+        if existing.contains_key(&fh) {
+            continue;
+        }
+        if let Ok(Some(layout)) = engine.db().get_file_layout(&fh) {
+            if layout.layout_kind == vault_core::LayoutKind::Chunked {
+                if let Ok(db_chunks) = engine.db().list_file_chunks(&fh) {
+                    if !db_chunks.is_empty() {
+                        existing.insert(fh, (layout.raw_size, db_chunks));
+                    }
+                }
+            }
+        }
+    }
+    existing
 }
 
 /// Phase 2 of lock-free `sync_finalize`: commits pre-verified manifest inside a fast SQLite transaction.
@@ -1811,7 +1876,9 @@ pub fn handle_sync_finalize_core(
     if let Some(replay) = check_sync_finalize_idempotent(engine, &req)? {
         return Ok(replay);
     }
-    let preverified = preverify_sync_finalize_files(engine.cas(), &req)?;
+    let existing_chunked = collect_existing_chunked_layouts(engine, &req);
+    let preverified =
+        preverify_sync_finalize_files_with_existing(engine.cas(), &req, &existing_chunked)?;
     handle_sync_finalize_preverified(engine, req, preverified)
 }
 

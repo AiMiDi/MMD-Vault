@@ -10,20 +10,18 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
-  CommitManifestFile,
   CompatibilityPreviewRequest,
   CompatibilityPreviewResponse,
 } from '../../types/models';
+import {
+  buildChoicesFromManifest,
+  type CompatFileChoice,
+} from '../../utils/compatibility';
 import { formatNumber } from '../../utils/format';
 import { ModalShell } from './ModalShell';
 
-export interface CompatFileChoice {
-  commitId: string;
-  versionLabel: string;
-  fileId: string;
-  relPath: string;
-  assetName: string;
-}
+export { buildChoicesFromManifest };
+export type { CompatFileChoice };
 
 interface CompatibilityModalProps {
   open: boolean;
@@ -34,24 +32,6 @@ interface CompatibilityModalProps {
   initialVmd?: CompatFileChoice | null;
   initialResult?: CompatibilityPreviewResponse | null;
   onPreview: (req: CompatibilityPreviewRequest) => Promise<CompatibilityPreviewResponse>;
-}
-
-export function buildChoicesFromManifest(
-  assetName: string,
-  commitId: string,
-  versionLabel: string,
-  files: CommitManifestFile[],
-): { pmx: CompatFileChoice[]; vmd: CompatFileChoice[] } {
-  const pmx: CompatFileChoice[] = [];
-  const vmd: CompatFileChoice[] = [];
-  for (const f of files) {
-    if (f.role === 'pmx') {
-      pmx.push({ commitId, versionLabel, fileId: f.fileId, relPath: f.relPath, assetName });
-    } else if (f.role === 'vmd') {
-      vmd.push({ commitId, versionLabel, fileId: f.fileId, relPath: f.relPath, assetName });
-    }
-  }
-  return { pmx, vmd };
 }
 
 export function CompatibilityModal({

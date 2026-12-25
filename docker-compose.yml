@@ -43,6 +43,7 @@ services:
     environment:
       # 容器时区（依赖镜像内 tzdata）
       TZ: Asia/Shanghai
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
 
       # 服务监听地址与端口（容器内必须监听 0.0.0.0）
       MODEL_VAULT_HOST: "0.0.0.0"

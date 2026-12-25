@@ -1,31 +1,13 @@
-import {
-  buildDemoAssetGraph,
-  buildDemoCompare,
-  buildDemoCompatibilityPreview,
-  buildDemoDownloadPlan,
-  buildDemoManifest,
-  buildDemoMergePreview,
-  buildDemoRestorePlan,
-  buildDemoStorageStats,
-  buildDemoTextures,
-  buildDemoVariantDetail,
-  buildDemoWorkspaceActionPlan,
-  buildDemoWorkspaceStatus,
-  DEMO_LIBRARY,
-  DEMO_SETTINGS,
-} from '../data/demoData';
-import {
-  buildDemoAssemblyBuild,
-  buildDemoCategories,
-  buildDemoMediaTracks,
-  buildDemoParts,
-  buildDemoPreview3d,
-  buildDemoReferences,
-  buildDemoReferenceVersionDetail,
-  buildDemoReferenceVersions,
-  buildDemoResolveAssembly,
-  buildDemoSavedAssemblies,
-} from '../data/wave3DemoData';
+let demoDataPromise: Promise<typeof import('../data/demoData')> | null = null;
+let wave3DemoDataPromise: Promise<typeof import('../data/wave3DemoData')> | null = null;
+
+function loadDemoData() {
+  return (demoDataPromise ??= import('../data/demoData'));
+}
+
+function loadWave3DemoData() {
+  return (wave3DemoDataPromise ??= import('../data/wave3DemoData'));
+}
 import type {
   AppSettings,
   AssetAvailability,
@@ -3536,38 +3518,44 @@ export const vaultApi = {
     return normalizeReferenceSet(data);
   },
 
-  // Offline demo helpers (ONLY invoked when backend is unreachable)
+  // Offline demo helpers (dynamically imported ONLY when backend is unreachable)
   demo: {
-    library: () => structuredClone(DEMO_LIBRARY),
-    settings: () => structuredClone(DEMO_SETTINGS),
-    variantDetail: (id: string) => buildDemoVariantDetail(id),
-    assetGraph: (id: string) => buildDemoAssetGraph(id),
-    manifest: (variantId: string, commitId: string) => buildDemoManifest(variantId, commitId),
-    downloadPlan: (variantId: string, req: DownloadPlanRequest) =>
-      buildDemoDownloadPlan(variantId, req),
-    mergePreview: (assetId: string, source: string, target: string) =>
-      buildDemoMergePreview(assetId, source, target),
-    restorePlan: (workDir: string, req: RestorePlanRequest, label?: string) =>
-      buildDemoRestorePlan(workDir, req, label),
-    workspaceStatus: () => buildDemoWorkspaceStatus(),
-    workspacePlan: (req: WorkspaceActionPlanRequest) => buildDemoWorkspaceActionPlan(req),
-    storageStats: () => buildDemoStorageStats(),
-    compatibilityPreview: (req: CompatibilityPreviewRequest) =>
-      buildDemoCompatibilityPreview(req),
-    parts: () => buildDemoParts(),
-    mediaTracks: () => buildDemoMediaTracks(),
-    preview3d: (commitId: string, compareCommitId?: string) =>
-      buildDemoPreview3d(commitId, compareCommitId),
-    resolveAssembly: (req: ResolveAssemblyRequest) => buildDemoResolveAssembly(req),
-    savedAssemblies: () => buildDemoSavedAssemblies(),
-    buildAssembly: (req: BuildAssemblyRequest) => buildDemoAssemblyBuild(req),
-    categories: () => buildDemoCategories(),
-    references: () => buildDemoReferences(),
-    referenceVersions: (refSet: ReferenceSetDto) => buildDemoReferenceVersions(refSet),
-    referenceVersionDetail: (refSet: ReferenceSetDto, versionId: string) =>
-      buildDemoReferenceVersionDetail(refSet, versionId),
-    compare: (a: VersionRecord, b: VersionRecord) => buildDemoCompare(a, b),
-    textures: () => buildDemoTextures(),
+    library: async () => structuredClone((await loadDemoData()).DEMO_LIBRARY),
+    settings: async () => structuredClone((await loadDemoData()).DEMO_SETTINGS),
+    variantDetail: async (id: string) => (await loadDemoData()).buildDemoVariantDetail(id),
+    assetGraph: async (id: string) => (await loadDemoData()).buildDemoAssetGraph(id),
+    manifest: async (variantId: string, commitId: string) =>
+      (await loadDemoData()).buildDemoManifest(variantId, commitId),
+    downloadPlan: async (variantId: string, req: DownloadPlanRequest) =>
+      (await loadDemoData()).buildDemoDownloadPlan(variantId, req),
+    mergePreview: async (assetId: string, source: string, target: string) =>
+      (await loadDemoData()).buildDemoMergePreview(assetId, source, target),
+    restorePlan: async (workDir: string, req: RestorePlanRequest, label?: string) =>
+      (await loadDemoData()).buildDemoRestorePlan(workDir, req, label),
+    workspaceStatus: async () => (await loadDemoData()).buildDemoWorkspaceStatus(),
+    workspacePlan: async (req: WorkspaceActionPlanRequest) =>
+      (await loadDemoData()).buildDemoWorkspaceActionPlan(req),
+    storageStats: async () => (await loadDemoData()).buildDemoStorageStats(),
+    compatibilityPreview: async (req: CompatibilityPreviewRequest) =>
+      (await loadDemoData()).buildDemoCompatibilityPreview(req),
+    parts: async () => (await loadWave3DemoData()).buildDemoParts(),
+    mediaTracks: async () => (await loadWave3DemoData()).buildDemoMediaTracks(),
+    preview3d: async (commitId: string, compareCommitId?: string) =>
+      (await loadWave3DemoData()).buildDemoPreview3d(commitId, compareCommitId),
+    resolveAssembly: async (req: ResolveAssemblyRequest) =>
+      (await loadWave3DemoData()).buildDemoResolveAssembly(req),
+    savedAssemblies: async () => (await loadWave3DemoData()).buildDemoSavedAssemblies(),
+    buildAssembly: async (req: BuildAssemblyRequest) =>
+      (await loadWave3DemoData()).buildDemoAssemblyBuild(req),
+    categories: async () => (await loadWave3DemoData()).buildDemoCategories(),
+    references: async () => (await loadWave3DemoData()).buildDemoReferences(),
+    referenceVersions: async (refSet: ReferenceSetDto) =>
+      (await loadWave3DemoData()).buildDemoReferenceVersions(refSet),
+    referenceVersionDetail: async (refSet: ReferenceSetDto, versionId: string) =>
+      (await loadWave3DemoData()).buildDemoReferenceVersionDetail(refSet, versionId),
+    compare: async (a: VersionRecord, b: VersionRecord) =>
+      (await loadDemoData()).buildDemoCompare(a, b),
+    textures: async () => (await loadDemoData()).buildDemoTextures(),
   },
 };
 

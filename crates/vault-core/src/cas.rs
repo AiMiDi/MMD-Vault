@@ -593,6 +593,119 @@ impl CasStore {
         })
     }
 
+    /// Verifies a staged temp file on disk and stores it into CAS using streaming I/O (bounded 64 KiB
+    /// buffer, NEVER `zstd::bulk::compress` or `fs::read` on whole blobs!).
+    /// - If `precompressed_zstd == true`: validates Zstd magic, stream-decompresses into BLAKE3,
+    ///   checks `expected_hash` & optional `expected_raw_size`, deduplicates, and copies into `.zst`.
+    /// - If `precompressed_zstd == false`: streams raw file into BLAKE3 while sniffing the leading
+    ///   magic bytes, checks `expected_hash` & optional `expected_raw_size`, deduplicates, and either
+    ///   stores raw or stream-compresses with Zstd level `self.zstd_level` (keeping whichever is smaller).
+    /// Leaves `source_path` untouched so callers control temp-file cleanup.
+    pub fn put_blob_file_verified(
+        &self,
+        expected_hash: &str,
+        source_path: &Path,
+        precompressed_zstd: bool,
+        expected_raw_size: Option<u64>,
+    ) -> VaultResult<StoredBlobInfo> {
+        let expected_lower = expected_hash.trim().to_ascii_lowercase();
+        validate_hash(&expected_lower)?;
+
+        if precompressed_zstd {
+            let raw_size = verify_zstd_file_blake3(
+                source_path,
+                &expected_lower,
+                expected_raw_size,
+                false,
+            )?;
+
+            if let Some((_path, comp, stored_size)) = self.locate_existing_blob(&expected_lower)? {
+                return Ok(StoredBlobInfo {
+                    blake3_hash: expected_lower,
+                    raw_size,
+                    stored_size,
+                    compression: comp,
+                    deduplicated: true,
+                });
+            }
+
+            let shard_dir = self.shard_dir(&expected_lower)?;
+            fs::create_dir_all(&shard_dir)?;
+            let final_path = self.blob_path(&expected_lower, CompressionKind::Zstd)?;
+            let stored_size = self.write_raw_atomic(source_path, &shard_dir, &final_path)?;
+            return Ok(StoredBlobInfo {
+                blake3_hash: expected_lower,
+                raw_size,
+                stored_size,
+                compression: CompressionKind::Zstd,
+                deduplicated: false,
+            });
+        }
+
+        // Single streaming pass over raw temp file: compute BLAKE3, raw_size, and sniff magic header.
+        let (actual_hash, raw_size, head_len, head_bytes) = hash_file_with_head(source_path)?;
+        if let Some(exp_len) = expected_raw_size {
+            if raw_size != exp_len {
+                return Err(VaultError::InvalidArgument(format!(
+                    "Raw blob size mismatch: expected {exp_len}, got {raw_size}"
+                )));
+            }
+        }
+        if actual_hash != expected_lower {
+            return Err(VaultError::IntegrityMismatch {
+                hash: expected_lower,
+                actual: actual_hash,
+            });
+        }
+
+        if let Some((_path, comp, stored_size)) = self.locate_existing_blob(&actual_hash)? {
+            return Ok(StoredBlobInfo {
+                blake3_hash: actual_hash,
+                raw_size,
+                stored_size,
+                compression: comp,
+                deduplicated: true,
+            });
+        }
+
+        let shard_dir = self.shard_dir(&actual_hash)?;
+        fs::create_dir_all(&shard_dir)?;
+
+        let skip_zstd = raw_size == 0 || looks_already_compressed(&head_bytes[..head_len]);
+        if !skip_zstd {
+            let tmp_zst = shard_dir.join(format!(".tmp-{}-{}.zst", actual_hash, Uuid::new_v4()));
+            let compressed_size = match self.compress_to_temp(source_path, &tmp_zst) {
+                Ok(size) => size,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_zst);
+                    return Err(err);
+                }
+            };
+            if compressed_size < raw_size {
+                let final_path = self.blob_path(&actual_hash, CompressionKind::Zstd)?;
+                atomic_commit_temp(&tmp_zst, &final_path)?;
+                return Ok(StoredBlobInfo {
+                    blake3_hash: actual_hash,
+                    raw_size,
+                    stored_size: compressed_size,
+                    compression: CompressionKind::Zstd,
+                    deduplicated: false,
+                });
+            }
+            let _ = fs::remove_file(&tmp_zst);
+        }
+
+        let final_path = self.blob_path(&actual_hash, CompressionKind::None)?;
+        let stored_size = self.write_raw_atomic(source_path, &shard_dir, &final_path)?;
+        Ok(StoredBlobInfo {
+            blake3_hash: actual_hash,
+            raw_size,
+            stored_size,
+            compression: CompressionKind::None,
+            deduplicated: false,
+        })
+    }
+
     /// Reads the raw on-disk bytes (`.zst` or `.raw`) for a whole blob without decompressing.
     pub fn read_raw_blob_on_disk(&self, hash: &str) -> VaultResult<Option<(Vec<u8>, CompressionKind)>> {
         let hash_lower = hash.trim().to_ascii_lowercase();
@@ -969,9 +1082,45 @@ fn verify_zstd_stream_blake3(
             VaultError::InvalidArgument(msg)
         });
     }
+    verify_zstd_reader_blake3(
+        io::Cursor::new(zstd_bytes),
+        expected_lower,
+        expected_raw_size,
+        as_chunk,
+    )
+}
 
-    let cursor = io::Cursor::new(zstd_bytes);
-    let mut decoder = zstd::stream::read::Decoder::new(cursor).map_err(|e| {
+fn verify_zstd_file_blake3(
+    path: &Path,
+    expected_lower: &str,
+    expected_raw_size: Option<u64>,
+    as_chunk: bool,
+) -> VaultResult<u64> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic)?;
+    if n < 4 || &magic != b"\x28\xB5\x2F\xFD" {
+        let msg = "Invalid Zstd frame magic header for X-Vault-Codec: zstd payload".to_string();
+        return Err(if as_chunk {
+            VaultError::CorruptChunk {
+                hash: expected_lower.to_string(),
+                reason: msg,
+            }
+        } else {
+            VaultError::InvalidArgument(msg)
+        });
+    }
+    let chained = io::Cursor::new(magic).chain(BufReader::with_capacity(IO_BUF_SIZE, file));
+    verify_zstd_reader_blake3(chained, expected_lower, expected_raw_size, as_chunk)
+}
+
+fn verify_zstd_reader_blake3<R: Read>(
+    reader: R,
+    expected_lower: &str,
+    expected_raw_size: Option<u64>,
+    as_chunk: bool,
+) -> VaultResult<u64> {
+    let mut decoder = zstd::stream::read::Decoder::new(reader).map_err(|e| {
         let msg = format!("Failed to initialize Zstd decoder: {e}");
         if as_chunk {
             VaultError::CorruptChunk {
@@ -1036,4 +1185,28 @@ fn verify_zstd_stream_blake3(
     }
 
     Ok(raw_size)
+}
+
+fn hash_file_with_head(path: &Path) -> VaultResult<(String, u64, usize, [u8; 16])> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, file);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; IO_BUF_SIZE];
+    let mut total = 0u64;
+    let mut head = [0u8; 16];
+    let mut head_len = 0usize;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if head_len < head.len() {
+            let take = (head.len() - head_len).min(n);
+            head[head_len..head_len + take].copy_from_slice(&buf[..take]);
+            head_len += take;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hasher.finalize().to_hex().to_string(), total, head_len, head))
 }

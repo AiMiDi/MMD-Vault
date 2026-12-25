@@ -102,7 +102,17 @@ async function loadActor(
   signal.throwIfAborted();
   const mesh = await new Promise<Mesh>((ok, no) =>
     loader.loadFile(scene, new Uint8Array(bytes), '', (state) =>
-      loader.importMeshAsync(null, scene, state, '').then((r) => ok(r.meshes[0] as Mesh), no),
+      loader.importMeshAsync(null, scene, state, '').then(
+        (r) => {
+          // Release raw File/ArrayBuffer texture copies immediately after Babylon uploads them.
+          refs.length = 0;
+          ok(r.meshes[0] as Mesh);
+        },
+        (err) => {
+          refs.length = 0;
+          no(err);
+        },
+      ),
     ),
   );
   signal.throwIfAborted();
@@ -127,7 +137,30 @@ export async function createActor(
     false,
   );
   const scene = new Scene(engine);
+  let lastWidth = 0;
+  let lastHeight = 0;
+  let lastBgImage = '';
+  const syncSize = () => {
+    const ratio = Math.min(1.5, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(canvas.clientWidth * ratio));
+    const h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+    if (w !== lastWidth || h !== lastHeight) {
+      lastWidth = w;
+      lastHeight = h;
+      engine.setSize(w, h);
+    }
+    return { w, h };
+  };
+  syncSize();
+  const resizeObserver =
+    typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+          syncSize();
+        })
+      : null;
+  resizeObserver?.observe(canvas);
   function dispose() {
+    resizeObserver?.disconnect();
     scene.dispose();
     engine.dispose();
   }
@@ -195,10 +228,7 @@ export async function createActor(
       ) {
         rig.setPhysics(physics && dynamic > 0);
         rig.evaluate(frame, wrapped);
-        const ratio = Math.min(1.5, window.devicePixelRatio || 1);
-        const w = Math.max(1, Math.round(canvas.clientWidth * ratio)),
-          h = Math.max(1, Math.round(canvas.clientHeight * ratio));
-        engine.setSize(w, h);
+        const { w, h } = lastWidth > 0 && lastHeight > 0 ? { w: lastWidth, h: lastHeight } : syncSize();
         target.setAll(0);
         rig.bones[center]?.getWorldTranslationToRef(target);
         // Keep the horizon still for footsteps, then track jumps. Include
@@ -223,10 +253,14 @@ export async function createActor(
         const opacity = 0.56 * Math.max(0, 1 - Math.max(0, sole) / (height * 0.3));
         const radius = Math.round((canvas.clientHeight * 0.29) / scale);
         const shadow = `ellipse ${radius}px ${Math.round(radius * 0.12)}px at 50% ${floor.toFixed(1)}%`;
-        canvas.style.backgroundImage =
+        const nextBgImage =
           opacity && floor < 108
             ? `radial-gradient(${shadow}, rgba(5,10,20,${opacity.toFixed(2)}), transparent)`
             : 'none';
+        if (nextBgImage !== lastBgImage) {
+          lastBgImage = nextBgImage;
+          canvas.style.backgroundImage = nextBgImage;
+        }
         const distance = (height * 0.59 * scale) / Math.tan(camera.fov * 0.5);
         const radians = (angle * Math.PI) / 180;
         camera.position.set(

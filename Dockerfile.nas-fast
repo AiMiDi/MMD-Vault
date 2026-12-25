@@ -150,6 +150,7 @@ RUN chmod +x /usr/local/bin/vault-server \
 ENV TZ="Asia/Shanghai" \
     LANG="C.UTF-8" \
     LC_ALL="C.UTF-8" \
+    MALLOC_ARENA_MAX="2" \
     PYTHONIOENCODING="utf-8" \
     PYTHONUTF8="1" \
     PYTHONPATH="/app/python" \

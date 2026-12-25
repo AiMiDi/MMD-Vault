@@ -18,7 +18,6 @@ import type {
   BranchComposeMode,
   BranchCompositionSlotInput,
   BranchCompositionSummary,
-  BranchDriftStatus,
   BranchSlotTrackingMode,
   BranchSyncExecuteRequest,
   BranchSyncPreviewRequest,
@@ -27,8 +26,11 @@ import type {
   PartItem,
   UpsertBranchCompositionInput,
 } from '../../types/models';
+import { driftStatusMeta } from '../../utils/branchDrift';
 import { slotLabel } from '../PartsWardrobeView';
 import { ModalShell } from './ModalShell';
+
+export { driftStatusMeta };
 
 export type BranchSyncModalTab = 'sync' | 'config';
 
@@ -65,57 +67,6 @@ const COMPOSE_MODE_OPTIONS: Array<{
   { value: 'pmx_assemble', label: 'PMX 部件装配', desc: 'Rust 无头合并 PMX + 独立重解析校验' },
   { value: 'blend_assemble', label: 'Blender 装配', desc: '需桌面端 Blender；NAS 会标记待桌面重建' },
 ];
-
-export function driftStatusMeta(status: BranchDriftStatus): {
-  label: string;
-  dotClass: string;
-  badgeClass: string;
-} {
-  switch (status) {
-    case 'up_to_date':
-      return {
-        label: '已同步',
-        dotClass: 'bg-emerald-400',
-        badgeClass: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
-      };
-    case 'base_updated':
-      return {
-        label: '素体已更新',
-        dotClass: 'bg-amber-400',
-        badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-200',
-      };
-    case 'part_updated':
-      return {
-        label: '部件已更新',
-        dotClass: 'bg-amber-400',
-        badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-200',
-      };
-    case 'both_updated':
-      return {
-        label: '素体与部件均更新',
-        dotClass: 'bg-orange-400',
-        badgeClass: 'bg-orange-500/15 border-orange-500/40 text-orange-200',
-      };
-    case 'conflict':
-      return {
-        label: '存在冲突',
-        dotClass: 'bg-rose-400',
-        badgeClass: 'bg-rose-500/15 border-rose-500/40 text-rose-200',
-      };
-    case 'needs_desktop_rebuild':
-      return {
-        label: '待桌面重建 .blend',
-        dotClass: 'bg-cyan-400',
-        badgeClass: 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200',
-      };
-    case 'upstream_missing':
-      return {
-        label: '上游已移除',
-        dotClass: 'bg-slate-400',
-        badgeClass: 'bg-slate-500/20 border-slate-500/40 text-slate-300',
-      };
-  }
-}
 
 interface EditableSlot extends BranchCompositionSlotInput {
   displayName?: string;

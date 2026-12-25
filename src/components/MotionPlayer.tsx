@@ -40,6 +40,8 @@ type Playback = {
   pan: number;
   pmx: boolean;
 };
+const MAX_TRACK_CACHE = 4;
+
 type Loaded = { id: string; motion?: Motion; clip: Clip; error?: string };
 
 function Viewer({
@@ -70,6 +72,10 @@ function Viewer({
   const [frame, setFrame] = useState(0);
   const [playing, setPlaying] = useState(false);
   const frameRef = useRef(0);
+  const sliderRef = useRef<HTMLInputElement>(null);
+  const frameTextRef = useRef<HTMLSpanElement>(null);
+  const prevBtnRef = useRef<HTMLButtonElement>(null);
+  const nextBtnRef = useRef<HTMLButtonElement>(null);
   const active = useRef<((wrapped?: boolean) => void) | null>(null);
   const [fast, setFast] = useState(true);
   const [fps, setFps] = useState(0);
@@ -82,9 +88,25 @@ function Viewer({
   const ready = !!loaded && bound?.loaded === loaded && end != null && !error;
   const physical = !!actor?.dynamic && physics;
 
+  const syncFrameDom = (f: number, total?: number) => {
+    if (sliderRef.current) sliderRef.current.value = String(f);
+    if (frameTextRef.current) frameTextRef.current.textContent = String(f);
+    if (prevBtnRef.current) prevBtnRef.current.disabled = f <= 0;
+    if (nextBtnRef.current && total != null) nextBtnRef.current.disabled = f >= total;
+  };
+
   useEffect(() => {
     if (ready)
-      bookmark.current = { id: loaded.id, playing, frame, angle, zoom, pan, speed, pmx: !!source };
+      bookmark.current = {
+        id: loaded.id,
+        playing,
+        frame: frameRef.current,
+        angle,
+        zoom,
+        pan,
+        speed,
+        pmx: !!source,
+      };
   }, [ready, loaded, playing, frame, angle, zoom, pan, speed, source, bookmark]);
 
   useEffect(() => {
@@ -154,6 +176,7 @@ function Viewer({
       // Allow comparing two models at the same paused frame.
       const resume = bookmark.current?.id === loaded.id ? bookmark.current : null;
       frameRef.current = Math.min(resume?.frame ?? 0, last);
+      syncFrameDom(frameRef.current, last);
       setFrame(frameRef.current);
       setPlaying(
         last > 0 &&
@@ -200,7 +223,7 @@ function Viewer({
       previousLoop = lap;
       if (f !== frameRef.current || wrapped) {
         frameRef.current = f;
-        setFrame(f);
+        syncFrameDom(f, end);
         active.current?.(wrapped);
         count++;
       }
@@ -219,11 +242,15 @@ function Viewer({
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener('visibilitychange', restart);
+      // Keep React state and bookmark synchronized when playback pauses or stops.
+      setFrame(frameRef.current);
+      if (bookmark.current) bookmark.current.frame = frameRef.current;
     };
   }, [playing, ready, speed, end, cycle, loaded]);
   function seek(value: number) {
     setPlaying(false);
     frameRef.current = Math.min(end ?? 0, Math.max(0, value));
+    syncFrameDom(frameRef.current, end);
     setFrame(frameRef.current);
     active.current?.();
   }
@@ -391,28 +418,31 @@ function Viewer({
               )}
             </button>
             <button
+              ref={prevBtnRef}
               type="button"
               className={btn}
-              onClick={() => seek(Math.ceil(frame) - 1)}
+              onClick={() => seek(Math.ceil(frameRef.current) - 1)}
               disabled={!frame}
               aria-label="上一帧"
             >
               <ChevronLeft size={15} />
             </button>
             <input
+              ref={sliderRef}
               aria-label="动作进度"
               type="range"
               className="flex-1 min-w-20 accent-[#6fa9ff]"
               min={0}
               max={end}
               step={0.5}
-              value={frame}
+              defaultValue={frame}
               onChange={(e) => seek(+e.target.value)}
             />
             <button
+              ref={nextBtnRef}
               type="button"
               className={btn}
-              onClick={() => seek(Math.floor(frame) + 1)}
+              onClick={() => seek(Math.floor(frameRef.current) + 1)}
               disabled={frame === end}
               aria-label="下一帧"
             >
@@ -420,6 +450,7 @@ function Viewer({
             </button>
             <span className="tabular-nums">
               <span
+                ref={frameTextRef}
                 className="inline-block text-right"
                 style={{ minWidth: String(end).length + 2 + 'ch' }}
               >
@@ -505,10 +536,25 @@ export function MotionPlayer({
   const [error, setError] = useState('');
   const track = files.find((t) => t.id === id);
   const ticket = useRef(0);
+  const trackCacheRef = useRef<Map<string, Loaded>>(new Map());
   useEffect(() => {
-    setLoaded(null);
     setError('');
-    if (!track?.fileId) return;
+    if (!track?.fileId) {
+      setLoaded(null);
+      return;
+    }
+    const isPose = track.isPose || /\.vpd$/i.test(track.relPath ?? '');
+    const commitId = track.targetCommitId || data.commitId;
+    const cacheKey = `${commitId}::${track.fileId}::${isPose ? 'vpd' : 'vmd'}`;
+    const cached = trackCacheRef.current.get(cacheKey);
+    if (cached) {
+      // Refresh LRU position
+      trackCacheRef.current.delete(cacheKey);
+      trackCacheRef.current.set(cacheKey, cached);
+      setLoaded(cached.id === track.id ? cached : { ...cached, id: track.id });
+      return;
+    }
+    setLoaded(null);
     const abort = new AbortController();
     const key = ++ticket.current;
     let worker: Worker | undefined;
@@ -516,7 +562,7 @@ export function MotionPlayer({
       if (!abort.signal.aborted) setError(reason);
       worker?.terminate();
     };
-    const url = buildCommitFileDownloadUrl(track.targetCommitId || data.commitId, track.fileId);
+    const url = buildCommitFileDownloadUrl(commitId, track.fileId);
     void downloadBytes(url, 64 * 1024 * 1024, abort.signal)
       .then((bytes) => {
         if (abort.signal.aborted) return;
@@ -526,18 +572,28 @@ export function MotionPlayer({
         worker.onerror = () => fail('无法启动本机动作解析线程');
         worker.onmessageerror = () => fail('无法读取本机动作解析结果');
         worker.onmessage = ({ data: message }) => {
-          if (!abort.signal.aborted && key === ticket.current)
-            setLoaded({
+          if (!abort.signal.aborted && key === ticket.current) {
+            const entry: Loaded = {
               id: track.id,
               motion: message.value,
               error: message.error,
               clip: { bytes: message.bytes, name: track.trackName, pose: message.pose },
-            });
+            };
+            if (!message.error) {
+              const cache = trackCacheRef.current;
+              cache.delete(cacheKey);
+              cache.set(cacheKey, entry);
+              while (cache.size > MAX_TRACK_CACHE) {
+                const oldest = cache.keys().next().value;
+                if (oldest === undefined) break;
+                cache.delete(oldest);
+              }
+            }
+            setLoaded(entry);
+          }
           worker?.terminate();
         };
-        worker.postMessage({ bytes, pose: track.isPose || /\.vpd$/i.test(track.relPath ?? '') }, [
-          bytes,
-        ]);
+        worker.postMessage({ bytes, pose: isPose }, [bytes]);
       })
       .catch((e) => fail(String(e)));
     return () => {

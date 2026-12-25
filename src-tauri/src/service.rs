@@ -72,13 +72,13 @@ use crate::v2_references::{
     UpdateReferenceVersionRequest,
 };
 use crate::v2_workspace_service::{
-    build_workspace_summary_dto, check_sync_finalize_idempotent, collect_sync_prepare_db_snapshot,
-    ensure_workspace_writable, execute_sync_prepare_disk_checks, handle_sync_finalize_preverified,
-    is_workspace_write_enabled, map_copy_status_dto, map_shelf_dto, map_workspace_plan_dto,
-    preverify_sync_finalize_files, ApplyShelfHttpRequest, ApplyShelfHttpResponse,
-    BindOrFetchWorkspaceHttpRequest, BindOrFetchWorkspaceHttpResponse, CreateShelfHttpRequest,
-    FrozenWorkspacePlan, ShelfEntryDto, SyncFinalizeRequest, SyncFinalizeResponse,
-    SyncPrepareRequest, SyncPrepareResponse, WorkspaceActionPlanHttpRequest,
+    build_workspace_summary_dto, check_sync_finalize_idempotent, collect_existing_chunked_layouts,
+    collect_sync_prepare_db_snapshot, ensure_workspace_writable, execute_sync_prepare_disk_checks,
+    handle_sync_finalize_preverified, is_workspace_write_enabled, map_copy_status_dto, map_shelf_dto,
+    map_workspace_plan_dto, preverify_sync_finalize_files_with_existing, ApplyShelfHttpRequest,
+    ApplyShelfHttpResponse, BindOrFetchWorkspaceHttpRequest, BindOrFetchWorkspaceHttpResponse,
+    CreateShelfHttpRequest, FrozenWorkspacePlan, ShelfEntryDto, SyncFinalizeRequest,
+    SyncFinalizeResponse, SyncPrepareRequest, SyncPrepareResponse, WorkspaceActionPlanHttpRequest,
     WorkspaceApplyHttpRequest, WorkspaceApplyHttpResponse, WorkspacePlanHttpResponse,
     WorkspacePlanRegistry, WorkspaceStatusHttpResponse, WorkspaceSubmitHttpRequest,
     WorkspaceSubmitHttpResponse, WorkspaceSummaryDto,
@@ -104,7 +104,8 @@ use tempfile::TempDir;
 use vault_core::{
     execute_commit_verify, execute_verify_targets, finalize_storage_stats_disk_usage,
     normalize_rel_path, stage_commit_v2_files, stage_version_files, AppSettings,
-    ArchivedFileHandle, AssetGraphResponse, AssetRecord, CasStore, CommitManifestResponse,
+    ArchivedFileHandle, AssetGraphResponse, AssetRecord, BlobImageMetaRecord, CasStore,
+    CommitManifestResponse,
     CommitVerifyMode, CommitVerifyReport, CreateCommitV2Input, CreateCommitV2Result,
     CreateVersionInput, FileRole, FileRoleCounts, LibraryTree, MergeCommitInput,
     MergeCommitResult, MergePreviewResponse, PmxQuickStats, PruneEmptyReport, RefKind, RefRecord,
@@ -414,11 +415,21 @@ pub struct V2SyncBundle {
 
 const UPLOAD_PIN_TTL: Duration = Duration::from_secs(10 * 60);
 
+#[derive(Debug, Clone)]
+struct AuthCache {
+    has_password_account: bool,
+    db_api_token_hash: Option<String>,
+    active_sessions: Vec<(String, String, chrono::DateTime<chrono::Utc>)>,
+}
+
 pub struct AppState {
     engine: Mutex<VaultEngine>,
     /// Lock-free / read-mostly handle to the Content-Addressed Store so heavy BLAKE3 hashing,
     /// Zstd compression/decompression, and NAS disk I/O NEVER contend with `engine` SQLite queries!
     cas: RwLock<CasStore>,
+    /// Lock-free in-memory auth cache invalidated on every auth mutation / vault switch so
+    /// hot `/api/*` requests never contend on `Mutex<VaultEngine>`.
+    auth_cache: RwLock<Option<AuthCache>>,
     /// Coordinates lock-free CAS uploads/staging (shared `.read()`) against physical blob/chunk
     /// reclamation in delete/GC (exclusive `.write()`). Lock order: ALWAYS acquire `storage_io_gate`
     /// BEFORE `self.engine` to remain strictly deadlock-free.
@@ -532,6 +543,7 @@ impl AppState {
         Ok(Self {
             engine: Mutex::new(engine),
             cas: RwLock::new(cas),
+            auth_cache: RwLock::new(None),
             storage_io_gate: RwLock::new(()),
             recent_upload_pins: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings),
@@ -670,39 +682,129 @@ impl AppState {
         self.compute_auth_status_with_db(engine.db(), session_cookie, api_token, is_direct_lan)
     }
 
+    fn invalidate_auth_cache(&self) {
+        let mut guard = self.auth_cache.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    fn build_auth_cache_from_db(db: &vault_core::VaultDb) -> Result<AuthCache, ApiError> {
+        let has_password_account = db.has_auth_admin()?;
+        let db_api_token_hash = db.get_db_api_token_info()?.map(|r| r.token_hash);
+        let active_sessions = db
+            .list_active_auth_sessions()?
+            .into_iter()
+            .filter_map(|s| {
+                let expires = chrono::DateTime::parse_from_rfc3339(&s.expires_at)
+                    .ok()?
+                    .with_timezone(&chrono::Utc);
+                Some((s.token_hash, s.username, expires))
+            })
+            .collect();
+        Ok(AuthCache {
+            has_password_account,
+            db_api_token_hash,
+            active_sessions,
+        })
+    }
+
+    fn evaluate_auth_with_cache(
+        &self,
+        cache: &AuthCache,
+        session_cookie: Option<&str>,
+        api_token: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Result<RequestAuthKind, ApiError> {
+        let auth_required = self.enforce_auth
+            || cache.has_password_account
+            || self.api_token.is_some()
+            || cache.db_api_token_hash.is_some();
+        if !auth_required {
+            return Ok(RequestAuthKind::Open);
+        }
+        if let Some(tok) = api_token {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                if let Some(env_tok) = self.api_token.as_deref() {
+                    if vault_core::constant_time_eq(trimmed.as_bytes(), env_tok.as_bytes()) {
+                        return Ok(RequestAuthKind::ApiToken);
+                    }
+                }
+                if let Some(db_hash) = cache.db_api_token_hash.as_deref() {
+                    let cand_hash = vault_core::auth::hash_secret_token(trimmed);
+                    if vault_core::constant_time_eq(cand_hash.as_bytes(), db_hash.as_bytes()) {
+                        return Ok(RequestAuthKind::ApiToken);
+                    }
+                }
+            }
+        }
+        if let Some(cookie_tok) = session_cookie {
+            let clean = cookie_tok.trim();
+            if clean.len() >= 32 {
+                let target_hash = vault_core::auth::hash_secret_token(clean);
+                let now = chrono::Utc::now();
+                for (sess_hash, username, expires_at) in &cache.active_sessions {
+                    if *expires_at > now
+                        && vault_core::constant_time_eq(
+                            sess_hash.as_bytes(),
+                            target_hash.as_bytes(),
+                        )
+                    {
+                        return Ok(RequestAuthKind::Session(username.clone()));
+                    }
+                }
+            }
+        }
+        if self.allow_lan_bypass && is_direct_lan {
+            return Ok(RequestAuthKind::LanBypass);
+        }
+        if self.enforce_auth && !cache.has_password_account {
+            return Err(ApiError::auth_setup_required(
+                "服务尚未初始化管理员账号，请先完成首次安全设置",
+            ));
+        }
+        Err(ApiError::unauthorized("请先登录后访问 Model Vault"))
+    }
+
+    /// Lock-free hot path for `vault_auth_middleware`: returns `Some(...)` when `AuthCache`
+    /// is warm (zero `Mutex<VaultEngine>` lock, zero `spawn_blocking` hop), or `None` on cold cache.
+    pub fn try_authorize_request_cached(
+        &self,
+        session_cookie: Option<&str>,
+        api_token: Option<&str>,
+        is_direct_lan: bool,
+    ) -> Option<Result<RequestAuthKind, ApiError>> {
+        let guard = self.auth_cache.read().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.as_ref()?;
+        Some(self.evaluate_auth_with_cache(cache, session_cookie, api_token, is_direct_lan))
+    }
+
     pub fn authorize_request(
         &self,
         session_cookie: Option<&str>,
         api_token: Option<&str>,
         is_direct_lan: bool,
     ) -> Result<RequestAuthKind, ApiError> {
-        let engine = self.lock_engine()?;
-        let db = engine.db();
-        let has_password_account = db.has_auth_admin()?;
-        let has_api_token = self.api_token.is_some() || db.get_db_api_token_info()?.is_some();
-        let auth_required = self.enforce_auth || has_password_account || has_api_token;
-        if !auth_required {
-            return Ok(RequestAuthKind::Open);
+        if let Some(res) =
+            self.try_authorize_request_cached(session_cookie, api_token, is_direct_lan)
+        {
+            return res;
         }
-        if let Some(tok) = api_token {
-            if self.verify_any_api_token(db, tok)? {
-                return Ok(RequestAuthKind::ApiToken);
+        // Populate `auth_cache` while holding `self.engine` (same lock order `engine -> auth_cache`
+        // as every auth invalidation site) so concurrent logout/rotate/setup can never be overwritten
+        // by a stale pre-mutation snapshot.
+        let cache = {
+            let engine = self.lock_engine()?;
+            if let Some(res) =
+                self.try_authorize_request_cached(session_cookie, api_token, is_direct_lan)
+            {
+                return res;
             }
-        }
-        if let Some(cookie_tok) = session_cookie {
-            if let Some(sess) = db.verify_auth_session(cookie_tok)? {
-                return Ok(RequestAuthKind::Session(sess.username));
-            }
-        }
-        if self.allow_lan_bypass && is_direct_lan {
-            return Ok(RequestAuthKind::LanBypass);
-        }
-        if self.enforce_auth && !has_password_account {
-            return Err(ApiError::auth_setup_required(
-                "服务尚未初始化管理员账号，请先完成首次安全设置",
-            ));
-        }
-        Err(ApiError::unauthorized("请先登录后访问 Model Vault"))
+            let built = Self::build_auth_cache_from_db(engine.db())?;
+            let mut guard = self.auth_cache.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(built.clone());
+            built
+        };
+        self.evaluate_auth_with_cache(&cache, session_cookie, api_token, is_direct_lan)
     }
 
     pub fn setup_admin_account(
@@ -727,6 +829,7 @@ impl AppState {
         }
         let admin = db.set_auth_admin(&req.username, &req.password)?;
         let (raw_session, _) = db.create_auth_session(&admin.username, user_agent, req.remember_me)?;
+        self.invalidate_auth_cache();
         let status = self.compute_auth_status_with_db(db, Some(&raw_session), None, false)?;
         Ok((raw_session, status))
     }
@@ -761,6 +864,7 @@ impl AppState {
                     .unwrap_or_else(|| "admin".to_string());
                 let (raw_session, _) =
                     db.create_auth_session(&username, user_agent, req.remember_me)?;
+                self.invalidate_auth_cache();
                 let status =
                     self.compute_auth_status_with_db(db, Some(&raw_session), None, false)?;
                 return Ok((raw_session, status));
@@ -784,6 +888,7 @@ impl AppState {
             self.auth_limiter.record_success(client_key);
             let (raw_session, _) =
                 db.create_auth_session(&admin.username, user_agent, req.remember_me)?;
+            self.invalidate_auth_cache();
             let status = self.compute_auth_status_with_db(db, Some(&raw_session), None, false)?;
             return Ok((raw_session, status));
         }
@@ -806,6 +911,7 @@ impl AppState {
         if let Some(tok) = session_cookie {
             let _ = db.revoke_auth_session(tok)?;
         }
+        self.invalidate_auth_cache();
         self.compute_auth_status_with_db(db, None, None, false)
     }
 
@@ -837,6 +943,7 @@ impl AppState {
         let updated = db.set_auth_admin(&target_username, &req.new_password)?;
         let _ = db.revoke_all_auth_sessions(None)?;
         let (new_session, _) = db.create_auth_session(&updated.username, user_agent, true)?;
+        self.invalidate_auth_cache();
         let status = self.compute_auth_status_with_db(db, Some(&new_session), None, false)?;
         Ok((Some(new_session), status))
     }
@@ -844,6 +951,7 @@ impl AppState {
     pub fn rotate_db_api_token(&self) -> Result<AuthRotateApiTokenResponse, ApiError> {
         let engine = self.lock_engine()?;
         let (raw_token, rec) = engine.db().rotate_db_api_token()?;
+        self.invalidate_auth_cache();
         Ok(AuthRotateApiTokenResponse {
             token: raw_token,
             prefix: rec.prefix,
@@ -859,6 +967,7 @@ impl AppState {
     ) -> Result<AuthStatusResponse, ApiError> {
         let engine = self.lock_engine()?;
         engine.db().revoke_db_api_token()?;
+        self.invalidate_auth_cache();
         self.compute_auth_status_with_db(engine.db(), session_cookie, None, is_direct_lan)
     }
 
@@ -869,6 +978,7 @@ impl AppState {
     ) -> Result<(usize, AuthStatusResponse), ApiError> {
         let engine = self.lock_engine()?;
         let revoked = engine.db().revoke_all_auth_sessions(session_cookie)?;
+        self.invalidate_auth_cache();
         let status =
             self.compute_auth_status_with_db(engine.db(), session_cookie, None, is_direct_lan)?;
         Ok((revoked, status))
@@ -1335,38 +1445,86 @@ impl AppState {
     }
 
     pub fn get_version_textures(&self, version_id: &str) -> Result<Vec<TextureItemDto>, ApiError> {
-        let texture_items: Vec<(VersionFile, Option<ArchivedFileHandle>)> = {
+        let (texture_items, meta_cache) = {
             let engine = self.lock_engine()?;
             let _ = engine.db().get_version(version_id)?;
             let files = engine.db().list_version_files(version_id)?;
-            files
+            let filtered: Vec<VersionFile> = files
                 .into_iter()
                 .filter(|vf| vf.role == FileRole::Texture || vf.role == FileRole::Thumbnail)
+                .collect();
+            let hashes: Vec<String> = filtered.iter().map(|vf| vf.blake3_hash.clone()).collect();
+            let cache = if hashes.is_empty() {
+                HashMap::new()
+            } else {
+                engine
+                    .db()
+                    .get_blob_image_meta_batch(&hashes)
+                    .unwrap_or_default()
+            };
+            let items: Vec<(VersionFile, Option<ArchivedFileHandle>)> = filtered
+                .into_iter()
                 .map(|vf| {
-                    let handle = engine.open_archived_file(&vf.blake3_hash).ok();
+                    let handle = if cache.contains_key(&vf.blake3_hash) {
+                        None
+                    } else {
+                        engine.open_archived_file(&vf.blake3_hash).ok()
+                    };
                     (vf, handle)
                 })
-                .collect()
+                .collect();
+            (items, cache)
         };
 
         let mut textures = Vec::with_capacity(texture_items.len());
+        let mut newly_probed = Vec::new();
         for (vf, handle) in texture_items {
-            // Prefer probing from immutable CAS blob (lock-free) so historical versions preserve exact snapshot dimensions!
-            let meta = handle
-                .and_then(|h| h.read_all().ok())
-                .and_then(|bytes| probe_image_bytes(&bytes, &vf.rel_path))
-                .or_else(|| {
-                    if !vf.abs_source_path.is_empty() && Path::new(&vf.abs_source_path).is_file() {
-                        probe_image_file(Path::new(&vf.abs_source_path))
-                    } else {
-                        None
-                    }
-                });
-
             let fallback_fmt = Path::new(&vf.rel_path)
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_uppercase());
+
+            let (width, height, format) = if let Some(cached) = meta_cache.get(&vf.blake3_hash) {
+                (
+                    cached.width,
+                    cached.height,
+                    cached.format.clone().or(fallback_fmt),
+                )
+            } else {
+                // Probe only the first 64 KiB header (lock-free) instead of loading full 4K/8K textures into RAM!
+                let meta = handle
+                    .and_then(|h| {
+                        if h.raw_size == 0 {
+                            return None;
+                        }
+                        let end = (h.raw_size - 1).min(64 * 1024 - 1);
+                        h.read_range(0, end)
+                            .ok()
+                            .and_then(|head| probe_image_bytes(&head, &vf.rel_path))
+                    })
+                    .or_else(|| {
+                        if !vf.abs_source_path.is_empty() && Path::new(&vf.abs_source_path).is_file()
+                        {
+                            probe_image_file(Path::new(&vf.abs_source_path))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(m) = meta {
+                    let fmt = m.format.to_string();
+                    newly_probed.push(BlobImageMetaRecord {
+                        blake3_hash: vf.blake3_hash.clone(),
+                        width: Some(m.width),
+                        height: Some(m.height),
+                        format: Some(fmt.clone()),
+                        mime: Some(content_type_for_path(&vf.rel_path).to_string()),
+                        updated_at: String::new(),
+                    });
+                    (Some(m.width), Some(m.height), Some(fmt))
+                } else {
+                    (None, None, fallback_fmt)
+                }
+            };
 
             textures.push(TextureItemDto {
                 rel_path: vf.rel_path,
@@ -1377,12 +1535,31 @@ impl AppState {
                 },
                 blake3_hash: Some(vf.blake3_hash),
                 raw_size: vf.raw_size,
-                width: meta.map(|m| m.width),
-                height: meta.map(|m| m.height),
-                format: meta.map(|m| m.format.to_string()).or(fallback_fmt),
+                width,
+                height,
+                format,
             });
         }
+        self.persist_blob_image_meta(&newly_probed);
         Ok(textures)
+    }
+
+    fn persist_blob_image_meta(&self, entries: &[BlobImageMetaRecord]) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(engine) = self.lock_engine() {
+            let db = engine.db();
+            for entry in entries {
+                let _ = db.upsert_blob_image_meta(
+                    &entry.blake3_hash,
+                    entry.width,
+                    entry.height,
+                    entry.format.as_deref(),
+                    entry.mime.as_deref(),
+                );
+            }
+        }
     }
 
     pub fn import_savepoints(&self, variant_id: &str) -> Result<ImportSavePointsResponse, ApiError> {
@@ -1626,6 +1803,7 @@ impl AppState {
                 if let Ok(mut cas_guard) = self.cas.write() {
                     *cas_guard = new_cas;
                 }
+                self.invalidate_auth_cache();
             } else {
                 engine.db().save_app_settings(&new_settings)?;
             }
@@ -1751,7 +1929,10 @@ impl AppState {
         })
     }
 
-    pub fn read_raw_file(&self, candidate_path: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
+    pub fn resolve_raw_file_path(
+        &self,
+        candidate_path: &str,
+    ) -> Result<(PathBuf, u64, &'static str), ApiError> {
         let cache_dir = self.cas_snapshot()?.cache_dir();
         let allowed_roots = {
             let settings = self.lock_settings()?;
@@ -1768,16 +1949,26 @@ impl AppState {
 
         let validated = validate_allowed_file_path(candidate_path, &allowed_roots)
             .map_err(ApiError::forbidden)?;
-        let bytes = fs::read(&validated).map_err(|e| ApiError::internal(e.to_string()))?;
+        let len = fs::metadata(&validated)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .len();
         let mime = content_type_for_path(candidate_path);
+        Ok((validated, len, mime))
+    }
+
+    pub fn open_blob_handle(&self, hash: &str) -> Result<ArchivedFileHandle, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.open_archived_file(hash)?)
+    }
+
+    pub fn read_raw_file(&self, candidate_path: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
+        let (validated, _len, mime) = self.resolve_raw_file_path(candidate_path)?;
+        let bytes = fs::read(&validated).map_err(|e| ApiError::internal(e.to_string()))?;
         Ok((bytes, mime))
     }
 
     pub fn read_blob_raw(&self, hash: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
-        let handle = {
-            let engine = self.lock_engine()?;
-            engine.open_archived_file(hash)?
-        };
+        let handle = self.open_blob_handle(hash)?;
         let bytes = handle.read_all()?;
         let mime = sniff_content_type(&bytes);
         Ok((bytes, mime))
@@ -1896,6 +2087,43 @@ impl AppState {
         };
 
         // Phase 2: Sub-millisecond SQLite metadata upsert ONLY
+        let db_existed = {
+            let engine = self.lock_engine()?;
+            engine.db().ensure_blob_present(
+                &info.blake3_hash,
+                info.raw_size,
+                info.stored_size,
+                info.compression,
+            )?
+        };
+        let existed = info.deduplicated && db_existed;
+        self.pin_cas_hashes([info.blake3_hash.as_str()]);
+        Ok(PutBlobResponse {
+            blake3_hash: info.blake3_hash,
+            raw_size: info.raw_size,
+            stored_size: info.stored_size,
+            existed,
+        })
+    }
+
+    /// Streaming temp-file variant of `put_verified_blob_with_codec` that NEVER buffers the full
+    /// HTTP upload body in RAM. Keeps the in-flight upload pin and runs BLAKE3 + Zstd 100% lock-free.
+    pub fn put_verified_blob_file_with_codec(
+        &self,
+        expected_hash: &str,
+        source_path: &Path,
+        precompressed_zstd: bool,
+        expected_raw_size: Option<u64>,
+    ) -> Result<PutBlobResponse, ApiError> {
+        let _io_read = self.acquire_storage_read()?;
+        self.pin_cas_hashes([expected_hash]);
+        let cas = self.cas_snapshot()?;
+        let info = cas.put_blob_file_verified(
+            expected_hash,
+            source_path,
+            precompressed_zstd,
+            expected_raw_size,
+        )?;
         let db_existed = {
             let engine = self.lock_engine()?;
             engine.db().ensure_blob_present(
@@ -2732,6 +2960,19 @@ impl AppState {
         Ok(cas.read_chunk_bytes_verified(chunk_hash, None)?)
     }
 
+    pub fn open_chunk_stream_reader_v2(
+        &self,
+        chunk_hash: &str,
+    ) -> Result<vault_core::ArchivedStreamReader, ApiError> {
+        let hash_lower = chunk_hash.trim().to_ascii_lowercase();
+        let cas = self.cas_snapshot()?;
+        let (path, codec, _stored_sz) = cas
+            .locate_existing_chunk(&hash_lower)?
+            .ok_or_else(|| ApiError::not_found(format!("Chunk not found: {hash_lower}")))?;
+        let handle = vault_core::ArchivedFileHandle::from_whole_blob(hash_lower, 0, path, codec);
+        Ok(handle.open_stream_reader()?)
+    }
+
     pub fn read_archived_file_bytes_v2(&self, file_hash: &str) -> Result<Vec<u8>, ApiError> {
         let handle = {
             let engine = self.lock_engine()?;
@@ -2775,15 +3016,16 @@ impl AppState {
         req: SyncFinalizeRequest,
     ) -> Result<SyncFinalizeResponse, ApiError> {
         let _io_read = self.acquire_storage_read()?;
-        // Fast idempotency check before streaming & verifying chunks on disk
-        {
+        // Fast idempotency check + collect already-known chunked file_layouts before disk checks
+        let existing_chunked = {
             let engine = self.lock_engine()?;
             if let Some(replay) = check_sync_finalize_idempotent(&engine, &req)? {
                 return Ok(replay);
             }
-        }
+            collect_existing_chunked_layouts(&engine, &req)
+        };
 
-        // Phase 1: Locate all blobs/chunks & stream-verify full chunked BLAKE3 100% LOCK-FREE!
+        // Phase 1: Locate all blobs/chunks & single-pass verify newly uploaded chunked files 100% LOCK-FREE!
         let cas = self.cas_snapshot()?;
         let committed_hashes: Vec<String> = req
             .files
@@ -2793,7 +3035,8 @@ impl AppState {
                     .chain(f.chunks.iter().map(|c| c.chunk_hash.clone()))
             })
             .collect();
-        let preverified = preverify_sync_finalize_files(&cas, &req)?;
+        let preverified =
+            preverify_sync_finalize_files_with_existing(&cas, &req, &existing_chunked)?;
 
         // Phase 2: Commit manifest atomically inside fast SQLite transaction
         let engine = self.lock_engine()?;
@@ -3947,18 +4190,21 @@ impl AppState {
         &self,
         query: ListReferencesQuery,
     ) -> Result<ReferenceListResponse, ApiError> {
-        // Phase 1: Pure SQLite snapshot + CAS handles under brief lock (0 image header reads!)
-        let (raw_sets, known_chars, type_labels) = {
+        // Phase 1: Pure SQLite snapshot + CAS handles + batched blob_image_meta under brief lock
+        let (raw_sets, known_chars, type_labels, meta_cache) = {
             let engine = self.lock_engine()?;
             snapshot_all_references(&engine)?
         };
-        // Phase 2: Lock-free 64 KiB header dimension probing & filtering
-        Ok(filter_and_build_reference_list(
+        // Phase 2: Lock-free cached lookup / 64 KiB header dimension probing & filtering
+        let (resp, newly_probed) = filter_and_build_reference_list(
             raw_sets,
             known_chars,
             type_labels,
+            &meta_cache,
             &query,
-        ))
+        );
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(resp)
     }
 
     pub fn get_reference_type_labels_v2(&self) -> Result<ReferenceTypeLabelsResponse, ApiError> {
@@ -4003,8 +4249,10 @@ impl AppState {
             let engine = self.lock_engine()?;
             commit_new_reference_set(&engine, &req, staged)?
         };
-        // Phase 3: Hydrate image dims lock-free
-        Ok(hydrate_reference_dto(raw))
+        // Phase 3: Hydrate image dims lock-free (using cached blob_image_meta)
+        let (dto, newly_probed) = hydrate_reference_dto(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4047,7 +4295,9 @@ impl AppState {
                 replace_existing,
             )?
         };
-        Ok(hydrate_reference_dto(raw))
+        let (dto, newly_probed) = hydrate_reference_dto(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     pub fn update_reference_v2(
@@ -4086,7 +4336,9 @@ impl AppState {
             }
             snapshot_single_reference(&engine, &existing.id)?
         };
-        Ok(hydrate_reference_dto(raw))
+        let (dto, newly_probed) = hydrate_reference_dto(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     pub fn delete_reference_v2(&self, asset_id: &str) -> Result<DeleteVariantResponse, ApiError> {
@@ -4133,7 +4385,9 @@ impl AppState {
             let engine = self.lock_engine()?;
             commit_delete_reference_image(&engine, asset_id, file_id)?
         };
-        Ok(hydrate_reference_dto(raw))
+        let (dto, newly_probed) = hydrate_reference_dto(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     pub fn list_reference_versions_v2(
@@ -4153,7 +4407,9 @@ impl AppState {
             let engine = self.lock_engine()?;
             snapshot_reference_version_detail(&engine, asset_id, version_id)?
         };
-        Ok(hydrate_reference_version_detail(raw))
+        let (dto, newly_probed) = hydrate_reference_version_detail(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     pub fn create_reference_version_v2(
@@ -4165,7 +4421,9 @@ impl AppState {
             let engine = self.lock_engine()?;
             commit_create_reference_version(&engine, asset_id, &req)?
         };
-        Ok(hydrate_reference_dto(raw))
+        let (dto, newly_probed) = hydrate_reference_dto(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     pub fn update_reference_version_v2(
@@ -4178,7 +4436,9 @@ impl AppState {
             let engine = self.lock_engine()?;
             commit_update_reference_version(&engine, asset_id, version_id, &req)?
         };
-        Ok(hydrate_reference_version_detail(raw))
+        let (dto, newly_probed) = hydrate_reference_version_detail(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     pub fn restore_reference_version_v2(
@@ -4191,7 +4451,9 @@ impl AppState {
             let engine = self.lock_engine()?;
             commit_restore_reference_version(&engine, asset_id, version_id, &req)?
         };
-        Ok(hydrate_reference_dto(raw))
+        let (dto, newly_probed) = hydrate_reference_dto(raw);
+        self.persist_blob_image_meta(&newly_probed);
+        Ok(dto)
     }
 
     fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {

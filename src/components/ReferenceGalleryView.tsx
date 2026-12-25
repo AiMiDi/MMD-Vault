@@ -39,7 +39,7 @@ import {
   ZoomPanImagePane,
   type ZoomPanState,
 } from './ZoomPanImagePane';
-import { ModalShell } from './modals/ModalShell';
+import { ModalShell } from './ModalShell';
 import {
   copyTextToClipboard,
   formatReferenceImageRef,

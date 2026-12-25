@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -39,7 +39,9 @@ import {
   formatRelativeTime,
   shortHash,
 } from '../utils/format';
-import { ReleaseSpaceModal } from './modals/ReleaseSpaceModal';
+const ReleaseSpaceModal = lazy(() =>
+  import('./modals/ReleaseSpaceModal').then((m) => ({ default: m.ReleaseSpaceModal })),
+);
 
 interface WorkspacePanelProps {
   status: WorkspaceStatusResponse | null;
@@ -815,15 +817,19 @@ export function WorkspacePanel({
       </div>
 
       {/* Release Space Preflight Modal */}
-      <ReleaseSpaceModal
-        open={releaseOpen}
-        onClose={() => setReleaseOpen(false)}
-        copy={selectedCopy}
-        workspaceWrite={workspaceWrite}
-        nasReachable={nasReachable}
-        onRequestPlan={onRequestPlan}
-        onApplyPlan={onApplyPlan}
-      />
+      {releaseOpen && (
+        <Suspense fallback={null}>
+          <ReleaseSpaceModal
+            open={releaseOpen}
+            onClose={() => setReleaseOpen(false)}
+            copy={selectedCopy}
+            workspaceWrite={workspaceWrite}
+            nasReachable={nasReachable}
+            onRequestPlan={onRequestPlan}
+            onApplyPlan={onApplyPlan}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

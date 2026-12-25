@@ -471,6 +471,125 @@ impl ArchivedFileHandle {
             }),
         }
     }
+
+    /// Opens a bounded-memory `std::io::Read + Send + 'static` stream over the exact inclusive
+    /// byte range `[start, end_inclusive]` of the archived file (supports both WholeBlob and Chunked).
+    /// Eliminates large `vec![0u8; wanted]` allocations on open-ended HTTP `Range: bytes=0-` requests.
+    pub fn open_range_reader(
+        &self,
+        start: u64,
+        end_inclusive: u64,
+    ) -> VaultResult<ArchivedRangeReader> {
+        if self.raw_size == 0 {
+            return Ok(ArchivedRangeReader::Empty);
+        }
+        if start > end_inclusive || end_inclusive >= self.raw_size {
+            return Err(VaultError::InvalidArgument(format!(
+                "Invalid byte range {start}-{end_inclusive} for size {}",
+                self.raw_size
+            )));
+        }
+        let wanted = end_inclusive - start + 1;
+        let req_end_excl = end_inclusive + 1;
+
+        match &self.backend {
+            ArchivedBackend::WholeBlob {
+                blob_path,
+                compression,
+            } => {
+                use std::io::{Seek, SeekFrom};
+                let mut file = File::open(blob_path)?;
+                match compression {
+                    CompressionKind::None => {
+                        file.seek(SeekFrom::Start(start))?;
+                        let reader = BufReader::with_capacity(IO_BUF_SIZE, file).take(wanted);
+                        Ok(ArchivedRangeReader::RawFile(reader))
+                    }
+                    CompressionKind::Zstd => {
+                        let buf = BufReader::with_capacity(IO_BUF_SIZE, file);
+                        let mut dec = zstd::stream::read::Decoder::with_buffer(buf)?;
+                        skip_exact_bytes(&mut dec, start)?;
+                        Ok(ArchivedRangeReader::ZstdFile(Box::new(dec.take(wanted))))
+                    }
+                }
+            }
+            ArchivedBackend::Chunked { chunks } => {
+                let overlapping: Vec<ResolvedChunkSlice> = chunks
+                    .iter()
+                    .filter(|c| c.offset + c.raw_size > start && c.offset < req_end_excl)
+                    .cloned()
+                    .collect();
+                Ok(ArchivedRangeReader::Chunked {
+                    chunks: overlapping,
+                    next_index: 0,
+                    current_buf: Vec::new(),
+                    current_pos: 0,
+                    current_end: 0,
+                    range_start: start,
+                    range_end_excl: req_end_excl,
+                })
+            }
+        }
+    }
+}
+
+/// Bounded-memory streaming `Read + Send + 'static` implementation over an inclusive byte range
+/// `[start, end_inclusive]` of any archived CAS layout (WholeBlob or Chunked).
+pub enum ArchivedRangeReader {
+    Empty,
+    RawFile(io::Take<BufReader<File>>),
+    ZstdFile(Box<io::Take<zstd::stream::read::Decoder<'static, BufReader<File>>>>),
+    Chunked {
+        chunks: Vec<ResolvedChunkSlice>,
+        next_index: usize,
+        current_buf: Vec<u8>,
+        current_pos: usize,
+        current_end: usize,
+        range_start: u64,
+        range_end_excl: u64,
+    },
+}
+
+impl Read for ArchivedRangeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            ArchivedRangeReader::Empty => Ok(0),
+            ArchivedRangeReader::RawFile(r) => r.read(out),
+            ArchivedRangeReader::ZstdFile(dec) => dec.read(out),
+            ArchivedRangeReader::Chunked {
+                chunks,
+                next_index,
+                current_buf,
+                current_pos,
+                current_end,
+                range_start,
+                range_end_excl,
+            } => {
+                while *current_pos >= *current_end {
+                    if *next_index >= chunks.len() {
+                        return Ok(0);
+                    }
+                    let slice = &chunks[*next_index];
+                    *next_index += 1;
+                    let bytes = read_and_verify_chunk_slice(slice)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    let chunk_start = slice.offset;
+                    let chunk_end_excl = slice.offset + slice.raw_size;
+                    *current_pos = range_start.saturating_sub(chunk_start) as usize;
+                    *current_end = ((*range_end_excl).min(chunk_end_excl) - chunk_start) as usize;
+                    *current_buf = bytes;
+                }
+                let avail = *current_end - *current_pos;
+                let to_copy = avail.min(out.len());
+                out[..to_copy].copy_from_slice(&current_buf[*current_pos..*current_pos + to_copy]);
+                *current_pos += to_copy;
+                Ok(to_copy)
+            }
+        }
+    }
 }
 
 /// Bounded-memory streaming `Read` implementation over any archived CAS layout (WholeBlob or Chunked).

@@ -162,22 +162,33 @@ function loadCachedTexture(
   cache: Map<string, THREE.Texture>,
   url: string,
   opts: TextureLoadOptions,
+  isCancelled: () => boolean,
   onReady: (tex: THREE.Texture) => void,
 ) {
   const key = `${url}|${opts.srgb ? 'srgb' : 'lin'}|${opts.clampToEdge ? 'clamp' : 'rep'}|${opts.isTga ? 'tga' : 'img'}`;
   const existing = cache.get(key);
   if (existing) {
-    onReady(existing);
+    if (!isCancelled()) onReady(existing);
     return;
   }
 
   const configure = (tex: THREE.Texture) => {
+    if (isCancelled()) {
+      tex.dispose();
+      return;
+    }
     // PMX uses DirectX top-left UV origin -> flipY must be false!
     tex.flipY = false;
     tex.wrapS = opts.clampToEdge ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
     tex.wrapT = opts.clampToEdge ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
     tex.colorSpace = opts.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     tex.needsUpdate = true;
+    const prev = cache.get(key);
+    if (prev && prev !== tex) {
+      tex.dispose();
+      onReady(prev);
+      return;
+    }
     cache.set(key, tex);
     onReady(tex);
   };
@@ -270,56 +281,196 @@ function buildSubmeshGeometry(
   return geometry;
 }
 
-function buildGroupFromPayload(
+interface SubmeshRecord {
+  sub: Preview3dSubmesh;
+  geometry: THREE.BufferGeometry;
+  meshObj: THREE.Mesh;
+  outlineMesh: THREE.Mesh | null;
+  materialKey: string;
+  isSemiTransparent: boolean;
+}
+
+interface BuiltSceneData {
+  entries: SubmeshRecord[];
+  primaryGroup: THREE.Group;
+  ghostEntries: Array<{ materialName: string; meshObj: THREE.Mesh }>;
+  ghostGroup: THREE.Group | null;
+  bonesGroup: THREE.Group | null;
+  rigidBodiesGroup: THREE.Group | null;
+  cancelTextures: () => void;
+}
+
+function createMaterialForSubmesh(
+  sub: Preview3dSubmesh,
+  opts: {
+    wireframe: boolean;
+    useHeatmap: boolean;
+    shadingMode: ShadingMode;
+    textureCache: Map<string, THREE.Texture>;
+    dummyTexture: THREE.DataTexture;
+    isCancelled: () => boolean;
+    onTextureLoaded: () => void;
+  },
+): THREE.Material {
+  const [r, g, b, a] = sub.diffuse ?? [0.85, 0.85, 0.88, 1];
+  const [ar, ag, ab] = sub.ambient ?? [0.45, 0.45, 0.48];
+  const [sr, sg, sb] = sub.specular ?? [0.15, 0.15, 0.15];
+  const specPower = sub.specularPower ?? 5.0;
+  const isSemiTransparent = a < 0.98;
+  const side = sub.doubleSided !== false ? THREE.DoubleSide : THREE.FrontSide;
+
+  if (opts.useHeatmap || opts.shadingMode === 'clay') {
+    return new THREE.MeshStandardMaterial({
+      color: opts.useHeatmap ? new THREE.Color('#FFFFFF') : new THREE.Color(r, g, b),
+      vertexColors: opts.useHeatmap,
+      roughness: 0.56,
+      metalness: 0.08,
+      wireframe: opts.wireframe,
+      transparent: isSemiTransparent,
+      opacity: Math.max(0.15, a),
+      depthWrite: !isSemiTransparent,
+      side,
+    });
+  }
+
+  if (opts.shadingMode === 'standard') {
+    const stdMat = new THREE.MeshStandardMaterial({
+      color: sub.textureUrl ? new THREE.Color('#FFFFFF') : new THREE.Color(r, g, b),
+      roughness: Math.max(0.2, Math.min(0.85, 1.0 - Math.min(specPower, 60) / 80)),
+      metalness: 0.05,
+      wireframe: opts.wireframe,
+      transparent: isSemiTransparent,
+      opacity: Math.max(0.05, a),
+      alphaTest: isSemiTransparent ? 0.01 : 0.15,
+      depthWrite: !isSemiTransparent,
+      side,
+    });
+    if (sub.textureUrl) {
+      loadCachedTexture(
+        opts.textureCache,
+        sub.textureUrl,
+        { isTga: isTgaPath(sub.texturePath || sub.textureUrl), srgb: true, clampToEdge: false },
+        opts.isCancelled,
+        (tex) => {
+          stdMat.map = tex;
+          stdMat.needsUpdate = true;
+          opts.onTextureLoaded();
+        },
+      );
+    }
+    return stdMat;
+  }
+
+  // Genuine MMD Toon + SPA/SPH + Albedo ShaderMaterial
+  const mmdMat = new THREE.ShaderMaterial({
+    vertexShader: MMD_VERTEX_SHADER,
+    fragmentShader: MMD_FRAGMENT_SHADER,
+    uniforms: {
+      uDiffuse: { value: new THREE.Vector4(r, g, b, a) },
+      uAmbient: { value: new THREE.Vector3(ar, ag, ab) },
+      uSpecular: { value: new THREE.Vector3(sr, sg, sb) },
+      uSpecularPower: { value: specPower },
+      uHasMap: { value: 0.0 },
+      uMap: { value: opts.dummyTexture },
+      uHasToonMap: { value: 0.0 },
+      uToonMap: { value: opts.dummyTexture },
+      uHasSphereMap: { value: 0.0 },
+      uSphereMap: { value: opts.dummyTexture },
+      uSphereMode: { value: sub.sphereMode ?? 0 },
+      uLightDir: { value: new THREE.Vector3(0.35, 0.62, 0.72).normalize() },
+      uAlphaTest: { value: isSemiTransparent ? 0.01 : 0.15 },
+    },
+    wireframe: opts.wireframe,
+    transparent: isSemiTransparent,
+    depthWrite: !isSemiTransparent,
+    side,
+  });
+
+  if (sub.textureUrl) {
+    loadCachedTexture(
+      opts.textureCache,
+      sub.textureUrl,
+      { isTga: isTgaPath(sub.texturePath || sub.textureUrl), srgb: false, clampToEdge: false },
+      opts.isCancelled,
+      (tex) => {
+        mmdMat.uniforms.uMap.value = tex;
+        mmdMat.uniforms.uHasMap.value = 1.0;
+        opts.onTextureLoaded();
+      },
+    );
+  }
+  if (sub.toonTextureUrl) {
+    loadCachedTexture(
+      opts.textureCache,
+      sub.toonTextureUrl,
+      { isTga: isTgaPath(sub.toonTexturePath || sub.toonTextureUrl), srgb: false, clampToEdge: true },
+      opts.isCancelled,
+      (tex) => {
+        mmdMat.uniforms.uToonMap.value = tex;
+        mmdMat.uniforms.uHasToonMap.value = 1.0;
+        opts.onTextureLoaded();
+      },
+    );
+  }
+  if (sub.sphereTextureUrl && (sub.sphereMode === 1 || sub.sphereMode === 2)) {
+    loadCachedTexture(
+      opts.textureCache,
+      sub.sphereTextureUrl,
+      { isTga: isTgaPath(sub.sphereTexturePath || sub.sphereTextureUrl), srgb: false, clampToEdge: true },
+      opts.isCancelled,
+      (tex) => {
+        mmdMat.uniforms.uSphereMap.value = tex;
+        mmdMat.uniforms.uHasSphereMap.value = 1.0;
+        opts.onTextureLoaded();
+      },
+    );
+  }
+  return mmdMat;
+}
+
+function buildPrimarySubmeshes(
   payload: Preview3dMeshPayload,
   opts: {
     wireframe: boolean;
-    showHeatmap: boolean;
+    useHeatmap: boolean;
     shadingMode: ShadingMode;
     showOutline: boolean;
     vertexDiff?: Preview3dVertexDiff | null;
     hiddenMaterials: Record<string, boolean>;
-    isGhostOverlay?: boolean;
     textureCache: Map<string, THREE.Texture>;
     dummyTexture: THREE.DataTexture;
     outlineUnitScale: number;
+    isCancelled: () => boolean;
+    onTextureLoaded: () => void;
   },
-): THREE.Group {
+): { group: THREE.Group; entries: SubmeshRecord[] } {
   const group = new THREE.Group();
+  const entries: SubmeshRecord[] = [];
   const convertPmx = payload.format === 'pmx';
+  const hasVertexDiffMask =
+    Boolean(opts.vertexDiff?.topologyMatched) && Array.isArray(opts.vertexDiff?.vertexMask);
   let runningVertexOffset = 0;
 
   for (const sub of payload.submeshes) {
     const vertCount = Math.floor(sub.positions.length / 3);
-    if (opts.hiddenMaterials[sub.materialName] || vertCount === 0) {
-      runningVertexOffset += vertCount;
-      continue;
-    }
+    if (vertCount === 0) continue;
 
     const geometry = buildSubmeshGeometry(sub, convertPmx);
 
-    const useHeatmap =
-      !opts.isGhostOverlay &&
-      opts.showHeatmap &&
-      Boolean(opts.vertexDiff?.topologyMatched) &&
-      Array.isArray(opts.vertexDiff?.vertexMask);
-
-    if (useHeatmap && opts.vertexDiff?.vertexMask) {
+    // Attach vertex-diff colors once when topology matches so heatmap toggles never rebuild geometry.
+    if (hasVertexDiffMask && opts.vertexDiff?.vertexMask) {
       const colors = new Float32Array(vertCount * 3);
       for (let i = 0; i < vertCount; i += 1) {
         const maskVal = opts.vertexDiff.vertexMask[runningVertexOffset + i] ?? 0;
         if (maskVal >= 2) {
-          // Position changed -> vivid rose-red
           colors[i * 3] = 0.96;
           colors[i * 3 + 1] = 0.25;
           colors[i * 3 + 2] = 0.37;
         } else if (maskVal === 1) {
-          // Weight changed -> warm amber
           colors[i * 3] = 0.96;
           colors[i * 3 + 1] = 0.72;
           colors[i * 3 + 2] = 0.26;
         } else {
-          // Unchanged -> cool studio slate
           colors[i * 3] = 0.38;
           colors[i * 3 + 1] = 0.45;
           colors[i * 3 + 2] = 0.56;
@@ -328,135 +479,28 @@ function buildGroupFromPayload(
       geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     }
 
-    const [r, g, b, a] = sub.diffuse ?? [0.85, 0.85, 0.88, 1];
-    const [ar, ag, ab] = sub.ambient ?? [0.45, 0.45, 0.48];
-    const [sr, sg, sb] = sub.specular ?? [0.15, 0.15, 0.15];
-    const specPower = sub.specularPower ?? 5.0;
+    const a = sub.diffuse?.[3] ?? 1;
     const isSemiTransparent = a < 0.98;
-    const side = sub.doubleSided !== false ? THREE.DoubleSide : THREE.FrontSide;
+    const useHeatmap = opts.useHeatmap && hasVertexDiffMask;
+    const material = createMaterialForSubmesh(sub, {
+      wireframe: opts.wireframe,
+      useHeatmap,
+      shadingMode: opts.shadingMode,
+      textureCache: opts.textureCache,
+      dummyTexture: opts.dummyTexture,
+      isCancelled: opts.isCancelled,
+      onTextureLoaded: opts.onTextureLoaded,
+    });
 
-    let material: THREE.Material;
-
-    if (opts.isGhostOverlay) {
-      material = new THREE.MeshStandardMaterial({
-        color: new THREE.Color('#38BDF8'),
-        transparent: true,
-        opacity: 0.32,
-        wireframe: true,
-        depthWrite: false,
-      });
-    } else if (useHeatmap || opts.shadingMode === 'clay') {
-      material = new THREE.MeshStandardMaterial({
-        color: useHeatmap ? new THREE.Color('#FFFFFF') : new THREE.Color(r, g, b),
-        vertexColors: useHeatmap,
-        roughness: 0.56,
-        metalness: 0.08,
-        wireframe: opts.wireframe,
-        transparent: isSemiTransparent,
-        opacity: Math.max(0.15, a),
-        depthWrite: !isSemiTransparent,
-        side,
-      });
-    } else if (opts.shadingMode === 'standard') {
-      const stdMat = new THREE.MeshStandardMaterial({
-        color: sub.textureUrl ? new THREE.Color('#FFFFFF') : new THREE.Color(r, g, b),
-        roughness: Math.max(0.2, Math.min(0.85, 1.0 - Math.min(specPower, 60) / 80)),
-        metalness: 0.05,
-        wireframe: opts.wireframe,
-        transparent: isSemiTransparent,
-        opacity: Math.max(0.05, a),
-        alphaTest: isSemiTransparent ? 0.01 : 0.15,
-        depthWrite: !isSemiTransparent,
-        side,
-      });
-      if (sub.textureUrl) {
-        loadCachedTexture(
-          opts.textureCache,
-          sub.textureUrl,
-          { isTga: isTgaPath(sub.texturePath || sub.textureUrl), srgb: true, clampToEdge: false },
-          (tex) => {
-            stdMat.map = tex;
-            stdMat.needsUpdate = true;
-          },
-        );
-      }
-      material = stdMat;
-    } else {
-      // Genuine MMD Toon + SPA/SPH + Albedo ShaderMaterial
-      const mmdMat = new THREE.ShaderMaterial({
-        vertexShader: MMD_VERTEX_SHADER,
-        fragmentShader: MMD_FRAGMENT_SHADER,
-        uniforms: {
-          uDiffuse: { value: new THREE.Vector4(r, g, b, a) },
-          uAmbient: { value: new THREE.Vector3(ar, ag, ab) },
-          uSpecular: { value: new THREE.Vector3(sr, sg, sb) },
-          uSpecularPower: { value: specPower },
-          uHasMap: { value: 0.0 },
-          uMap: { value: opts.dummyTexture },
-          uHasToonMap: { value: 0.0 },
-          uToonMap: { value: opts.dummyTexture },
-          uHasSphereMap: { value: 0.0 },
-          uSphereMap: { value: opts.dummyTexture },
-          uSphereMode: { value: sub.sphereMode ?? 0 },
-          uLightDir: { value: new THREE.Vector3(0.35, 0.62, 0.72).normalize() },
-          uAlphaTest: { value: isSemiTransparent ? 0.01 : 0.15 },
-        },
-        wireframe: opts.wireframe,
-        transparent: isSemiTransparent,
-        depthWrite: !isSemiTransparent,
-        side,
-      });
-
-      if (sub.textureUrl) {
-        loadCachedTexture(
-          opts.textureCache,
-          sub.textureUrl,
-          { isTga: isTgaPath(sub.texturePath || sub.textureUrl), srgb: false, clampToEdge: false },
-          (tex) => {
-            mmdMat.uniforms.uMap.value = tex;
-            mmdMat.uniforms.uHasMap.value = 1.0;
-          },
-        );
-      }
-      if (sub.toonTextureUrl) {
-        loadCachedTexture(
-          opts.textureCache,
-          sub.toonTextureUrl,
-          { isTga: isTgaPath(sub.toonTexturePath || sub.toonTextureUrl), srgb: false, clampToEdge: true },
-          (tex) => {
-            mmdMat.uniforms.uToonMap.value = tex;
-            mmdMat.uniforms.uHasToonMap.value = 1.0;
-          },
-        );
-      }
-      if (sub.sphereTextureUrl && (sub.sphereMode === 1 || sub.sphereMode === 2)) {
-        loadCachedTexture(
-          opts.textureCache,
-          sub.sphereTextureUrl,
-          { isTga: isTgaPath(sub.sphereTexturePath || sub.sphereTextureUrl), srgb: false, clampToEdge: true },
-          (tex) => {
-            mmdMat.uniforms.uSphereMap.value = tex;
-            mmdMat.uniforms.uHasSphereMap.value = 1.0;
-          },
-        );
-      }
-      material = mmdMat;
-    }
-
+    const isHidden = Boolean(opts.hiddenMaterials[sub.materialName]);
     const meshObj = new THREE.Mesh(geometry, material);
     meshObj.name = sub.materialName;
-    if (isSemiTransparent) {
-      meshObj.renderOrder = 2;
-    }
+    meshObj.visible = !isHidden;
+    if (isSemiTransparent) meshObj.renderOrder = 2;
     group.add(meshObj);
 
-    // Optional MMD back-face extruded outline pass for edgeEnabled materials
+    let outlineMesh: THREE.Mesh | null = null;
     if (
-      !opts.isGhostOverlay &&
-      !useHeatmap &&
-      !opts.wireframe &&
-      opts.shadingMode === 'mmd' &&
-      opts.showOutline &&
       sub.edgeEnabled &&
       (sub.edgeScale ?? 0) > 0 &&
       (sub.edgeColor?.[3] ?? 1) > 0.01 &&
@@ -468,21 +512,63 @@ function buildGroupFromPayload(
         fragmentShader: OUTLINE_FRAGMENT_SHADER,
         uniforms: {
           uEdgeThickness: {
-            value: Math.min(opts.outlineUnitScale * 2.5, (sub.edgeScale ?? 1) * opts.outlineUnitScale),
+            value: Math.min(
+              opts.outlineUnitScale * 2.5,
+              (sub.edgeScale ?? 1) * opts.outlineUnitScale,
+            ),
           },
           uEdgeColor: { value: new THREE.Vector4(er, eg, eb, ea) },
         },
         side: THREE.BackSide,
       });
-      const outlineMesh = new THREE.Mesh(geometry, outlineMat);
+      outlineMesh = new THREE.Mesh(geometry, outlineMat);
       outlineMesh.name = `${sub.materialName}__outline`;
+      outlineMesh.visible =
+        !isHidden && !useHeatmap && !opts.wireframe && opts.shadingMode === 'mmd' && opts.showOutline;
       group.add(outlineMesh);
     }
 
+    entries.push({
+      sub,
+      geometry,
+      meshObj,
+      outlineMesh,
+      materialKey: `${useHeatmap ? 'hm' : opts.shadingMode}`,
+      isSemiTransparent,
+    });
     runningVertexOffset += vertCount;
   }
 
-  return group;
+  return { group, entries };
+}
+
+function buildGhostOverlay(
+  payload: Preview3dMeshPayload,
+  hiddenMaterials: Record<string, boolean>,
+): { group: THREE.Group; entries: Array<{ materialName: string; meshObj: THREE.Mesh }> } {
+  const group = new THREE.Group();
+  const entries: Array<{ materialName: string; meshObj: THREE.Mesh }> = [];
+  const convertPmx = payload.format === 'pmx';
+
+  for (const sub of payload.submeshes) {
+    const vertCount = Math.floor(sub.positions.length / 3);
+    if (vertCount === 0) continue;
+    const geometry = buildSubmeshGeometry(sub, convertPmx);
+    const material = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#38BDF8'),
+      transparent: true,
+      opacity: 0.32,
+      wireframe: true,
+      depthWrite: false,
+    });
+    const meshObj = new THREE.Mesh(geometry, material);
+    meshObj.name = sub.materialName;
+    meshObj.visible = !hiddenMaterials[sub.materialName];
+    group.add(meshObj);
+    entries.push({ materialName: sub.materialName, meshObj });
+  }
+
+  return { group, entries };
 }
 
 function buildSkeletonGroup(payload: Preview3dMeshPayload): THREE.Group {
@@ -607,8 +693,37 @@ export default function ModelViewer3D({
   label,
 }: ModelViewer3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const contentRootRef = useRef<THREE.Group | null>(null);
+  const dummyTextureRef = useRef<THREE.DataTexture | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
+  const sceneDataRef = useRef<BuiltSceneData | null>(null);
+  const requestRenderRef = useRef<() => void>(() => {});
+  const onCameraChangeRef = useRef(onCameraChange);
+  onCameraChangeRef.current = onCameraChange;
+  const lastFramedMeshRef = useRef<Preview3dMeshPayload | null>(null);
+  const toggleStateRef = useRef({
+    wireframe,
+    showBones,
+    showRigidBodies,
+    showHeatmap,
+    shadingMode,
+    showOutline,
+    hiddenMaterials,
+    vertexDiff,
+  });
+  toggleStateRef.current = {
+    wireframe,
+    showBones,
+    showRigidBodies,
+    showHeatmap,
+    shadingMode,
+    showOutline,
+    hiddenMaterials,
+    vertexDiff,
+  };
   const modelBoundsRef = useRef<{ center: THREE.Vector3; maxDim: number }>({
     center: new THREE.Vector3(0, 9, 0),
     maxDim: 16,
@@ -617,16 +732,7 @@ export default function ModelViewer3D({
   const applyingExternalRef = useRef(false);
   const [webglError, setWebglError] = useState<string | null>(null);
 
-  // Dispose cached textures only on full unmount
-  useEffect(() => {
-    const cache = textureCacheRef.current;
-    return () => {
-      cache.forEach((tex) => tex.dispose());
-      cache.clear();
-    };
-  }, []);
-
-  // Build & manage Three.js WebGL scene
+  // (a) Persistent WebGLRenderer, scene, camera, OrbitControls lifecycle with render-on-demand
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -673,9 +779,134 @@ export default function ModelViewer3D({
     const grid = new THREE.GridHelper(32, 32, 0x2c364a, 0x1a202c);
     scene.add(grid);
 
-    const dummyTexture = createDummyTexture();
+    const contentRoot = new THREE.Group();
+    scene.add(contentRoot);
 
-    // Estimate rough height before creating outlines so outline thickness scales cleanly
+    const dummyTexture = createDummyTexture();
+    const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, 560);
+    camera.position.copy(computePresetPosition('front', new THREE.Vector3(0, 9, 0), 16));
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 9, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.update();
+
+    rendererRef.current = renderer;
+    sceneRef.current = scene;
+    contentRootRef.current = contentRoot;
+    dummyTextureRef.current = dummyTexture;
+    cameraRef.current = camera;
+    controlsRef.current = controls;
+
+    // Render-on-demand loop: settles to 0 FPS when camera & scene are idle.
+    let rafId = 0;
+    const prevCamPos = new THREE.Vector3();
+    const prevTarget = new THREE.Vector3();
+    const renderFrame = () => {
+      rafId = 0;
+      prevCamPos.copy(camera.position);
+      prevTarget.copy(controls.target);
+      const changed = controls.update();
+      renderer.render(scene, camera);
+      const moved =
+        changed ||
+        prevCamPos.distanceToSquared(camera.position) > 1e-8 ||
+        prevTarget.distanceToSquared(controls.target) > 1e-8;
+      if (moved) {
+        requestRender();
+      }
+    };
+    const requestRender = () => {
+      if (rafId === 0) {
+        rafId = window.requestAnimationFrame(renderFrame);
+      }
+    };
+    requestRenderRef.current = requestRender;
+
+    const handleControlChange = () => {
+      requestRender();
+      if (applyingExternalRef.current || !onCameraChangeRef.current) return;
+      onCameraChangeRef.current({
+        position: [camera.position.x, camera.position.y, camera.position.z],
+        target: [controls.target.x, controls.target.y, controls.target.z],
+      });
+    };
+    controls.addEventListener('change', handleControlChange);
+
+    const handleResize = () => {
+      if (!container) return;
+      const w = Math.max(Math.floor(container.clientWidth), 200);
+      const h = Math.max(Math.floor(container.clientHeight), 200);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+      requestRender();
+    };
+    window.addEventListener('resize', handleResize);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => handleResize());
+      resizeObserver.observe(container);
+    }
+
+    const textureCache = textureCacheRef.current;
+    requestRender();
+
+    return () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      requestRenderRef.current = () => {};
+      window.removeEventListener('resize', handleResize);
+      if (resizeObserver) resizeObserver.disconnect();
+      controls.removeEventListener('change', handleControlChange);
+      controls.dispose();
+      if (sceneDataRef.current) {
+        sceneDataRef.current.cancelTextures();
+        sceneDataRef.current = null;
+      }
+      disposeObject3D(contentRoot);
+      contentRoot.clear();
+      dummyTexture.dispose();
+      grid.dispose();
+      textureCache.forEach((tex) => tex.dispose());
+      textureCache.clear();
+      renderer.dispose();
+      renderer.forceContextLoss();
+      rendererRef.current = null;
+      sceneRef.current = null;
+      contentRootRef.current = null;
+      dummyTextureRef.current = null;
+      cameraRef.current = null;
+      controlsRef.current = null;
+      lastFramedMeshRef.current = null;
+    };
+  }, []);
+
+  // (b) Build geometries & scene overlays ONLY when mesh / overlay / vertexDiff payloads change
+  useEffect(() => {
+    const contentRoot = contentRootRef.current;
+    const dummyTexture = dummyTextureRef.current;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!contentRoot || !dummyTexture || !camera || !controls) return;
+
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+
+    // Tear down previous mesh geometries cleanly
+    if (sceneDataRef.current) {
+      sceneDataRef.current.cancelTextures();
+      sceneDataRef.current = null;
+    }
+    disposeObject3D(contentRoot);
+    contentRoot.clear();
+
+    const toggles = toggleStateRef.current;
+
+    // Estimate height before creating outlines so outline thickness scales cleanly
     let minY = Number.POSITIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
     for (const sub of mesh.submeshes) {
@@ -689,123 +920,142 @@ export default function ModelViewer3D({
       Number.isFinite(minY) && Number.isFinite(maxY) && maxY > minY ? maxY - minY : 16;
     const outlineUnitScale = approxHeight * 0.0014;
 
-    const contentRoot = new THREE.Group();
-    const primaryGroup = buildGroupFromPayload(mesh, {
-      wireframe,
-      showHeatmap,
-      shadingMode,
-      showOutline,
+    const { group: primaryGroup, entries } = buildPrimarySubmeshes(mesh, {
+      wireframe: toggles.wireframe,
+      useHeatmap: toggles.showHeatmap,
+      shadingMode: toggles.shadingMode,
+      showOutline: toggles.showOutline,
       vertexDiff,
-      hiddenMaterials,
+      hiddenMaterials: toggles.hiddenMaterials,
       textureCache: textureCacheRef.current,
       dummyTexture,
       outlineUnitScale,
+      isCancelled,
+      onTextureLoaded: () => requestRenderRef.current(),
     });
     contentRoot.add(primaryGroup);
 
+    let ghostGroup: THREE.Group | null = null;
+    let ghostEntries: Array<{ materialName: string; meshObj: THREE.Mesh }> = [];
     if (overlayMesh) {
-      const ghostGroup = buildGroupFromPayload(overlayMesh, {
-        wireframe: true,
-        showHeatmap: false,
-        shadingMode: 'clay',
-        showOutline: false,
-        hiddenMaterials,
-        isGhostOverlay: true,
-        textureCache: textureCacheRef.current,
-        dummyTexture,
-        outlineUnitScale,
-      });
+      const builtGhost = buildGhostOverlay(overlayMesh, toggles.hiddenMaterials);
+      ghostGroup = builtGhost.group;
+      ghostEntries = builtGhost.entries;
       contentRoot.add(ghostGroup);
     }
 
-    if (showBones) {
-      contentRoot.add(buildSkeletonGroup(mesh));
+    const bonesGroup = mesh.bones.length > 0 ? buildSkeletonGroup(mesh) : null;
+    if (bonesGroup) {
+      bonesGroup.visible = toggles.showBones;
+      contentRoot.add(bonesGroup);
     }
-    if (showRigidBodies) {
-      contentRoot.add(buildRigidBodiesGroup(mesh));
+    const rigidBodiesGroup = mesh.rigidBodies.length > 0 ? buildRigidBodiesGroup(mesh) : null;
+    if (rigidBodiesGroup) {
+      rigidBodiesGroup.visible = toggles.showRigidBodies;
+      contentRoot.add(rigidBodiesGroup);
     }
-    scene.add(contentRoot);
 
-    // Frame camera automatically in FRONT (+Z) of the converted RH model
-    const box = new THREE.Box3().setFromObject(primaryGroup);
-    const center = new THREE.Vector3(0, 9, 0);
-    const size = new THREE.Vector3(8, 16, 8);
-    if (!box.isEmpty()) {
-      box.getCenter(center);
-      box.getSize(size);
-    }
-    const maxDim = Math.max(size.x, size.y, size.z, 2);
-    modelBoundsRef.current = { center: center.clone(), maxDim };
-
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, maxDim * 35);
-    const frontPos = computePresetPosition('front', center, maxDim);
-    camera.position.copy(frontPos);
-    cameraRef.current = camera;
-
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.copy(center);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-    controls.update();
-    controlsRef.current = controls;
-
-    const handleControlChange = () => {
-      if (applyingExternalRef.current || !onCameraChange) return;
-      onCameraChange({
-        position: [camera.position.x, camera.position.y, camera.position.z],
-        target: [controls.target.x, controls.target.y, controls.target.z],
-      });
+    sceneDataRef.current = {
+      entries,
+      primaryGroup,
+      ghostEntries,
+      ghostGroup,
+      bonesGroup,
+      rigidBodiesGroup,
+      cancelTextures: () => {
+        cancelled = true;
+      },
     };
-    controls.addEventListener('change', handleControlChange);
 
-    let rafId = 0;
-    const animate = () => {
-      rafId = window.requestAnimationFrame(animate);
-      controls.update();
-      renderer.render(scene, camera);
-    };
-    animate();
+    // Frame camera automatically only when the primary mesh asset changes
+    if (lastFramedMeshRef.current !== mesh) {
+      lastFramedMeshRef.current = mesh;
+      const box = new THREE.Box3().setFromObject(primaryGroup);
+      const center = new THREE.Vector3(0, 9, 0);
+      const size = new THREE.Vector3(8, 16, 8);
+      if (!box.isEmpty()) {
+        box.getCenter(center);
+        box.getSize(size);
+      }
+      const maxDim = Math.max(size.x, size.y, size.z, 2);
+      modelBoundsRef.current = { center: center.clone(), maxDim };
 
-    const handleResize = () => {
-      if (!container) return;
-      const w = Math.max(Math.floor(container.clientWidth), 200);
-      const h = Math.max(Math.floor(container.clientHeight), 200);
-      camera.aspect = w / h;
+      camera.far = Math.max(maxDim * 35, 100);
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h, false);
-    };
-    window.addEventListener('resize', handleResize);
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => handleResize());
-      resizeObserver.observe(container);
+      const frontPos = computePresetPosition('front', center, maxDim);
+      applyingExternalRef.current = true;
+      camera.position.copy(frontPos);
+      controls.target.copy(center);
+      controls.update();
+      applyingExternalRef.current = false;
     }
+
+    requestRenderRef.current();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', handleResize);
-      if (resizeObserver) resizeObserver.disconnect();
-      controls.removeEventListener('change', handleControlChange);
-      controls.dispose();
-      disposeObject3D(contentRoot);
-      dummyTexture.dispose();
-      grid.dispose();
-      renderer.dispose();
-      cameraRef.current = null;
-      controlsRef.current = null;
+      cancelled = true;
     };
-  }, [
-    mesh,
-    overlayMesh,
-    vertexDiff,
-    wireframe,
-    showBones,
-    showRigidBodies,
-    showHeatmap,
-    shadingMode,
-    showOutline,
-    hiddenMaterials,
-  ]);
+  }, [mesh, overlayMesh, vertexDiff]);
+
+  // (c) Incremental lightweight toggle updates (no WebGL teardown, no geometry rebuild, no camera reset)
+  useEffect(() => {
+    const data = sceneDataRef.current;
+    const dummyTexture = dummyTextureRef.current;
+    if (!data || !dummyTexture) return;
+
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+
+    const hasVertexDiffMask =
+      Boolean(vertexDiff?.topologyMatched) && Array.isArray(vertexDiff?.vertexMask);
+    const effectiveHeatmap = showHeatmap && hasVertexDiffMask;
+    const nextMaterialKey = effectiveHeatmap ? 'hm' : shadingMode;
+
+    for (const entry of data.entries) {
+      const isHidden = Boolean(hiddenMaterials[entry.sub.materialName]);
+      entry.meshObj.visible = !isHidden;
+
+      if (entry.materialKey !== nextMaterialKey) {
+        const oldMat = entry.meshObj.material;
+        entry.meshObj.material = createMaterialForSubmesh(entry.sub, {
+          wireframe,
+          useHeatmap: effectiveHeatmap,
+          shadingMode,
+          textureCache: textureCacheRef.current,
+          dummyTexture,
+          isCancelled,
+          onTextureLoaded: () => requestRenderRef.current(),
+        });
+        entry.materialKey = nextMaterialKey;
+        if (Array.isArray(oldMat)) oldMat.forEach((m) => m.dispose());
+        else oldMat.dispose();
+      } else {
+        const mat = entry.meshObj.material as THREE.MeshStandardMaterial | THREE.ShaderMaterial;
+        if ('wireframe' in mat && mat.wireframe !== wireframe) {
+          mat.wireframe = wireframe;
+          mat.needsUpdate = true;
+        }
+      }
+
+      if (entry.outlineMesh) {
+        entry.outlineMesh.visible =
+          !isHidden && !effectiveHeatmap && !wireframe && shadingMode === 'mmd' && showOutline;
+      }
+    }
+
+    for (const ghost of data.ghostEntries) {
+      ghost.meshObj.visible = !hiddenMaterials[ghost.materialName];
+    }
+
+    if (data.bonesGroup) data.bonesGroup.visible = showBones;
+    if (data.rigidBodiesGroup) data.rigidBodiesGroup.visible = showRigidBodies;
+
+    requestRenderRef.current();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [wireframe, showBones, showRigidBodies, showHeatmap, shadingMode, showOutline, hiddenMaterials, vertexDiff]);
 
   // Apply quick camera preset views (正面 / 背面 / 左侧 / 右侧 / 重置)
   useEffect(() => {
@@ -815,8 +1065,9 @@ export default function ModelViewer3D({
     cameraRef.current.position.copy(nextPos);
     controlsRef.current.target.copy(center);
     controlsRef.current.update();
-    if (onCameraChange) {
-      onCameraChange({
+    requestRenderRef.current();
+    if (onCameraChangeRef.current) {
+      onCameraChangeRef.current({
         position: [nextPos.x, nextPos.y, nextPos.z],
         target: [center.x, center.y, center.z],
       });
@@ -831,6 +1082,7 @@ export default function ModelViewer3D({
     controlsRef.current.target.set(...externalCamera.target);
     controlsRef.current.update();
     applyingExternalRef.current = false;
+    requestRenderRef.current();
   }, [externalCamera]);
 
   return (

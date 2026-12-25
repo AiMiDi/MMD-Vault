@@ -1,5 +1,5 @@
 use crate::archive_reader::{
-    is_archived_file_available, ArchivedFileHandle, ResolvedChunkSlice,
+    is_archived_file_available, ArchivedFileHandle, ResolvedChunkSlice, VerifyScratch,
 };
 use crate::cas::{CasStore, StoredBlobInfo};
 use crate::db::VaultDb;
@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
-use vault_chunks::{chunk_file, ChunkCodec, ChunkStrategy, ChunkingConfig};
+use vault_chunks::{encode_raw_chunk, stream_chunk_file, ChunkCodec, ChunkError, ChunkStrategy, ChunkingConfig};
 
 /// Lock-free staged CAS artifact produced by `stage_file_with_chunking` before acquiring SQLite locks.
 #[derive(Debug, Clone)]
@@ -79,10 +79,68 @@ pub fn stage_file_with_chunking(
         }));
     }
 
-    let chunked = chunk_file(source_path, config)
-        .map_err(|e| VaultError::InvalidArgument(format!("Chunking failed: {e}")))?;
+    let mut chunk_meta_map: HashMap<String, (u64, u64, CompressionKind, std::path::PathBuf)> =
+        HashMap::new();
+    let mut unique_chunks: Vec<(String, u64, u64, CompressionKind)> = Vec::new();
 
-    match chunked.strategy {
+    let streamed = stream_chunk_file(source_path, config, |chunk_hash, raw_slice, try_zstd, zstd_level| {
+        let craw = raw_slice.len() as u64;
+        if let Some((existing_path, existing_codec, existing_stored)) =
+            cas.locate_existing_chunk(chunk_hash).map_err(|e| ChunkError::InvalidLayout(e.to_string()))?
+        {
+            unique_chunks.push((chunk_hash.to_string(), craw, existing_stored, existing_codec));
+            chunk_meta_map.insert(
+                chunk_hash.to_string(),
+                (craw, existing_stored, existing_codec, existing_path),
+            );
+            return Ok(());
+        }
+
+        // Encode single chunk, persist atomically (no per-chunk sync_all() HDD barrier storm),
+        // and immediately drop encoded payload before advancing to the next chunk.
+        let ec = encode_raw_chunk(chunk_hash.to_string(), raw_slice, try_zstd, zstd_level)?;
+        let codec = match ec.codec {
+            ChunkCodec::Zstd => CompressionKind::Zstd,
+            ChunkCodec::None => CompressionKind::None,
+        };
+        let shard_dir = cas
+            .chunk_shard_dir(chunk_hash)
+            .map_err(|e| ChunkError::InvalidLayout(e.to_string()))?;
+        fs::create_dir_all(&shard_dir)?;
+        let tmp = shard_dir.join(format!(
+            ".tmp-chunk-{}-{}.{}",
+            chunk_hash,
+            Uuid::new_v4(),
+            codec.file_ext()
+        ));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&ec.payload)?;
+            f.flush()?;
+        }
+        let final_path = cas
+            .chunk_path(chunk_hash, codec)
+            .map_err(|e| ChunkError::InvalidLayout(e.to_string()))?;
+        if !final_path.exists() {
+            if let Err(err) = fs::rename(&tmp, &final_path) {
+                let _ = fs::remove_file(&tmp);
+                if !final_path.exists() {
+                    return Err(ChunkError::Io(err));
+                }
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+        unique_chunks.push((chunk_hash.to_string(), ec.raw_size, ec.stored_size, codec));
+        chunk_meta_map.insert(
+            chunk_hash.to_string(),
+            (ec.raw_size, ec.stored_size, codec, final_path),
+        );
+        Ok(())
+    })
+    .map_err(|e| VaultError::InvalidArgument(format!("Chunking failed: {e}")))?;
+
+    match streamed.strategy {
         ChunkStrategy::WholeFileRaw | ChunkStrategy::WholeFileZstd => {
             let stored = cas.put_file(source_path)?;
             Ok(StagedM3File::WholeBlob(stored))
@@ -90,69 +148,9 @@ pub fn stage_file_with_chunking(
         ChunkStrategy::ZstdFrameSplitter
         | ChunkStrategy::FastCdcZstd
         | ChunkStrategy::VmdFormatAware => {
-            let mut chunk_meta_map: HashMap<String, (u64, u64, CompressionKind, std::path::PathBuf)> =
-                HashMap::with_capacity(chunked.unique_chunks.len());
-            let mut unique_chunks = Vec::with_capacity(chunked.unique_chunks.len());
-
-            for ec in &chunked.unique_chunks {
-                let codec = match ec.codec {
-                    ChunkCodec::Zstd => CompressionKind::Zstd,
-                    ChunkCodec::None => CompressionKind::None,
-                };
-                if let Some((existing_path, existing_codec, existing_stored)) =
-                    cas.locate_existing_chunk(&ec.chunk_hash)?
-                {
-                    unique_chunks.push((
-                        ec.chunk_hash.clone(),
-                        ec.raw_size,
-                        existing_stored,
-                        existing_codec,
-                    ));
-                    chunk_meta_map.insert(
-                        ec.chunk_hash.clone(),
-                        (ec.raw_size, existing_stored, existing_codec, existing_path),
-                    );
-                } else {
-                    let shard_dir = cas.chunk_shard_dir(&ec.chunk_hash)?;
-                    fs::create_dir_all(&shard_dir)?;
-                    let tmp = shard_dir.join(format!(
-                        ".tmp-chunk-{}-{}.{}",
-                        ec.chunk_hash,
-                        Uuid::new_v4(),
-                        codec.file_ext()
-                    ));
-                    {
-                        let mut f = File::create(&tmp)?;
-                        f.write_all(&ec.payload)?;
-                        f.sync_all()?;
-                    }
-                    let final_path = cas.chunk_path(&ec.chunk_hash, codec)?;
-                    if !final_path.exists() {
-                        if let Err(err) = fs::rename(&tmp, &final_path) {
-                            let _ = fs::remove_file(&tmp);
-                            if !final_path.exists() {
-                                return Err(VaultError::Io(err));
-                            }
-                        }
-                    } else {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                    unique_chunks.push((
-                        ec.chunk_hash.clone(),
-                        ec.raw_size,
-                        ec.stored_size,
-                        codec,
-                    ));
-                    chunk_meta_map.insert(
-                        ec.chunk_hash.clone(),
-                        (ec.raw_size, ec.stored_size, codec, final_path),
-                    );
-                }
-            }
-
-            let mut layout_chunks = Vec::with_capacity(chunked.refs.len());
-            let mut resolved_slices = Vec::with_capacity(chunked.refs.len());
-            for r in &chunked.refs {
+            let mut layout_chunks = Vec::with_capacity(streamed.refs.len());
+            let mut resolved_slices = Vec::with_capacity(streamed.refs.len());
+            for r in &streamed.refs {
                 let (craw, cstored, codec, path) =
                     chunk_meta_map
                         .get(&r.chunk_hash)
@@ -179,25 +177,25 @@ pub fn stage_file_with_chunking(
                 });
             }
 
-            // Verify byte-exact reconstruction BLAKE3 completely lock-free!
+            // Single-pass byte-exact reconstruction BLAKE3 verification completely lock-free!
             let handle = ArchivedFileHandle::from_resolved_chunks(
-                chunked.file_hash.clone(),
-                chunked.raw_size,
+                streamed.file_hash.clone(),
+                streamed.raw_size,
                 resolved_slices,
             );
-            let mut sink = std::io::sink();
-            let (reconstructed_len, reconstructed_hash) = handle.stream_to_writer(&mut sink)?;
-            if reconstructed_len != chunked.raw_size || reconstructed_hash != chunked.file_hash {
+            let mut scratch = VerifyScratch::new();
+            let (reconstructed_len, reconstructed_hash) = handle.verify_with_scratch(&mut scratch)?;
+            if reconstructed_len != streamed.raw_size || reconstructed_hash != streamed.file_hash {
                 return Err(VaultError::IntegrityMismatch {
-                    hash: chunked.file_hash,
+                    hash: streamed.file_hash,
                     actual: reconstructed_hash,
                 });
             }
 
             Ok(StagedM3File::Chunked {
-                file_hash: chunked.file_hash,
-                raw_size: chunked.raw_size,
-                algorithm_id: chunked.algorithm_id,
+                file_hash: streamed.file_hash,
+                raw_size: streamed.raw_size,
+                algorithm_id: streamed.algorithm_id,
                 unique_chunks,
                 layout_chunks,
             })

@@ -208,6 +208,7 @@ function VariantThumbnail({
             alt={`${variant.name} 预览图 ${idx + 1}`}
             title="双击查看大图"
             loading="lazy"
+            decoding="async"
             onLoad={kind === 'scene' ? e => fitScene(e.currentTarget) : undefined}
             onError={() => setFailedUrls((prev) => ({ ...prev, [url]: true }))}
             className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-200 ${
@@ -347,7 +348,10 @@ export function ModelGrid({
     }
   };
 
-  const categoryById = new Map(categories.map((c) => [c.id, c]));
+  const categoryById = useMemo(
+    () => new Map(categories.map((c) => [c.id, c])),
+    [categories],
+  );
   const sizeValue = cardSize === 'compact' ? 0 : cardSize === 'medium' ? 1 : 2;
 
   return (
@@ -485,7 +489,7 @@ export function ModelGrid({
       </div>
 
       {/* Grid Content or Empty State */}
-      <div className="mv-scroll flex-1 overflow-y-auto p-4" key={breadcrumb.join('/') + sortKey}>
+      <div className="mv-scroll flex-1 overflow-y-auto p-4">
         {variants.length === 0 ? (
           <div className="h-full min-h-[340px] flex items-center justify-center">
             <div className="max-w-md w-full rounded-2xl bg-[#14171D] border border-[#242A36] p-7 text-center space-y-4 shadow-xl">
@@ -564,7 +568,7 @@ export function ModelGrid({
                     }
                   }}
                   onClick={() => onSelectVariant(variant)}
-                  className={`group rounded-xl overflow-hidden bg-[#171B22] border transition-all duration-150 cursor-pointer flex flex-col ${
+                  className={`mv-grid-card group rounded-xl overflow-hidden bg-[#171B22] border transition-all duration-150 cursor-pointer flex flex-col ${
                     selected
                       ? 'border-[#4F8CFF] ring-2 ring-[#4F8CFF]/25 bg-[#1B2230] shadow-[0_8px_24px_rgba(0,0,0,0.45)]'
                       : 'border-[#242A36] hover:border-[#374156] hover:bg-[#1B202A]'

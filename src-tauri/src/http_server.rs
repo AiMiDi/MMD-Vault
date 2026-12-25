@@ -12,7 +12,7 @@ use crate::auth_http::{
     handle_auth_revoke_api_token, handle_auth_revoke_other_sessions, handle_auth_rotate_api_token,
     handle_auth_setup, handle_auth_status, vault_auth_middleware,
 };
-use crate::image_meta::content_type_for_path;
+use crate::image_meta::{content_type_for_path, sniff_content_type};
 use crate::service::{ApiError, AppState};
 use crate::sync_client;
 use crate::v2_airef::ResolveAiRefRequest;
@@ -23,7 +23,7 @@ use crate::v2_branch_compose::{
     ExecuteBranchSyncRequest, PreviewBranchSyncRequest, PropagateBranchSyncRequest,
 };
 use crate::v2_downloads::{
-    build_content_disposition, parse_http_byte_range, read_file_slice, DownloadPlanRequest,
+    build_content_disposition, parse_http_byte_range, DownloadPlanRequest,
     ExecuteDownloadRequest, ExecuteRestoreV2Request, ParsedRange, RestorePlanRequest,
 };
 use crate::v2_m4l::CompatibilityPreviewRequest;
@@ -42,20 +42,65 @@ use crate::v2_workspace_service::{
     OutboxSyncHttpRequest, SyncFinalizeRequest, SyncPrepareRequest, WorkspaceActionPlanHttpRequest,
     WorkspaceApplyHttpRequest, WorkspaceSubmitHttpRequest,
 };
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use futures_core::Stream;
 use serde::Deserialize;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use vault_core::{AppSettings, MergeCommitInput, SyncReceiveVersionPayload};
+
+/// Skips gzip compression for already-compressed or binary streaming MIME types while
+/// allowing JS/CSS/HTML/JSON/WASM to be compressed via `DefaultPredicate`.
+#[derive(Clone, Default)]
+struct VaultCompressionPredicate {
+    inner: DefaultPredicate,
+}
+
+impl Predicate for VaultCompressionPredicate {
+    fn should_compress<B: axum::body::HttpBody>(&self, response: &axum::http::Response<B>) -> bool {
+        if let Some(ct) = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let mime = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+            if mime.starts_with("video/")
+                || mime.starts_with("audio/")
+                || matches!(
+                    mime.as_str(),
+                    "application/octet-stream"
+                        | "application/zip"
+                        | "application/zstd"
+                        | "application/x-zstd"
+                        | "application/gzip"
+                )
+            {
+                return false;
+            }
+        }
+        self.inner.should_compress(response)
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 pub const DEFAULT_API_PORT: u16 = 17420;
@@ -388,15 +433,17 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .with_state(state)
         .layer(cors);
 
+    let compression = CompressionLayer::new().compress_when(VaultCompressionPredicate::default());
+
     if let Some(dir) = static_dir {
         if dir.is_dir() {
             let index = dir.join("index.html");
             let serve_dir = ServeDir::new(&dir).not_found_service(ServeFile::new(index));
-            return api.fallback_service(serve_dir);
+            return api.fallback_service(serve_dir).layer(compression);
         }
     }
 
-    api
+    api.layer(compression)
 }
 
 pub async fn serve_http_api(
@@ -564,16 +611,38 @@ async fn handle_raw_file(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RawFileQuery>,
 ) -> Result<Response, ApiError> {
-    let (bytes, mime) = run_blocking(move || state.read_raw_file(&query.path)).await?;
+    let (file, file_len, mime) = run_blocking(move || {
+        let (path, len, ext_mime) = state.resolve_raw_file_path(&query.path)?;
+        let mut f = std::fs::File::open(&path).map_err(|e| ApiError::internal(e.to_string()))?;
+        let mime = if ext_mime == "application/octet-stream" && len > 0 {
+            let mut head = [0u8; 32];
+            let n = f
+                .read(&mut head[..(len.min(32) as usize)])
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            sniff_content_type(&head[..n])
+        } else {
+            ext_mime
+        };
+        Ok((f, len, mime))
+    })
+    .await?;
+    let body = body_from_blocking_reader(file);
     Ok((
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&file_len.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
             (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, max-age=300"),
             ),
         ],
-        bytes,
+        body,
     )
         .into_response())
 }
@@ -582,16 +651,43 @@ async fn handle_blob_raw(
     State(state): State<Arc<AppState>>,
     AxumPath(hash): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let (bytes, mime) = run_blocking(move || state.read_blob_raw(&hash)).await?;
+    let hash_lower = hash.trim().to_ascii_lowercase();
+    let etag = format!("\"{hash_lower}\"");
+    let (reader, total_len, mime) = run_blocking(move || {
+        let handle = state.open_blob_handle(&hash_lower)?;
+        let mime = if handle.raw_size > 0 {
+            let end = (handle.raw_size - 1).min(31);
+            handle
+                .read_range(0, end)
+                .map(|head| sniff_content_type(&head))
+                .unwrap_or("application/octet-stream")
+        } else {
+            "application/octet-stream"
+        };
+        let total = handle.raw_size;
+        let reader = handle.open_stream_reader().map_err(ApiError::from)?;
+        Ok((reader, total, mime))
+    })
+    .await?;
+    let body = body_from_blocking_reader(reader);
     Ok((
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&total_len.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+            ),
             (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=31536000, immutable"),
             ),
         ],
-        bytes,
+        body,
     )
         .into_response())
 }
@@ -608,11 +704,84 @@ async fn handle_put_blob(
     State(state): State<Arc<AppState>>,
     AxumPath(hash): AxumPath<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
+    let precompressed_zstd = match codec.as_deref().map(|c| c.trim().to_ascii_lowercase()).as_deref()
+    {
+        Some("zstd") => true,
+        Some("") | Some("none") | Some("raw") | None => false,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported X-Vault-Codec '{other}' (expected 'zstd' or 'none')"
+            )));
+        }
+    };
+
+    // Stream request body frames to a temp file inside `cas.staging_dir()` via a bounded
+    // channel (~1 MiB peak RAM even for multi-GB uploads!) and clean up automatically on drop.
+    let staging_dir = {
+        let s = Arc::clone(&state);
+        run_blocking(move || Ok(s.cas_snapshot()?.staging_dir())).await?
+    };
+    let tmp_path = staging_dir.join(format!(".tmp-upload-blob-{}.part", uuid::Uuid::new_v4()));
+    let tmp_guard = Arc::new(TempFileGuard(tmp_path.clone()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let writer_path = tmp_path.clone();
+    let writer_guard = Arc::clone(&tmp_guard);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = writer_guard;
+        if let Some(parent) = writer_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        let file = std::fs::File::create(&writer_path)
+            .map_err(|e| ApiError::internal(format!("Create upload temp file failed: {e}")))?;
+        let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+        while let Some(chunk) = rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| ApiError::internal(format!("Write upload temp file failed: {e}")))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Flush upload temp file failed: {e}")))?;
+        Ok(())
+    });
+
+    let mut stream = std::pin::pin!(body.into_data_stream());
+    let mut stream_err: Option<ApiError> = None;
+    while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match next {
+            Ok(chunk) => {
+                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                stream_err = Some(ApiError::bad_request(format!(
+                    "Upload body stream error: {err}"
+                )));
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| ApiError::internal(format!("Upload writer task join error: {e}")))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    writer_res?;
+
     let res = run_blocking(move || {
-        state.put_verified_blob_with_codec(&hash, &body, codec.as_deref(), expected_raw_size)
+        state.put_verified_blob_file_with_codec(
+            &hash,
+            &tmp_path,
+            precompressed_zstd,
+            expected_raw_size,
+        )
     })
     .await?;
     Ok(Json(res))
@@ -869,10 +1038,14 @@ async fn handle_v2_commit_file_content(
             start,
             end_inclusive,
         } => {
-            let slice = run_blocking(move || {
-                handle.read_range(start, end_inclusive).map_err(ApiError::from)
+            let part_len = end_inclusive - start + 1;
+            let reader = run_blocking(move || {
+                handle
+                    .open_range_reader(start, end_inclusive)
+                    .map_err(ApiError::from)
             })
             .await?;
+            let body = body_from_blocking_reader(reader);
             let content_range = format!("bytes {start}-{end_inclusive}/{total_len}");
             Ok((
                 StatusCode::PARTIAL_CONTENT,
@@ -886,7 +1059,7 @@ async fn handle_v2_commit_file_content(
                     ),
                     (
                         header::CONTENT_LENGTH,
-                        HeaderValue::from_str(&slice.len().to_string())
+                        HeaderValue::from_str(&part_len.to_string())
                             .unwrap_or_else(|_| HeaderValue::from_static("0")),
                     ),
                     (
@@ -904,7 +1077,7 @@ async fn handle_v2_commit_file_content(
                         HeaderValue::from_static("public, max-age=31536000, immutable"),
                     ),
                 ],
-                slice,
+                body,
             )
                 .into_response())
         }
@@ -994,7 +1167,16 @@ async fn handle_v2_download_content(
             end_inclusive,
         } => {
             let p = art.file_path.clone();
-            let slice = run_blocking(move || read_file_slice(&p, start, end_inclusive)).await?;
+            let part_len = end_inclusive - start + 1;
+            let reader = run_blocking(move || {
+                let mut file =
+                    std::fs::File::open(p).map_err(|e| ApiError::internal(e.to_string()))?;
+                file.seek(SeekFrom::Start(start))
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(file.take(part_len))
+            })
+            .await?;
+            let body = body_from_blocking_reader(reader);
             let content_range = format!("bytes {start}-{end_inclusive}/{total_len}");
             Ok((
                 StatusCode::PARTIAL_CONTENT,
@@ -1008,7 +1190,7 @@ async fn handle_v2_download_content(
                     ),
                     (
                         header::CONTENT_LENGTH,
-                        HeaderValue::from_str(&slice.len().to_string())
+                        HeaderValue::from_str(&part_len.to_string())
                             .unwrap_or_else(|_| HeaderValue::from_static("0")),
                     ),
                     (
@@ -1022,7 +1204,7 @@ async fn handle_v2_download_content(
                             .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
                     ),
                 ],
-                slice,
+                body,
             )
                 .into_response())
         }
@@ -1123,7 +1305,8 @@ async fn handle_v2_get_chunk(
     AxumPath(hash): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let etag = format!("\"{}\"", hash.trim().to_ascii_lowercase());
-    let bytes = run_blocking(move || state.read_chunk_raw_v2(&hash)).await?;
+    let reader = run_blocking(move || state.open_chunk_stream_reader_v2(&hash)).await?;
+    let body = body_from_blocking_reader(reader);
     Ok((
         [
             (
@@ -1139,7 +1322,7 @@ async fn handle_v2_get_chunk(
                 HeaderValue::from_static("public, max-age=31536000, immutable"),
             ),
         ],
-        bytes,
+        body,
     )
         .into_response())
 }

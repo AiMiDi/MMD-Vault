@@ -13,7 +13,8 @@ use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
     AppSettings, CommitEntrySource, DependencyRecord, FileRole, PartOccurrenceRecord,
-    PartWardrobeItem, SynthesizedCommitEntry, UpdatePartBindingInput, VaultEngine, VersionFile,
+    PartWardrobeFilter, PartWardrobeItem, SynthesizedCommitEntry, UpdatePartBindingInput,
+    VaultEngine, VersionFile,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -328,12 +329,14 @@ pub fn index_parts_v2(
     }
 
     let id_set: HashSet<&str> = indexed_ids.iter().map(String::as_str).collect();
-    let all_items = engine
-        .db()
-        .list_parts_wardrobe(None, None, None, None, None, true)?;
+    let all_items = engine.db().list_parts_wardrobe_filtered(&PartWardrobeFilter {
+        commit_id: Some(&req.commit_id),
+        include_excluded: true,
+        ..Default::default()
+    })?;
     let parts: Vec<PartWardrobeItem> = all_items
         .into_iter()
-        .filter(|p| p.commit_id == req.commit_id && id_set.contains(p.id.as_str()))
+        .filter(|p| id_set.contains(p.id.as_str()))
         .collect();
 
     Ok(IndexPartsResponse {
@@ -350,14 +353,16 @@ pub fn search_parts_v2(
     engine: &VaultEngine,
     query: SearchPartsQuery,
 ) -> Result<Vec<PartWardrobeItem>, ApiError> {
-    Ok(engine.db().list_parts_wardrobe(
-        query.q.as_deref(),
-        query.slot.as_deref(),
-        query.character.as_deref(),
-        query.format.as_deref(),
-        query.level.as_deref(),
-        query.include_excluded,
-    )?)
+    let filter = PartWardrobeFilter {
+        query: query.q.as_deref(),
+        slot_filter: query.slot.as_deref(),
+        character_filter: query.character.as_deref(),
+        format_filter: query.format.as_deref(),
+        level_filter: query.level.as_deref(),
+        include_excluded: query.include_excluded,
+        ..Default::default()
+    };
+    Ok(engine.db().list_parts_wardrobe_filtered(&filter)?)
 }
 
 pub fn update_part_binding_v2(
