@@ -7537,7 +7537,13 @@ mod tests {
         let model_dir = ws.join("TestChar_Base_PMX");
         fs::create_dir_all(&model_dir).unwrap();
 
-        let src_pmx = build_two_material_pmx("body.png", "hair.png");
+        let mut source = scanner_pmx::pmx_codec::parse_full_pmx_bytes(
+            &build_two_material_pmx("body.png", "hair.png"),
+        )
+        .unwrap();
+        // Listed but not used by a material, unlike an ordinary loose sidecar.
+        source.textures.push("hair_flow.png".into());
+        let src_pmx = scanner_pmx::pmx_codec::write_full_pmx_bytes(&source).unwrap();
         let src_pmx_blake3 = vault_core::CasStore::hash_bytes(&src_pmx);
         fs::write(model_dir.join("model.pmx"), &src_pmx).unwrap();
         fs::write(model_dir.join("body.png"), minimal_png_bytes(4, 4)).unwrap();
@@ -7633,10 +7639,7 @@ mod tests {
                     "schemaVersion": 1,
                     "mode": "exact_restore",
                     "baseSlot": "body",
-                    "strictExactRestore": true,
-                    "pmx": {
-                        "extraAssetPaths": ["hair_flow.png"]
-                    }
+                    "strictExactRestore": true
                 }
             })),
         )

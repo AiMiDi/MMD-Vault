@@ -523,8 +523,21 @@ pub fn extract_part_v2(
         }
 
         let mut doc_ref_tex_ci: HashSet<String> = HashSet::new();
-        for t in doc.referenced_textures() {
-            let norm = normalize_pmx_rel_path(&t);
+        // Only material-bound textures are taken along by extract_pmx_part.
+        // An entry can exist in the PMX texture table without any material
+        // referencing it. Keep those files in the sidecar pool as well.
+        let used_indices = doc.materials.iter().flat_map(|m| {
+            [
+                m.texture_index,
+                m.sphere_texture_index,
+                if m.toon_is_internal { -1 } else { m.toon_index },
+            ]
+        });
+        for idx in used_indices.filter(|&idx| idx >= 0) {
+            let Some(t) = doc.textures.get(idx as usize) else {
+                continue;
+            };
+            let norm = normalize_pmx_rel_path(t);
             doc_ref_tex_ci.insert(norm.to_ascii_lowercase());
             if !pmx_parent.is_empty() {
                 doc_ref_tex_ci.insert(
