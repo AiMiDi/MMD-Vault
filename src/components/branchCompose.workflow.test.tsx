@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { BranchGraph } from './BranchGraph';
+import ModelViewer3D from './ModelViewer3D';
 import { OutfitBuilderView } from './OutfitBuilderView';
 import { PartsWardrobeView, type IndexableCommitOption } from './PartsWardrobeView';
 import { VersionInspector } from './VersionInspector';
 import { BranchSyncModal } from './modals/BranchSyncModal';
 import { CreateBranchModal } from './modals/CreateBranchModal';
+import { Preview3DModal } from './modals/Preview3DModal';
 import { SnapshotModal } from './modals/SnapshotModal';
 import { buildDemoParts, buildDemoSavedAssemblies } from '../data/wave3DemoData';
 import { buildOutfitDerivedBranchInput } from '../utils/branchCompose';
@@ -14,6 +16,7 @@ import type {
   BranchCompositionSummary,
   BranchSyncPreviewResponse,
   BranchSyncResult,
+  CommitPreviewSourcesResponse,
   DependentBranchSummary,
   GraphCommitNode,
   PartItem,
@@ -407,8 +410,8 @@ describe('Parts-Driven Composable Branches & Auto-Propagation UI Workflows', () 
       />,
     );
 
-    // Switch to 部件派生分支 mode
-    fireEvent.click(screen.getByRole('button', { name: '部件派生分支' }));
+    // Switch to BL/MD 部件派生分支 mode
+    fireEvent.click(screen.getByRole('button', { name: 'BL/MD 部件派生分支' }));
 
     // Enter hierarchical slash branch name
     fireEvent.change(screen.getByPlaceholderText(/hair\/披发/), {
@@ -1205,5 +1208,528 @@ describe('Parts-Driven Composable Branches & Auto-Propagation UI Workflows', () 
       expect(screen.getByRole('alert')).toHaveTextContent('派生深度超过 8 层');
     });
     expect(onCloseCreate).not.toHaveBeenCalled();
+  });
+
+  it('3-mode CreateBranchModal creates PMX export_shadow branch with autoSync forced false', async () => {
+    const onSubmitComposed = vi.fn().mockResolvedValue(undefined);
+    render(
+      <CreateBranchModal
+        open={true}
+        onClose={vi.fn()}
+        assetId="asset-base"
+        assetName="基础素体"
+        baseCommit={COMMITS[1]}
+        existingNames={['main']}
+        availableBaseBranches={['main']}
+        sourceAssets={[
+          { assetId: 'asset-bl-src', name: '源 BL 工程', branches: ['main', 'exp/rig'] },
+        ]}
+        submitting={false}
+        onSubmit={vi.fn()}
+        onSubmitComposed={onSubmitComposed}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'PMX 导出影子分支' }));
+    expect(screen.getByTestId('create-shadow-notice')).toHaveTextContent('永不自动覆盖');
+
+    fireEvent.change(screen.getByLabelText('上游 BL/MD 源资产'), {
+      target: { value: 'asset-bl-src' },
+    });
+    fireEvent.change(screen.getByLabelText('上游源分支'), {
+      target: { value: 'exp/rig' },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/pmx\/main/), {
+      target: { value: 'pmx/pe-tuned' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建 PMX 导出影子分支' }));
+
+    await waitFor(() => {
+      expect(onSubmitComposed).toHaveBeenCalledTimes(1);
+    });
+    expect(onSubmitComposed.mock.calls[0][0]).toMatchObject({
+      branchName: 'pmx/pe-tuned',
+      baseAssetId: 'asset-bl-src',
+      baseBranchName: 'exp/rig',
+      branchRole: 'export_shadow',
+      autoSync: false,
+      runInitialSync: false,
+      slots: [],
+    });
+  });
+
+  it('VersionInspector, BranchSyncModal, and SnapshotModal enforce export_shadow safety & GLB preview flag', async () => {
+    const shadowComp: BranchCompositionSummary = {
+      ...DERIVED_COMP_OUTDATED,
+      id: 'comp-shadow-1',
+      branchName: 'pmx/main',
+      branchHeadCommitId: 'c-hair-sync',
+      branchRole: 'export_shadow',
+      autoSync: false,
+      driftStatus: 'base_updated',
+    };
+    const shadowGraph: AssetGraphResponse = {
+      ...SAMPLE_GRAPH,
+      commits: SAMPLE_GRAPH.commits.map((c) =>
+        c.id === 'c-hair-sync'
+          ? { ...c, branchName: 'pmx/main', branches: ['pmx/main'] }
+          : c,
+      ),
+      refs: [
+        ...SAMPLE_GRAPH.refs,
+        {
+          assetId: 'asset-base',
+          kind: 'branch',
+          name: 'pmx/main',
+          targetVersionId: 'c-hair-sync',
+          generation: 1,
+          isProtected: false,
+          createdAt: BASE_VARIANT.createdAt,
+          updatedAt: BASE_VARIANT.updatedAt,
+        },
+      ],
+      branchCompositions: [shadowComp],
+      dependentBranches: [
+        ...DEPENDENT_BRANCHES,
+        {
+          compositionId: 'comp-shadow-1',
+          assetId: 'asset-base',
+          assetName: '基础素体',
+          branchName: 'pmx/main',
+          branchHeadCommitId: 'c-hair-sync',
+          branchHeadLabel: 'v1.2',
+          baseAssetId: 'asset-base',
+          baseBranchName: 'main',
+          composeMode: 'file_overlay',
+          branchRole: 'export_shadow',
+          autoSync: false,
+          driftStatus: 'base_updated',
+          outdatedSlots: [],
+          slotCount: 0,
+          isCrossAsset: false,
+        },
+      ],
+    };
+
+    const onMarkShadowSynced = vi.fn();
+    const onOpenSnapshotForShadow = vi.fn();
+    const { rerender } = render(
+      <VersionInspector
+        variant={BASE_VARIANT}
+        detail={SAMPLE_DETAIL}
+        graph={shadowGraph}
+        v2Enabled={true}
+        loading={false}
+        selectedVersionId="c-hair-sync"
+        onSelectVersion={vi.fn()}
+        compareSelection={[]}
+        onToggleCompareSelection={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onOpenCompare={vi.fn()}
+        onOpenRestore={vi.fn()}
+        onOpenCreateBranch={vi.fn()}
+        onOpenDownload={vi.fn()}
+        onOpenMerge={vi.fn()}
+        onToggleRelease={vi.fn()}
+        onImportSavePoints={vi.fn()}
+        importingSavePoints={false}
+        nasConfigured={false}
+        pushingToNas={false}
+        onPushToNas={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onCopyPath={vi.fn()}
+        onOpenBranchSync={vi.fn()}
+        onMarkShadowSynced={onMarkShadowSynced}
+        onOpenSnapshotForShadow={onOpenSnapshotForShadow}
+      />,
+    );
+
+    const shadowBanner = screen.getByTestId('inspector-shadow-banner');
+    expect(shadowBanner).toHaveTextContent('源工程已更新·待重导 PMX');
+    expect(screen.queryByRole('button', { name: '同步素体' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '预览同步' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('mark-shadow-synced-btn'));
+    expect(onMarkShadowSynced).toHaveBeenCalledWith(shadowComp);
+
+    fireEvent.click(screen.getByTestId('shadow-snapshot-align-btn'));
+    expect(onOpenSnapshotForShadow).toHaveBeenCalledWith(shadowComp);
+
+    // On source branch main, linked PMX shadow strip is separated from auto-sync dependents
+    rerender(
+      <VersionInspector
+        variant={BASE_VARIANT}
+        detail={SAMPLE_DETAIL}
+        graph={shadowGraph}
+        v2Enabled={true}
+        loading={false}
+        selectedVersionId="c-main-v2"
+        onSelectVersion={vi.fn()}
+        compareSelection={[]}
+        onToggleCompareSelection={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onOpenCompare={vi.fn()}
+        onOpenRestore={vi.fn()}
+        onOpenCreateBranch={vi.fn()}
+        onOpenDownload={vi.fn()}
+        onOpenMerge={vi.fn()}
+        onToggleRelease={vi.fn()}
+        onImportSavePoints={vi.fn()}
+        importingSavePoints={false}
+        nasConfigured={false}
+        pushingToNas={false}
+        onPushToNas={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onCopyPath={vi.fn()}
+        onOpenBranchSync={vi.fn()}
+        onPropagateBranch={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('inspector-linked-shadows-strip')).toHaveTextContent('pmx/main');
+    expect(screen.getByTestId('inspector-dependents-strip')).toHaveTextContent('2 个派生分支');
+    expect(screen.getByTestId('inspector-dependents-strip')).toHaveTextContent('1 个待同步');
+
+    // BranchSyncModal guards export_shadow
+    const { unmount: unmountSync } = render(
+      <BranchSyncModal
+        open={true}
+        initialTab="sync"
+        onClose={vi.fn()}
+        assetId="asset-base"
+        assetName="基础素体"
+        composition={shadowComp}
+        availableBaseBranches={['main', 'pmx/main']}
+        parts={SAMPLE_PARTS}
+        onPreviewSync={vi.fn()}
+        onExecuteSync={vi.fn()}
+        onSaveComposition={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('branch-sync-shadow-guard')).toHaveTextContent('禁止自动覆盖');
+    expect(screen.getByRole('button', { name: '同步预览与冲突解决' })).toBeDisabled();
+    expect(screen.getByLabelText(/自动同步已锁定关闭/)).toBeDisabled();
+    expect(screen.getByLabelText(/自动同步已锁定关闭/)).not.toBeChecked();
+    unmountSync();
+
+    // SnapshotModal defaults markShadowSynced to false and supports generateGlbPreview
+    const onSnapSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SnapshotModal
+        open={true}
+        onClose={vi.fn()}
+        variant={BASE_VARIANT}
+        detail={SAMPLE_DETAIL}
+        branchCompositions={[shadowComp]}
+        defaultBranchName="pmx/main"
+        canGenerateGlbPreview={true}
+        submitting={false}
+        nasConfigured={false}
+        defaultAutoPushToNas={false}
+        onSubmit={onSnapSubmit}
+      />,
+    );
+    const alignBanner = screen.getByTestId('snapshot-shadow-align-banner');
+    const alignCheckbox = within(alignBanner).getByRole('checkbox');
+    expect(alignCheckbox).not.toBeChecked();
+
+    const glbToggle = within(screen.getByTestId('snapshot-generate-glb-toggle')).getByRole(
+      'checkbox',
+    );
+    fireEvent.click(glbToggle);
+    fireEvent.click(screen.getByRole('button', { name: '创建版本快照' }));
+
+    await waitFor(() => {
+      expect(onSnapSubmit).toHaveBeenCalledTimes(1);
+    });
+    expect(onSnapSubmit.mock.calls[0][0]).toMatchObject({
+      branchName: 'pmx/main',
+      markShadowSynced: false,
+      generateGlbPreview: true,
+    });
+  });
+
+  it('Preview3DModal renders headless-safe source switcher, desktop generate GLB CTA, and NAS prompt with shadow jump', async () => {
+    const baseSources: CommitPreviewSourcesResponse = {
+      commitId: 'c-bl-1',
+      assetId: 'asset-bl',
+      branchName: 'main',
+      versionLabel: 'v1.2',
+      canGenerateGlbOnServer: true,
+      pmxFiles: [],
+      blendFiles: [
+        {
+          fileId: 'f-bl-1',
+          relPath: 'model.blend',
+          fileName: 'model.blend',
+          blake3Hash: 'a'.repeat(64),
+          rawSize: 20_000_000,
+          isPrimary: true,
+          availableInVault: true,
+          glbPreview: null,
+        },
+      ],
+      linkedShadows: [
+        {
+          compositionId: 'comp-sh-1',
+          assetId: 'asset-pmx',
+          assetName: '大凤 PMX',
+          branchName: 'pmx/main',
+          shadowCommitId: 'c-pmx-1',
+          shadowVersionLabel: 'v1.1',
+          driftStatus: 'base_updated',
+          lastSyncedBaseCommitId: 'c-bl-0',
+          lastSyncedBaseLabel: 'v1.1',
+          isSyncedToThisCommit: false,
+          hasPmx: true,
+          primaryPmxFileId: 'f-pmx-1',
+          primaryPmxFileName: 'model.pmx',
+        },
+      ],
+      upstreamSource: null,
+    };
+
+    const onGenerateGlb = vi.fn().mockResolvedValue(undefined);
+    const onSelectSourceTab = vi.fn();
+
+    const { rerender } = render(
+      <Preview3DModal
+        open={true}
+        onClose={vi.fn()}
+        titleSubtitle="源 BL 工程 · v1.2"
+        data={null}
+        loading={false}
+        error={null}
+        previewSources={baseSources}
+        activeSourceTab="blend_glb"
+        onSelectSourceTab={onSelectSourceTab}
+        onGenerateGlb={onGenerateGlb}
+      />,
+    );
+
+    expect(screen.getByTestId('preview3d-source-switcher')).toBeInTheDocument();
+    expect(screen.getByTestId('source-tab-blend-glb')).toHaveTextContent('源 BL (GLB)');
+    expect(screen.getByTestId('source-tab-linked-shadow')).toHaveTextContent('关联 PMX 影子');
+
+    // Desktop offers 1-click generate GLB
+    fireEvent.click(screen.getByTestId('generate-blend-glb-btn'));
+    expect(onGenerateGlb).toHaveBeenCalledWith('c-bl-1', 'f-bl-1');
+
+    // Headless NAS hides generate button, shows Windows client hint, and lets user switch to linked PMX shadow
+    rerender(
+      <Preview3DModal
+        open={true}
+        onClose={vi.fn()}
+        titleSubtitle="源 BL 工程 · v1.2"
+        data={null}
+        loading={false}
+        error={null}
+        previewSources={{ ...baseSources, canGenerateGlbOnServer: false }}
+        activeSourceTab="blend_glb"
+        onSelectSourceTab={onSelectSourceTab}
+        onGenerateGlb={onGenerateGlb}
+      />,
+    );
+
+    expect(screen.queryByTestId('generate-blend-glb-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('preview3d-glb-missing-card')).toHaveTextContent(
+      '请在 Windows 客户端生成并推送 GLB 预览',
+    );
+    fireEvent.click(screen.getByTestId('switch-to-shadow-from-missing-glb'));
+    expect(onSelectSourceTab).toHaveBeenCalledWith('linked_shadow', baseSources.linkedShadows[0]);
+  });
+
+  it('regression: cross-asset main shadow binding, BranchSyncModal main->main, ModelViewer3D persistent container, and Preview3DModal GLB footer', async () => {
+    // 1. CreateBranchModal allows binding existing cross-asset PMX `main` AND loads remote upstream branches
+    const onSubmitComposed = vi.fn().mockResolvedValue(undefined);
+    const onLoadSourceBranches = vi.fn().mockResolvedValue(['main', 'exp/rig-v2']);
+    const { unmount: unmountCreate } = render(
+      <CreateBranchModal
+        open={true}
+        onClose={vi.fn()}
+        assetId="asset-pmx"
+        assetName="大凤 PMX"
+        baseCommit={COMMITS[1]}
+        existingNames={['main']}
+        availableBaseBranches={['main']}
+        sourceAssets={[{ assetId: 'asset-bl-src', name: '源 BL 工程', branches: ['main'] }]}
+        onLoadSourceBranches={onLoadSourceBranches}
+        submitting={false}
+        onSubmit={vi.fn()}
+        onSubmitComposed={onSubmitComposed}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'PMX 导出影子分支' }));
+    fireEvent.change(screen.getByLabelText('上游 BL/MD 源资产'), {
+      target: { value: 'asset-bl-src' },
+    });
+    await waitFor(() => {
+      expect(onLoadSourceBranches).toHaveBeenCalledWith('asset-bl-src');
+      expect(screen.getByRole('option', { name: 'exp/rig-v2' })).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText('上游源分支'), {
+      target: { value: 'exp/rig-v2' },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/pmx\/main/), {
+      target: { value: 'main' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建 PMX 导出影子分支' }));
+
+    await waitFor(() => {
+      expect(onSubmitComposed).toHaveBeenCalledTimes(1);
+    });
+    expect(onSubmitComposed.mock.calls[0][0]).toMatchObject({
+      branchName: 'main',
+      baseAssetId: 'asset-bl-src',
+      baseBranchName: 'exp/rig-v2',
+      branchRole: 'export_shadow',
+      autoSync: false,
+      createBranchFromBase: false,
+      fromCommitId: null,
+    });
+
+    // Creating a NEW cross-asset shadow branch sends createBranchFromBase: true + fromCommitId
+    fireEvent.change(screen.getByPlaceholderText(/pmx\/main/), {
+      target: { value: 'pmx/pe-v2' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建 PMX 导出影子分支' }));
+    await waitFor(() => {
+      expect(onSubmitComposed).toHaveBeenCalledTimes(2);
+    });
+    expect(onSubmitComposed.mock.calls[1][0]).toMatchObject({
+      branchName: 'pmx/pe-v2',
+      createBranchFromBase: true,
+      fromCommitId: COMMITS[1].id,
+    });
+    unmountCreate();
+
+    // 2. BranchSyncModal keeps `main` visible/selected for cross-asset main -> main export_shadow
+    const crossShadowComp: BranchCompositionSummary = {
+      ...DERIVED_COMP_OUTDATED,
+      id: 'comp-cross-main',
+      assetId: 'asset-pmx',
+      branchName: 'main',
+      baseAssetId: 'asset-bl-src',
+      baseBranchName: 'main',
+      branchRole: 'export_shadow',
+      autoSync: false,
+      driftStatus: 'base_updated',
+    };
+    const { unmount: unmountSync } = render(
+      <BranchSyncModal
+        open={true}
+        initialTab="config"
+        onClose={vi.fn()}
+        assetId="asset-pmx"
+        assetName="大凤 PMX"
+        composition={crossShadowComp}
+        availableBaseBranches={['main']}
+        parts={[]}
+        onPreviewSync={vi.fn()}
+        onExecuteSync={vi.fn()}
+        onSaveComposition={vi.fn()}
+      />,
+    );
+    const upstreamSelect = screen.getByLabelText('上游源分支（溯源只读）');
+    expect(upstreamSelect).toBeDisabled();
+    expect(upstreamSelect).toHaveValue('main');
+    unmountSync();
+
+    // 3. ModelViewer3D keeps its container mounted across unavailableReason transitions
+    const unavailableMesh = {
+      commitId: 'c-1',
+      fileName: 'source.blend',
+      format: 'glb' as const,
+      vertexCount: 0,
+      faceCount: 0,
+      submeshes: [],
+      bones: [],
+      rigidBodies: [],
+      unavailableReason: '暂无 GLB 侧车',
+    };
+    const readyMesh = {
+      ...unavailableMesh,
+      unavailableReason: null,
+      format: 'pmx' as const,
+      fileName: 'model.pmx',
+    };
+    const { rerender: rerenderViewer, container } = render(
+      <ModelViewer3D
+        mesh={unavailableMesh}
+        wireframe={false}
+        showBones={false}
+        showRigidBodies={false}
+        showHeatmap={false}
+        hiddenMaterials={{}}
+      />,
+    );
+    expect(screen.getByTestId('preview3d-unavailable-card')).toBeInTheDocument();
+    const mountDivBefore = container.querySelector('.relative.flex-1.w-full.h-full.min-h-0 > div');
+    expect(mountDivBefore).not.toBeNull();
+
+    rerenderViewer(
+      <ModelViewer3D
+        mesh={readyMesh}
+        wireframe={false}
+        showBones={false}
+        showRigidBodies={false}
+        showHeatmap={false}
+        hiddenMaterials={{}}
+      />,
+    );
+    expect(screen.queryByTestId('preview3d-unavailable-card')).not.toBeInTheDocument();
+    const mountDivAfter = container.querySelector('.relative.flex-1.w-full.h-full.min-h-0 > div');
+    expect(mountDivAfter).toBe(mountDivBefore);
+
+    // 4. Preview3DModal hides stale PMX coordinate status footer on 源 BL (GLB) tab
+    render(
+      <Preview3DModal
+        open={true}
+        onClose={vi.fn()}
+        titleSubtitle="源 BL 工程 · v1.2"
+        data={{
+          primary: {
+            commitId: 'c-pmx-old',
+            fileName: 'old.pmx',
+            format: 'pmx',
+            vertexCount: 100,
+            faceCount: 50,
+            submeshes: [],
+            bones: [],
+            rigidBodies: [],
+          },
+          disclaimer: '',
+        }}
+        loading={false}
+        error={null}
+        activeSourceTab="blend_glb"
+        previewSources={{
+          commitId: 'c-bl-1',
+          assetId: 'asset-bl',
+          branchName: 'main',
+          versionLabel: 'v1.2',
+          canGenerateGlbOnServer: false,
+          pmxFiles: [],
+          blendFiles: [
+            {
+              fileId: 'f-bl-1',
+              relPath: 'model.blend',
+              fileName: 'model.blend',
+              blake3Hash: 'a'.repeat(64),
+              rawSize: 1024,
+              isPrimary: true,
+              availableInVault: true,
+              glbPreview: null,
+            },
+          ],
+          linkedShadows: [],
+          upstreamSource: null,
+        }}
+      />,
+    );
+    expect(screen.queryByText(/坐标系：PMX\(LH\)/)).not.toBeInTheDocument();
   });
 });

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   GitBranch,
   Layers,
   Loader2,
@@ -23,16 +24,25 @@ import { formatExactTime } from '../../utils/format';
 import { slotLabel } from '../PartsWardrobeView';
 import { ModalShell } from './ModalShell';
 
+export interface CreateBranchSourceAssetOption {
+  assetId: string;
+  name: string;
+  branches?: string[];
+}
+
 interface CreateBranchModalProps {
   open: boolean;
   onClose: () => void;
+  assetId?: string;
   assetName: string;
   baseCommit: GraphCommitNode | null;
   existingNames?: string[];
   availableBaseBranches?: string[];
+  sourceAssets?: CreateBranchSourceAssetOption[];
+  onLoadSourceBranches?: (sourceAssetId: string) => Promise<string[]>;
   parts?: PartItem[];
   preselectedPart?: PartItem | null;
-  initialMode?: 'plain' | 'composed';
+  initialMode?: 'plain' | 'composed' | 'shadow';
   submitting: boolean;
   onSubmit: (req: CreateRefRequest) => Promise<void>;
   onSubmitComposed?: (req: UpsertBranchCompositionInput) => Promise<void>;
@@ -46,10 +56,13 @@ interface DraftComposedSlot extends BranchCompositionSlotInput {
 export function CreateBranchModal({
   open,
   onClose,
+  assetId,
   assetName,
   baseCommit,
   existingNames = [],
   availableBaseBranches = [],
+  sourceAssets = [],
+  onLoadSourceBranches,
   parts = [],
   preselectedPart = null,
   initialMode = 'plain',
@@ -57,7 +70,7 @@ export function CreateBranchModal({
   onSubmit,
   onSubmitComposed,
 }: CreateBranchModalProps) {
-  const [branchMode, setBranchMode] = useState<'plain' | 'composed'>('plain');
+  const [branchMode, setBranchMode] = useState<'plain' | 'composed' | 'shadow'>('plain');
   const [kind, setKind] = useState<RefKind>('branch');
   const [name, setName] = useState('');
   const [isProtected, setIsProtected] = useState(false);
@@ -72,13 +85,56 @@ export function CreateBranchModal({
   const [selectedSlots, setSelectedSlots] = useState<DraftComposedSlot[]>([]);
   const [partQuery, setPartQuery] = useState('');
 
+  // Export shadow branch state
+  const [shadowBaseAssetId, setShadowBaseAssetId] = useState('');
+  const [shadowSourceCommitId, setShadowSourceCommitId] = useState('');
+  const [fetchedBranchesByAsset, setFetchedBranchesByAsset] = useState<Record<string, string[]>>({});
+
   const supportsComposed = Boolean(onSubmitComposed);
+
+  const sourceAssetOptions = useMemo(() => {
+    const list: CreateBranchSourceAssetOption[] = [];
+    if (assetId) {
+      list.push({
+        assetId,
+        name: `${assetName}（当前资产）`,
+        branches: availableBaseBranches.length > 0 ? availableBaseBranches : ['main'],
+      });
+    }
+    for (const item of sourceAssets) {
+      if (item.assetId && item.assetId !== assetId) {
+        list.push(item);
+      }
+    }
+    if (list.length === 0) {
+      list.push({
+        assetId: '',
+        name: `${assetName}（当前资产）`,
+        branches: availableBaseBranches.length > 0 ? availableBaseBranches : ['main'],
+      });
+    }
+    return list;
+  }, [assetId, assetName, availableBaseBranches, sourceAssets]);
 
   const baseBranchOptions = useMemo(() => {
     const set = new Set<string>(['main', ...availableBaseBranches]);
     if (baseCommit?.branchName) set.add(baseCommit.branchName);
+    if (branchMode === 'shadow' && shadowBaseAssetId && shadowBaseAssetId !== assetId) {
+      const selected = sourceAssetOptions.find((a) => a.assetId === shadowBaseAssetId);
+      const fetched = fetchedBranchesByAsset[shadowBaseAssetId] ?? [];
+      const otherSet = new Set<string>(['main', ...(selected?.branches ?? []), ...fetched]);
+      return Array.from(otherSet);
+    }
     return Array.from(set);
-  }, [availableBaseBranches, baseCommit?.branchName]);
+  }, [
+    availableBaseBranches,
+    baseCommit?.branchName,
+    branchMode,
+    shadowBaseAssetId,
+    assetId,
+    sourceAssetOptions,
+    fetchedBranchesByAsset,
+  ]);
 
   useEffect(() => {
     if (!open || !baseCommit) return;
@@ -95,6 +151,9 @@ export function CreateBranchModal({
     setAutoSync(true);
     setRunInitialSync(true);
     setPartQuery('');
+    setShadowBaseAssetId(assetId ?? '');
+    setShadowSourceCommitId(baseCommit.id);
+    setFetchedBranchesByAsset({});
 
     if (preselectedPart) {
       const isL2 = Boolean(preselectedPart.partAssetId);
@@ -143,7 +202,7 @@ export function CreateBranchModal({
     if (val.includes('..') || val.startsWith('/') || val.endsWith('/') || val.includes('\\')) {
       return '名称不能包含 ..、反斜杠或首尾斜杠';
     }
-    if (existingNames.includes(val)) {
+    if (branchMode !== 'shadow' && existingNames.includes(val)) {
       return `已存在同名${branchMode === 'plain' && kind === 'tag' ? '标签' : '分支'}「${val}」`;
     }
     return null;
@@ -188,6 +247,36 @@ export function CreateBranchModal({
       return;
     }
     setValidationError(null);
+
+    if (branchMode === 'shadow' && onSubmitComposed) {
+      const targetBaseAssetId = shadowBaseAssetId || assetId || undefined;
+      const isCrossAsset = Boolean(assetId && targetBaseAssetId && targetBaseAssetId !== assetId);
+      if (trimmedName === 'main' && !isCrossAsset) {
+        setValidationError('同资产下的 PMX 导出影子分支不能命名为 main，请使用如 pmx/main');
+        return;
+      }
+      const isNewBranch = !existingNames.includes(trimmedName);
+      try {
+        await onSubmitComposed({
+          branchName: trimmedName,
+          baseAssetId: targetBaseAssetId,
+          baseBranchName,
+          composeMode: 'file_overlay',
+          branchRole: 'export_shadow',
+          sourceCommitId: shadowSourceCommitId.trim() || null,
+          autoSync: false,
+          preserveLocalOverlays: true,
+          createBranchFromBase: isNewBranch,
+          fromCommitId: isNewBranch ? baseCommit.id : null,
+          autoExtractL1: false,
+          runInitialSync: false,
+          slots: [],
+        });
+      } catch (err) {
+        setValidationError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
 
     if (branchMode === 'composed' && onSubmitComposed) {
       try {
@@ -240,11 +329,13 @@ export function CreateBranchModal({
       open={open && Boolean(baseCommit)}
       onClose={onClose}
       title={
-        branchMode === 'composed'
-          ? '新建部件派生分支'
-          : kind === 'branch'
-            ? '从此版本开分支'
-            : '为此版本打固定标签'
+        branchMode === 'shadow'
+          ? '新建 PMX 导出影子分支'
+          : branchMode === 'composed'
+            ? '新建部件派生分支'
+            : kind === 'branch'
+              ? '从此版本开分支'
+              : '为此版本打固定标签'
       }
       subtitle={
         baseCommit
@@ -254,12 +345,16 @@ export function CreateBranchModal({
       icon={
         <div
           className={`w-8 h-8 rounded-lg flex items-center justify-center border ${
-            branchMode === 'composed'
-              ? 'bg-emerald-500/15 border-emerald-500/35'
-              : 'bg-[#4F8CFF]/15 border-[#4F8CFF]/35'
+            branchMode === 'shadow'
+              ? 'bg-violet-500/15 border-violet-500/35'
+              : branchMode === 'composed'
+                ? 'bg-emerald-500/15 border-emerald-500/35'
+                : 'bg-[#4F8CFF]/15 border-[#4F8CFF]/35'
           }`}
         >
-          {branchMode === 'composed' ? (
+          {branchMode === 'shadow' ? (
+            <GitBranch className="w-4 h-4 text-violet-300" />
+          ) : branchMode === 'composed' ? (
             <Sparkles className="w-4 h-4 text-emerald-400" />
           ) : kind === 'branch' ? (
             <GitBranch className="w-4 h-4 text-[#5E9BFF]" />
@@ -284,42 +379,48 @@ export function CreateBranchModal({
             form="create-ref-form"
             disabled={submitting || !trimmedName}
             className={`h-8.5 px-4 rounded-lg disabled:opacity-50 text-[12.5px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer ${
-              branchMode === 'composed'
-                ? 'bg-emerald-600 hover:bg-emerald-500'
-                : 'bg-[#4F8CFF] hover:bg-[#6299FF]'
+              branchMode === 'shadow'
+                ? 'bg-violet-600 hover:bg-violet-500'
+                : branchMode === 'composed'
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-[#4F8CFF] hover:bg-[#6299FF]'
             }`}
           >
             {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             <span>
               {submitting
-                ? branchMode === 'composed'
-                  ? '正在创建派生分支...'
-                  : '正在写入指针...'
-                : branchMode === 'composed'
-                  ? '创建部件派生分支'
-                  : kind === 'branch'
-                    ? '创建分支指针'
-                    : '创建固定标签'}
+                ? branchMode === 'shadow'
+                  ? '正在创建影子分支...'
+                  : branchMode === 'composed'
+                    ? '正在创建派生分支...'
+                    : '正在写入指针...'
+                : branchMode === 'shadow'
+                  ? '创建 PMX 导出影子分支'
+                  : branchMode === 'composed'
+                    ? '创建部件派生分支'
+                    : kind === 'branch'
+                      ? '创建分支指针'
+                      : '创建固定标签'}
             </span>
           </button>
         </>
       }
     >
       <form id="create-ref-form" onSubmit={handleSubmit} className="space-y-4">
-        {/* Dual-mode segmented toggle */}
+        {/* 3-mode segmented toggle */}
         {supportsComposed && (
-          <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0E1117] border border-[#242B3A] gap-1">
+          <div className="grid grid-cols-3 p-1 rounded-xl bg-[#0E1117] border border-[#242B3A] gap-1">
             <button
               type="button"
               onClick={() => setBranchMode('plain')}
-              className={`h-8 rounded-lg text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer ${
+              className={`h-8 rounded-lg text-[11.5px] font-medium flex items-center justify-center gap-1 transition cursor-pointer ${
                 branchMode === 'plain'
                   ? 'bg-[#1C2A44] text-[#A4C7FF]'
                   : 'text-[#8B95A8] hover:text-white'
               }`}
             >
-              <GitBranch className="w-3.5 h-3.5" />
-              <span>普通分支 (0 字节)</span>
+              <GitBranch className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">普通分支</span>
             </button>
             <button
               type="button"
@@ -327,14 +428,33 @@ export function CreateBranchModal({
                 setBranchMode('composed');
                 setKind('branch');
               }}
-              className={`h-8 rounded-lg text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer ${
+              className={`h-8 rounded-lg text-[11.5px] font-medium flex items-center justify-center gap-1 transition cursor-pointer ${
                 branchMode === 'composed'
                   ? 'bg-[#173026] text-emerald-300'
                   : 'text-[#8B95A8] hover:text-white'
               }`}
             >
-              <Layers className="w-3.5 h-3.5" />
-              <span>部件派生分支</span>
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">BL/MD 部件派生分支</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBranchMode('shadow');
+                setKind('branch');
+                setAutoSync(false);
+                if (!name.trim()) {
+                  setName(`pmx/${baseBranchName || 'main'}`);
+                }
+              }}
+              className={`h-8 rounded-lg text-[11.5px] font-medium flex items-center justify-center gap-1 transition cursor-pointer ${
+                branchMode === 'shadow'
+                  ? 'bg-[#281E3E] text-violet-200'
+                  : 'text-[#8B95A8] hover:text-white'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">PMX 导出影子分支</span>
             </button>
           </div>
         )}
@@ -390,6 +510,16 @@ export function CreateBranchModal({
               </button>
             </div>
           </>
+        ) : branchMode === 'shadow' ? (
+          <div
+            data-testid="create-shadow-notice"
+            className="p-3 rounded-xl bg-violet-500/10 border border-violet-500/35 text-[12px] text-violet-100/90 leading-relaxed flex items-start gap-2.5"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <strong>仅告警提醒 · 永不自动覆盖</strong>：上游 BL/MD 源工程更新后，该影子分支仅标记「源工程已更新·待重导 PMX」，强制关闭自动同步，绝对不会覆盖你在 PmxEditor 中精调的物理、刚体与权重。
+            </div>
+          </div>
         ) : (
           <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[12px] text-emerald-100/90 leading-relaxed">
             <strong>跟随素体自动派生</strong>：绑定上游素体分支与发型/服装部件层；当上游素体更新时，系统自动检测漂移并支持一键或自动同步合成新版本。
@@ -399,7 +529,11 @@ export function CreateBranchModal({
         {/* Name Input */}
         <div className="space-y-1.5">
           <label className="block text-[12px] font-medium text-[#C5CEDE]">
-            {branchMode === 'composed' || kind === 'branch' ? '新分支名称' : '标签名称'}
+            {branchMode === 'shadow'
+              ? 'PMX 影子分支名称'
+              : branchMode === 'composed' || kind === 'branch'
+                ? '新分支名称'
+                : '标签名称'}
           </label>
           <input
             type="text"
@@ -410,11 +544,13 @@ export function CreateBranchModal({
               if (validationError) setValidationError(null);
             }}
             placeholder={
-              branchMode === 'composed'
-                ? '例如：hair/披发 或 outfit/睡衣'
-                : kind === 'branch'
-                  ? '例如：实验/发片优化 或 实验/腰部联动'
-                  : '例如：正式版-v1.4'
+              branchMode === 'shadow'
+                ? '例如：pmx/main 或 pmx/正式导出'
+                : branchMode === 'composed'
+                  ? '例如：hair/披发 或 outfit/睡衣'
+                  : kind === 'branch'
+                    ? '例如：实验/发片优化 或 实验/腰部联动'
+                    : '例如：正式版-v1.4'
             }
             className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white placeholder:text-[#636C7E] focus:outline-none focus:border-[#4F8CFF]"
           />
@@ -424,11 +560,13 @@ export function CreateBranchModal({
             </p>
           )}
           <div className="flex flex-wrap gap-1.5 pt-0.5">
-            {(branchMode === 'composed'
-              ? ['hair/披发', 'outfit/睡衣', 'outfit/长上衣']
-              : kind === 'branch'
-                ? ['实验/发片优化', '实验/腰部联动', '实验/无褶影']
-                : [`正式版-${baseCommit?.versionLabel ?? 'v1.0'}`, '里程碑-配布基准']
+            {(branchMode === 'shadow'
+              ? ['pmx/main', 'pmx/pe-tune', 'pmx/release']
+              : branchMode === 'composed'
+                ? ['hair/披发', 'outfit/睡衣', 'outfit/长上衣']
+                : kind === 'branch'
+                  ? ['实验/发片优化', '实验/腰部联动', '实验/无褶影']
+                  : [`正式版-${baseCommit?.versionLabel ?? 'v1.0'}`, '里程碑-配布基准']
             ).map((preset) => (
               <button
                 key={preset}
@@ -444,6 +582,87 @@ export function CreateBranchModal({
             ))}
           </div>
         </div>
+
+        {/* Export shadow branch options */}
+        {branchMode === 'shadow' && (
+          <div className="space-y-3 pt-1">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="block text-[11.5px] font-medium text-[#C5CEDE]">
+                  上游 BL/MD 源资产
+                </label>
+                <select
+                  aria-label="上游 BL/MD 源资产"
+                  value={shadowBaseAssetId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setShadowBaseAssetId(nextId);
+                    if (nextId !== assetId) {
+                      setShadowSourceCommitId('');
+                      if (nextId && onLoadSourceBranches && !fetchedBranchesByAsset[nextId]) {
+                        void onLoadSourceBranches(nextId)
+                          .then((branches) => {
+                            if (branches.length > 0) {
+                              setFetchedBranchesByAsset((prev) => ({
+                                ...prev,
+                                [nextId]: branches,
+                              }));
+                            }
+                          })
+                          .catch(() => {});
+                      }
+                    } else if (baseCommit) {
+                      setShadowSourceCommitId(baseCommit.id);
+                    }
+                    setBaseBranchName('main');
+                  }}
+                  className="w-full h-8.5 px-2.5 rounded-lg bg-[#0F1218] border border-[#2A3140] text-[12px] text-white"
+                >
+                  {sourceAssetOptions.map((a) => (
+                    <option key={a.assetId || 'self'} value={a.assetId} className="bg-[#161A22]">
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11.5px] font-medium text-[#C5CEDE]">
+                  上游源分支
+                </label>
+                <select
+                  aria-label="上游源分支"
+                  value={baseBranchName}
+                  onChange={(e) => setBaseBranchName(e.target.value)}
+                  className="w-full h-8.5 px-2.5 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white"
+                >
+                  {baseBranchOptions.map((b) => (
+                    <option key={b} value={b} className="bg-[#161A22]">
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-medium text-[#C5CEDE]">
+                可选：指定当前已对齐的源提交 ID（留空则仅登记绑定关系）
+              </label>
+              <input
+                type="text"
+                value={shadowSourceCommitId}
+                onChange={(e) => setShadowSourceCommitId(e.target.value)}
+                placeholder="例如：c-main-v1"
+                className="w-full h-8.5 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white placeholder:text-[#636C7E] focus:outline-none focus:border-violet-400"
+              />
+            </div>
+
+            <div className="px-3 py-2 rounded-lg bg-[#161321] border border-violet-500/30 text-[11.5px] text-violet-200 flex items-center justify-between">
+              <span>自动同步覆盖（autoSync）</span>
+              <span className="font-mono-num text-amber-300">已强制关闭 (false)</span>
+            </div>
+          </div>
+        )}
 
         {/* Composed mode options */}
         {branchMode === 'composed' && (

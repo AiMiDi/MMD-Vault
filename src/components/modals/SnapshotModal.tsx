@@ -9,6 +9,7 @@ import {
   Star,
 } from 'lucide-react';
 import type {
+  BranchCompositionSummary,
   CreateVersionRequest,
   DependentBranchSummary,
   VariantDetailResponse,
@@ -36,8 +37,11 @@ interface SnapshotModalProps {
   variant: VariantSummary | null;
   detail: VariantDetailResponse | null;
   branchHeads?: Record<string, string>;
+  branchCompositions?: BranchCompositionSummary[];
   dependentBranches?: DependentBranchSummary[];
   defaultBranchName?: string;
+  initialMarkShadowSynced?: boolean;
+  canGenerateGlbPreview?: boolean;
   headConflict?: HeadConflictState | null;
   onRefreshHead?: () => Promise<void>;
   onBranchFromBaseline?: (fromCommitId: string) => void;
@@ -64,8 +68,11 @@ export function SnapshotModal({
   variant,
   detail,
   branchHeads = {},
+  branchCompositions = [],
   dependentBranches = [],
   defaultBranchName,
+  initialMarkShadowSynced = false,
+  canGenerateGlbPreview = false,
   headConflict = null,
   onRefreshHead,
   onBranchFromBaseline,
@@ -83,6 +90,8 @@ export function SnapshotModal({
   const [pushToNas, setPushToNas] = useState(false);
   const [autoPropagateDependents, setAutoPropagateDependents] = useState(true);
   const [autoIndexParts, setAutoIndexParts] = useState(true);
+  const [markShadowSynced, setMarkShadowSynced] = useState(false);
+  const [generateGlbPreview, setGenerateGlbPreview] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState('');
   const [refreshingHead, setRefreshingHead] = useState(false);
 
@@ -110,8 +119,10 @@ export function SnapshotModal({
     setPushToNas(nasConfigured && defaultAutoPushToNas);
     setAutoPropagateDependents(true);
     setAutoIndexParts(true);
+    setMarkShadowSynced(Boolean(initialMarkShadowSynced));
+    setGenerateGlbPreview(false);
     setIdempotencyKey(makeIdempotencyKey());
-  }, [open, variant?.id, defaultBranchName, nasConfigured, defaultAutoPushToNas]);
+  }, [open, variant?.id, defaultBranchName, initialMarkShadowSynced, nasConfigured, defaultAutoPushToNas]);
 
   const filePreview = useMemo(() => {
     const working = detail?.workingFiles ?? [];
@@ -138,8 +149,31 @@ export function SnapshotModal({
   const changedCount = filePreview.filter((i) => i.state !== 'unchanged').length;
   const totalSize = filePreview.reduce((s, i) => s + i.file.rawSize, 0);
   const targetBranchKey = branchName.trim() || 'main';
+  const activeShadowComposition = useMemo(
+    () =>
+      branchCompositions.find(
+        (c) => c.branchName === targetBranchKey && c.branchRole === 'export_shadow',
+      ) ?? null,
+    [branchCompositions, targetBranchKey],
+  );
+  const hasBlendFile = useMemo(
+    () =>
+      filePreview.some((i) => i.file.role === 'blend') ||
+      (variant?.fileCounts?.blend ?? 0) > 0,
+    [filePreview, variant?.fileCounts?.blend],
+  );
   const branchDependents = useMemo(
-    () => dependentBranches.filter((d) => d.baseBranchName === targetBranchKey),
+    () =>
+      dependentBranches.filter(
+        (d) => d.baseBranchName === targetBranchKey && d.branchRole !== 'export_shadow',
+      ),
+    [dependentBranches, targetBranchKey],
+  );
+  const branchShadowDependents = useMemo(
+    () =>
+      dependentBranches.filter(
+        (d) => d.baseBranchName === targetBranchKey && d.branchRole === 'export_shadow',
+      ),
     [dependentBranches, targetBranchKey],
   );
   const autoSyncDepCount = branchDependents.filter((d) => d.autoSync).length;
@@ -179,6 +213,12 @@ export function SnapshotModal({
         isRelease,
         autoPropagateDependents: branchDependents.length > 0 ? autoPropagateDependents : undefined,
         autoIndexParts,
+        markShadowSynced: activeShadowComposition ? markShadowSynced : undefined,
+        syncedSourceCommitId:
+          activeShadowComposition && markShadowSynced
+            ? (activeShadowComposition.baseHeadCommitId ?? undefined)
+            : undefined,
+        generateGlbPreview: canGenerateGlbPreview && hasBlendFile ? generateGlbPreview : undefined,
       },
       {
         pushToNas: nasConfigured && pushToNas,
@@ -333,7 +373,33 @@ export function SnapshotModal({
           />
         </div>
 
-        {/* Dependent derivative branch impact banner */}
+        {/* Export Shadow Alignment Toggle (defaults to false to keep PE tuning alerts) */}
+        {activeShadowComposition && (
+          <div
+            data-testid="snapshot-shadow-align-banner"
+            className="p-3 rounded-xl bg-violet-500/12 border border-violet-400/40 space-y-2"
+          >
+            <div className="text-[12px] font-semibold text-violet-200">
+              当前为 PMX 导出影子分支（源：{activeShadowComposition.baseBranchName}）
+            </div>
+            <label className="flex items-start gap-2 text-[11.5px] text-violet-100/90 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={markShadowSynced}
+                onChange={(e) => setMarkShadowSynced(e.target.checked)}
+                className="accent-violet-400 mt-0.5 cursor-pointer"
+              />
+              <span>
+                本次快照已基于最新源工程重导 PMX（对齐源版本）
+                <span className="block text-[10.5px] text-violet-300/80 mt-0.5">
+                  默认不勾选：仅调校 PE 物理/权重时保持「源工程已更新·待重导 PMX」提醒。
+                </span>
+              </span>
+            </label>
+          </div>
+        )}
+
+        {/* Dependent derivative branch impact banner (source branches only) */}
         {branchDependents.length > 0 && (
           <div
             data-testid="snapshot-dependents-banner"
@@ -377,6 +443,54 @@ export function SnapshotModal({
               </label>
             </div>
           </div>
+        )}
+
+        {/* Linked PMX export shadows (alert-only impact summary) */}
+        {branchShadowDependents.length > 0 && (
+          <div
+            data-testid="snapshot-shadow-impact-banner"
+            className="p-3 rounded-xl bg-amber-500/10 border border-dashed border-amber-400/45 space-y-1.5"
+          >
+            <div className="text-[12px] font-semibold text-amber-200 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+              <span>
+                仅告警提醒：{branchShadowDependents.length} 个关联 PMX 导出影子（不会自动覆盖）
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {branchShadowDependents.map((sh) => (
+                <span
+                  key={sh.compositionId}
+                  className="px-1.5 py-0.5 rounded bg-[#18140E] border border-amber-400/35 font-mono-num text-[10.5px] text-amber-200"
+                >
+                  {sh.assetName ? `${sh.assetName} · ${sh.branchName}` : sh.branchName} · 待重导
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Optional Blender -> GLB Preview Sidecar Generation */}
+        {canGenerateGlbPreview && hasBlendFile && (
+          <label
+            data-testid="snapshot-generate-glb-toggle"
+            className="flex items-center justify-between p-3 rounded-xl bg-[#101826] border border-cyan-500/30 cursor-pointer hover:border-cyan-400/50 transition"
+          >
+            <div className="min-w-0 pr-2">
+              <div className="text-[12.5px] font-medium text-cyan-100">
+                生成 3D 预览 GLB（推送 NAS 时自动同步）
+              </div>
+              <div className="text-[11px] text-[#8EA4BD]">
+                仅在本地生成轻量只读预览侧车文件，不影响 .blend 原件，供手机/Web/NAS 零开销预览
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={generateGlbPreview}
+              onChange={(e) => setGenerateGlbPreview(e.target.checked)}
+              className="w-4 h-4 accent-cyan-400 cursor-pointer shrink-0"
+            />
+          </label>
         )}
 
         {/* Release Toggle */}

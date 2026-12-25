@@ -465,6 +465,26 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "Optional idempotency key for safe retries via POST /api/v2/assets/:id/commits."
                     ),
                 },
+                "markShadowSynced": {
+                    "type": "boolean",
+                    "description": (
+                        "On export_shadow branches, record exported_from dependency and align "
+                        "lastSyncedBaseCommitId to syncedSourceCommitId (or current upstream head)."
+                    ),
+                },
+                "syncedSourceCommitId": {
+                    "type": "string",
+                    "description": (
+                        "Optional upstream source commit ID to link when markShadowSynced is true."
+                    ),
+                },
+                "generateGlbPreview": {
+                    "type": "boolean",
+                    "description": (
+                        "On desktop hosts with Blender, non-fatally generate a CAS-backed .glb "
+                        "preview sidecar for the commit's .blend file before returning."
+                    ),
+                },
             },
             "required": ["variantId"],
             "additionalProperties": False,
@@ -1995,8 +2015,123 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "Immediately synthesize and commit an initial composed snapshot after binding.",
                     "default": False,
                 },
+                "branchRole": {
+                    "type": "string",
+                    "enum": ["source", "export_shadow"],
+                    "description": (
+                        "Composition role: 'source' (default BL/MD composable derivative branch) or "
+                        "'export_shadow' (PMX export shadow branch; forces autoSync=false and skips "
+                        "automatic overwrites)."
+                    ),
+                    "default": "source",
+                },
+                "sourceCommitId": {
+                    "type": "string",
+                    "description": (
+                        "Optional upstream source commit ID to record as exported_from when "
+                        "branchRole is 'export_shadow'."
+                    ),
+                },
             },
             "required": ["assetId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "mark_shadow_synced",
+        "description": (
+            "Manually align an export_shadow branch composition after re-exporting PMX from the "
+            "upstream BL/MD source commit: upserts the exported_from dependency and updates "
+            "lastSyncedBaseCommitId/lastSyncedBranchCommitId "
+            "(POST /api/v2/branch-compositions/:comp_id/mark-synced)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "compositionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Branch composition ID of the export_shadow branch.",
+                },
+                "sourceCommitId": {
+                    "type": "string",
+                    "description": (
+                        "Optional upstream source commit ID (defaults to current HEAD of the "
+                        "upstream source branch)."
+                    ),
+                },
+                "shadowCommitId": {
+                    "type": "string",
+                    "description": (
+                        "Optional shadow branch commit ID (defaults to current HEAD of the "
+                        "shadow branch)."
+                    ),
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Optional sync alignment note recorded in lastSyncMessage.",
+                },
+            },
+            "required": ["compositionId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_commit_preview_sources",
+        "description": (
+            "Fetch headless-safe 3D preview sources for a commit, including PMX files, .blend "
+            "files with CAS-backed .glb sidecar metadata, linked PMX export shadow branches, and "
+            "upstream source commit info (GET /api/v2/commits/:commit_id/preview-sources)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Target commit / version ID to inspect preview sources for.",
+                },
+            },
+            "required": ["commitId"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "generate_commit_preview_glb",
+        "description": (
+            "Desktop-only: generate (or return cached) CAS-backed .glb 3D preview sidecar for "
+            "a commit's .blend file using Blender in memory without mutating source files "
+            "(POST /api/v2/commits/:commit_id/preview-glb)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Target commit / version ID containing the .blend file.",
+                },
+                "fileId": {
+                    "type": "string",
+                    "description": "Optional specific .blend file ID within the commit.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Regenerate even if a cached .glb sidecar already exists (default: false).",
+                    "default": False,
+                },
+                "maxTextureSize": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional max texture edge size in pixels (0 disables downscaling).",
+                },
+                "imageFormat": {
+                    "type": "string",
+                    "enum": ["WEBP", "JPEG", "AUTO"],
+                    "description": "Optional embedded image format for preview export ('WEBP', 'JPEG', or 'AUTO').",
+                },
+            },
+            "required": ["commitId"],
             "additionalProperties": False,
         },
     },
@@ -2414,6 +2549,12 @@ class ModelVaultMcpServer:
             }
             if args.get("versionLabel"):
                 body["versionLabel"] = str(args["versionLabel"])
+            if args.get("markShadowSynced") is not None:
+                body["markShadowSynced"] = bool(args["markShadowSynced"])
+            if args.get("syncedSourceCommitId") is not None and str(args["syncedSourceCommitId"]).strip():
+                body["syncedSourceCommitId"] = str(args["syncedSourceCommitId"]).strip()
+            if args.get("generateGlbPreview") is not None:
+                body["generateGlbPreview"] = bool(args["generateGlbPreview"])
             if args.get("expectedHeadId") is not None or args.get("idempotencyKey") is not None:
                 if args.get("expectedHeadId") is not None:
                     body["expectedHeadId"] = str(args["expectedHeadId"])
@@ -3196,8 +3337,76 @@ class ModelVaultMcpServer:
                     body[bool_field] = bool(args[bool_field])
             if args.get("fromCommitId") is not None and str(args["fromCommitId"]).strip():
                 body["fromCommitId"] = str(args["fromCommitId"]).strip()
+            if args.get("branchRole") is not None:
+                branch_role = str(args["branchRole"]).strip().lower()
+                if branch_role not in ("source", "export_shadow"):
+                    raise ValueError(
+                        f"Invalid branchRole '{branch_role}' (expected 'source' or 'export_shadow')"
+                    )
+                body["branchRole"] = branch_role
+                if branch_role == "export_shadow":
+                    body["autoSync"] = False
+            if args.get("sourceCommitId") is not None and str(args["sourceCommitId"]).strip():
+                body["sourceCommitId"] = str(args["sourceCommitId"]).strip()
             return self.api.request_json(
                 "PUT", f"/api/v2/assets/{encoded_aid}/branch-compositions", payload=body
+            )
+
+        if name == "mark_shadow_synced":
+            comp_id = args.get("compositionId")
+            if not isinstance(comp_id, str) or comp_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: compositionId")
+            encoded_cid = urllib.parse.quote(comp_id.strip(), safe="")
+            body = {}
+            for str_field in ("sourceCommitId", "shadowCommitId"):
+                if args.get(str_field) is not None and str(args[str_field]).strip():
+                    body[str_field] = str(args[str_field]).strip()
+            if args.get("message") is not None:
+                body["message"] = str(args["message"])
+            return self.api.request_json(
+                "POST", f"/api/v2/branch-compositions/{encoded_cid}/mark-synced", payload=body
+            )
+
+        if name == "get_commit_preview_sources":
+            commit_id = args.get("commitId")
+            if not isinstance(commit_id, str) or commit_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: commitId")
+            encoded_cid = urllib.parse.quote(commit_id.strip(), safe="")
+            return self.api.request_json(
+                "GET", f"/api/v2/commits/{encoded_cid}/preview-sources"
+            )
+
+        if name == "generate_commit_preview_glb":
+            commit_id = args.get("commitId")
+            if not isinstance(commit_id, str) or commit_id.strip() in ("", ".", ".."):
+                raise ValueError("Missing required argument: commitId")
+            encoded_cid = urllib.parse.quote(commit_id.strip(), safe="")
+            body = {}
+            if args.get("fileId") is not None and str(args["fileId"]).strip():
+                body["fileId"] = str(args["fileId"]).strip()
+            if args.get("force") is not None:
+                body["force"] = bool(args["force"])
+            if args.get("maxTextureSize") is not None:
+                raw_mts = args["maxTextureSize"]
+                if isinstance(raw_mts, bool) or not isinstance(raw_mts, int):
+                    try:
+                        if isinstance(raw_mts, bool):
+                            raise ValueError("maxTextureSize must be an integer >= 0")
+                        raw_mts = int(raw_mts)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("maxTextureSize must be an integer >= 0") from exc
+                if raw_mts < 0:
+                    raise ValueError("maxTextureSize must be >= 0")
+                body["maxTextureSize"] = raw_mts
+            if args.get("imageFormat") is not None and str(args["imageFormat"]).strip():
+                img_fmt = str(args["imageFormat"]).strip().upper()
+                if img_fmt not in ("WEBP", "JPEG", "AUTO"):
+                    raise ValueError(
+                        f"Invalid imageFormat '{img_fmt}' (expected 'WEBP', 'JPEG', or 'AUTO')"
+                    )
+                body["imageFormat"] = img_fmt
+            return self.api.request_json(
+                "POST", f"/api/v2/commits/{encoded_cid}/preview-glb", payload=body
             )
 
         if name == "preview_branch_sync":

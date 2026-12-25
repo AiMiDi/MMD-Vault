@@ -794,6 +794,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_glb.add_argument("--object", dest="object_list", action="append", default=[], help="Optional repeatable mesh object name")
     p_glb.add_argument("--draco", action="store_true", help="Enable Draco mesh compression if supported")
     p_glb.add_argument("--no-apply-modifiers", action="store_true", help="Do not apply modifiers during export")
+    p_glb.add_argument(
+        "--max-texture-size",
+        dest="max_texture_size",
+        type=int,
+        default=1024,
+        help="Max texture dimension in pixels for in-memory downscaling (0 disables)",
+    )
+    p_glb.add_argument(
+        "--image-format",
+        dest="image_format",
+        type=lambda s: str(s).strip().upper(),
+        choices=("AUTO", "JPEG", "WEBP", "NONE"),
+        default="WEBP",
+        help="Embedded glTF image format (falls back safely if unsupported by Blender RNA)",
+    )
+    p_glb.add_argument(
+        "--image-quality",
+        dest="image_quality",
+        type=int,
+        default=82,
+        help="Embedded WEBP/JPEG compression quality (1-100)",
+    )
+    p_glb.add_argument(
+        "--max-subsurf-level",
+        dest="max_subsurf_level",
+        type=int,
+        default=1,
+        help="Cap SUBSURF modifier levels/render_levels in memory (-1 leaves unchanged)",
+    )
     p_glb.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
     p_glb.add_argument("--timeout", type=float, default=120.0, help="Blender export timeout in seconds")
 
@@ -913,6 +942,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             objects=objs or None,
             draco=bool(args.draco),
             apply_modifiers=not bool(args.no_apply_modifiers),
+            max_texture_size=args.max_texture_size,
+            image_format=args.image_format,
+            image_quality=args.image_quality,
+            max_subsurf_level=args.max_subsurf_level,
             timeout=args.timeout,
         )
         print(json.dumps(result, ensure_ascii=False))

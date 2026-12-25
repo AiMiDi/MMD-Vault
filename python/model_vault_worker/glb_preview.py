@@ -17,6 +17,25 @@ from .blender_render import _windows_creation_flags, find_blender_executable
 
 GLB_SCRIPT_PATH = Path(__file__).resolve().parent / "blender_glb_script.py"
 GLB_MAGIC = b"glTF"
+DEFAULT_MAX_TEXTURE_SIZE = 1024
+DEFAULT_IMAGE_FORMAT = "WEBP"
+DEFAULT_IMAGE_QUALITY = 82
+DEFAULT_MAX_SUBSURF_LEVEL = 1
+IMAGE_FORMAT_CHOICES = ("AUTO", "JPEG", "WEBP", "NONE")
+
+
+def parse_glb_result(stdout: str) -> Optional[Dict[str, Any]]:
+    """Extract the last valid `MV_GLB_RESULT:<json>` payload from Blender stdout."""
+    parsed: Optional[Dict[str, Any]] = None
+    for line in (stdout or "").splitlines():
+        if line.startswith("MV_GLB_RESULT:"):
+            try:
+                candidate = json.loads(line[len("MV_GLB_RESULT:") :])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                parsed = candidate
+    return parsed
 
 
 def build_export_glb_command(
@@ -26,8 +45,19 @@ def build_export_glb_command(
     objects: Optional[Sequence[str]] = None,
     draco: bool = False,
     apply_modifiers: bool = True,
+    max_texture_size: int = DEFAULT_MAX_TEXTURE_SIZE,
+    image_format: str = DEFAULT_IMAGE_FORMAT,
+    image_quality: int = DEFAULT_IMAGE_QUALITY,
+    max_subsurf_level: int = DEFAULT_MAX_SUBSURF_LEVEL,
     script_path: Path = GLB_SCRIPT_PATH,
 ) -> List[str]:
+    norm_format = str(image_format or DEFAULT_IMAGE_FORMAT).strip().upper()
+    if norm_format not in IMAGE_FORMAT_CHOICES:
+        norm_format = DEFAULT_IMAGE_FORMAT
+    norm_max_tex = max(0, int(max_texture_size))
+    norm_quality = max(1, min(100, int(image_quality)))
+    norm_subsurf = int(max_subsurf_level)
+
     cmd = [
         str(blender_exe),
         "-b",
@@ -39,6 +69,14 @@ def build_export_glb_command(
         "--",
         "--out",
         str(Path(out_path).resolve()),
+        "--max-texture-size",
+        str(norm_max_tex),
+        "--image-format",
+        norm_format,
+        "--image-quality",
+        str(norm_quality),
+        "--max-subsurf-level",
+        str(norm_subsurf),
     ]
     if objects:
         joined = ",".join(str(o).strip() for o in objects if str(o).strip())
@@ -58,6 +96,10 @@ def export_blend_to_glb(
     objects: Optional[Sequence[str]] = None,
     draco: bool = False,
     apply_modifiers: bool = True,
+    max_texture_size: int = DEFAULT_MAX_TEXTURE_SIZE,
+    image_format: str = DEFAULT_IMAGE_FORMAT,
+    image_quality: int = DEFAULT_IMAGE_QUALITY,
+    max_subsurf_level: int = DEFAULT_MAX_SUBSURF_LEVEL,
     timeout: float = 120.0,
 ) -> Dict[str, Any]:
     """Export visible character meshes from a `.blend` file into a display-only `.glb`."""
@@ -85,6 +127,12 @@ def export_blend_to_glb(
         }
 
     dst.parent.mkdir(parents=True, exist_ok=True)
+    norm_format = str(image_format or DEFAULT_IMAGE_FORMAT).strip().upper()
+    if norm_format not in IMAGE_FORMAT_CHOICES:
+        norm_format = DEFAULT_IMAGE_FORMAT
+    norm_max_tex = max(0, int(max_texture_size))
+    norm_quality = max(1, min(100, int(image_quality)))
+    norm_subsurf = int(max_subsurf_level)
     cmd = build_export_glb_command(
         exe,
         src,
@@ -92,6 +140,10 @@ def export_blend_to_glb(
         objects=objects,
         draco=draco,
         apply_modifiers=apply_modifiers,
+        max_texture_size=norm_max_tex,
+        image_format=norm_format,
+        image_quality=norm_quality,
+        max_subsurf_level=norm_subsurf,
     )
     t0 = time.monotonic()
     try:
@@ -120,13 +172,7 @@ def export_blend_to_glb(
         }
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    parsed: Optional[Dict[str, Any]] = None
-    for line in (proc.stdout or "").splitlines():
-        if line.startswith("MV_GLB_RESULT:"):
-            try:
-                parsed = json.loads(line[len("MV_GLB_RESULT:") :])
-            except json.JSONDecodeError:
-                pass
+    parsed = parse_glb_result(proc.stdout or "")
 
     if parsed is not None and not parsed.get("ok"):
         parsed["elapsedMs"] = elapsed_ms
@@ -165,6 +211,12 @@ def export_blend_to_glb(
 
     parsed["outputPath"] = str(dst.resolve())
     parsed["fileSize"] = dst.stat().st_size
+    parsed["vertexCount"] = int(parsed.get("vertexCount", 0) or 0)
+    parsed["faceCount"] = int(parsed.get("faceCount", 0) or 0)
+    parsed["generator"] = str(parsed.get("generator") or "")
+    parsed["maxTextureSize"] = int(parsed.get("maxTextureSize", norm_max_tex))
+    parsed["imageFormat"] = str(parsed.get("imageFormat") or norm_format)
+    parsed["downscaledImageCount"] = int(parsed.get("downscaledImageCount", 0) or 0)
     parsed["elapsedMs"] = elapsed_ms
     parsed["blenderExe"] = exe
     return parsed

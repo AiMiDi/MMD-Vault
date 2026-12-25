@@ -35,6 +35,7 @@ import { TopHeader, type MainViewKey } from './components/TopHeader';
 import { VersionInspector } from './components/VersionInspector';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import type { BranchSyncModalTab } from './components/modals/BranchSyncModal';
+import type { PreviewSourceTab } from './components/modals/Preview3DModal';
 import type { PruneHistoryVersionItem } from './components/modals/PruneHistoryModal';
 import type { RestoreSubmitPayload } from './components/modals/RestoreModal';
 import type {
@@ -115,6 +116,7 @@ import type {
   CardSizeKey,
   CategoryRecord,
   CommitManifestFile,
+  CommitPreviewSourcesResponse,
   CompatibilityPreviewRequest,
   CreateAdaptationRequest,
   CreateCategoryRequest,
@@ -126,6 +128,7 @@ import type {
   CreateVersionRequest,
   DeleteVersionsReport,
   DeleteVersionsRequest,
+  DependentBranchSummary,
   DownloadPlanRequest,
   ExportReleaseRequest,
   ExportReleaseResponse,
@@ -141,6 +144,7 @@ import type {
   NasTestResponse,
   PartItem,
   Preview3dResponse,
+  PreviewLinkedShadowItem,
   QuickFilterKey,
   RefKind,
   ReferenceSetDto,
@@ -346,9 +350,15 @@ export function App() {
 
   const [preview3dOpen, setPreview3dOpen] = useState(false);
   const [preview3dSubtitle, setPreview3dSubtitle] = useState('');
+  const [preview3dCommitId, setPreview3dCommitId] = useState<string | null>(null);
   const [preview3dData, setPreview3dData] = useState<Preview3dResponse | null>(null);
   const [preview3dLoading, setPreview3dLoading] = useState(false);
   const [preview3dError, setPreview3dError] = useState<string | null>(null);
+  const [preview3dSources, setPreview3dSources] = useState<CommitPreviewSourcesResponse | null>(null);
+  const [preview3dSourcesLoading, setPreview3dSourcesLoading] = useState(false);
+  const [preview3dActiveTab, setPreview3dActiveTab] = useState<PreviewSourceTab | undefined>(undefined);
+  const [preview3dActiveShadowId, setPreview3dActiveShadowId] = useState<string | null>(null);
+  const [preview3dGeneratingGlb, setPreview3dGeneratingGlb] = useState(false);
 
   const [outfitSlots, setOutfitSlots] = useState<AssemblySlotInput[]>([]);
   const [outfitResolved, setOutfitResolved] = useState<ResolveAssemblyResponse | null>(null);
@@ -369,9 +379,11 @@ export function App() {
     composition: BranchCompositionSummary | null;
     targetBranchName?: string;
   }>({ open: false, tab: 'sync', composition: null });
-  const [branchModalInitMode, setBranchModalInitMode] = useState<'plain' | 'composed'>('plain');
+  const [branchModalInitMode, setBranchModalInitMode] = useState<'plain' | 'composed' | 'shadow'>('plain');
   const [branchModalPreselectedPart, setBranchModalPreselectedPart] = useState<PartItem | null>(null);
   const [propagatingSync, setPropagatingSync] = useState(false);
+  const [snapshotInitMarkShadowSynced, setSnapshotInitMarkShadowSynced] = useState(false);
+  const [snapshotDefaultBranch, setSnapshotDefaultBranch] = useState<string | undefined>(undefined);
 
   // Navigation, search, filter, sort
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
@@ -1548,10 +1560,15 @@ export function App() {
             isRelease: req.isRelease,
             autoPropagateDependents: req.autoPropagateDependents,
             autoIndexParts: req.autoIndexParts,
+            markShadowSynced: req.markShadowSynced,
+            syncedSourceCommitId: req.syncedSourceCommitId,
+            generateGlbPreview: req.generateGlbPreview,
           })
         : await vaultApi.createVersion(selectedVariant.id, req);
 
       setSnapshotOpen(false);
+      setSnapshotInitMarkShadowSynced(false);
+      setSnapshotDefaultBranch(undefined);
       setHeadConflict(null);
       await reloadLibrarySlice();
       await loadVariantDetail(selectedVariant);
@@ -2861,6 +2878,58 @@ export function App() {
     [offlineDemo, selectedVariant, activeAssetId, loadVariantDetail, reloadLibrarySlice, pushToast],
   );
 
+  const handleMarkShadowSynced = useCallback(
+    async (comp: BranchCompositionSummary) => {
+      if (!selectedVariant) return;
+      if (offlineDemo) {
+        pushToast('success', `离线演示：已登记 ${comp.branchName} 对齐源版本`);
+        return;
+      }
+      try {
+        const updated = await vaultApi.markShadowSynced(comp.id);
+        await loadVariantDetail(selectedVariant);
+        await reloadLibrarySlice();
+        pushToast(
+          'success',
+          `已对齐 PMX 影子 ${updated.branchName}`,
+          updated.lastSyncedBaseLabel ? `当前对齐源版本：${updated.lastSyncedBaseLabel}` : undefined,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '登记影子对齐失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [offlineDemo, selectedVariant, loadVariantDetail, reloadLibrarySlice, pushToast],
+  );
+
+  const handleOpenSnapshotForShadow = useCallback((comp: BranchCompositionSummary) => {
+    setHeadConflict(null);
+    setSnapshotDefaultBranch(comp.branchName);
+    setSnapshotInitMarkShadowSynced(true);
+    setSnapshotOpen(true);
+  }, []);
+
+  const handleJumpToShadowAsset = useCallback(
+    (shadow: DependentBranchSummary) => {
+      const target = allVariants.find(
+        (v) => v.assetId === shadow.assetId || v.id === shadow.assetId,
+      );
+      if (target) {
+        setSelectedVariantId(target.id);
+        if (shadow.branchHeadCommitId) {
+          setSelectedVersionId(shadow.branchHeadCommitId);
+        }
+        setInspectorOpen(true);
+      } else {
+        pushToast('info', `未在当前列表找到影子资产 ${shadow.assetName || shadow.assetId}`);
+      }
+    },
+    [allVariants, pushToast],
+  );
+
   const handleCreateDerivedBranchFromPart = useCallback(
     (part: PartItem) => {
       if (!selectedCommit) {
@@ -3179,10 +3248,35 @@ export function App() {
 
   // ---------- Wave 3: M6 Interactive 3D Preview Handlers ----------
 
+  const loadPmxForPreview = useCallback(
+    async (commitId: string, fileId?: string, versionLabel?: string, signal?: AbortSignal) => {
+      setPreview3dLoading(true);
+      setPreview3dError(null);
+      try {
+        const res = await vaultApi.getPreview3d(commitId, { fileId, signal });
+        if (signal?.aborted) return;
+        if (versionLabel) res.primary.versionLabel = versionLabel;
+        setPreview3dData(res);
+      } catch (err) {
+        if (signal?.aborted) return;
+        setPreview3dData(null);
+        setPreview3dError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!signal?.aborted) setPreview3dLoading(false);
+      }
+    },
+    [],
+  );
+
   const handleOpenPreview3d = useCallback(
     async (commit: GraphCommitNode) => {
       setPreview3dOpen(true);
       setPreview3dError(null);
+      setPreview3dData(null);
+      setPreview3dSources(null);
+      setPreview3dActiveTab(undefined);
+      setPreview3dActiveShadowId(null);
+      setPreview3dCommitId(commit.id);
       setPreview3dSubtitle(`${selectedVariant?.name ?? ''} · ${commit.versionLabel}`);
       if (offlineDemo) {
         setPreview3dData(await vaultApi.demo.preview3d(commit.id));
@@ -3191,21 +3285,147 @@ export function App() {
       previewRequest.current?.abort();
       const request = new AbortController();
       previewRequest.current = request;
-      setPreview3dLoading(true);
+
+      setPreview3dSourcesLoading(true);
+      let sources: CommitPreviewSourcesResponse | null = null;
       try {
-        const res = await vaultApi.getPreview3d(commit.id, { signal: request.signal });
-        if (request.signal.aborted) return;
-        res.primary.versionLabel = commit.versionLabel;
-        setPreview3dData(res);
-      } catch (err) {
-        if (request.signal.aborted) return;
-        setPreview3dData(null);
-        setPreview3dError(err instanceof Error ? err.message : String(err));
+        sources = await vaultApi.getCommitPreviewSources(commit.id);
+      } catch {
+        sources = null;
       } finally {
-        if (!request.signal.aborted) setPreview3dLoading(false);
+        if (!request.signal.aborted) setPreview3dSourcesLoading(false);
+      }
+      if (request.signal.aborted) return;
+
+      if (!sources) {
+        await loadPmxForPreview(commit.id, undefined, commit.versionLabel, request.signal);
+        return;
+      }
+
+      setPreview3dSources(sources);
+      const primaryBlend =
+        sources.blendFiles.find((b) => b.isPrimary) ?? sources.blendFiles[0] ?? null;
+      const hasPmx = sources.pmxFiles.length > 0;
+      const hasGlb = Boolean(primaryBlend?.glbPreview);
+      const pmxShadow = sources.linkedShadows.find((s) => s.hasPmx) ?? null;
+
+      if (hasPmx) {
+        setPreview3dActiveTab('current_pmx');
+        const primaryPmx =
+          sources.pmxFiles.find((p) => p.isPrimary) ?? sources.pmxFiles[0];
+        await loadPmxForPreview(commit.id, primaryPmx?.fileId, commit.versionLabel, request.signal);
+      } else if (hasGlb || primaryBlend) {
+        setPreview3dActiveTab('blend_glb');
+      } else if (pmxShadow && pmxShadow.shadowCommitId) {
+        setPreview3dActiveTab('linked_shadow');
+        setPreview3dActiveShadowId(pmxShadow.compositionId);
+        await loadPmxForPreview(
+          pmxShadow.shadowCommitId,
+          pmxShadow.primaryPmxFileId ?? undefined,
+          pmxShadow.shadowVersionLabel ?? undefined,
+          request.signal,
+        );
+      } else {
+        await loadPmxForPreview(commit.id, undefined, commit.versionLabel, request.signal);
       }
     },
-    [offlineDemo, selectedVariant?.name],
+    [offlineDemo, selectedVariant?.name, loadPmxForPreview],
+  );
+
+  const handleSelectPreviewSourceTab = useCallback(
+    async (tab: PreviewSourceTab, shadow?: PreviewLinkedShadowItem) => {
+      setPreview3dActiveTab(tab);
+      setPreview3dError(null);
+      if (tab === 'blend_glb') {
+        previewRequest.current?.abort();
+        setPreview3dLoading(false);
+        return;
+      }
+      if (!preview3dSources) return;
+      previewRequest.current?.abort();
+      const request = new AbortController();
+      previewRequest.current = request;
+
+      if (tab === 'current_pmx') {
+        setPreview3dActiveShadowId(null);
+        const primaryPmx =
+          preview3dSources.pmxFiles.find((p) => p.isPrimary) ?? preview3dSources.pmxFiles[0];
+        await loadPmxForPreview(
+          preview3dSources.commitId,
+          primaryPmx?.fileId,
+          preview3dSources.versionLabel,
+          request.signal,
+        );
+      } else if (tab === 'linked_shadow') {
+        const target =
+          shadow ??
+          preview3dSources.linkedShadows.find((s) => s.hasPmx) ??
+          preview3dSources.linkedShadows[0];
+        if (!target || !target.shadowCommitId) {
+          setPreview3dData(null);
+          setPreview3dError('该关联 PMX 影子分支尚无可预览的 PMX 提交');
+          return;
+        }
+        setPreview3dActiveShadowId(target.compositionId);
+        await loadPmxForPreview(
+          target.shadowCommitId,
+          target.primaryPmxFileId ?? undefined,
+          target.shadowVersionLabel ?? undefined,
+          request.signal,
+        );
+      }
+    },
+    [preview3dSources, loadPmxForPreview],
+  );
+
+  const handleGeneratePreviewGlb = useCallback(
+    async (commitId: string, fileId?: string) => {
+      setPreview3dGeneratingGlb(true);
+      setPreview3dError(null);
+      try {
+        const gen = await vaultApi.generateCommitPreviewGlb(commitId, { fileId });
+        const refreshed = await vaultApi.getCommitPreviewSources(commitId);
+        setPreview3dSources(refreshed);
+        setPreview3dActiveTab('blend_glb');
+        pushToast(
+          'success',
+          gen.cached ? '已命中缓存 GLB 预览' : '已生成 .blend 3D 预览 (GLB)',
+          `${gen.fileName} · 推送 NAS 时将自动同步`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPreview3dError(msg);
+        pushToast('error', '生成 GLB 3D 预览失败', msg);
+      } finally {
+        setPreview3dGeneratingGlb(false);
+      }
+    },
+    [pushToast],
+  );
+
+  const handlePreviewShadow = useCallback(
+    async (shadow: DependentBranchSummary) => {
+      if (!shadow.branchHeadCommitId) return;
+      setPreview3dOpen(true);
+      setPreview3dError(null);
+      setPreview3dData(null);
+      setPreview3dSources(null);
+      setPreview3dActiveTab('current_pmx');
+      setPreview3dCommitId(shadow.branchHeadCommitId);
+      setPreview3dSubtitle(
+        `${shadow.assetName || shadow.branchName} · ${shadow.branchHeadLabel || shadow.branchName}`,
+      );
+      previewRequest.current?.abort();
+      const request = new AbortController();
+      previewRequest.current = request;
+      await loadPmxForPreview(
+        shadow.branchHeadCommitId,
+        undefined,
+        shadow.branchHeadLabel ?? undefined,
+        request.signal,
+      );
+    },
+    [loadPmxForPreview],
   );
 
   const handleOpenPreview3dCompare = useCallback(
@@ -3213,6 +3433,10 @@ export function App() {
       setCompareOpen(false);
       setPreview3dOpen(true);
       setPreview3dError(null);
+      setPreview3dSources(null);
+      setPreview3dActiveTab(undefined);
+      setPreview3dActiveShadowId(null);
+      setPreview3dCommitId(toId);
       const fromVer = variantDetail?.versions.find((v) => v.id === fromId);
       const toVer = variantDetail?.versions.find((v) => v.id === toId);
       setPreview3dSubtitle(
@@ -4581,6 +4805,8 @@ export function App() {
               uploadingThumbSlot={uploadingThumbSlot}
               onOpenSnapshot={() => {
                 setHeadConflict(null);
+                setSnapshotDefaultBranch(undefined);
+                setSnapshotInitMarkShadowSynced(false);
                 setSnapshotOpen(true);
               }}
               onOpenFolder={(p) => handleLaunchApp('explorer', p)}
@@ -4603,6 +4829,10 @@ export function App() {
                 setBranchSyncModal({ open: true, tab: 'config', composition: null, targetBranchName: branchName });
               }}
               onPropagateBranch={(baseBranchName) => void handlePropagateBranchSync(baseBranchName)}
+              onMarkShadowSynced={(comp) => void handleMarkShadowSynced(comp)}
+              onOpenSnapshotForShadow={handleOpenSnapshotForShadow}
+              onJumpToShadowAsset={handleJumpToShadowAsset}
+              onPreviewShadow={(shadow) => void handlePreviewShadow(shadow)}
             />}
           </>
         )}
@@ -4635,13 +4865,22 @@ export function App() {
             open={snapshotOpen}
             onClose={() => {
               setSnapshotOpen(false);
+              setSnapshotInitMarkShadowSynced(false);
+              setSnapshotDefaultBranch(undefined);
               setHeadConflict(null);
             }}
             variant={selectedVariant}
             detail={variantDetail}
             branchHeads={branchHeads}
+            branchCompositions={assetGraph?.branchCompositions ?? []}
             dependentBranches={assetGraph?.dependentBranches ?? []}
-            defaultBranchName={selectedCommit?.branchName}
+            defaultBranchName={snapshotDefaultBranch ?? selectedCommit?.branchName}
+            initialMarkShadowSynced={snapshotInitMarkShadowSynced}
+            canGenerateGlbPreview={Boolean(
+              canLaunchDesktop &&
+                dataSource !== 'nas' &&
+                (capabilities.supportsGlbPreviewSidecar || capabilities.supportsBlendAssembly),
+            )}
             headConflict={headConflict}
             onRefreshHead={async () => {
               if (selectedVariant) await loadVariantDetail(selectedVariant);
@@ -4670,12 +4909,34 @@ export function App() {
               setBranchModalInitMode('plain');
               setBranchModalPreselectedPart(null);
             }}
+            assetId={activeAssetId || selectedVariant?.id || ''}
             assetName={selectedVariant?.name ?? ''}
             baseCommit={branchModalCommit}
             existingNames={(assetGraph?.refs ?? []).map((r) => r.name)}
             availableBaseBranches={(assetGraph?.refs ?? [])
               .filter((r) => r.kind === 'branch')
               .map((r) => r.name)}
+            sourceAssets={allVariants.map((v) => ({
+              assetId: v.assetId || v.id,
+              name: `${v.characterName} / ${v.name}`,
+              branches: ['main'],
+            }))}
+            onLoadSourceBranches={async (sourceAssetId) => {
+              if (offlineDemo || !v2Enabled) return ['main'];
+              try {
+                const graph = await vaultApi.getAssetGraph(sourceAssetId);
+                const names = Array.from(
+                  new Set(
+                    graph.refs
+                      .filter((r) => r.kind === 'branch')
+                      .map((r) => r.name),
+                  ),
+                );
+                return names.length > 0 ? names : ['main'];
+              } catch {
+                return ['main'];
+              }
+            }}
             parts={parts}
             preselectedPart={branchModalPreselectedPart}
             initialMode={branchModalInitMode}
@@ -4781,13 +5042,25 @@ export function App() {
             onClose={() => {
               previewRequest.current?.abort();
               setPreview3dLoading(false);
+              setPreview3dSourcesLoading(false);
               setPreview3dData(null);
+              setPreview3dSources(null);
+              setPreview3dActiveTab(undefined);
+              setPreview3dActiveShadowId(null);
+              setPreview3dCommitId(null);
               setPreview3dOpen(false);
             }}
             titleSubtitle={preview3dSubtitle}
             data={preview3dData}
             loading={preview3dLoading}
             error={preview3dError}
+            previewSources={preview3dSources}
+            previewSourcesLoading={preview3dSourcesLoading}
+            activeSourceTab={preview3dActiveTab}
+            activeShadowId={preview3dActiveShadowId}
+            onSelectSourceTab={(tab, shadow) => void handleSelectPreviewSourceTab(tab, shadow)}
+            onGenerateGlb={preview3dCommitId ? handleGeneratePreviewGlb : undefined}
+            generatingGlb={preview3dGeneratingGlb}
           />
         )}
 

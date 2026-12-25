@@ -78,6 +78,7 @@ export function BranchSyncModal({
   open,
   initialTab = 'sync',
   onClose,
+  assetId,
   assetName,
   composition,
   targetBranchName,
@@ -132,9 +133,25 @@ export function BranchSyncModal({
     }
   };
 
+  const isShadow = composition?.branchRole === 'export_shadow';
+  const isCrossAssetComp = Boolean(composition?.baseAssetId && composition.baseAssetId !== assetId);
+
+  const upstreamBranchOptions = useMemo(() => {
+    const baseList = isCrossAssetComp
+      ? availableBaseBranches
+      : availableBaseBranches.filter((b) => b !== effectiveBranchName);
+    const set = new Set<string>(baseList);
+    if (baseBranchName) set.add(baseBranchName);
+    return Array.from(set);
+  }, [availableBaseBranches, effectiveBranchName, isCrossAssetComp, baseBranchName]);
+
   useEffect(() => {
     if (!open) return;
-    const nextTab: BranchSyncModalTab = composition ? initialTab : 'config';
+    const nextTab: BranchSyncModalTab = composition
+      ? isShadow
+        ? 'config'
+        : initialTab
+      : 'config';
     setTab(nextTab);
     setPreview(null);
     setPreviewError(null);
@@ -148,7 +165,7 @@ export function BranchSyncModal({
     if (composition) {
       setBaseBranchName(composition.baseBranchName || 'main');
       setComposeMode(composition.composeMode || 'auto');
-      setAutoSync(composition.autoSync);
+      setAutoSync(isShadow ? false : composition.autoSync);
       setPreserveLocalOverlays(composition.preserveLocalOverlays);
       setEditableSlots(
         composition.slots.map((s) => {
@@ -272,8 +289,9 @@ export function BranchSyncModal({
         branchName: effectiveBranchName,
         baseAssetId: composition?.baseAssetId,
         baseBranchName,
-        composeMode,
-        autoSync,
+        composeMode: isShadow ? 'file_overlay' : composeMode,
+        branchRole: composition?.branchRole,
+        autoSync: isShadow ? false : autoSync,
         preserveLocalOverlays,
         autoExtractL1: true,
         runInitialSync: false,
@@ -325,15 +343,23 @@ export function BranchSyncModal({
   const allConflictsResolved =
     !preview || preview.conflicts.every((c) => Boolean(resolutions[c.relPath]));
 
-  const driftMeta = composition ? driftStatusMeta(composition.driftStatus) : null;
+  const driftMeta = composition
+    ? driftStatusMeta(composition.driftStatus, composition.branchRole)
+    : null;
 
   return (
     <ModalShell
       open={open}
       onClose={onClose}
-      title={tab === 'sync' ? '同步素体与部件层' : '配置分支部件层'}
+      title={
+        isShadow
+          ? 'PMX 导出影子溯源与保护配置'
+          : tab === 'sync'
+            ? '同步素体与部件层'
+            : '配置分支部件层'
+      }
       subtitle={`${assetName} · 分支 ${effectiveBranchName || '—'}${
-        composition ? ` ← 跟踪 ${composition.baseBranchName}` : ''
+        composition ? ` ← ${isShadow ? '源 ' : '跟踪 '}${composition.baseBranchName}` : ''
       }`}
       icon={
         <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center">
@@ -358,7 +384,7 @@ export function BranchSyncModal({
             </button>
             <button
               type="button"
-              disabled={!composition || syncing || previewLoading || !allConflictsResolved}
+              disabled={!composition || syncing || previewLoading || !allConflictsResolved || isShadow}
               onClick={() => void handleExecuteSync()}
               className="h-8.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-[12.5px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
             >
@@ -367,7 +393,7 @@ export function BranchSyncModal({
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              <span>{syncing ? '正在合成提交...' : '执行同步'}</span>
+              <span>{isShadow ? '禁止自动覆盖' : syncing ? '正在合成提交...' : '执行同步'}</span>
             </button>
           </>
         ) : (
@@ -418,7 +444,7 @@ export function BranchSyncModal({
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[#0F1218] border border-[#242B39]">
             <button
               type="button"
-              disabled={!composition}
+              disabled={!composition || isShadow}
               onClick={() => {
                 setActionError(null);
                 setTab('sync');
@@ -458,6 +484,18 @@ export function BranchSyncModal({
             </span>
           )}
         </div>
+
+        {isShadow && (
+          <div
+            data-testid="branch-sync-shadow-guard"
+            className="p-3 rounded-xl bg-violet-500/12 border border-violet-400/40 text-[12px] text-violet-100 flex items-start gap-2"
+          >
+            <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <strong>PMX 导出影子分支禁止自动覆盖</strong>：本分支为源工程的导出快照追踪分支，仅用于告警提醒（「源工程已更新·待重导 PMX」），不执行自动覆盖同步，以保护 PmxEditor 精调的刚体、物理与权重。请在手动重导后使用「登记重导并对齐源版本」或「重导后提交新快照」。
+            </div>
+          </div>
+        )}
 
         {actionError && (
           <div
@@ -718,20 +756,20 @@ export function BranchSyncModal({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-[11.5px] font-medium text-[#C5CEDE]">
-                  上游素体 / 基准分支
+                  {isShadow ? '上游源分支（溯源只读）' : '上游素体 / 基准分支'}
                 </label>
                 <select
+                  aria-label={isShadow ? '上游源分支（溯源只读）' : '上游素体 / 基准分支'}
+                  disabled={isShadow}
                   value={baseBranchName}
                   onChange={(e) => setBaseBranchName(e.target.value)}
-                  className="w-full h-8.5 px-2.5 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white"
+                  className="w-full h-8.5 px-2.5 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white disabled:opacity-65 disabled:cursor-not-allowed"
                 >
-                  {availableBaseBranches
-                    .filter((b) => b !== effectiveBranchName)
-                    .map((b) => (
-                      <option key={b} value={b} className="bg-[#161A22]">
-                        {b}
-                      </option>
-                    ))}
+                  {upstreamBranchOptions.map((b) => (
+                    <option key={b} value={b} className="bg-[#161A22]">
+                      {b}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div className="space-y-1">
@@ -762,13 +800,20 @@ export function BranchSyncModal({
                   className="accent-[#4F8CFF] cursor-pointer"
                 />
               </label>
-              <label className="flex items-center justify-between p-2.5 rounded-xl bg-[#0F1218] border border-[#252C3A] text-[12px] text-[#DCE3F0] cursor-pointer">
-                <span>素体更新时自动跟随同步</span>
+              <label
+                className={`flex items-center justify-between p-2.5 rounded-xl bg-[#0F1218] border border-[#252C3A] text-[12px] text-[#DCE3F0] ${
+                  isShadow ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                }`}
+              >
+                <span>
+                  {isShadow ? '自动同步已锁定关闭（影子分支只告警）' : '素体更新时自动跟随同步'}
+                </span>
                 <input
                   type="checkbox"
-                  checked={autoSync}
+                  disabled={isShadow}
+                  checked={isShadow ? false : autoSync}
                   onChange={(e) => setAutoSync(e.target.checked)}
-                  className="accent-emerald-400 cursor-pointer"
+                  className="accent-emerald-400 cursor-pointer disabled:cursor-not-allowed"
                 />
               </label>
             </div>

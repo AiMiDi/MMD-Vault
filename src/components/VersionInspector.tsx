@@ -38,6 +38,7 @@ import type {
   AssetGraphResponse,
   BranchCompositionSummary,
   CategoryRecord,
+  DependentBranchSummary,
   FileRole,
   GraphCommitNode,
   NasPushTelemetry,
@@ -108,6 +109,10 @@ interface VersionInspectorProps {
   onOpenBranchSync?: (composition: BranchCompositionSummary, tab: 'sync' | 'config') => void;
   onOpenBindBranch?: (branchName: string) => void;
   onPropagateBranch?: (baseBranchName: string) => void;
+  onMarkShadowSynced?: (composition: BranchCompositionSummary) => void;
+  onOpenSnapshotForShadow?: (composition: BranchCompositionSummary) => void;
+  onJumpToShadowAsset?: (shadow: DependentBranchSummary) => void;
+  onPreviewShadow?: (shadow: DependentBranchSummary) => void;
 }
 
 const FILE_GROUP_ORDER: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd', 'thumbnail', 'other'];
@@ -185,6 +190,10 @@ export function VersionInspector({
   onOpenBranchSync,
   onOpenBindBranch,
   onPropagateBranch,
+  onMarkShadowSynced,
+  onOpenSnapshotForShadow,
+  onJumpToShadowAsset,
+  onPreviewShadow,
 }: VersionInspectorProps) {
   const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [compareMode, setCompareMode] = useState(false);
@@ -448,9 +457,19 @@ export function VersionInspector({
     [dependentBranches, activeBranchName],
   );
 
-  const pendingDependentCount = useMemo(
-    () => activeBranchDependents.filter((d) => d.driftStatus !== 'up_to_date').length,
+  const activeSourceDependents = useMemo(
+    () => activeBranchDependents.filter((d) => d.branchRole !== 'export_shadow'),
     [activeBranchDependents],
+  );
+
+  const activeShadowDependents = useMemo(
+    () => activeBranchDependents.filter((d) => d.branchRole === 'export_shadow'),
+    [activeBranchDependents],
+  );
+
+  const pendingDependentCount = useMemo(
+    () => activeSourceDependents.filter((d) => d.driftStatus !== 'up_to_date').length,
+    [activeSourceDependents],
   );
 
   const selectedCommitParts = useMemo(() => {
@@ -982,16 +1001,27 @@ export function VersionInspector({
               )}
             </div>
 
-            {/* Active branch is a composed derivative branch */}
+            {/* Active branch is a composed derivative branch OR PMX export shadow */}
             {activeComposition && (() => {
-              const meta = driftStatusMeta(activeComposition.driftStatus);
+              const isShadow = activeComposition.branchRole === 'export_shadow';
+              const meta = driftStatusMeta(activeComposition.driftStatus, activeComposition.branchRole);
               const needsSync = activeComposition.driftStatus !== 'up_to_date';
               return (
                 <div className="space-y-1.5 pt-1 border-t border-[#1D2433]">
                   <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#16253A] border border-[#2C4770] text-[10.5px] text-[#9FC4FF] font-mono-num">
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] font-mono-num ${
+                        isShadow
+                          ? 'bg-violet-500/15 border-dashed border-violet-400/50 text-violet-200'
+                          : 'bg-[#16253A] border-[#2C4770] text-[#9FC4FF]'
+                      }`}
+                    >
                       <GitBranch className="w-2.5 h-2.5" />
-                      <span>派生 · 跟踪 {activeComposition.baseBranchName}</span>
+                      <span>
+                        {isShadow
+                          ? `PMX 导出影子 · 源 ${activeComposition.baseAssetName && activeComposition.baseAssetId !== activeComposition.assetId ? `${activeComposition.baseAssetName}/` : ''}${activeComposition.baseBranchName}`
+                          : `派生 · 跟踪 ${activeComposition.baseBranchName}`}
+                      </span>
                     </span>
                     <div className="flex items-center gap-1">
                       <span
@@ -1003,76 +1033,183 @@ export function VersionInspector({
                       {onOpenBranchSync && (
                         <button
                           type="button"
-                          onClick={() => onOpenBranchSync(activeComposition, 'config')}
+                          onClick={() => onOpenBranchSync(activeComposition, isShadow ? 'config' : 'config')}
                           className="h-5.5 px-1.5 rounded bg-[#1A202D] hover:bg-[#242D40] border border-[#2D384F] text-[10px] text-[#CBD5E8] flex items-center gap-0.5 cursor-pointer"
                         >
                           <SlidersHorizontal className="w-2.5 h-2.5" />
-                          <span>配置部件</span>
+                          <span>{isShadow ? '溯源信息' : '配置部件'}</span>
                         </button>
                       )}
                     </div>
                   </div>
 
-                  {activeComposition.slots.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {activeComposition.slots.map((slot) => (
-                        <span
-                          key={slot.id}
-                          className={`px-1.5 py-0.5 rounded text-[10px] border ${
-                            slot.outdated
-                              ? 'bg-amber-500/12 border-amber-500/35 text-amber-200'
-                              : 'bg-[#141A24] border-[#263044] text-[#AEBBD1]'
-                          }`}
-                        >
-                          {slotLabel(slot.slot as PartItem['slot'])}
-                          {slot.targetAssetName ? ` · ${slot.targetAssetName}` : ''}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {needsSync && onOpenBranchSync && (
+                  {isShadow ? (
                     <div
-                      data-testid="inspector-base-updated-banner"
-                      className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/35 flex items-center justify-between gap-2"
+                      data-testid="inspector-shadow-banner"
+                      className={`p-2 rounded-lg border space-y-1.5 ${
+                        needsSync
+                          ? 'bg-amber-500/10 border-amber-500/35'
+                          : 'bg-emerald-500/10 border-emerald-500/30'
+                      }`}
                     >
-                      <span className="text-[10.5px] text-amber-200 font-medium truncate">
-                        {meta.label}
-                        {activeComposition.lastSyncedBaseLabel &&
-                        activeComposition.baseHeadLabel
-                          ? ` ${activeComposition.lastSyncedBaseLabel} → ${activeComposition.baseHeadLabel}`
-                          : ''}
-                      </span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onOpenBranchSync(activeComposition, 'sync')}
-                          className="h-6 px-2 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-[10.5px] font-semibold text-amber-100 cursor-pointer"
-                        >
-                          预览同步
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenBranchSync(activeComposition, 'sync')}
-                          className="h-6 px-2 rounded bg-emerald-600 hover:bg-emerald-500 text-[10.5px] font-semibold text-white cursor-pointer"
-                        >
-                          同步素体
-                        </button>
+                      <div
+                        className={`text-[10.5px] font-medium flex items-center justify-between gap-2 ${
+                          needsSync ? 'text-amber-200' : 'text-emerald-200'
+                        }`}
+                      >
+                        <span>
+                          {meta.label}
+                          {activeComposition.lastSyncedBaseLabel &&
+                          activeComposition.baseHeadLabel &&
+                          needsSync
+                            ? `（${activeComposition.lastSyncedBaseLabel} → ${activeComposition.baseHeadLabel}）`
+                            : activeComposition.lastSyncedBaseLabel
+                              ? `（对齐 ${activeComposition.lastSyncedBaseLabel}）`
+                              : ''}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-[#A9B5CC] leading-snug">
+                        影子分支禁止自动覆盖，以保护 PE 物理与权重精调结果。
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {onMarkShadowSynced && (
+                          <button
+                            type="button"
+                            data-testid="mark-shadow-synced-btn"
+                            onClick={() => onMarkShadowSynced(activeComposition)}
+                            className="h-6 px-2 rounded bg-violet-600 hover:bg-violet-500 text-[10.5px] font-semibold text-white cursor-pointer"
+                          >
+                            登记重导并对齐源版本
+                          </button>
+                        )}
+                        {onOpenSnapshotForShadow && (
+                          <button
+                            type="button"
+                            data-testid="shadow-snapshot-align-btn"
+                            onClick={() => onOpenSnapshotForShadow(activeComposition)}
+                            className="h-6 px-2 rounded bg-[#1B2436] hover:bg-[#25324B] border border-[#3B517A] text-[10.5px] font-medium text-[#C2D8FF] cursor-pointer"
+                          >
+                            重导后提交新快照
+                          </button>
+                        )}
                       </div>
                     </div>
+                  ) : (
+                    <>
+                      {activeComposition.slots.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {activeComposition.slots.map((slot) => (
+                            <span
+                              key={slot.id}
+                              className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                slot.outdated
+                                  ? 'bg-amber-500/12 border-amber-500/35 text-amber-200'
+                                  : 'bg-[#141A24] border-[#263044] text-[#AEBBD1]'
+                              }`}
+                            >
+                              {slotLabel(slot.slot as PartItem['slot'])}
+                              {slot.targetAssetName ? ` · ${slot.targetAssetName}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {needsSync && onOpenBranchSync && (
+                        <div
+                          data-testid="inspector-base-updated-banner"
+                          className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/35 flex items-center justify-between gap-2"
+                        >
+                          <span className="text-[10.5px] text-amber-200 font-medium truncate">
+                            {meta.label}
+                            {activeComposition.lastSyncedBaseLabel &&
+                            activeComposition.baseHeadLabel
+                              ? ` ${activeComposition.lastSyncedBaseLabel} → ${activeComposition.baseHeadLabel}`
+                              : ''}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onOpenBranchSync(activeComposition, 'sync')}
+                              className="h-6 px-2 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-[10.5px] font-semibold text-amber-100 cursor-pointer"
+                            >
+                              预览同步
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenBranchSync(activeComposition, 'sync')}
+                              className="h-6 px-2 rounded bg-emerald-600 hover:bg-emerald-500 text-[10.5px] font-semibold text-white cursor-pointer"
+                            >
+                              同步素体
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               );
             })()}
 
-            {/* Active branch is a base branch with derived dependents */}
-            {activeBranchDependents.length > 0 && (
+            {/* Active branch is a source branch with linked PMX export shadows */}
+            {activeShadowDependents.length > 0 && (
+              <div
+                data-testid="inspector-linked-shadows-strip"
+                className="space-y-1.5 pt-1 border-t border-[#1D2433]"
+              >
+                <div className="text-[10.5px] font-medium text-violet-200 flex items-center justify-between">
+                  <span>关联 PMX 导出影子 ({activeShadowDependents.length})</span>
+                </div>
+                <div className="space-y-1">
+                  {activeShadowDependents.map((sh) => {
+                    const meta = driftStatusMeta(sh.driftStatus, 'export_shadow');
+                    const displayLabel = sh.assetName ? `${sh.assetName} · ${sh.branchName}` : sh.branchName;
+                    return (
+                      <div
+                        key={sh.compositionId}
+                        className="px-2 py-1.5 rounded-lg bg-[#14131E] border border-dashed border-violet-500/35 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[10.5px] font-mono-num text-[#E4E0FA] truncate">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${meta.dotClass}`} />
+                            <span className="truncate">{displayLabel}</span>
+                          </div>
+                          <div className="text-[9.5px] text-[#9A9EC0] mt-0.5">{meta.label}</div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onJumpToShadowAsset && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToShadowAsset(sh)}
+                              className="h-5.5 px-1.5 rounded bg-violet-500/18 hover:bg-violet-500/28 border border-violet-400/40 text-[10px] text-violet-100 cursor-pointer"
+                            >
+                              跳转
+                            </button>
+                          )}
+                          {onPreviewShadow && sh.branchHeadCommitId && (
+                            <button
+                              type="button"
+                              onClick={() => onPreviewShadow(sh)}
+                              className="h-5.5 px-1.5 rounded bg-[#182235] hover:bg-[#22314D] border border-[#344D7C] text-[10px] text-[#A9CAFF] cursor-pointer"
+                            >
+                              3D
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Active branch is a base branch with derived source dependents */}
+            {activeSourceDependents.length > 0 && (
               <div
                 data-testid="inspector-dependents-strip"
                 className="flex items-center justify-between gap-2 pt-1 border-t border-[#1D2433]"
               >
                 <span className="text-[11px] text-[#B8C6DF] truncate">
-                  {activeBranchDependents.length} 个派生分支
+                  {activeSourceDependents.length} 个派生分支
                   {pendingDependentCount > 0 && (
                     <span className="text-amber-300 font-medium">
                       （{pendingDependentCount} 个待同步）
@@ -1177,6 +1314,7 @@ export function VersionInspector({
                   commits={visibleCommits}
                   refs={refs}
                   branchCompositions={branchCompositions}
+                  dependentBranches={dependentBranches}
                   selectedCommitId={selectedCommit?.id ?? null}
                   activeVersionId={detail?.variant.activeVersionId ?? null}
                   compareMode={compareMode}
@@ -1187,6 +1325,7 @@ export function VersionInspector({
                   onCreateBranchFromCommit={onOpenCreateBranch}
                   onDeleteRef={onDeleteRef}
                   onCopyCommitRef={(commit) => void handleCopyCommitAiRef(commit)}
+                  onJumpToShadowAsset={onJumpToShadowAsset}
                   copiedCommitId={copiedCommitId}
                 />
               )}

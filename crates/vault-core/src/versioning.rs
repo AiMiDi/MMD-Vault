@@ -1290,7 +1290,8 @@ pub fn verify_vault(db: &VaultDb, cas: &CasStore) -> VaultResult<VaultVerifyRepo
 }
 
 /// Recomputes ref_counts and safely deletes unreferenced blobs & chunks from CAS and SQLite,
-/// preserving files referenced by any surviving version, local shelf, or active job lease.
+/// preserving files referenced by any surviving version, local shelf, active job lease, or live
+/// Blender 3D preview GLB sidecar.
 pub fn garbage_collect(db: &VaultDb, cas: &CasStore) -> VaultResult<GcReport> {
     let summary = crate::storage_v2::sweep_unreferenced_storage(db, cas)?;
     Ok(GcReport {

@@ -1765,6 +1765,30 @@ impl BranchSlotTrackingMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchRole {
+    #[default]
+    Source,
+    ExportShadow,
+}
+
+impl BranchRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BranchRole::Source => "source",
+            BranchRole::ExportShadow => "export_shadow",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "export_shadow" => BranchRole::ExportShadow,
+            _ => BranchRole::Source,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchCompositionRecord {
@@ -1773,6 +1797,8 @@ pub struct BranchCompositionRecord {
     pub branch_name: String,
     pub base_asset_id: String,
     pub base_branch_name: String,
+    #[serde(default)]
+    pub branch_role: BranchRole,
     pub compose_mode: BranchComposeMode,
     pub auto_sync: bool,
     pub preserve_local_overlays: bool,
@@ -1865,6 +1891,10 @@ pub struct UpsertBranchCompositionInput {
     #[serde(default = "default_main_branch")]
     pub base_branch_name: String,
     #[serde(default)]
+    pub branch_role: BranchRole,
+    #[serde(default)]
+    pub source_commit_id: Option<String>,
+    #[serde(default)]
     pub compose_mode: BranchComposeMode,
     #[serde(default)]
     pub auto_sync: bool,
@@ -1923,6 +1953,8 @@ pub struct BranchCompositionSummary {
     pub last_synced_base_commit_id: Option<String>,
     pub last_synced_base_label: Option<String>,
     pub last_synced_branch_commit_id: Option<String>,
+    #[serde(default)]
+    pub branch_role: BranchRole,
     pub compose_mode: BranchComposeMode,
     pub auto_sync: bool,
     pub preserve_local_overlays: bool,
@@ -1949,6 +1981,8 @@ pub struct DependentBranchSummary {
     pub base_branch_name: String,
     pub last_synced_base_commit_id: Option<String>,
     pub last_synced_base_label: Option<String>,
+    #[serde(default)]
+    pub branch_role: BranchRole,
     pub compose_mode: BranchComposeMode,
     pub auto_sync: bool,
     pub drift_status: BranchDriftStatus,
@@ -2084,6 +2118,18 @@ pub struct BlobImageMetaRecord {
     pub format: Option<String>,
     pub mime: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobPreviewGlbRecord {
+    pub source_blake3_hash: String,
+    pub glb_blake3_hash: String,
+    pub vertex_count: u64,
+    pub face_count: u64,
+    pub file_size: u64,
+    pub generator: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default)]

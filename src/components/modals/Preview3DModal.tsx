@@ -20,8 +20,13 @@ import {
   RotateCcw,
   Shield,
 } from 'lucide-react';
-import type { Preview3dResponse } from '../../types/models';
-import { formatNumber } from '../../utils/format';
+import type {
+  CommitPreviewSourcesResponse,
+  Preview3dMeshPayload,
+  Preview3dResponse,
+  PreviewLinkedShadowItem,
+} from '../../types/models';
+import { formatBytes, formatNumber } from '../../utils/format';
 import type {
   CameraPresetCommand,
   CameraPresetView,
@@ -32,6 +37,8 @@ import { ModalShell } from './ModalShell';
 
 const LazyModelViewer3D = lazy(() => import('../ModelViewer3D'));
 
+export type PreviewSourceTab = 'blend_glb' | 'linked_shadow' | 'current_pmx';
+
 interface Preview3DModalProps {
   open: boolean;
   onClose: () => void;
@@ -39,6 +46,13 @@ interface Preview3DModalProps {
   data: Preview3dResponse | null;
   loading: boolean;
   error: string | null;
+  previewSources?: CommitPreviewSourcesResponse | null;
+  previewSourcesLoading?: boolean;
+  activeSourceTab?: PreviewSourceTab;
+  activeShadowId?: string | null;
+  onSelectSourceTab?: (tab: PreviewSourceTab, shadow?: PreviewLinkedShadowItem) => void;
+  onGenerateGlb?: (commitId: string, fileId?: string) => Promise<void>;
+  generatingGlb?: boolean;
 }
 
 type ViewLayoutMode = 'single' | 'dual' | 'overlay';
@@ -64,6 +78,13 @@ export function Preview3DModal({
   data,
   loading,
   error,
+  previewSources = null,
+  previewSourcesLoading = false,
+  activeSourceTab,
+  activeShadowId = null,
+  onSelectSourceTab,
+  onGenerateGlb,
+  generatingGlb = false,
 }: Preview3DModalProps) {
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('single');
   const [shadingMode, setShadingMode] = useState<ShadingMode>('mmd');
@@ -78,29 +99,86 @@ export function Preview3DModal({
   const [cameraPreset, setCameraPreset] = useState<CameraPresetCommand | null>(null);
   const [syncedCameraA, setSyncedCameraA] = useState<CameraSyncPose | null>(null);
   const [syncedCameraB, setSyncedCameraB] = useState<CameraSyncPose | null>(null);
+  const [glbMaterials, setGlbMaterials] = useState<string[]>([]);
+  const [glbStats, setGlbStats] = useState<{ vertexCount: number; faceCount: number } | null>(null);
 
-  const hasCompare = Boolean(data?.compare);
-  const topologyMatched = Boolean(data?.vertexDiff?.topologyMatched);
+  const primaryBlend = useMemo(() => {
+    if (!previewSources?.blendFiles.length) return null;
+    return (
+      previewSources.blendFiles.find((b) => b.isPrimary) ?? previewSources.blendFiles[0]
+    );
+  }, [previewSources]);
+
+  const primaryShadow = useMemo(() => {
+    if (!previewSources?.linkedShadows.length) return null;
+    return (
+      previewSources.linkedShadows.find((s) => s.compositionId === activeShadowId) ??
+      previewSources.linkedShadows.find((s) => s.hasPmx) ??
+      previewSources.linkedShadows[0]
+    );
+  }, [previewSources, activeShadowId]);
+
+  const effectiveSourceTab: PreviewSourceTab | null = useMemo(() => {
+    if (activeSourceTab) return activeSourceTab;
+    if (!previewSources) return null;
+    if (previewSources.pmxFiles.length > 0) return 'current_pmx';
+    if (primaryBlend) return 'blend_glb';
+    if (primaryShadow) return 'linked_shadow';
+    return null;
+  }, [activeSourceTab, previewSources, primaryBlend, primaryShadow]);
+
+  const isViewingGlbTab = effectiveSourceTab === 'blend_glb';
+
+  const glbMeshPayload: Preview3dMeshPayload | null = useMemo(() => {
+    if (!isViewingGlbTab || !previewSources || !primaryBlend?.glbPreview) return null;
+    const glb = primaryBlend.glbPreview;
+    return {
+      commitId: previewSources.commitId,
+      versionLabel: previewSources.versionLabel,
+      fileId: primaryBlend.fileId,
+      fileName: primaryBlend.fileName,
+      format: 'glb',
+      vertexCount: glbStats?.vertexCount ?? glb.vertexCount,
+      faceCount: glbStats?.faceCount ?? glb.faceCount,
+      submeshes: [],
+      bones: [],
+      rigidBodies: [],
+      glbUrl: glb.glbUrl,
+    };
+  }, [isViewingGlbTab, previewSources, primaryBlend, glbStats]);
+
+  const activePrimaryMesh = glbMeshPayload ?? data?.primary ?? null;
+  const hasCompare = Boolean(!isViewingGlbTab && data?.compare);
+  const topologyMatched = Boolean(!isViewingGlbTab && data?.vertexDiff?.topologyMatched);
 
   useEffect(() => {
     if (!open) return;
-    setLayoutMode(data?.compare ? 'dual' : 'single');
-    setShadingMode('mmd');
+    setLayoutMode(!isViewingGlbTab && data?.compare ? 'dual' : 'single');
+    setShadingMode(isViewingGlbTab ? 'standard' : 'mmd');
     setShowOutline(false);
     setWireframe(false);
     setShowBones(false);
     setShowRigidBodies(false);
-    setShowHeatmap(Boolean(data?.compare && data?.vertexDiff?.topologyMatched));
+    setShowHeatmap(Boolean(!isViewingGlbTab && data?.compare && data?.vertexDiff?.topologyMatched));
     setShowMaterialPanel(true);
     setIsFullscreen(false);
     setHiddenMaterials({});
     setCameraPreset(null);
-  }, [open, data?.primary.commitId, data?.compare?.commitId, data?.vertexDiff?.topologyMatched]);
+    setGlbMaterials([]);
+    setGlbStats(null);
+  }, [open, isViewingGlbTab, data?.primary.commitId, data?.compare?.commitId, data?.vertexDiff?.topologyMatched]);
 
-  const materialNames = useMemo(
-    () => (data?.primary.submeshes ?? []).map((s) => s.materialName),
-    [data?.primary.submeshes],
-  );
+  const materialList = useMemo(() => {
+    if (isViewingGlbTab && glbMeshPayload) {
+      return glbMaterials.map((name, idx) => ({
+        materialIndex: idx,
+        materialName: name,
+        textureUrl: null as string | null,
+        texturePath: null as string | null,
+      }));
+    }
+    return data?.primary.submeshes ?? [];
+  }, [isViewingGlbTab, glbMeshPayload, glbMaterials, data?.primary.submeshes]);
 
   const texturedMaterialCount = useMemo(
     () => (data?.primary.submeshes ?? []).filter((s) => Boolean(s.textureUrl)).length,
@@ -186,6 +264,110 @@ export function Preview3DModal({
       }
     >
       <div className="flex-1 min-h-0 flex flex-col gap-2.5">
+        {/* Headless-safe Source Switcher: 源 BL (GLB) <-> 关联 PMX 影子 <-> 当前 PMX */}
+        {previewSources &&
+          (previewSources.blendFiles.length > 0 ||
+            previewSources.linkedShadows.length > 0 ||
+            previewSources.pmxFiles.length > 0) && (
+            <div
+              data-testid="preview3d-source-switcher"
+              className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#10141E] border border-[#28334A]"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                {primaryBlend && (
+                  <button
+                    type="button"
+                    data-testid="source-tab-blend-glb"
+                    onClick={() => onSelectSourceTab?.('blend_glb')}
+                    className={`h-7 px-2.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      effectiveSourceTab === 'blend_glb'
+                        ? 'bg-cyan-500/20 border-cyan-400/55 text-cyan-100'
+                        : 'bg-[#161C27] border-[#293246] text-[#A8B4CA] hover:text-white'
+                    }`}
+                  >
+                    <span>源 BL (GLB)</span>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        primaryBlend.glbPreview ? 'bg-emerald-400' : 'bg-amber-400'
+                      }`}
+                    />
+                  </button>
+                )}
+
+                {previewSources.linkedShadows.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="source-tab-linked-shadow"
+                    onClick={() =>
+                      onSelectSourceTab?.('linked_shadow', primaryShadow ?? undefined)
+                    }
+                    className={`h-7 px-2.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      effectiveSourceTab === 'linked_shadow'
+                        ? 'bg-violet-500/20 border-violet-400/55 text-violet-100'
+                        : 'bg-[#161C27] border-[#293246] text-[#A8B4CA] hover:text-white'
+                    }`}
+                  >
+                    <span>关联 PMX 影子</span>
+                    {previewSources.linkedShadows.some(
+                      (s) => s.driftStatus === 'base_updated',
+                    ) && (
+                      <span
+                        title="源工程已更新·待重导 PMX"
+                        className="w-1.5 h-1.5 rounded-full bg-amber-400"
+                      />
+                    )}
+                  </button>
+                )}
+
+                {previewSources.pmxFiles.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="source-tab-current-pmx"
+                    onClick={() => onSelectSourceTab?.('current_pmx')}
+                    className={`h-7 px-2.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      effectiveSourceTab === 'current_pmx'
+                        ? 'bg-[#25324A] border-[#4F8CFF]/60 text-[#B8D3FF]'
+                        : 'bg-[#161C27] border-[#293246] text-[#A8B4CA] hover:text-white'
+                    }`}
+                  >
+                    <span>当前 PMX</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 text-[11px]">
+                {effectiveSourceTab === 'blend_glb' &&
+                  primaryBlend?.glbPreview &&
+                  previewSources.canGenerateGlbOnServer &&
+                  onGenerateGlb && (
+                    <button
+                      type="button"
+                      disabled={generatingGlb}
+                      onClick={() =>
+                        void onGenerateGlb(previewSources.commitId, primaryBlend.fileId)
+                      }
+                      className="h-6.5 px-2.5 rounded-md bg-[#182336] hover:bg-[#22324D] border border-cyan-500/35 text-cyan-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                    >
+                      {generatingGlb && <Loader2 className="w-3 h-3 animate-spin" />}
+                      <span>重新生成 GLB</span>
+                    </button>
+                  )}
+                {effectiveSourceTab === 'blend_glb' && primaryBlend?.glbPreview && (
+                  <span className="font-mono-num text-[#8794AB]">
+                    GLB · {formatBytes(primaryBlend.glbPreview.fileSize)}
+                  </span>
+                )}
+                {effectiveSourceTab === 'linked_shadow' && primaryShadow && (
+                  <span className="font-mono-num text-violet-200">
+                    {primaryShadow.assetName ? `${primaryShadow.assetName} · ` : ''}
+                    {primaryShadow.branchName}
+                    {primaryShadow.shadowVersionLabel ? ` (${primaryShadow.shadowVersionLabel})` : ''}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
         {/* Control Toolbar Row 1: Layout + Shading Mode + Overlays */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[#0F1218] border border-[#242B39]">
           {/* View Mode Switch */}
@@ -358,7 +540,7 @@ export function Preview3DModal({
             ))}
           </div>
 
-          {data && (
+          {!isViewingGlbTab && data && (
             <div className="text-[11px] font-mono-num text-[#8792A7]">
               已匹配贴图材质 {texturedMaterialCount} / {data.primary.submeshes.length}
               <span className="mx-1.5 text-[#4B5467]">·</span>
@@ -388,12 +570,59 @@ export function Preview3DModal({
           </div>
         )}
 
-        {loading ? (
+        {loading || previewSourcesLoading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[#8892A6]">
             <Loader2 className="w-6 h-6 animate-spin text-[#5E9BFF]" />
-            <span className="text-[12.5px]">正在读取模型并在本机解析几何、材质和骨架…</span>
+            <span className="text-[12.5px]">
+              {previewSourcesLoading
+                ? '正在读取 3D 预览源与 GLB 缓存状态…'
+                : '正在读取模型并在本机解析几何、材质和骨架…'}
+            </span>
           </div>
-        ) : data ? (
+        ) : isViewingGlbTab && primaryBlend && !primaryBlend.glbPreview ? (
+          <div
+            data-testid="preview3d-glb-missing-card"
+            className="flex-1 flex flex-col items-center justify-center gap-3 rounded-xl bg-[#0F1218] border border-dashed border-[#2F3B52] p-6 text-center"
+          >
+            <Box className="w-8 h-8 text-cyan-400/80" />
+            <div className="text-[14px] font-semibold text-[#E8EDF7]">
+              尚未生成该 .blend 版本的 GLB 3D 预览
+            </div>
+            <div className="text-[12px] text-[#98A6BD] max-w-md leading-relaxed">
+              {previewSources?.canGenerateGlbOnServer
+                ? `可在当前桌面客户端一键生成轻量 GLB 预览侧车（${primaryBlend.fileName}），不会修改原 .blend 文件，推送 NAS 时将自动同步。`
+                : '当前服务器/浏览器环境不运行 Blender。请在 Windows 客户端生成并推送 GLB 预览，或直接切换到关联 PMX 影子查看。'}
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {previewSources?.canGenerateGlbOnServer && onGenerateGlb && (
+                <button
+                  type="button"
+                  data-testid="generate-blend-glb-btn"
+                  disabled={generatingGlb}
+                  onClick={() =>
+                    void onGenerateGlb(previewSources.commitId, primaryBlend.fileId)
+                  }
+                  className="h-8.5 px-4 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-45 text-[12.5px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {generatingGlb && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {generatingGlb ? '正在通过 Blender 生成 GLB...' : '生成 .blend 3D 预览 (GLB)'}
+                  </span>
+                </button>
+              )}
+              {primaryShadow && primaryShadow.hasPmx && (
+                <button
+                  type="button"
+                  data-testid="switch-to-shadow-from-missing-glb"
+                  onClick={() => onSelectSourceTab?.('linked_shadow', primaryShadow)}
+                  className="h-8.5 px-4 rounded-lg bg-violet-600 hover:bg-violet-500 text-[12.5px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>切换到关联 PMX 影子</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : activePrimaryMesh ? (
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 overflow-hidden">
             {/* Main 3D Viewport(s) */}
             <div className="flex-1 min-w-0 min-h-0 flex flex-col sm:flex-row gap-3">
@@ -406,9 +635,9 @@ export function Preview3DModal({
                 }
               >
                 <LazyModelViewer3D
-                  mesh={data.primary}
-                  overlayMesh={layoutMode === 'overlay' ? data.compare : null}
-                  vertexDiff={data.vertexDiff}
+                  mesh={activePrimaryMesh}
+                  overlayMesh={layoutMode === 'overlay' && !isViewingGlbTab ? data?.compare : null}
+                  vertexDiff={isViewingGlbTab ? null : data?.vertexDiff}
                   wireframe={wireframe}
                   showBones={showBones}
                   showRigidBodies={showRigidBodies}
@@ -417,12 +646,14 @@ export function Preview3DModal({
                   showOutline={showOutline}
                   cameraPreset={cameraPreset}
                   hiddenMaterials={hiddenMaterials}
-                  externalCamera={layoutMode === 'dual' ? syncedCameraA : null}
-                  onCameraChange={layoutMode === 'dual' ? setSyncedCameraB : undefined}
-                  label={`${data.primary.versionLabel ?? '当前'} · ${data.primary.fileName}`}
+                  externalCamera={layoutMode === 'dual' && !isViewingGlbTab ? syncedCameraA : null}
+                  onCameraChange={layoutMode === 'dual' && !isViewingGlbTab ? setSyncedCameraB : undefined}
+                  onGlbMaterialsLoaded={isViewingGlbTab ? setGlbMaterials : undefined}
+                  onGlbStatsLoaded={isViewingGlbTab ? setGlbStats : undefined}
+                  label={`${activePrimaryMesh.versionLabel ?? '当前'} · ${activePrimaryMesh.fileName}`}
                 />
 
-                {layoutMode === 'dual' && data.compare && (
+                {layoutMode === 'dual' && !isViewingGlbTab && data?.compare && (
                   <LazyModelViewer3D
                     mesh={data.compare}
                     wireframe={wireframe}
@@ -451,17 +682,17 @@ export function Preview3DModal({
                 <div className="text-[11.5px] font-semibold text-[#DDE4F0]">模型结构概览</div>
                 <div className="text-[11px] font-mono-num text-[#8C96A8] space-y-0.5">
                   <div>
-                    顶点：{formatNumber(data.primary.vertexCount)} · 面：
-                    {formatNumber(data.primary.faceCount)}
+                    顶点：{formatNumber(activePrimaryMesh.vertexCount)} · 面：
+                    {formatNumber(activePrimaryMesh.faceCount)}
                   </div>
                   <div>
-                    材质：{data.primary.submeshes.length} · 骨骼：{data.primary.bones.length} ·
-                    刚体：{data.primary.rigidBodies.length}
+                    材质：{materialList.length} · 骨骼：{activePrimaryMesh.bones.length} ·
+                    刚体：{activePrimaryMesh.rigidBodies.length}
                   </div>
                 </div>
               </div>
 
-              {data.vertexDiff && data.vertexDiff.topologyMatched && (
+              {!isViewingGlbTab && data?.vertexDiff && data.vertexDiff.topologyMatched && (
                 <div className="p-2 rounded-lg bg-[#161B24] border border-[#262E40] text-[11px] space-y-1">
                   <div className="font-semibold text-[#DCE2EE]">逐点变化分布</div>
                   <div className="flex items-center justify-between text-rose-300 font-mono-num">
@@ -478,7 +709,7 @@ export function Preview3DModal({
               <div className="flex-1 min-h-0 flex flex-col">
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-[11.5px] font-semibold text-[#DDE4F0]">
-                    材质显隐 ({materialNames.length})
+                    材质显隐 ({materialList.length})
                   </span>
                   {Object.values(hiddenMaterials).some(Boolean) && (
                     <button
@@ -491,7 +722,7 @@ export function Preview3DModal({
                   )}
                 </div>
                 <div className="flex-1 overflow-y-auto space-y-1 pr-1">
-                  {data.primary.submeshes.map((sub) => {
+                  {materialList.map((sub) => {
                     const hidden = Boolean(hiddenMaterials[sub.materialName]);
                     return (
                       <button

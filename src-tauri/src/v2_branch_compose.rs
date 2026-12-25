@@ -1,3 +1,4 @@
+use crate::api_types::MarkShadowSyncedRequest;
 use crate::python_bridge::run_python_assemble_blend;
 use crate::service::ApiError;
 use crate::v2_assemblies::{
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use vault_core::{
     v2_engine::build_commit_graph_node, AppSettings, AssemblySlotRecord, BranchComposeMode,
     BranchCompositionRecord, BranchCompositionSlotInput, BranchCompositionSlotRecord,
-    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus,
+    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus, BranchRole,
     BranchSlotSourceKind, BranchSlotTrackingMode, BranchSyncConflictItem, BranchSyncFileChange,
     BranchSyncPreviewResponse, BranchSyncResult, CommitEntrySource, DependencyRecord,
     DependentBranchSummary, FileRole, PmxQuickStats, PropagateSyncItemOutcome,
@@ -577,6 +578,42 @@ fn build_sync_context(
     let base_has_pmx = new_base_files.iter().any(|f| f.role == FileRole::Pmx);
     let blender_ok = blender_available_on_host(settings);
 
+    if comp.branch_role == BranchRole::ExportShadow {
+        warnings.push(
+            "PMX 导出影子分支禁止自动覆盖同步：请在 Blender 重导 PMX 后提交新快照，或点击「登记重导并对齐源版本」。"
+                .to_string(),
+        );
+        let drift_status = if base_head_id.is_none() {
+            BranchDriftStatus::UpstreamMissing
+        } else if base_head_id != old_base_commit_id {
+            BranchDriftStatus::BaseUpdated
+        } else {
+            BranchDriftStatus::UpToDate
+        };
+        let effective_compose_mode = override_compose_mode.unwrap_or(comp.compose_mode);
+        return Ok(SyncContext {
+            comp,
+            branch_head_id,
+            base_head_id,
+            base_head_label,
+            old_base_commit_id,
+            old_base_label,
+            resolved_slots,
+            new_base_map,
+            local_overlay_paths: BTreeMap::new(),
+            conflicts: Vec::new(),
+            file_changes: Vec::new(),
+            unchanged_count: 0,
+            effective_compose_mode,
+            can_sync: false,
+            requires_desktop_rebuild: false,
+            blend_needs_desktop_warning: false,
+            drift_status,
+            warnings,
+            pmx_compatibility: None,
+        });
+    }
+
     // Determine effective compose mode + PMX compatibility check
     let requested_mode = override_compose_mode.unwrap_or(comp.compose_mode);
     let mut pmx_compatibility: Option<Value> = None;
@@ -950,11 +987,6 @@ pub fn upsert_branch_composition_v2(
 ) -> Result<UpsertBranchCompositionResponse, ApiError> {
     let (asset_id, opt_variant_id) = engine.db().resolve_asset_ids(asset_id_or_variant)?;
     let branch_name = vault_core::v2_engine::validate_ref_name(&input.branch_name)?;
-    if branch_name == vault_core::DEFAULT_BRANCH {
-        return Err(ApiError::bad_request(
-            "Default branch 'main' cannot be bound as a derived branch composition",
-        ));
-    }
 
     let base_asset_id = match input
         .base_asset_id
@@ -965,6 +997,13 @@ pub fn upsert_branch_composition_v2(
         Some(raw) => engine.db().resolve_asset_ids(raw)?.0,
         None => asset_id.clone(),
     };
+    let allow_main_shadow =
+        input.branch_role == BranchRole::ExportShadow && base_asset_id != asset_id;
+    if branch_name == vault_core::DEFAULT_BRANCH && !allow_main_shadow {
+        return Err(ApiError::bad_request(
+            "Default branch 'main' cannot be bound as a derived branch composition (allowed only for cross-asset export_shadow)",
+        ));
+    }
     let base_branch_name = {
         let b = input.base_branch_name.trim();
         if b.is_empty() {
@@ -1018,6 +1057,17 @@ pub fn upsert_branch_composition_v2(
 
             if let Some(target_cid) = same_asset_target {
                 engine.create_ref(&asset_id, RefKind::Branch, &branch_name, &target_cid, false)?;
+            } else if input.branch_role == BranchRole::ExportShadow {
+                // Never clone upstream `.blend` files onto a cross-asset PMX export shadow asset.
+                // If this shadow asset already has its own `main` HEAD, branch a lightweight ref from it;
+                // otherwise leave ref creation to the first PMX snapshot commit.
+                if let Some(own_head) = engine
+                    .db()
+                    .get_ref(&asset_id, RefKind::Branch, vault_core::DEFAULT_BRANCH)?
+                    .map(|r| r.target_version_id)
+                {
+                    engine.create_ref(&asset_id, RefKind::Branch, &branch_name, &own_head, false)?;
+                }
             } else if let Some(ref cross_base_cid) = explicit_from.or(base_head) {
                 // Cross-asset branch creation: clone base files zero-copy as initial branch commit.
                 let base_files = engine.db().list_version_files(cross_base_cid)?;
@@ -1102,18 +1152,104 @@ pub fn upsert_branch_composition_v2(
         final_slots.push(slot);
     }
 
-    let (comp, _) = engine.upsert_branch_composition(
+    let is_export_shadow = input.branch_role == BranchRole::ExportShadow;
+    let effective_auto_sync = if is_export_shadow {
+        false
+    } else {
+        input.auto_sync
+    };
+
+    let (comp, _) = engine.upsert_branch_composition_with_role(
         &asset_id,
         &branch_name,
         &base_asset_id,
         &base_branch_name,
+        input.branch_role,
         input.compose_mode,
-        input.auto_sync,
+        effective_auto_sync,
         input.preserve_local_overlays,
         &final_slots,
     )?;
 
-    let initial_sync = if input.run_initial_sync {
+    if is_export_shadow {
+        let shadow_source_commit_id = input
+            .source_commit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if input.create_branch_from_base {
+                    input
+                        .from_commit_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            engine
+                                .db()
+                                .get_ref(&base_asset_id, RefKind::Branch, &base_branch_name)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.target_version_id)
+                        })
+                } else {
+                    None
+                }
+            });
+
+        if let Some(src_cid) = shadow_source_commit_id {
+            let src_ver = validate_commit_belongs_to_asset(
+                engine,
+                &src_cid,
+                &base_asset_id,
+                "源工程提交",
+            )?;
+            let shadow_head = engine
+                .db()
+                .get_ref(&asset_id, RefKind::Branch, &branch_name)?
+                .map(|r| r.target_version_id);
+
+            if let Some(ref sh_cid) = shadow_head {
+                if sh_cid != &src_ver.id {
+                    let dep = DependencyRecord {
+                        id: Uuid::new_v4().to_string(),
+                        owner_commit_id: sh_cid.clone(),
+                        target_asset_id: base_asset_id.clone(),
+                        target_commit_id: src_ver.id.clone(),
+                        role: "exported_from".to_string(),
+                        required: false,
+                        rel_path_override: None,
+                        notes: format!("{base_branch_name}@{}", src_ver.version_label),
+                    };
+                    engine.upsert_commit_dependency_by_role(sh_cid, "exported_from", &dep)?;
+                }
+            }
+
+            let init_msg = format!(
+                "已关联源工程 {base_branch_name}@{}",
+                src_ver.version_label
+            );
+            let report = json!({
+                "mode": "export_shadow_init",
+                "sourceCommitId": src_ver.id,
+                "sourceVersionLabel": src_ver.version_label,
+                "shadowCommitId": shadow_head,
+                "initializedAt": Utc::now().to_rfc3339(),
+            });
+            engine.update_branch_composition_sync_state(
+                &comp.id,
+                Some(&src_ver.id),
+                shadow_head.as_deref(),
+                "synced",
+                &init_msg,
+                Some(&report),
+            )?;
+        }
+    }
+
+    let initial_sync = if !is_export_shadow && input.run_initial_sync {
         Some(execute_branch_sync_v2(
             engine,
             settings,
@@ -1204,6 +1340,12 @@ fn execute_branch_sync_inner(
     depth: usize,
 ) -> Result<BranchSyncResult, ApiError> {
     let ctx = build_sync_context(engine, settings, comp_id, req.override_compose_mode)?;
+    if ctx.comp.branch_role == BranchRole::ExportShadow {
+        return Err(ApiError::bad_request_code(
+            "EXPORT_SHADOW_MANUAL_ONLY",
+            "PMX 导出影子分支禁止自动覆盖同步：请在 Blender 重导 PMX 后提交新快照，或使用 mark-synced 登记对齐。",
+        ));
+    }
     let mut warnings = ctx.warnings.clone();
 
     let Some(new_base_commit_id) = ctx.base_head_id.clone() else {
@@ -2011,6 +2153,21 @@ fn propagate_branch_sync_inner(
             if !visited.insert(dep.composition_id.clone()) {
                 continue;
             }
+            if dep.branch_role == BranchRole::ExportShadow {
+                skipped_count += 1;
+                outcomes.push(PropagateSyncItemOutcome {
+                    composition_id: dep.composition_id,
+                    asset_id: dep.asset_id,
+                    asset_name: dep.asset_name,
+                    branch_name: dep.branch_name,
+                    status: "skipped".to_string(),
+                    new_commit_id: None,
+                    new_version_label: None,
+                    conflict_count: 0,
+                    message: "PMX 导出影子分支禁止自动覆盖（源工程已更新·待重导 PMX）".to_string(),
+                });
+                continue;
+            }
             if req.only_auto_sync && !dep.auto_sync {
                 skipped_count += 1;
                 outcomes.push(PropagateSyncItemOutcome {
@@ -2167,5 +2324,173 @@ pub fn try_auto_propagate_after_commit(
             );
             None
         }
+    }
+}
+
+fn validate_commit_belongs_to_asset(
+    engine: &VaultEngine,
+    commit_id: &str,
+    expected_asset_id: &str,
+    label: &str,
+) -> Result<vault_core::Version, ApiError> {
+    let ver = engine
+        .db()
+        .get_version(commit_id)
+        .map_err(|_| ApiError::bad_request(format!("{label}不存在: {commit_id}")))?;
+    let (owner_asset_id, _) = engine.db().resolve_asset_ids(&ver.variant_id)?;
+    if owner_asset_id != expected_asset_id {
+        return Err(ApiError::bad_request(format!(
+            "{label} '{commit_id}' 不属于目标资产 '{expected_asset_id}'"
+        )));
+    }
+    Ok(ver)
+}
+
+pub fn mark_shadow_synced_v2(
+    engine: &VaultEngine,
+    comp_id: &str,
+    req: MarkShadowSyncedRequest,
+) -> Result<BranchCompositionSummary, ApiError> {
+    let (comp, _) = engine
+        .get_branch_composition(comp_id)?
+        .ok_or_else(|| ApiError::not_found(format!("Branch composition not found: {comp_id}")))?;
+    if comp.branch_role != BranchRole::ExportShadow {
+        return Err(ApiError::bad_request(
+            "Only export_shadow branch compositions support mark-synced",
+        ));
+    }
+
+    let source_commit_id = req
+        .source_commit_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            engine
+                .db()
+                .get_ref(&comp.base_asset_id, RefKind::Branch, &comp.base_branch_name)
+                .ok()
+                .flatten()
+                .map(|r| r.target_version_id)
+        })
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "上游源工程分支 '{}:{}' 尚无提交，请显式指定 sourceCommitId",
+                comp.base_asset_id, comp.base_branch_name
+            ))
+        })?;
+
+    let shadow_commit_id = req
+        .shadow_commit_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            engine
+                .db()
+                .get_ref(&comp.asset_id, RefKind::Branch, &comp.branch_name)
+                .ok()
+                .flatten()
+                .map(|r| r.target_version_id)
+        })
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "PMX 影子分支 '{}:{}' 尚无提交，请先提交 PMX 快照或显式指定 shadowCommitId",
+                comp.asset_id, comp.branch_name
+            ))
+        })?;
+
+    let src_ver =
+        validate_commit_belongs_to_asset(engine, &source_commit_id, &comp.base_asset_id, "源工程提交")?;
+    let shadow_ver =
+        validate_commit_belongs_to_asset(engine, &shadow_commit_id, &comp.asset_id, "影子分支提交")?;
+
+    if shadow_ver.id == src_ver.id {
+        return Err(ApiError::bad_request(
+            "PMX 影子分支提交不能与源工程提交相同，请先在影子分支提交重导后的 PMX 快照再登记对齐",
+        ));
+    }
+
+    let dep = DependencyRecord {
+        id: Uuid::new_v4().to_string(),
+        owner_commit_id: shadow_ver.id.clone(),
+        target_asset_id: comp.base_asset_id.clone(),
+        target_commit_id: src_ver.id.clone(),
+        role: "exported_from".to_string(),
+        required: false,
+        rel_path_override: None,
+        notes: format!("{}@{}", comp.base_branch_name, src_ver.version_label),
+    };
+    engine.upsert_commit_dependency_by_role(&shadow_ver.id, "exported_from", &dep)?;
+
+    let sync_msg = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "已登记重导并对齐源工程 {}@{} → {}",
+                comp.base_branch_name, src_ver.version_label, shadow_ver.version_label
+            )
+        });
+    let report = json!({
+        "mode": "export_shadow_mark_synced",
+        "sourceCommitId": src_ver.id,
+        "sourceVersionLabel": src_ver.version_label,
+        "shadowCommitId": shadow_ver.id,
+        "shadowVersionLabel": shadow_ver.version_label,
+        "markedAt": Utc::now().to_rfc3339(),
+    });
+    engine.update_branch_composition_sync_state(
+        &comp.id,
+        Some(&src_ver.id),
+        Some(&shadow_ver.id),
+        "synced",
+        &sync_msg,
+        Some(&report),
+    )?;
+
+    Ok(engine.get_branch_composition_summary(&comp.id)?)
+}
+
+/// Optional commit hook for PMX export shadow branches:
+/// ONLY advances `last_synced_base_commit_id` & writes `exported_from` when `mark_shadow_synced == true`.
+pub fn try_mark_shadow_synced_on_commit(
+    engine: &VaultEngine,
+    asset_id: &str,
+    branch_name: &str,
+    shadow_commit_id: &str,
+    mark_shadow_synced: bool,
+    synced_source_commit_id: Option<String>,
+) {
+    if !mark_shadow_synced {
+        return;
+    }
+    let Ok(comps) = engine.db().list_branch_compositions_for_asset(asset_id) else {
+        return;
+    };
+    let Some((comp, _)) = comps
+        .into_iter()
+        .find(|(c, _)| c.branch_name == branch_name && c.branch_role == BranchRole::ExportShadow)
+    else {
+        return;
+    };
+    if let Err(err) = mark_shadow_synced_v2(
+        engine,
+        &comp.id,
+        MarkShadowSyncedRequest {
+            source_commit_id: synced_source_commit_id,
+            shadow_commit_id: Some(shadow_commit_id.to_string()),
+            message: Some("随新快照自动登记重导并对齐源版本".to_string()),
+        },
+    ) {
+        tracing::warn!(
+            "Non-fatal mark_shadow_synced_on_commit error for {asset_id}:{branch_name}: {}",
+            err.message
+        );
     }
 }

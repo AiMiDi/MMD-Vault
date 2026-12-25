@@ -156,6 +156,8 @@ pub fn run_tauri_desktop(
             tauri_commands::save_media_tracks_v2,
             tauri_commands::get_audio_info_v2,
             tauri_commands::get_preview_3d_v2,
+            tauri_commands::get_commit_preview_sources_v2,
+            tauri_commands::generate_commit_preview_glb_v2,
             tauri_commands::resolve_assembly_v2,
             tauri_commands::save_assembly_v2,
             tauri_commands::build_assembly_v2,
@@ -170,6 +172,7 @@ pub fn run_tauri_desktop(
             tauri_commands::preview_branch_sync_v2,
             tauri_commands::execute_branch_sync_v2,
             tauri_commands::propagate_branch_sync_v2,
+            tauri_commands::mark_shadow_synced_v2,
             tauri_commands::list_categories_v2,
             tauri_commands::create_category_v2,
             tauri_commands::update_category_v2,
@@ -6594,5 +6597,752 @@ mod tests {
         assert_eq!(ov_body_resp.status(), StatusCode::OK);
         let ov_body_bytes = ov_body_resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&ov_body_bytes[..], &addon_body_override[..]);
+    }
+
+    #[tokio::test]
+    async fn export_shadow_guards_mark_synced_and_commit_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+
+        let src_dir = workspace.join("信浓_源工程_BL");
+        let pmx_dir = workspace.join("信浓_导出_PMX");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&pmx_dir).unwrap();
+
+        fs::write(src_dir.join("shinano.blend"), b"BLEND_V1_DATA").unwrap();
+        fs::write(
+            pmx_dir.join("Shinano.pmx"),
+            build_synthetic_pmx("tex/a.png", 1.0, false),
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(state, None);
+
+        // Capabilities expose new flags
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(caps["supportsExportShadow"], true);
+        assert_eq!(caps["supportsGlbPreviewSidecar"], true);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let arr = assets.as_array().unwrap();
+        let src_asset_id = arr
+            .iter()
+            .find(|a| a["name"] == "信浓_源工程_BL")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pmx_asset_id = arr
+            .iter()
+            .find(|a| a["name"] == "信浓_导出_PMX")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Commit source v1.0 & shadow PMX v1.0
+        let (st, src_c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{src_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "BL v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "src_c1 failed: {src_c1}");
+        let src_c1_id = src_c1["commit"]["id"].as_str().unwrap().to_string();
+
+        let (st, pmx_c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{pmx_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "PMX v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "pmx_c1 failed: {pmx_c1}");
+        let pmx_c1_id = pmx_c1["commit"]["id"].as_str().unwrap().to_string();
+
+        // Same-asset main composition MUST remain rejected
+        let (st, _) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{src_asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "main",
+                "baseAssetId": src_asset_id,
+                "baseBranchName": "main",
+                "branchRole": "export_shadow"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Cross-asset export_shadow on branchName="main" MUST succeed, forcing autoSync=false & skipping runInitialSync
+        let (st, comp_res) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{pmx_asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "main",
+                "baseAssetId": src_asset_id,
+                "baseBranchName": "main",
+                "branchRole": "export_shadow",
+                "sourceCommitId": src_c1_id,
+                "autoSync": true,
+                "runInitialSync": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "export_shadow upsert failed: {comp_res}");
+        let comp_id = comp_res["id"].as_str().unwrap().to_string();
+        assert_eq!(comp_res["branchRole"], "export_shadow");
+        assert_eq!(comp_res["autoSync"], false);
+        assert!(comp_res["initialSync"].is_null());
+        assert_eq!(comp_res["lastSyncedBaseCommitId"], src_c1_id);
+        assert_eq!(comp_res["lastSyncedBranchCommitId"], pmx_c1_id);
+        assert_eq!(comp_res["driftStatus"], "up_to_date");
+
+        // Advance source BL to v1.1 -> shadow drifts to base_updated
+        fs::write(src_dir.join("shinano.blend"), b"BLEND_V2_DATA_UPDATED").unwrap();
+        let (st, src_c2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{src_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "BL v2" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let src_c2_id = src_c2["commit"]["id"].as_str().unwrap().to_string();
+
+        // preview-sync returns canSync=false + warning
+        let (st, prev) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/preview-sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prev["canSync"], false);
+        assert_eq!(prev["driftStatus"], "base_updated");
+        assert!(!prev["warnings"].as_array().unwrap().is_empty());
+
+        // sync returns 400 EXPORT_SHADOW_MANUAL_ONLY
+        let (st, sync_err) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {sync_err}");
+        assert_eq!(sync_err["errorCode"], "EXPORT_SHADOW_MANUAL_ONLY");
+
+        // propagate-sync ALWAYS skips export_shadow even with onlyAutoSync=false
+        let (st, prop) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{src_asset_id}/propagate-sync"),
+            Some(json!({ "baseBranchName": "main", "onlyAutoSync": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prop["skippedCount"], 1);
+        assert_eq!(prop["syncedCount"], 0);
+        let outcome = &prop["outcomes"][0];
+        assert_eq!(outcome["status"], "skipped");
+        assert_eq!(
+            outcome["message"],
+            "PMX 导出影子分支禁止自动覆盖（源工程已更新·待重导 PMX）"
+        );
+
+        // PE tuning commit on shadow WITHOUT markShadowSynced MUST NOT advance lastSyncedBaseCommitId
+        fs::write(
+            pmx_dir.join("Shinano.pmx"),
+            build_synthetic_pmx("tex/a.png", 2.0, false),
+        )
+        .unwrap();
+        let (st, pmx_c2) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{pmx_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "PE 物理调优" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pmx_c2_id = pmx_c2["commit"]["id"].as_str().unwrap().to_string();
+
+        let (st, list_after_pe) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/assets/{pmx_asset_id}/branch-compositions"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let shadow_summary = &list_after_pe["compositions"][0];
+        assert_eq!(shadow_summary["lastSyncedBaseCommitId"], src_c1_id);
+        assert_eq!(shadow_summary["driftStatus"], "base_updated");
+
+        // Explicit mark-synced aligns shadow HEAD -> source HEAD
+        let (st, marked) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{comp_id}/mark-synced"),
+            Some(json!({ "message": "手动登记对齐 BL v2" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mark-synced failed: {marked}");
+        assert_eq!(marked["lastSyncedBaseCommitId"], src_c2_id);
+        assert_eq!(marked["lastSyncedBranchCommitId"], pmx_c2_id);
+        assert_eq!(marked["driftStatus"], "up_to_date");
+
+        // Source BL v3 -> shadow commit WITH markShadowSynced=true auto-aligns!
+        fs::write(src_dir.join("shinano.blend"), b"BLEND_V3_DATA").unwrap();
+        let (st, src_c3) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{src_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "BL v3" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let src_c3_id = src_c3["commit"]["id"].as_str().unwrap().to_string();
+
+        fs::write(
+            pmx_dir.join("Shinano.pmx"),
+            build_synthetic_pmx("tex/a.png", 3.0, true),
+        )
+        .unwrap();
+        let (st, pmx_c3) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{pmx_asset_id}/commits"),
+            Some(json!({
+                "branchName": "main",
+                "message": "重导 PMX v3",
+                "markShadowSynced": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pmx_c3_id = pmx_c3["commit"]["id"].as_str().unwrap().to_string();
+
+        let (st, list_after_v3) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/assets/{pmx_asset_id}/branch-compositions"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let shadow_v3 = &list_after_v3["compositions"][0];
+        assert_eq!(shadow_v3["lastSyncedBaseCommitId"], src_c3_id);
+        assert_eq!(shadow_v3["lastSyncedBranchCommitId"], pmx_c3_id);
+        assert_eq!(shadow_v3["driftStatus"], "up_to_date");
+
+        // preview-sources verifies linkedShadows & upstreamSource links
+        let (st, src_ps) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{src_c3_id}/preview-sources"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "preview-sources failed: {src_ps}");
+        assert_eq!(src_ps["linkedShadows"].as_array().unwrap().len(), 1);
+        assert_eq!(src_ps["linkedShadows"][0]["isSyncedToThisCommit"], true);
+        assert_eq!(src_ps["linkedShadows"][0]["hasPmx"], true);
+
+        let (st, sh_ps) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{pmx_c3_id}/preview-sources"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sh_ps["upstreamSource"]["sourceCommitId"], src_c3_id);
+        assert_eq!(sh_ps["upstreamSource"]["hasCachedGlb"], false);
+    }
+
+    #[tokio::test]
+    async fn headless_glb_sidecar_upload_validation_preview_sources_and_403_guard() {
+        assert_eq!(image_meta::content_type_for_path("model.glb"), "model/gltf-binary");
+        assert_eq!(image_meta::sniff_content_type(b"glTF\x02\x00\x00\x00"), "model/gltf-binary");
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("models");
+        let model_dir = workspace.join("安克雷奇_BL");
+        fs::create_dir_all(&model_dir).unwrap();
+        let blend_bytes = b"BLENDER-v402TEST_PAYLOAD".to_vec();
+        fs::write(model_dir.join("anchorage.blend"), &blend_bytes).unwrap();
+        let source_hash = vault_core::CasStore::hash_bytes(&blend_bytes);
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        let app = http_server::build_router(state, None);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let asset_id = assets[0]["id"].as_str().unwrap().to_string();
+        let (st, c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "BL v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let commit_id = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        // Headless POST preview-glb MUST return 403 Forbidden
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/commits/{commit_id}/preview-glb"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Headless GET preview-sources MUST succeed (200 OK) with canGenerateGlbOnServer=false
+        let (st, ps0) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{commit_id}/preview-sources"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ps0["canGenerateGlbOnServer"], false);
+        assert_eq!(ps0["blendFiles"].as_array().unwrap().len(), 1);
+        assert!(ps0["blendFiles"][0]["glbPreview"].is_null());
+
+        // GET missing sidecar -> 404
+        let (st, _) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/previews/glb/{source_hash}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // PUT invalid source hash -> 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v2/previews/glb/not-a-hash")
+                    .body(Body::from(b"glTF\x02\x00\x00\x00".as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // PUT non-glTF magic -> 400
+        let bad_magic = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/previews/glb/{source_hash}"))
+                    .body(Body::from(b"NOT_A_GLB_FILE".as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_magic.status(), StatusCode::BAD_REQUEST);
+
+        // PUT wrong X-Vault-Glb-Hash -> 400
+        let glb_bytes = b"glTF\x02\x00\x00\x00DUMMY_GLB_BODY_12345".to_vec();
+        let glb_hash = vault_core::CasStore::hash_bytes(&glb_bytes);
+        let bad_hash = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/previews/glb/{source_hash}"))
+                    .header("x-vault-glb-hash", "0".repeat(64))
+                    .body(Body::from(glb_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_hash.status(), StatusCode::BAD_REQUEST);
+
+        // PUT valid GLB sidecar -> 200 OK (existed: false)
+        let put_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/previews/glb/{source_hash}"))
+                    .header("x-vault-glb-hash", &glb_hash)
+                    .header("x-vault-vertex-count", "42000")
+                    .header("x-vault-face-count", "38000")
+                    .header("x-vault-generator", "blender-5.3.1-preview-v2")
+                    .body(Body::from(glb_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_ok.status(), StatusCode::OK);
+        let put_json: Value =
+            serde_json::from_slice(&put_ok.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(put_json["sourceBlake3Hash"], source_hash);
+        assert_eq!(put_json["glbBlake3Hash"], glb_hash);
+        assert_eq!(put_json["glbUrl"], format!("/api/blobs/{glb_hash}"));
+        assert_eq!(put_json["vertexCount"], 42000);
+        assert_eq!(put_json["faceCount"], 38000);
+        assert_eq!(put_json["generator"], "blender-5.3.1-preview-v2");
+        assert_eq!(put_json["existed"], false);
+
+        // Duplicate PUT -> existed: true, query-param fallback works
+        let put_dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/api/v2/previews/glb/{source_hash}?vertexCount=42001&faceCount=38001&generator=query-gen"
+                    ))
+                    .body(Body::from(glb_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_dup.status(), StatusCode::OK);
+        let dup_json: Value =
+            serde_json::from_slice(&put_dup.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(dup_json["existed"], true);
+        assert_eq!(dup_json["vertexCount"], 42001);
+        assert_eq!(dup_json["generator"], "query-gen");
+
+        // GET /api/v2/previews/glb/:source_hash returns 200 OK
+        let (st, get_json) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/previews/glb/{source_hash}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(get_json["glbBlake3Hash"], glb_hash);
+
+        // GET /api/blobs/:glb_hash returns model/gltf-binary
+        let blob_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/blobs/{glb_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_resp.status(), StatusCode::OK);
+        assert_eq!(
+            blob_resp.headers().get("content-type").unwrap(),
+            "model/gltf-binary"
+        );
+        assert_eq!(
+            blob_resp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            glb_bytes.as_slice()
+        );
+
+        // GET preview-sources on headless now includes populated glbPreview!
+        let (st, ps1) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{commit_id}/preview-sources"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            ps1["blendFiles"][0]["glbPreview"]["glbUrl"],
+            format!("/api/blobs/{glb_hash}")
+        );
+        assert_eq!(ps1["blendFiles"][0]["glbPreview"]["availableInVault"], true);
+    }
+
+    #[tokio::test]
+    async fn nas_sync_push_and_pull_transfers_glb_sidecar_non_fatally() {
+        let tmp = TempDir::new().unwrap();
+
+        // Start in-process headless NAS
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_models = tmp.path().join("nas_models");
+        fs::create_dir_all(&nas_models).unwrap();
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(Some(&nas_vault), Some(&nas_models), None, "docker")
+                .unwrap(),
+        );
+        let nas_router = http_server::build_router(Arc::clone(&nas_state), None);
+        let nas_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_addr = nas_listener.local_addr().unwrap();
+        let nas_url = format!("http://{nas_addr}");
+        let nas_handle = tokio::spawn(async move {
+            let _ = axum::serve(nas_listener, nas_router).await;
+        });
+
+        // PC1 with a `.blend` commit and a local GLB preview sidecar
+        let pc1_vault = tmp.path().join("pc1_vault");
+        let pc1_ws = tmp.path().join("pc1_ws");
+        let model_dir = pc1_ws.join("大凤_BL");
+        fs::create_dir_all(&model_dir).unwrap();
+        let blend_bytes = b"BLENDER-v402_TAIHOU_SYNC_TEST".to_vec();
+        fs::write(model_dir.join("taihou.blend"), &blend_bytes).unwrap();
+        let source_hash = vault_core::CasStore::hash_bytes(&blend_bytes);
+
+        let pc1_state = Arc::new(AppState::initialize(Some(&pc1_vault), Some(&pc1_ws)).unwrap());
+        let pc1_app = http_server::build_router(Arc::clone(&pc1_state), None);
+
+        let (st, _) = json_request(&pc1_app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, lib) = json_request(&pc1_app, "GET", "/api/library", None).await;
+        let variant_id = lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, v1) = json_request(
+            &pc1_app,
+            "POST",
+            &format!("/api/variants/{variant_id}/versions"),
+            Some(json!({ "message": "BL v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let v1_id = v1["id"].as_str().unwrap().to_string();
+
+        // Register local GLB sidecar via HTTP PUT
+        let glb_bytes = b"glTF\x02\x00\x00\x00TAIHOU_GLB_PREVIEW".to_vec();
+        let glb_hash = vault_core::CasStore::hash_bytes(&glb_bytes);
+        let put_pc1 = pc1_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/previews/glb/{source_hash}"))
+                    .header("x-vault-glb-hash", &glb_hash)
+                    .header("x-vault-vertex-count", "1234")
+                    .header("x-vault-face-count", "567")
+                    .header("x-vault-generator", "blender-5.3.1-preview-v2")
+                    .body(Body::from(glb_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_pc1.status(), StatusCode::OK);
+
+        // Push v1 from PC1 -> NAS (must auto-sync GLB sidecar!)
+        let (st, push_res) = json_request(
+            &pc1_app,
+            "POST",
+            "/api/sync/push",
+            Some(json!({ "versionId": v1_id, "remoteUrl": nas_url })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "push failed: {push_res}");
+
+        let nas_client = reqwest::Client::new();
+        let nas_glb_meta = nas_client
+            .get(format!("{nas_url}/api/v2/previews/glb/{source_hash}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nas_glb_meta.status(), reqwest::StatusCode::OK);
+        let nas_glb_json: Value = nas_glb_meta.json().await.unwrap();
+        assert_eq!(nas_glb_json["glbBlake3Hash"], glb_hash);
+
+        // PC2 pulls v1 from NAS (must auto-pull GLB sidecar!)
+        let pc2_vault = tmp.path().join("pc2_vault");
+        let pc2_ws = tmp.path().join("pc2_ws");
+        fs::create_dir_all(&pc2_ws).unwrap();
+        let pc2_state = Arc::new(AppState::initialize(Some(&pc2_vault), Some(&pc2_ws)).unwrap());
+        let pc2_app = http_server::build_router(pc2_state, None);
+
+        let (st, pull_res) = json_request(
+            &pc2_app,
+            "POST",
+            "/api/sync/pull",
+            Some(json!({
+                "remoteVersionId": v1_id,
+                "remoteUrl": nas_url,
+                "createSafetyBackup": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pull failed: {pull_res}");
+
+        let (st, pc2_glb_meta) = json_request(
+            &pc2_app,
+            "GET",
+            &format!("/api/v2/previews/glb/{source_hash}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "PC2 missing pulled GLB sidecar");
+        assert_eq!(pc2_glb_meta["glbBlake3Hash"], glb_hash);
+        assert_eq!(pc2_glb_meta["vertexCount"], 1234);
+
+        nas_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn export_shadow_no_self_dependency_and_no_cross_asset_blend_clone() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let vault_root = tmp.path().join("vault");
+
+        let src_dir = workspace.join("黑太子_源工程_BL");
+        let empty_pmx_dir = workspace.join("黑太子_导出_PMX");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&empty_pmx_dir).unwrap();
+
+        fs::write(src_dir.join("black_prince.blend"), b"BLEND_SOURCE_ONLY").unwrap();
+        fs::write(
+            empty_pmx_dir.join("BlackPrince.pmx"),
+            build_synthetic_pmx("tex/bp.png", 1.0, false),
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&workspace)).unwrap());
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        let (st, _) = json_request(&app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, assets) = json_request(&app, "GET", "/api/v2/assets", None).await;
+        let arr = assets.as_array().unwrap();
+        let src_asset_id = arr
+            .iter()
+            .find(|a| a["name"] == "黑太子_源工程_BL")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pmx_asset_id = arr
+            .iter()
+            .find(|a| a["name"] == "黑太子_导出_PMX")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Commit source BL v1.0
+        let (st, src_c1) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/assets/{src_asset_id}/commits"),
+            Some(json!({ "branchName": "main", "message": "BL v1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let src_c1_id = src_c1["commit"]["id"].as_str().unwrap().to_string();
+
+        // 1. Same-asset export_shadow created from baseCommit MUST NOT write a self-referential exported_from dep
+        let (st, same_comp) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{src_asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "pmx/main",
+                "baseAssetId": src_asset_id,
+                "baseBranchName": "main",
+                "branchRole": "export_shadow",
+                "createBranchFromBase": true,
+                "fromCommitId": src_c1_id,
+                "sourceCommitId": src_c1_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "same-asset shadow upsert failed: {same_comp}");
+        let same_comp_id = same_comp["id"].as_str().unwrap().to_string();
+
+        {
+            let eng = vault_core::VaultEngine::open(&vault_root).unwrap();
+            let deps = eng.db().list_commit_dependencies(&src_c1_id).unwrap();
+            assert!(
+                deps.iter()
+                    .all(|d| !(d.role == "exported_from" && d.target_commit_id == src_c1_id)),
+                "self-referential exported_from dep must never be created: {deps:?}"
+            );
+        }
+
+        // mark-synced rejecting same commit ID with 400 Bad Request
+        let (st, mark_same_err) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/branch-compositions/{same_comp_id}/mark-synced"),
+            Some(json!({
+                "sourceCommitId": src_c1_id,
+                "shadowCommitId": src_c1_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for same commit: {mark_same_err}");
+
+        // Source commit preview-sources must NOT report self-pointing upstreamSource or phantom dep:* linkedShadow
+        let (st, src_ps) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/commits/{src_c1_id}/preview-sources"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(src_ps["upstreamSource"].is_null());
+        for ls in src_ps["linkedShadows"].as_array().unwrap() {
+            assert!(
+                !ls["compositionId"].as_str().unwrap().starts_with("dep:"),
+                "unexpected phantom dep linkedShadow: {ls}"
+            );
+        }
+
+        // 2. Cross-asset export_shadow with createBranchFromBase=true MUST NOT clone upstream .blend files onto PMX asset
+        let (st, cross_comp) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v2/assets/{pmx_asset_id}/branch-compositions"),
+            Some(json!({
+                "branchName": "pmx/from-bl",
+                "baseAssetId": src_asset_id,
+                "baseBranchName": "main",
+                "branchRole": "export_shadow",
+                "createBranchFromBase": true,
+                "sourceCommitId": src_c1_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cross-asset shadow upsert failed: {cross_comp}");
+
+        let (st, pmx_graph) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v2/assets/{pmx_asset_id}/graph"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            pmx_graph["commits"].as_array().unwrap().len(),
+            0,
+            "cross-asset export_shadow must NOT clone upstream .blend files as a commit: {pmx_graph}"
+        );
     }
 }

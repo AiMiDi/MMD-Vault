@@ -3,7 +3,12 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BranchGraph } from './BranchGraph';
 import { ModelGrid } from './ModelGrid';
-import type { AssetRef, GraphCommitNode, VariantSummary } from '../types/models';
+import type {
+  AssetRef,
+  BranchCompositionSummary,
+  GraphCommitNode,
+  VariantSummary,
+} from '../types/models';
 
 const MULTI_BRANCH_COMMITS: GraphCommitNode[] = [
   {
@@ -270,5 +275,103 @@ describe('BranchGraph continuous DAG & ModelGrid double-click lightbox', () => {
     // Close via Escape key
     await user.keyboard('{Escape}');
     expect(screen.queryByTestId('model-preview-lightbox')).not.toBeInTheDocument();
+  });
+
+  it('collapses export_shadow branches onto inline source badges by default and expands to dashed rails on toggle', async () => {
+    const user = userEvent.setup();
+    const commitsWithShadow: GraphCommitNode[] = [
+      {
+        ...MULTI_BRANCH_COMMITS[0],
+        id: 'c-pmx-shadow-1',
+        parents: ['c-main-v1'],
+        branchName: 'pmx/main',
+        versionLabel: 'pmx-v1',
+        message: 'PE 精调刚体导出影子',
+        branches: ['pmx/main'],
+      },
+      {
+        ...MULTI_BRANCH_COMMITS[2],
+        id: 'c-main-v2',
+        parents: ['c-main-v1'],
+        branchName: 'main',
+        versionLabel: 'v2',
+        message: 'BL 源工程更新',
+        branches: ['main'],
+        createdAt: '2026-12-24T13:00:00Z',
+      },
+      {
+        ...MULTI_BRANCH_COMMITS[2],
+        id: 'c-main-v1',
+        parents: [],
+        branchName: 'main',
+        versionLabel: 'v1',
+        branches: [],
+      },
+    ];
+
+    const refsWithShadow: AssetRef[] = [
+      { ...MULTI_BRANCH_REFS[0], targetVersionId: 'c-main-v2' },
+      {
+        ...MULTI_BRANCH_REFS[0],
+        name: 'pmx/main',
+        targetVersionId: 'c-pmx-shadow-1',
+      },
+    ];
+
+    const shadowComp: BranchCompositionSummary = {
+      id: 'comp-shadow-1',
+      assetId: 'asset-taiho',
+      branchName: 'pmx/main',
+      branchHeadCommitId: 'c-pmx-shadow-1',
+      branchHeadLabel: 'pmx-v1',
+      baseAssetId: 'asset-taiho',
+      baseAssetName: '大凤素体主线',
+      baseBranchName: 'main',
+      baseHeadCommitId: 'c-main-v2',
+      baseHeadLabel: 'v2',
+      lastSyncedBaseCommitId: 'c-main-v1',
+      lastSyncedBaseLabel: 'v1',
+      lastSyncedBranchCommitId: 'c-pmx-shadow-1',
+      composeMode: 'file_overlay',
+      branchRole: 'export_shadow',
+      autoSync: false,
+      preserveLocalOverlays: true,
+      driftStatus: 'base_updated',
+      outdatedSlots: [],
+      lastSyncStatus: 'synced',
+      lastSyncMessage: '',
+      slots: [],
+      updatedAt: '2026-12-24T13:00:00Z',
+    };
+
+    render(
+      <BranchGraph
+        commits={commitsWithShadow}
+        refs={refsWithShadow}
+        branchCompositions={[shadowComp]}
+        selectedCommitId="c-main-v2"
+        activeVersionId="c-main-v2"
+        compareMode={false}
+        compareSelection={[]}
+        v2Enabled={true}
+        onSelectCommit={vi.fn()}
+        onToggleCompareSelection={vi.fn()}
+        onCreateBranchFromCommit={vi.fn()}
+      />,
+    );
+
+    // Shadow commit is collapsed by default
+    expect(screen.queryByTestId('commit-node-c-pmx-shadow-1')).not.toBeInTheDocument();
+    expect(screen.getByTestId('inline-shadows-c-main-v1')).toHaveTextContent('PMX 影子: pmx/main');
+    const toggleBtn = screen.getByTestId('toggle-shadow-branches');
+    expect(toggleBtn).toHaveTextContent('显示 PMX 影子 (1)');
+
+    // Expand shadows -> renders on dashed rail with PMX 影子 pill
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveTextContent('隐藏 PMX 影子 (1)');
+    expect(screen.getByTestId('commit-node-c-pmx-shadow-1')).toBeInTheDocument();
+    expect(screen.getByTestId('shadow-pill-c-pmx-shadow-1')).toHaveTextContent('PMX 影子');
+    const svg = screen.getByTestId('branch-graph-svg');
+    expect(svg.querySelectorAll('path[data-shadow-rail="true"]').length).toBeGreaterThanOrEqual(1);
   });
 });

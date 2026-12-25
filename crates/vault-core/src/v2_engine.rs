@@ -4,7 +4,7 @@ use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
     AssetGraphResponse, BranchCompositionRecord, BranchCompositionSlotRecord,
-    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus,
+    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus, BranchRole,
     BranchSlotSourceKind, BranchSlotTrackingMode, CommitGraphNode, CommitManifestResponse,
     CreateCommitV2Input, CreateCommitV2Result, DependentBranchSummary, FileRole,
     ManifestFileEntry, MergeAutoFileItem, MergeCommitInput, MergeCommitResult, MergeConflictItem,
@@ -435,7 +435,21 @@ pub fn build_branch_composition_summary(
         });
     }
 
-    let drift_status = if base_missing || any_slot_missing {
+    let effective_auto_sync = if comp.branch_role == BranchRole::ExportShadow {
+        false
+    } else {
+        comp.auto_sync
+    };
+
+    let drift_status = if comp.branch_role == BranchRole::ExportShadow {
+        if base_missing {
+            BranchDriftStatus::UpstreamMissing
+        } else if base_updated {
+            BranchDriftStatus::BaseUpdated
+        } else {
+            BranchDriftStatus::UpToDate
+        }
+    } else if base_missing || any_slot_missing {
         BranchDriftStatus::UpstreamMissing
     } else if comp.last_sync_status == "conflict" {
         BranchDriftStatus::Conflict
@@ -465,8 +479,9 @@ pub fn build_branch_composition_summary(
         last_synced_base_commit_id: comp.last_synced_base_commit_id.clone(),
         last_synced_base_label,
         last_synced_branch_commit_id: comp.last_synced_branch_commit_id.clone(),
+        branch_role: comp.branch_role,
         compose_mode: comp.compose_mode,
-        auto_sync: comp.auto_sync,
+        auto_sync: effective_auto_sync,
         preserve_local_overlays: comp.preserve_local_overlays,
         drift_status,
         outdated_slots,
@@ -501,6 +516,7 @@ pub fn build_dependent_branch_summary(
         base_branch_name: full.base_branch_name,
         last_synced_base_commit_id: full.last_synced_base_commit_id,
         last_synced_base_label: full.last_synced_base_label,
+        branch_role: full.branch_role,
         compose_mode: full.compose_mode,
         auto_sync: full.auto_sync,
         drift_status: full.drift_status,

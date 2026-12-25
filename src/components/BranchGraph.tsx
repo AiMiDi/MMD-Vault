@@ -16,25 +16,30 @@ import type {
   AssetRef,
   BranchCompositionSummary,
   BranchDriftStatus,
+  DependentBranchSummary,
   GraphCommitNode,
   RefKind,
 } from '../types/models';
+import { driftStatusMeta } from '../utils/branchDrift';
 import { formatBytes, formatExactTime, formatRelativeTime } from '../utils/format';
 
 interface BranchGraphProps {
   commits: GraphCommitNode[];
   refs: AssetRef[];
   branchCompositions?: BranchCompositionSummary[];
+  dependentBranches?: DependentBranchSummary[];
   selectedCommitId: string | null;
   activeVersionId: string | null;
   compareMode: boolean;
   compareSelection: string[];
   v2Enabled: boolean;
+  defaultShowShadows?: boolean;
   onSelectCommit: (commitId: string) => void;
   onToggleCompareSelection: (commitId: string) => void;
   onCreateBranchFromCommit: (commit: GraphCommitNode) => void;
   onDeleteRef?: (kind: RefKind, name: string) => void;
   onCopyCommitRef?: (commit: GraphCommitNode) => void;
+  onJumpToShadowAsset?: (shadow: DependentBranchSummary) => void;
   copiedCommitId?: string | null;
 }
 
@@ -396,20 +401,32 @@ function buildEdgePath(
   return `M ${childX} ${childY} C ${childX} ${childY + ctrl}, ${parentX} ${yTurn - ctrl}, ${parentX} ${yTurn}${seg2}`;
 }
 
+interface InlineShadowBadgeItem {
+  key: string;
+  label: string;
+  driftStatus: BranchDriftStatus;
+  tooltip: string;
+  targetCommitId?: string | null;
+  dependent?: DependentBranchSummary;
+}
+
 export function BranchGraph({
   commits,
   refs,
   branchCompositions = [],
+  dependentBranches = [],
   selectedCommitId,
   activeVersionId,
   compareMode,
   compareSelection,
   v2Enabled,
+  defaultShowShadows = false,
   onSelectCommit,
   onToggleCompareSelection,
   onCreateBranchFromCommit,
   onDeleteRef,
   onCopyCommitRef,
+  onJumpToShadowAsset,
   copiedCommitId = null,
 }: BranchGraphProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -417,24 +434,155 @@ export function BranchGraph({
   const [metrics, setMetrics] = useState<RowMetric[]>([]);
   const [listHeight, setListHeight] = useState<number>(0);
   const [hoveredCommitId, setHoveredCommitId] = useState<string | null>(null);
+  const [showShadows, setShowShadows] = useState<boolean>(defaultShowShadows);
+
+  const shadowCompositions = useMemo(
+    () => branchCompositions.filter((c) => c.branchRole === 'export_shadow'),
+    [branchCompositions],
+  );
+
+  const shadowBranchNames = useMemo(
+    () => new Set(shadowCompositions.map((c) => c.branchName)),
+    [shadowCompositions],
+  );
+
+  const crossAssetShadowDependents = useMemo(() => {
+    const localCompIds = new Set(shadowCompositions.map((c) => c.id));
+    return dependentBranches.filter(
+      (d) => d.branchRole === 'export_shadow' && !localCompIds.has(d.compositionId),
+    );
+  }, [dependentBranches, shadowCompositions]);
+
+  const shadowCount = shadowCompositions.length + crossAssetShadowDependents.length;
+
+  // Separate source tree commits from same-asset export_shadow commits when collapsed
+  const { visibleCommits, visibleRefs, hasCollapsibleShadows } = useMemo(() => {
+    if (shadowBranchNames.size === 0) {
+      return { visibleCommits: commits, visibleRefs: refs, hasCollapsibleShadows: false };
+    }
+    const refBranchesByCommit = new Map<string, string[]>();
+    for (const r of refs) {
+      if (r.kind !== 'branch') continue;
+      const list = refBranchesByCommit.get(r.targetVersionId) ?? [];
+      list.push(r.name);
+      refBranchesByCommit.set(r.targetVersionId, list);
+    }
+
+    const sourceOnlyCommits = commits.filter((c) => {
+      const refBranches = refBranchesByCommit.get(c.id) ?? [];
+      const hasNonShadowPin =
+        refBranches.some((name) => !shadowBranchNames.has(name)) ||
+        c.branches.some((name) => !shadowBranchNames.has(name));
+      if (hasNonShadowPin) return true;
+      return !shadowBranchNames.has(c.branchName);
+    });
+
+    const canCollapse = sourceOnlyCommits.length > 0 && sourceOnlyCommits.length < commits.length;
+    if (showShadows || !canCollapse) {
+      return { visibleCommits: commits, visibleRefs: refs, hasCollapsibleShadows: canCollapse };
+    }
+
+    const filteredRefs = refs.filter(
+      (r) => !(r.kind === 'branch' && shadowBranchNames.has(r.name)),
+    );
+    return {
+      visibleCommits: sourceOnlyCommits,
+      visibleRefs: filteredRefs,
+      hasCollapsibleShadows: canCollapse,
+    };
+  }, [commits, refs, shadowBranchNames, showShadows]);
+
+  const inlineShadowsByCommit = useMemo(() => {
+    const map = new Map<string, InlineShadowBadgeItem[]>();
+    if (shadowCount === 0) return map;
+    const visibleIdSet = new Set(visibleCommits.map((c) => c.id));
+
+    const findFallbackSourceCommitId = (sourceBranchName: string): string | null => {
+      const ref = refs.find((r) => r.kind === 'branch' && r.name === sourceBranchName);
+      if (ref && visibleIdSet.has(ref.targetVersionId)) return ref.targetVersionId;
+      const head = visibleCommits.find(
+        (c) => c.branches.includes(sourceBranchName) || c.branchName === sourceBranchName,
+      );
+      return head?.id ?? visibleCommits[0]?.id ?? null;
+    };
+
+    const pushItem = (commitId: string | null, item: InlineShadowBadgeItem) => {
+      if (!commitId) return;
+      const list = map.get(commitId) ?? [];
+      list.push(item);
+      map.set(commitId, list);
+    };
+
+    // Only collapse local shadows into inline badges when shadow rails are hidden
+    if (!showShadows) {
+      for (const comp of shadowCompositions) {
+        const targetId =
+          (comp.lastSyncedBaseCommitId && visibleIdSet.has(comp.lastSyncedBaseCommitId)
+            ? comp.lastSyncedBaseCommitId
+            : null) ??
+          (comp.baseHeadCommitId && visibleIdSet.has(comp.baseHeadCommitId)
+            ? comp.baseHeadCommitId
+            : null) ??
+          findFallbackSourceCommitId(comp.baseBranchName);
+        const driftMeta = driftStatusMeta(comp.driftStatus, 'export_shadow');
+        pushItem(targetId, {
+          key: `local-${comp.id}`,
+          label: comp.branchName,
+          driftStatus: comp.driftStatus,
+          tooltip: `PMX 导出影子: ${comp.branchName} · ${driftMeta.label}（点击展开影子分支）`,
+          targetCommitId: comp.branchHeadCommitId,
+        });
+      }
+    }
+
+    // Cross-asset PMX export shadows are always attached to their source commit/HEAD
+    for (const dep of crossAssetShadowDependents) {
+      const targetId =
+        (dep.lastSyncedBaseCommitId && visibleIdSet.has(dep.lastSyncedBaseCommitId)
+          ? dep.lastSyncedBaseCommitId
+          : null) ?? findFallbackSourceCommitId(dep.baseBranchName);
+      const driftMeta = driftStatusMeta(dep.driftStatus, 'export_shadow');
+      const displayLabel = dep.assetName ? `${dep.assetName} · ${dep.branchName}` : dep.branchName;
+      pushItem(targetId, {
+        key: `dep-${dep.compositionId}`,
+        label: displayLabel,
+        driftStatus: dep.driftStatus,
+        tooltip: `关联 PMX 导出影子: ${displayLabel} · ${driftMeta.label}`,
+        dependent: dep,
+      });
+    }
+
+    return map;
+  }, [
+    shadowCount,
+    shadowCompositions,
+    crossAssetShadowDependents,
+    visibleCommits,
+    refs,
+    showShadows,
+  ]);
 
   const mainHeadId = useMemo(
     () =>
-      refs.find((r) => r.kind === 'branch' && r.name === 'main')?.targetVersionId ??
+      visibleRefs.find((r) => r.kind === 'branch' && r.name === 'main')?.targetVersionId ??
       activeVersionId ??
-      commits[0]?.id ??
+      visibleCommits[0]?.id ??
       null,
-    [refs, activeVersionId, commits],
+    [visibleRefs, activeVersionId, visibleCommits],
   );
 
   const layout = useMemo(
-    () => buildDagLayout(commits, refs, mainHeadId),
-    [commits, refs, mainHeadId],
+    () => buildDagLayout(visibleCommits, visibleRefs, mainHeadId),
+    [visibleCommits, visibleRefs, mainHeadId],
   );
 
   const selectedCommit = useMemo(
-    () => commits.find((c) => c.id === selectedCommitId) ?? commits[0] ?? null,
-    [commits, selectedCommitId],
+    () =>
+      visibleCommits.find((c) => c.id === selectedCommitId) ??
+      commits.find((c) => c.id === selectedCommitId) ??
+      visibleCommits[0] ??
+      null,
+    [visibleCommits, commits, selectedCommitId],
   );
 
   const isBrowsingHistory =
@@ -597,6 +745,34 @@ export function BranchGraph({
         </div>
       )}
 
+      {/* Shadow Branch Visibility Toggle (Source Tree Focus by Default) */}
+      {shadowCount > 0 && (
+        <div className="flex items-center justify-between gap-2 pb-0.5">
+          <span className="text-[10.5px] text-[#8E9AB0]">
+            {showShadows && hasCollapsibleShadows
+              ? '已展开源工程与 PMX 导出影子分支'
+              : '默认聚焦 BL/MD 源工程树'}
+          </span>
+          <button
+            type="button"
+            data-testid="toggle-shadow-branches"
+            onClick={() => setShowShadows((prev) => !prev)}
+            className={`h-6 px-2 rounded-md border text-[10.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer ${
+              showShadows
+                ? 'bg-violet-500/20 border-violet-400/50 text-violet-200'
+                : 'bg-[#141821] hover:bg-[#1C2230] border-[#2C3548] text-[#B8C4D9]'
+            }`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-violet-400" />
+            <span>
+              {showShadows
+                ? `隐藏 PMX 影子 (${shadowCount})`
+                : `显示 PMX 影子 (${shadowCount})`}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Compact Multi-Branch Color Legend + Quick Jump */}
       {layout.branchLegend.length > 1 && (
         <div
@@ -606,6 +782,8 @@ export function BranchGraph({
           {layout.branchLegend.map((item) => {
             const isActiveHead = selectedCommit?.id === item.headCommitId;
             const comp = compositionByBranch.get(item.name);
+            const isShadow = comp?.branchRole === 'export_shadow';
+            const driftMeta = comp ? driftStatusMeta(comp.driftStatus, comp.branchRole) : null;
             return (
               <button
                 key={item.name}
@@ -613,13 +791,15 @@ export function BranchGraph({
                 onClick={() => handleJumpToBranch(item.headCommitId)}
                 title={
                   comp
-                    ? `派生分支 ${item.name} ← 跟踪 ${comp.baseBranchName} (${comp.driftStatus})`
+                    ? isShadow
+                      ? `PMX 导出影子 ${item.name} ← 源 ${comp.baseBranchName} (${driftMeta?.label ?? comp.driftStatus})`
+                      : `派生分支 ${item.name} ← 跟踪 ${comp.baseBranchName} (${comp.driftStatus})`
                     : `定位到分支 ${item.name} 最新提交`
                 }
                 className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono-num transition cursor-pointer"
                 style={{
                   backgroundColor: isActiveHead ? `${item.color}26` : '#11141B',
-                  border: `1px solid ${isActiveHead ? `${item.color}88` : `${item.color}38`}`,
+                  border: `1px ${isShadow ? 'dashed' : 'solid'} ${isActiveHead ? `${item.color}88` : `${item.color}38`}`,
                   color: isActiveHead ? '#F4F7FC' : '#B9C4D8',
                 }}
               >
@@ -631,7 +811,16 @@ export function BranchGraph({
                   }}
                 />
                 <span className="truncate max-w-[100px]">{item.name}</span>
-                {comp && (
+                {comp && isShadow && (
+                  <>
+                    <span className="text-[9.5px] text-violet-300 font-sans">PMX 影子</span>
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: driftDotColor(comp.driftStatus) }}
+                    />
+                  </>
+                )}
+                {comp && !isShadow && (
                   <>
                     <span className="text-[9.5px] text-[#8EA6CA]">↳ {comp.baseBranchName}</span>
                     <span
@@ -689,6 +878,8 @@ export function BranchGraph({
               const y2 = getNodeY(edge.parentIdx);
               const d = buildEdgePath(x1, y1, x2, y2, edge.curveAt);
               const isCurved = edge.curveAt !== 'none';
+              const childRow = layout.rows[edge.childIdx];
+              const isShadowEdge = Boolean(childRow && shadowBranchNames.has(childRow.primaryBranch));
 
               return (
                 <g key={edge.id}>
@@ -704,12 +895,13 @@ export function BranchGraph({
                   <path
                     d={d}
                     fill="none"
-                    stroke={edge.color}
-                    strokeOpacity={focusCommitId ? 0.45 : 0.78}
-                    strokeWidth={2}
+                    stroke={isShadowEdge ? '#A78BFA' : edge.color}
+                    strokeOpacity={focusCommitId ? 0.45 : isShadowEdge ? 0.72 : 0.78}
+                    strokeWidth={isShadowEdge ? 1.85 : 2}
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    strokeDasharray={edge.isMergeEdge ? '4 3' : undefined}
+                    strokeDasharray={isShadowEdge ? '5 4' : edge.isMergeEdge ? '4 3' : undefined}
+                    data-shadow-rail={isShadowEdge ? 'true' : undefined}
                     className="transition-[stroke-opacity] duration-150"
                   />
                 </g>
@@ -723,6 +915,9 @@ export function BranchGraph({
               const x2 = laneToX(edge.parentLane);
               const y2 = getNodeY(edge.parentIdx);
               const d = buildEdgePath(x1, y1, x2, y2, edge.curveAt);
+              const childRow = layout.rows[edge.childIdx];
+              const isShadowEdge = Boolean(childRow && shadowBranchNames.has(childRow.primaryBranch));
+              const activeStroke = isShadowEdge ? '#A78BFA' : edge.color;
 
               return (
                 <g key={`active-${edge.id}`}>
@@ -736,7 +931,7 @@ export function BranchGraph({
                   <path
                     d={d}
                     fill="none"
-                    stroke={edge.color}
+                    stroke={activeStroke}
                     strokeOpacity={0.22}
                     strokeWidth={5.5}
                     strokeLinecap="round"
@@ -744,12 +939,13 @@ export function BranchGraph({
                   <path
                     d={d}
                     fill="none"
-                    stroke={edge.color}
+                    stroke={activeStroke}
                     strokeOpacity={1}
                     strokeWidth={2.35}
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    strokeDasharray={edge.isMergeEdge ? '4 3' : undefined}
+                    strokeDasharray={isShadowEdge ? '5 4' : edge.isMergeEdge ? '4 3' : undefined}
+                    data-shadow-rail={isShadowEdge ? 'true' : undefined}
                   />
                 </g>
               );
@@ -871,12 +1067,14 @@ export function BranchGraph({
         )}
 
         {/* Interactive Commit Cards */}
-        {layout.rows.map(({ commit, color, refsOnCommit }) => {
+        {layout.rows.map(({ commit, color, primaryBranch, refsOnCommit }) => {
           const isSelected = selectedCommit?.id === commit.id;
           const isMainHead = commit.id === mainHeadId;
           const isChecked = compareSelection.includes(commit.id);
           const isMerge = commit.parents.length > 1;
           const isSavePoint = commit.sourceType === 'savepoints';
+          const isShadowRow = shadowBranchNames.has(primaryBranch);
+          const inlineShadows = inlineShadowsByCommit.get(commit.id) ?? [];
 
           // Merge refs with commit.branches/tags fallback if refs array is empty
           const branchRefs = refsOnCommit.filter((r) => r.kind === 'branch');
@@ -908,7 +1106,9 @@ export function BranchGraph({
                 className={`relative flex-1 min-w-0 rounded-xl p-2.5 border transition cursor-pointer overflow-hidden ${
                   isSelected
                     ? 'bg-[#1A2232] border-[#4F8CFF]/65 shadow-[0_4px_16px_rgba(0,0,0,0.34)]'
-                    : 'bg-[#11141B] border-[#212734] hover:border-[#343E54] hover:bg-[#161B24]'
+                    : isShadowRow
+                      ? 'bg-[#14131E] border-dashed border-violet-500/40 hover:border-violet-400/65 hover:bg-[#191726]'
+                      : 'bg-[#11141B] border-[#212734] hover:border-[#343E54] hover:bg-[#161B24]'
                 }`}
               >
                 {/* Subtle branch-colored left accent strip on selected commit */}
@@ -967,6 +1167,15 @@ export function BranchGraph({
                       <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#F5B942]/18 border border-[#F5B942]/40 text-[#FFD57A] text-[9.5px] font-semibold">
                         <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
                         <span>正式版</span>
+                      </span>
+                    )}
+
+                    {isShadowRow && (
+                      <span
+                        data-testid={`shadow-pill-${commit.id}`}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-violet-500/18 border border-dashed border-violet-400/50 text-violet-200 text-[9.5px] font-semibold"
+                      >
+                        PMX 影子
                       </span>
                     )}
 
@@ -1034,7 +1243,18 @@ export function BranchGraph({
                             style={{ color: bColor }}
                           />
                           <span className="truncate max-w-[120px]">{ref.name}</span>
-                          {comp && (
+                          {comp && comp.branchRole === 'export_shadow' ? (
+                            <span
+                              className="inline-flex items-center gap-1 pl-1 border-l border-white/15 text-[9.5px] text-violet-200"
+                              title={`PMX 导出影子 · 源 ${comp.baseBranchName} (${driftStatusMeta(comp.driftStatus, 'export_shadow').label})`}
+                            >
+                              <span>PMX 影子</span>
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: driftDotColor(comp.driftStatus) }}
+                              />
+                            </span>
+                          ) : comp ? (
                             <span
                               className="inline-flex items-center gap-1 pl-1 border-l border-white/15 text-[9.5px] text-[#B8CAE6]"
                               title={`派生 · 跟踪 ${comp.baseBranchName} (${comp.driftStatus})`}
@@ -1045,7 +1265,7 @@ export function BranchGraph({
                                 style={{ backgroundColor: driftDotColor(comp.driftStatus) }}
                               />
                             </span>
-                          )}
+                          ) : null}
                           {v2Enabled &&
                             onDeleteRef &&
                             !ref.isProtected &&
@@ -1117,6 +1337,46 @@ export function BranchGraph({
                 <p className="text-[11.5px] text-[#C6CFEA] mt-1 leading-snug line-clamp-2">
                   {commit.message || '（无版本备注）'}
                 </p>
+
+                {/* Inline Collapsed PMX Export Shadow Badges */}
+                {inlineShadows.length > 0 && (
+                  <div
+                    data-testid={`inline-shadows-${commit.id}`}
+                    className="flex flex-wrap items-center gap-1 mt-1.5"
+                  >
+                    {inlineShadows.map((sh) => {
+                      const isStale = sh.driftStatus === 'base_updated';
+                      const dotColor = driftDotColor(sh.driftStatus);
+                      return (
+                        <button
+                          key={sh.key}
+                          type="button"
+                          title={sh.tooltip}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (sh.dependent) {
+                              onJumpToShadowAsset?.(sh.dependent);
+                            } else {
+                              setShowShadows(true);
+                              if (sh.targetCommitId) onSelectCommit(sh.targetCommitId);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-dashed text-[10px] font-mono-num transition cursor-pointer ${
+                            isStale
+                              ? 'bg-amber-500/12 hover:bg-amber-500/20 border-amber-400/50 text-amber-200'
+                              : 'bg-violet-500/12 hover:bg-violet-500/22 border-violet-400/45 text-violet-200'
+                          }`}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ backgroundColor: dotColor }}
+                          />
+                          <span className="truncate max-w-[190px]">PMX 影子: {sh.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Footer: file count + stored size + offline availability + quick branch button */}
                 <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] font-mono-num text-[#778196]">

@@ -1,8 +1,8 @@
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    AppSettings, AssemblySlotRecord, AssetRecord, BlobImageMetaRecord, BlobRecord, BranchComposeMode,
-    BranchCompositionRecord, BranchCompositionSlotInput, BranchCompositionSlotRecord,
-    BranchSlotSourceKind, BranchSlotTrackingMode, CachedAnalysisRecord, CachedCompatibilityRecord,
+    AppSettings, AssemblySlotRecord, AssetRecord, BlobImageMetaRecord, BlobPreviewGlbRecord,
+    BlobRecord, BranchComposeMode, BranchCompositionRecord, BranchCompositionSlotInput,
+    BranchCompositionSlotRecord, BranchRole, BranchSlotSourceKind, BranchSlotTrackingMode, CachedAnalysisRecord, CachedCompatibilityRecord,
     CategoriesListResponse, CategoryRecord, Character, CharacterNode, CharacterStorageBreakdown,
     ChunkRecord, CompressionKind, CreateCategoryInput, DependencyRecord, FileChunkRef,
     FileLayoutRecord, FileRole, FileRoleCounts, JobRecord, LayoutKind, LeaseRecord, LibraryTree,
@@ -520,6 +520,7 @@ impl VaultDb {
                 base_asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
                 base_branch_name TEXT NOT NULL DEFAULT 'main',
                 compose_mode TEXT NOT NULL DEFAULT 'auto',
+                branch_role TEXT NOT NULL DEFAULT 'source',
                 auto_sync INTEGER NOT NULL DEFAULT 0,
                 preserve_local_overlays INTEGER NOT NULL DEFAULT 1,
                 last_synced_base_commit_id TEXT REFERENCES versions(id) ON DELETE SET NULL,
@@ -565,6 +566,18 @@ impl VaultDb {
                 mime TEXT,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS blob_preview_glbs (
+                source_blake3_hash TEXT PRIMARY KEY,
+                glb_blake3_hash TEXT NOT NULL,
+                vertex_count INTEGER NOT NULL DEFAULT 0,
+                face_count INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                generator TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_blob_preview_glbs_glb_hash ON blob_preview_glbs(glb_blake3_hash);
             ",
         )?;
 
@@ -573,6 +586,11 @@ impl VaultDb {
         self.ensure_column("categories", "icon", "TEXT NOT NULL DEFAULT 'folder'")?;
         self.ensure_column("variants", "secondary_thumbnail_path", "TEXT")?;
         self.ensure_column("reference_meta", "skin_name", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column(
+            "branch_compositions",
+            "branch_role",
+            "TEXT NOT NULL DEFAULT 'source'",
+        )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reference_meta_char_skin ON reference_meta(character_name, skin_name)",
             [],
@@ -3672,6 +3690,115 @@ impl VaultDb {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // Cached Blender 3D Preview GLB Sidecars (never stored in version_files)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_blob_preview_glb(
+        &self,
+        source_blake3_hash: &str,
+        glb_blake3_hash: &str,
+        vertex_count: u64,
+        face_count: u64,
+        file_size: u64,
+        generator: &str,
+    ) -> VaultResult<BlobPreviewGlbRecord> {
+        let source_hash = source_blake3_hash.trim().to_ascii_lowercase();
+        let glb_hash = glb_blake3_hash.trim().to_ascii_lowercase();
+        if source_hash.is_empty() || glb_hash.is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "source_blake3_hash and glb_blake3_hash cannot be empty".to_string(),
+            ));
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO blob_preview_glbs (
+                source_blake3_hash, glb_blake3_hash, vertex_count, face_count, file_size, generator, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(source_blake3_hash) DO UPDATE SET
+                glb_blake3_hash = excluded.glb_blake3_hash,
+                vertex_count = excluded.vertex_count,
+                face_count = excluded.face_count,
+                file_size = excluded.file_size,
+                generator = excluded.generator,
+                created_at = excluded.created_at",
+            params![
+                source_hash,
+                glb_hash,
+                vertex_count as i64,
+                face_count as i64,
+                file_size as i64,
+                generator,
+                now
+            ],
+        )?;
+        Ok(BlobPreviewGlbRecord {
+            source_blake3_hash: source_hash,
+            glb_blake3_hash: glb_hash,
+            vertex_count,
+            face_count,
+            file_size,
+            generator: generator.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn get_blob_preview_glb(
+        &self,
+        source_blake3_hash: &str,
+    ) -> VaultResult<Option<BlobPreviewGlbRecord>> {
+        let source_hash = source_blake3_hash.trim().to_ascii_lowercase();
+        self.conn
+            .query_row(
+                "SELECT source_blake3_hash, glb_blake3_hash, vertex_count, face_count, file_size, generator, created_at
+                 FROM blob_preview_glbs WHERE source_blake3_hash = ?1",
+                params![source_hash],
+                |row| {
+                    Ok(BlobPreviewGlbRecord {
+                        source_blake3_hash: row.get(0)?,
+                        glb_blake3_hash: row.get(1)?,
+                        vertex_count: row.get::<_, i64>(2)?.max(0) as u64,
+                        face_count: row.get::<_, i64>(3)?.max(0) as u64,
+                        file_size: row.get::<_, i64>(4)?.max(0) as u64,
+                        generator: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_all_blob_preview_glbs(&self) -> VaultResult<Vec<BlobPreviewGlbRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_blake3_hash, glb_blake3_hash, vertex_count, face_count, file_size, generator, created_at
+             FROM blob_preview_glbs
+             ORDER BY created_at DESC, source_blake3_hash ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(BlobPreviewGlbRecord {
+                source_blake3_hash: row.get(0)?,
+                glb_blake3_hash: row.get(1)?,
+                vertex_count: row.get::<_, i64>(2)?.max(0) as u64,
+                face_count: row.get::<_, i64>(3)?.max(0) as u64,
+                file_size: row.get::<_, i64>(4)?.max(0) as u64,
+                generator: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_blob_preview_glb(&self, source_blake3_hash: &str) -> VaultResult<bool> {
+        let source_hash = source_blake3_hash.trim().to_ascii_lowercase();
+        let affected = self.conn.execute(
+            "DELETE FROM blob_preview_glbs WHERE source_blake3_hash = ?1",
+            params![source_hash],
+        )?;
+        Ok(affected > 0)
+    }
+
     pub fn get_idempotent_commit(
         &self,
         idempotency_key: &str,
@@ -6066,6 +6193,113 @@ impl VaultDb {
         Ok(())
     }
 
+    pub fn upsert_commit_dependency_by_role(
+        &self,
+        owner_commit_id: &str,
+        role: &str,
+        dep: &DependencyRecord,
+    ) -> VaultResult<DependencyRecord> {
+        let clean_role = role.trim();
+        if clean_role.is_empty() {
+            return Err(VaultError::InvalidArgument(
+                "Dependency role cannot be empty".to_string(),
+            ));
+        }
+        let id = if dep.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            dep.id.trim().to_string()
+        };
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: VaultResult<()> = (|| {
+            self.conn.execute(
+                "DELETE FROM dependencies WHERE owner_commit_id = ?1 AND role = ?2",
+                params![owner_commit_id, clean_role],
+            )?;
+            self.conn.execute(
+                "INSERT INTO dependencies (
+                    id, owner_commit_id, target_asset_id, target_commit_id, role, required, rel_path_override, notes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    owner_commit_id,
+                    dep.target_asset_id,
+                    dep.target_commit_id,
+                    clean_role,
+                    if dep.required { 1 } else { 0 },
+                    dep.rel_path_override,
+                    dep.notes
+                ],
+            )?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(DependencyRecord {
+                    id,
+                    owner_commit_id: owner_commit_id.to_string(),
+                    target_asset_id: dep.target_asset_id.clone(),
+                    target_commit_id: dep.target_commit_id.clone(),
+                    role: clean_role.to_string(),
+                    required: dep.required,
+                    rel_path_override: dep.rel_path_override.clone(),
+                    notes: dep.notes.clone(),
+                })
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn list_dependents_by_target_commit(
+        &self,
+        target_commit_id: &str,
+        role_filter: Option<&str>,
+    ) -> VaultResult<Vec<DependencyRecord>> {
+        let clean_role = role_filter.map(str::trim).filter(|s| !s.is_empty());
+        let rows = if let Some(role) = clean_role {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, owner_commit_id, target_asset_id, target_commit_id, role, required, rel_path_override, notes
+                 FROM dependencies WHERE target_commit_id = ?1 AND role = ?2",
+            )?;
+            let mapped = stmt.query_map(params![target_commit_id, role], |row| {
+                Ok(DependencyRecord {
+                    id: row.get(0)?,
+                    owner_commit_id: row.get(1)?,
+                    target_asset_id: row.get(2)?,
+                    target_commit_id: row.get(3)?,
+                    role: row.get(4)?,
+                    required: row.get::<_, i64>(5)? != 0,
+                    rel_path_override: row.get(6)?,
+                    notes: row.get(7)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, owner_commit_id, target_asset_id, target_commit_id, role, required, rel_path_override, notes
+                 FROM dependencies WHERE target_commit_id = ?1",
+            )?;
+            let mapped = stmt.query_map(params![target_commit_id], |row| {
+                Ok(DependencyRecord {
+                    id: row.get(0)?,
+                    owner_commit_id: row.get(1)?,
+                    target_asset_id: row.get(2)?,
+                    target_commit_id: row.get(3)?,
+                    role: row.get(4)?,
+                    required: row.get::<_, i64>(5)? != 0,
+                    rel_path_override: row.get(6)?,
+                    notes: row.get(7)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
     pub fn list_commit_dependencies(&self, owner_commit_id: &str) -> VaultResult<Vec<DependencyRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, owner_commit_id, target_asset_id, target_commit_id, role, required, rel_path_override, notes
@@ -6403,6 +6637,32 @@ impl VaultDb {
         preserve_local_overlays: bool,
         slots: &[BranchCompositionSlotInput],
     ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        self.upsert_branch_composition_with_role(
+            asset_id,
+            branch_name,
+            base_asset_id,
+            base_branch_name,
+            BranchRole::Source,
+            compose_mode,
+            auto_sync,
+            preserve_local_overlays,
+            slots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_branch_composition_with_role(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        branch_role: BranchRole,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
         let (resolved_asset_id, _) = self.resolve_asset_ids(asset_id)?;
         let (resolved_base_asset_id, _) = self.resolve_asset_ids(base_asset_id)?;
         let clean_branch = branch_name.trim();
@@ -6417,11 +6677,19 @@ impl VaultDb {
                 "Branch name cannot be empty".to_string(),
             ));
         }
-        if clean_branch == "main" {
+        let allow_main_shadow =
+            branch_role == BranchRole::ExportShadow && resolved_base_asset_id != resolved_asset_id;
+        if clean_branch == "main" && !allow_main_shadow {
             return Err(VaultError::ProtectedRef(
                 "Default branch 'main' cannot be bound as a derived branch composition".to_string(),
             ));
         }
+
+        let effective_auto_sync = if branch_role == BranchRole::ExportShadow {
+            false
+        } else {
+            auto_sync
+        };
 
         self.check_branch_composition_cycle(
             &resolved_asset_id,
@@ -6437,7 +6705,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at
+                        last_sync_report_json, created_at, updated_at, branch_role
                  FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
                 params![resolved_asset_id, clean_branch],
                 Self::map_branch_composition,
@@ -6468,18 +6736,19 @@ impl VaultDb {
                      SET base_asset_id = ?1, base_branch_name = ?2, compose_mode = ?3,
                          auto_sync = ?4, preserve_local_overlays = ?5,
                          last_synced_base_commit_id = ?6, last_sync_status = ?7,
-                         last_sync_message = ?8, updated_at = ?9
-                     WHERE id = ?10",
+                         last_sync_message = ?8, updated_at = ?9, branch_role = ?10
+                     WHERE id = ?11",
                     params![
                         resolved_base_asset_id,
                         clean_base_branch,
                         compose_mode.as_str(),
-                        if auto_sync { 1 } else { 0 },
+                        if effective_auto_sync { 1 } else { 0 },
                         if preserve_local_overlays { 1 } else { 0 },
                         next_base_synced,
                         next_status,
                         next_msg,
                         now,
+                        branch_role.as_str(),
                         comp_id
                     ],
                 )?;
@@ -6487,10 +6756,10 @@ impl VaultDb {
                 self.conn.execute(
                     "INSERT INTO branch_compositions (
                         id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
-                        auto_sync, preserve_local_overlays, last_synced_base_commit_id,
+                        branch_role, auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
                         last_sync_report_json, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, 'idle', '', NULL, ?9, ?10)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, 'idle', '', NULL, ?10, ?11)",
                     params![
                         comp_id,
                         resolved_asset_id,
@@ -6498,7 +6767,8 @@ impl VaultDb {
                         resolved_base_asset_id,
                         clean_base_branch,
                         compose_mode.as_str(),
-                        if auto_sync { 1 } else { 0 },
+                        branch_role.as_str(),
+                        if effective_auto_sync { 1 } else { 0 },
                         if preserve_local_overlays { 1 } else { 0 },
                         now,
                         now
@@ -6626,7 +6896,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at
+                        last_sync_report_json, created_at, updated_at, branch_role
                  FROM branch_compositions WHERE id = ?1",
                 params![composition_id],
                 Self::map_branch_composition,
@@ -6653,7 +6923,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at
+                        last_sync_report_json, created_at, updated_at, branch_role
                  FROM branch_compositions WHERE asset_id = ?1 AND branch_name = ?2",
                 params![resolved_asset_id, branch_name.trim()],
                 Self::map_branch_composition,
@@ -6677,7 +6947,7 @@ impl VaultDb {
             "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                     auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                     last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                    last_sync_report_json, created_at, updated_at
+                    last_sync_report_json, created_at, updated_at, branch_role
              FROM branch_compositions
              WHERE asset_id = ?1
              ORDER BY branch_name ASC",
@@ -6708,7 +6978,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at
+                        last_sync_report_json, created_at, updated_at, branch_role
                  FROM branch_compositions
                  WHERE base_asset_id = ?1 AND base_branch_name = ?2
                  ORDER BY asset_id ASC, branch_name ASC",
@@ -6723,7 +6993,7 @@ impl VaultDb {
                 "SELECT id, asset_id, branch_name, base_asset_id, base_branch_name, compose_mode,
                         auto_sync, preserve_local_overlays, last_synced_base_commit_id,
                         last_synced_branch_commit_id, last_sync_status, last_sync_message,
-                        last_sync_report_json, created_at, updated_at
+                        last_sync_report_json, created_at, updated_at, branch_role
                  FROM branch_compositions
                  WHERE base_asset_id = ?1
                  ORDER BY base_branch_name ASC, asset_id ASC, branch_name ASC",
@@ -6911,12 +7181,14 @@ impl VaultDb {
         let auto_sync: i64 = row.get(6)?;
         let preserve_overlays: i64 = row.get(7)?;
         let report_str: Option<String> = row.get(12)?;
+        let role_str: String = row.get(15)?;
         Ok(BranchCompositionRecord {
             id: row.get(0)?,
             asset_id: row.get(1)?,
             branch_name: row.get(2)?,
             base_asset_id: row.get(3)?,
             base_branch_name: row.get(4)?,
+            branch_role: BranchRole::from_db_str(&role_str),
             compose_mode: BranchComposeMode::from_db_str(&mode_str),
             auto_sync: auto_sync != 0,
             preserve_local_overlays: preserve_overlays != 0,

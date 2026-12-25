@@ -346,6 +346,8 @@ export interface CapabilitiesV2 {
   supportsHistoryPrune?: boolean;
   supportsCommitVerify?: boolean;
   supportsBranchCompose?: boolean;
+  supportsExportShadow?: boolean;
+  supportsGlbPreviewSidecar?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -432,6 +434,9 @@ export interface CreateCommitV2Request {
   sourceDir?: string;
   autoPropagateDependents?: boolean;
   autoIndexParts?: boolean;
+  markShadowSynced?: boolean;
+  syncedSourceCommitId?: string | null;
+  generateGlbPreview?: boolean;
 }
 
 export interface CreateCommitV2Result extends VersionRecord {
@@ -1255,6 +1260,93 @@ export interface Preview3dResponse {
   disclaimer: string;
 }
 
+export interface PreviewSourcePmxItem {
+  fileId: string;
+  relPath: string;
+  fileName: string;
+  blake3Hash: string;
+  rawSize: number;
+  isPrimary: boolean;
+  availableInVault: boolean;
+}
+
+export interface PreviewSourceGlbMeta {
+  sourceBlake3Hash: string;
+  glbBlake3Hash: string;
+  glbUrl: string;
+  vertexCount: number;
+  faceCount: number;
+  fileSize: number;
+  generator: string;
+  createdAt: string;
+  availableInVault: boolean;
+}
+
+export interface PreviewSourceBlendItem {
+  fileId: string;
+  relPath: string;
+  fileName: string;
+  blake3Hash: string;
+  rawSize: number;
+  isPrimary: boolean;
+  availableInVault: boolean;
+  glbPreview: PreviewSourceGlbMeta | null;
+}
+
+export interface PreviewLinkedShadowItem {
+  compositionId: string;
+  assetId: string;
+  assetName: string;
+  branchName: string;
+  shadowCommitId: string | null;
+  shadowVersionLabel: string | null;
+  driftStatus: BranchDriftStatus;
+  lastSyncedBaseCommitId: string | null;
+  lastSyncedBaseLabel: string | null;
+  isSyncedToThisCommit: boolean;
+  hasPmx: boolean;
+  primaryPmxFileId: string | null;
+  primaryPmxFileName: string | null;
+}
+
+export interface PreviewUpstreamSourceItem {
+  compositionId: string;
+  assetId: string;
+  assetName: string;
+  branchName: string;
+  sourceCommitId: string | null;
+  sourceVersionLabel: string | null;
+  hasCachedGlb: boolean;
+}
+
+export interface CommitPreviewSourcesResponse {
+  commitId: string;
+  assetId: string;
+  branchName: string;
+  versionLabel: string;
+  canGenerateGlbOnServer: boolean;
+  pmxFiles: PreviewSourcePmxItem[];
+  blendFiles: PreviewSourceBlendItem[];
+  linkedShadows: PreviewLinkedShadowItem[];
+  upstreamSource: PreviewUpstreamSourceItem | null;
+}
+
+export interface GenerateCommitPreviewGlbRequest {
+  fileId?: string;
+  force?: boolean;
+  maxTextureSize?: number;
+  imageFormat?: 'WEBP' | 'JPEG' | 'AUTO';
+}
+
+export interface GeneratePreviewGlbResponse {
+  commitId: string;
+  fileId: string;
+  fileName: string;
+  generated: boolean;
+  cached: boolean;
+  preview: PreviewSourceGlbMeta;
+}
+
 // =============================================================================
 // M7 + M8 + M9: Outfit Combiner, L3 Verified Assembly, Adaptations & Jobs
 // =============================================================================
@@ -1622,11 +1714,16 @@ export interface CreateVersionRequest {
   isRelease: boolean;
   autoPropagateDependents?: boolean;
   autoIndexParts?: boolean;
+  markShadowSynced?: boolean;
+  syncedSourceCommitId?: string | null;
+  generateGlbPreview?: boolean;
 }
 
 // =============================================================================
 // Composable Derivative Branches & Upstream Auto-Propagation
 // =============================================================================
+
+export type BranchRole = 'source' | 'export_shadow';
 
 export type BranchComposeMode = 'auto' | 'file_overlay' | 'pmx_assemble' | 'blend_assemble';
 
@@ -1664,6 +1761,8 @@ export interface UpsertBranchCompositionInput {
   baseAssetId?: string | null;
   baseBranchName?: string;
   composeMode?: BranchComposeMode;
+  branchRole?: BranchRole;
+  sourceCommitId?: string | null;
   autoSync?: boolean;
   preserveLocalOverlays?: boolean;
   slots: BranchCompositionSlotInput[];
@@ -1671,6 +1770,30 @@ export interface UpsertBranchCompositionInput {
   fromCommitId?: string | null;
   autoExtractL1?: boolean;
   runInitialSync?: boolean;
+}
+
+export interface MarkShadowSyncedRequest {
+  sourceCommitId?: string;
+  shadowCommitId?: string;
+  message?: string;
+}
+
+export interface BranchCompositionRecord {
+  id: string;
+  assetId: string;
+  branchName: string;
+  baseAssetId: string;
+  baseBranchName: string;
+  composeMode: BranchComposeMode;
+  branchRole?: BranchRole;
+  autoSync: boolean;
+  preserveLocalOverlays: boolean;
+  lastSyncedBaseCommitId?: string | null;
+  lastSyncedBranchCommitId?: string | null;
+  lastSyncStatus: string;
+  lastSyncMessage: string;
+  createdAt?: string;
+  updatedAt: string;
 }
 
 export interface BranchCompositionSlotSummary {
@@ -1711,6 +1834,7 @@ export interface BranchCompositionSummary {
   lastSyncedBaseLabel?: string | null;
   lastSyncedBranchCommitId?: string | null;
   composeMode: BranchComposeMode;
+  branchRole?: BranchRole;
   autoSync: boolean;
   preserveLocalOverlays: boolean;
   driftStatus: BranchDriftStatus;
@@ -1735,6 +1859,7 @@ export interface DependentBranchSummary {
   lastSyncedBaseCommitId?: string | null;
   lastSyncedBaseLabel?: string | null;
   composeMode: BranchComposeMode;
+  branchRole?: BranchRole;
   autoSync: boolean;
   driftStatus: BranchDriftStatus;
   outdatedSlots: string[];

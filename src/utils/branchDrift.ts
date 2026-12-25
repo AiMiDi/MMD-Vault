@@ -1,10 +1,38 @@
-import type { BranchDriftStatus } from '../types/models';
+import type { BranchDriftStatus, BranchRole } from '../types/models';
 
-export function driftStatusMeta(status: BranchDriftStatus): {
+export function driftStatusMeta(
+  status: BranchDriftStatus,
+  branchRole?: BranchRole,
+): {
   label: string;
   dotClass: string;
   badgeClass: string;
 } {
+  if (branchRole === 'export_shadow') {
+    switch (status) {
+      case 'up_to_date':
+        return {
+          label: '已与源工程对齐',
+          dotClass: 'bg-emerald-400',
+          badgeClass: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+        };
+      case 'base_updated':
+        return {
+          label: '源工程已更新·待重导 PMX',
+          dotClass: 'bg-amber-400',
+          badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-200',
+        };
+      case 'upstream_missing':
+        return {
+          label: '源分支缺失',
+          dotClass: 'bg-slate-400',
+          badgeClass: 'bg-slate-500/20 border-slate-500/40 text-slate-300',
+        };
+      default:
+        break;
+    }
+  }
+
   switch (status) {
     case 'up_to_date':
       return {

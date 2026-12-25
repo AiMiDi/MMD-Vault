@@ -2,7 +2,8 @@ use crate::api_types::{
     BlobCheckRequest, ChunkCheckRequest, CommitVerifyV2Request, CompareVersionsRequest,
     CreateCommitV2HttpRequest,
     CreateRefV2Request, CreateVersionHttpRequest, DeleteVersionsV2HttpRequest,
-    ExportReleaseHttpRequest, GcV2HttpRequest, GenerateThumbnailsRequest, LaunchExternalRequest,
+    ExportReleaseHttpRequest, GcV2HttpRequest, GenerateCommitPreviewGlbRequest,
+    GenerateThumbnailsRequest, LaunchExternalRequest, MarkShadowSyncedRequest,
     MergePreviewV2Request, RestoreVersionHttpRequest, ScanWorkspaceRequest, SetReleaseHttpRequest,
     StorageEstimateHttpRequest, SyncPullRequest, SyncPushRequest, SyncTestRequest,
     UpdateVariantHttpRequest,
@@ -85,6 +86,7 @@ impl Predicate for VaultCompressionPredicate {
                         | "application/zstd"
                         | "application/x-zstd"
                         | "application/gzip"
+                        | "model/gltf-binary"
                 )
             {
                 return false;
@@ -191,6 +193,10 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route(
             "/api/v2/references/:id/images",
             post(handle_v2_upload_reference_image),
+        )
+        .route(
+            "/api/v2/previews/glb/:source_hash",
+            get(handle_v2_get_preview_glb).put(handle_v2_put_preview_glb),
         )
         .layer(DefaultBodyLimit::disable());
 
@@ -349,6 +355,14 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             "/api/v2/commits/:id/preview-3d",
             get(handle_v2_get_preview_3d),
         )
+        .route(
+            "/api/v2/commits/:id/preview-sources",
+            get(handle_v2_get_commit_preview_sources),
+        )
+        .route(
+            "/api/v2/commits/:id/preview-glb",
+            post(handle_v2_generate_commit_preview_glb),
+        )
         // Wave 3: M7 + M8 + M9 Outfits, Verified L3 Assembly, Adaptations & Jobs
         .route("/api/v2/assemblies", get(handle_v2_list_saved_assemblies))
         .route("/api/v2/assemblies/resolve", post(handle_v2_resolve_assembly))
@@ -370,6 +384,10 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route(
             "/api/v2/branch-compositions/:comp_id/sync",
             post(handle_v2_execute_branch_sync),
+        )
+        .route(
+            "/api/v2/branch-compositions/:comp_id/mark-synced",
+            post(handle_v2_mark_shadow_synced),
         )
         .route(
             "/api/v2/assets/:id/propagate-sync",
@@ -1704,6 +1722,160 @@ async fn handle_v2_get_preview_3d(
     Ok(Json(res))
 }
 
+async fn handle_v2_get_commit_preview_sources(
+    State(state): State<Arc<AppState>>,
+    AxumPath(commit_id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_commit_preview_sources_v2(&commit_id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_generate_commit_preview_glb(
+    State(state): State<Arc<AppState>>,
+    AxumPath(commit_id): AxumPath<String>,
+    body: Option<Json<GenerateCommitPreviewGlbRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.generate_commit_preview_glb_v2(&commit_id, req)).await?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutPreviewGlbQuery {
+    vertex_count: Option<u64>,
+    face_count: Option<u64>,
+    generator: Option<String>,
+}
+
+async fn handle_v2_get_preview_glb(
+    State(state): State<Arc<AppState>>,
+    AxumPath(source_hash): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || state.get_blob_preview_glb_v2(&source_hash)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_put_preview_glb(
+    State(state): State<Arc<AppState>>,
+    AxumPath(source_hash): AxumPath<String>,
+    Query(query): Query<PutPreviewGlbQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<impl IntoResponse, ApiError> {
+    if !crate::v2_preview3d::is_valid_blake3_hex(&source_hash) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid source BLAKE3 hash: '{source_hash}'"
+        )));
+    }
+    let expected_glb_hash = headers
+        .get("x-vault-glb-hash")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let vertex_count = headers
+        .get("x-vault-vertex-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(query.vertex_count)
+        .unwrap_or(0);
+    let face_count = headers
+        .get("x-vault-face-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(query.face_count)
+        .unwrap_or(0);
+    let generator = headers
+        .get("x-vault-generator")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(query.generator)
+        .unwrap_or_default();
+
+    let staging_dir = {
+        let s = Arc::clone(&state);
+        run_blocking(move || Ok(s.cas_snapshot()?.staging_dir())).await?
+    };
+    let tmp_path = staging_dir.join(format!(
+        ".tmp-upload-preview-glb-{}.part",
+        uuid::Uuid::new_v4()
+    ));
+    let tmp_guard = Arc::new(TempFileGuard(tmp_path.clone()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let writer_path = tmp_path.clone();
+    let writer_guard = Arc::clone(&tmp_guard);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = writer_guard;
+        if let Some(parent) = writer_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        let file = std::fs::File::create(&writer_path)
+            .map_err(|e| ApiError::internal(format!("Create GLB temp file failed: {e}")))?;
+        let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+        while let Some(chunk) = rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| ApiError::internal(format!("Write GLB temp file failed: {e}")))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Flush GLB temp file failed: {e}")))?;
+        Ok(())
+    });
+
+    let mut total_written: u64 = 0;
+    let mut stream = std::pin::pin!(body.into_data_stream());
+    let mut stream_err: Option<ApiError> = None;
+    while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match next {
+            Ok(chunk) => {
+                total_written = total_written.saturating_add(chunk.len() as u64);
+                if total_written > crate::v2_preview3d::MAX_PREVIEW_GLB_BYTES {
+                    stream_err = Some(ApiError {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: "GLB 预览文件超过 128 MiB 上限".to_string(),
+                        error_code: Some("GLB_TOO_LARGE"),
+                        extra: None,
+                    });
+                    break;
+                }
+                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                stream_err = Some(ApiError::bad_request(format!(
+                    "GLB upload body stream error: {err}"
+                )));
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| ApiError::internal(format!("GLB writer task join error: {e}")))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    writer_res?;
+
+    let res = run_blocking(move || {
+        state.put_verified_blob_preview_glb_file_v2(
+            &source_hash,
+            &tmp_path,
+            expected_glb_hash.as_deref(),
+            vertex_count,
+            face_count,
+            &generator,
+        )
+    })
+    .await?;
+    Ok(Json(res))
+}
+
 async fn handle_v2_resolve_assembly(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ResolveAssemblyRequest>,
@@ -1819,6 +1991,16 @@ async fn handle_v2_propagate_branch_sync(
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let res = run_blocking(move || state.propagate_branch_sync_v2(&id, req)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_mark_shadow_synced(
+    State(state): State<Arc<AppState>>,
+    AxumPath(comp_id): AxumPath<String>,
+    body: Option<Json<MarkShadowSyncedRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.mark_shadow_synced_v2(&comp_id, req)).await?;
     Ok(Json(res))
 }
 

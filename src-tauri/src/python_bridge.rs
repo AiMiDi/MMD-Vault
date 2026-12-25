@@ -125,23 +125,76 @@ pub fn run_python_index_blend(
     run_python_worker_json(python_exe, &args)
 }
 
-/// M6: Read-only display-only GLB preview exporter for `.blend` files.
+#[derive(Debug, Clone)]
+pub struct GlbExportOptions {
+    pub max_texture_size: u32,
+    pub image_format: String,
+    pub image_quality: u8,
+    pub max_subsurf_level: i32,
+}
+
+impl Default for GlbExportOptions {
+    fn default() -> Self {
+        Self {
+            max_texture_size: 1024,
+            image_format: "WEBP".to_string(),
+            image_quality: 82,
+            max_subsurf_level: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PythonGlbExportOutput {
+    pub ok: bool,
+    #[serde(default)]
+    pub generator: String,
+    #[serde(default)]
+    pub vertex_count: u64,
+    #[serde(default)]
+    pub face_count: u64,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub max_texture_size: u32,
+    #[serde(default)]
+    pub image_format: String,
+    #[serde(default)]
+    pub downscaled_image_count: u64,
+    pub error: Option<String>,
+}
+
+/// M6: Read-only display-only GLB preview exporter for `.blend` files (draco=false).
 pub fn run_python_export_glb(
     python_exe: &str,
     blend_path: &Path,
     out_glb: &Path,
     objects: &[String],
     blender_exe: Option<&str>,
-) -> Result<Value, String> {
+    options: &GlbExportOptions,
+) -> Result<PythonGlbExportOutput, String> {
     if let Some(parent) = out_glb.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let image_format = match options.image_format.trim().to_ascii_uppercase().as_str() {
+        "AUTO" | "JPEG" | "WEBP" | "NONE" => options.image_format.trim().to_ascii_uppercase(),
+        _ => "WEBP".to_string(),
+    };
     let mut args = vec![
         "export-glb".to_string(),
         "--blend".to_string(),
         blend_path.to_string_lossy().to_string(),
         "--out".to_string(),
         out_glb.to_string_lossy().to_string(),
+        "--max-texture-size".to_string(),
+        options.max_texture_size.to_string(),
+        "--image-format".to_string(),
+        image_format,
+        "--image-quality".to_string(),
+        options.image_quality.clamp(1, 100).to_string(),
+        "--max-subsurf-level".to_string(),
+        options.max_subsurf_level.to_string(),
     ];
     if !objects.is_empty() {
         args.push("--objects".to_string());
@@ -151,7 +204,9 @@ pub fn run_python_export_glb(
         args.push("--blender-exe".to_string());
         args.push(b.to_string());
     }
-    run_python_worker_json(python_exe, &args)
+    let val = run_python_worker_json(python_exe, &args)?;
+    serde_json::from_value::<PythonGlbExportOutput>(val)
+        .map_err(|e| format!("Failed to decode PythonGlbExportOutput: {e}"))
 }
 
 /// M4/M7: Pass-1 extract + Pass-2 independent Blender re-open verification for L2 `.blend` parts.

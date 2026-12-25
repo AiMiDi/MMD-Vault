@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { TGALoader } from 'three/examples/jsm/loaders/TGALoader.js';
+import { fetchBlobArrayBuffer } from '../api/vaultApi';
 import type { Preview3dMeshPayload, Preview3dSubmesh, Preview3dVertexDiff } from '../types/models';
 
 export interface CameraSyncPose {
@@ -31,6 +33,8 @@ interface ModelViewer3DProps {
   hiddenMaterials: Record<string, boolean>;
   externalCamera?: CameraSyncPose | null;
   onCameraChange?: (pose: CameraSyncPose) => void;
+  onGlbMaterialsLoaded?: (names: string[]) => void;
+  onGlbStatsLoaded?: (stats: { vertexCount: number; faceCount: number }) => void;
   label?: string;
 }
 
@@ -290,8 +294,17 @@ interface SubmeshRecord {
   isSemiTransparent: boolean;
 }
 
+interface GlbMeshRecord {
+  materialName: string;
+  meshObj: THREE.Mesh;
+  originalMaterial: THREE.Material | THREE.Material[];
+  clayMaterial: THREE.MeshStandardMaterial;
+  usingClay: boolean;
+}
+
 interface BuiltSceneData {
   entries: SubmeshRecord[];
+  glbEntries: GlbMeshRecord[];
   primaryGroup: THREE.Group;
   ghostEntries: Array<{ materialName: string; meshObj: THREE.Mesh }>;
   ghostGroup: THREE.Group | null;
@@ -639,18 +652,37 @@ function buildRigidBodiesGroup(payload: Preview3dMeshPayload): THREE.Group {
   return group;
 }
 
-function disposeObject3D(root: THREE.Object3D) {
+function disposeMaterialTextures(mat: THREE.Material) {
+  const std = mat as THREE.MeshStandardMaterial & Record<string, unknown>;
+  const texKeys = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap'];
+  for (const key of texKeys) {
+    const val = std[key];
+    if (val && typeof val === 'object' && 'isTexture' in (val as object)) {
+      (val as THREE.Texture).dispose();
+    }
+  }
+}
+
+function disposeObject3D(root: THREE.Object3D, disposeTextures = false) {
   const disposedGeos = new Set<THREE.BufferGeometry>();
+  const disposedMats = new Set<THREE.Material>();
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
       disposedGeos.add(mesh.geometry);
       mesh.geometry.dispose();
     }
-    if (Array.isArray(mesh.material)) {
-      mesh.material.forEach((m) => m.dispose());
-    } else if (mesh.material) {
-      mesh.material.dispose();
+    const mats = Array.isArray(mesh.material)
+      ? mesh.material
+      : mesh.material
+        ? [mesh.material]
+        : [];
+    for (const m of mats) {
+      if (!disposedMats.has(m)) {
+        disposedMats.add(m);
+        if (disposeTextures) disposeMaterialTextures(m);
+        m.dispose();
+      }
     }
   });
 }
@@ -690,11 +722,14 @@ export default function ModelViewer3D({
   hiddenMaterials,
   externalCamera,
   onCameraChange,
+  onGlbMaterialsLoaded,
+  onGlbStatsLoaded,
   label,
 }: ModelViewer3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const gridRef = useRef<THREE.GridHelper | null>(null);
   const contentRootRef = useRef<THREE.Group | null>(null);
   const dummyTextureRef = useRef<THREE.DataTexture | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -703,6 +738,10 @@ export default function ModelViewer3D({
   const requestRenderRef = useRef<() => void>(() => {});
   const onCameraChangeRef = useRef(onCameraChange);
   onCameraChangeRef.current = onCameraChange;
+  const onGlbMaterialsLoadedRef = useRef(onGlbMaterialsLoaded);
+  onGlbMaterialsLoadedRef.current = onGlbMaterialsLoaded;
+  const onGlbStatsLoadedRef = useRef(onGlbStatsLoaded);
+  onGlbStatsLoadedRef.current = onGlbStatsLoaded;
   const lastFramedMeshRef = useRef<Preview3dMeshPayload | null>(null);
   const toggleStateRef = useRef({
     wireframe,
@@ -731,6 +770,13 @@ export default function ModelViewer3D({
   const textureCacheRef = useRef<Map<string, THREE.Texture>>(new Map());
   const applyingExternalRef = useRef(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [glbLoading, setGlbLoading] = useState(false);
+  const [glbError, setGlbError] = useState<string | null>(null);
+
+  const unavailableText =
+    glbError ||
+    (mesh.submeshes.length === 0 && !mesh.glbUrl ? mesh.unavailableReason : null) ||
+    null;
 
   // (a) Persistent WebGLRenderer, scene, camera, OrbitControls lifecycle with render-on-demand
   useEffect(() => {
@@ -794,6 +840,7 @@ export default function ModelViewer3D({
 
     rendererRef.current = renderer;
     sceneRef.current = scene;
+    gridRef.current = grid;
     contentRootRef.current = contentRoot;
     dummyTextureRef.current = dummyTexture;
     cameraRef.current = camera;
@@ -865,9 +912,19 @@ export default function ModelViewer3D({
       controls.dispose();
       if (sceneDataRef.current) {
         sceneDataRef.current.cancelTextures();
+        for (const rec of sceneDataRef.current.glbEntries) {
+          const origMats = Array.isArray(rec.originalMaterial)
+            ? rec.originalMaterial
+            : [rec.originalMaterial];
+          origMats.forEach((m) => {
+            disposeMaterialTextures(m);
+            m.dispose();
+          });
+          rec.clayMaterial.dispose();
+        }
         sceneDataRef.current = null;
       }
-      disposeObject3D(contentRoot);
+      disposeObject3D(contentRoot, false);
       contentRoot.clear();
       dummyTexture.dispose();
       grid.dispose();
@@ -877,6 +934,7 @@ export default function ModelViewer3D({
       renderer.forceContextLoss();
       rendererRef.current = null;
       sceneRef.current = null;
+      gridRef.current = null;
       contentRootRef.current = null;
       dummyTextureRef.current = null;
       cameraRef.current = null;
@@ -896,14 +954,172 @@ export default function ModelViewer3D({
     let cancelled = false;
     const isCancelled = () => cancelled;
 
-    // Tear down previous mesh geometries cleanly
+    // Tear down previous mesh geometries & GLTF textures cleanly
     if (sceneDataRef.current) {
       sceneDataRef.current.cancelTextures();
+      for (const rec of sceneDataRef.current.glbEntries) {
+        const origMats = Array.isArray(rec.originalMaterial)
+          ? rec.originalMaterial
+          : [rec.originalMaterial];
+        origMats.forEach((m) => {
+          disposeMaterialTextures(m);
+          m.dispose();
+        });
+        rec.clayMaterial.dispose();
+      }
       sceneDataRef.current = null;
     }
-    disposeObject3D(contentRoot);
+    disposeObject3D(contentRoot, false);
     contentRoot.clear();
+    setGlbError(null);
 
+    const frameCameraToGroup = (group: THREE.Object3D, isMeterScale: boolean) => {
+      const box = new THREE.Box3().setFromObject(group);
+      const center = isMeterScale ? new THREE.Vector3(0, 0.85, 0) : new THREE.Vector3(0, 9, 0);
+      const size = isMeterScale ? new THREE.Vector3(0.8, 1.6, 0.8) : new THREE.Vector3(8, 16, 8);
+      if (!box.isEmpty()) {
+        box.getCenter(center);
+        box.getSize(size);
+      }
+      const minDimFloor = isMeterScale ? 0.25 : 2;
+      const maxDim = Math.max(size.x, size.y, size.z, minDimFloor);
+      modelBoundsRef.current = { center: center.clone(), maxDim };
+
+      camera.near = Math.max(maxDim * 0.002, isMeterScale ? 0.001 : 0.05);
+      camera.far = Math.max(maxDim * 40, isMeterScale ? 50 : 100);
+      camera.updateProjectionMatrix();
+
+      if (gridRef.current) {
+        const gridScale = isMeterScale ? Math.max(maxDim / 10, 0.08) : Math.max(maxDim / 16, 0.5);
+        gridRef.current.scale.setScalar(gridScale);
+        gridRef.current.position.y = box.isEmpty() ? 0 : box.min.y;
+      }
+
+      const frontPos = computePresetPosition('front', center, maxDim);
+      applyingExternalRef.current = true;
+      camera.position.copy(frontPos);
+      controls.target.copy(center);
+      controls.update();
+      applyingExternalRef.current = false;
+    };
+
+    // GLB sidecar preview path (headless-safe via auth-safe fetch + GLTFLoader.parse)
+    if (mesh.format === 'glb' && mesh.glbUrl) {
+      const abortController = new AbortController();
+      setGlbLoading(true);
+      const glbUrl = mesh.glbUrl;
+
+      void (async () => {
+        try {
+          const buf = await fetchBlobArrayBuffer(glbUrl, { signal: abortController.signal });
+          if (cancelled) return;
+          const loader = new GLTFLoader();
+          loader.parse(
+            buf,
+            '',
+            (gltf) => {
+              if (cancelled) {
+                disposeObject3D(gltf.scene, true);
+                return;
+              }
+              const toggles = toggleStateRef.current;
+              const glbEntries: GlbMeshRecord[] = [];
+              const seenNames = new Set<string>();
+              let totalVerts = 0;
+              let totalFaces = 0;
+              let unnamedIdx = 0;
+
+              gltf.scene.traverse((obj) => {
+                const m = obj as THREE.Mesh;
+                if (!m.isMesh) return;
+                const posAttr = m.geometry.getAttribute('position');
+                if (posAttr) totalVerts += posAttr.count;
+                if (m.geometry.index) totalFaces += Math.floor(m.geometry.index.count / 3);
+                else if (posAttr) totalFaces += Math.floor(posAttr.count / 3);
+
+                const firstMat = Array.isArray(m.material) ? m.material[0] : m.material;
+                const matName =
+                  (firstMat && firstMat.name ? firstMat.name : '') ||
+                  m.name ||
+                  `Material_${unnamedIdx++}`;
+                seenNames.add(matName);
+
+                const clayMat = new THREE.MeshStandardMaterial({
+                  color: 0xd9dde6,
+                  roughness: 0.6,
+                  metalness: 0.05,
+                  wireframe: toggles.wireframe,
+                  side: THREE.DoubleSide,
+                });
+
+                const applyWire = (mat: THREE.Material) => {
+                  if ('wireframe' in mat) {
+                    (mat as THREE.MeshStandardMaterial).wireframe = toggles.wireframe;
+                  }
+                };
+                if (Array.isArray(m.material)) m.material.forEach(applyWire);
+                else if (m.material) applyWire(m.material);
+
+                const useClay = toggles.shadingMode === 'clay';
+                const origMat = m.material;
+                if (useClay) m.material = clayMat;
+                m.visible = !toggles.hiddenMaterials[matName];
+
+                glbEntries.push({
+                  materialName: matName,
+                  meshObj: m,
+                  originalMaterial: origMat,
+                  clayMaterial: clayMat,
+                  usingClay: useClay,
+                });
+              });
+
+              contentRoot.add(gltf.scene);
+              sceneDataRef.current = {
+                entries: [],
+                glbEntries,
+                primaryGroup: gltf.scene,
+                ghostEntries: [],
+                ghostGroup: null,
+                bonesGroup: null,
+                rigidBodiesGroup: null,
+                cancelTextures: () => {
+                  cancelled = true;
+                  abortController.abort();
+                },
+              };
+
+              if (lastFramedMeshRef.current !== mesh) {
+                lastFramedMeshRef.current = mesh;
+                frameCameraToGroup(gltf.scene, true);
+              }
+              onGlbMaterialsLoadedRef.current?.(Array.from(seenNames));
+              if (totalVerts > 0 || totalFaces > 0) {
+                onGlbStatsLoadedRef.current?.({ vertexCount: totalVerts, faceCount: totalFaces });
+              }
+              setGlbLoading(false);
+              requestRenderRef.current();
+            },
+            (err) => {
+              if (cancelled) return;
+              setGlbLoading(false);
+              setGlbError(err instanceof Error ? err.message : '解析 GLB 模型失败');
+            },
+          );
+        } catch (err) {
+          if (cancelled || abortController.signal.aborted) return;
+          setGlbLoading(false);
+          setGlbError(err instanceof Error ? err.message : '加载 GLB 预览文件失败');
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+        abortController.abort();
+      };
+    }
+
+    setGlbLoading(false);
     const toggles = toggleStateRef.current;
 
     // Estimate height before creating outlines so outline thickness scales cleanly
@@ -957,6 +1173,7 @@ export default function ModelViewer3D({
 
     sceneDataRef.current = {
       entries,
+      glbEntries: [],
       primaryGroup,
       ghostEntries,
       ghostGroup,
@@ -970,24 +1187,7 @@ export default function ModelViewer3D({
     // Frame camera automatically only when the primary mesh asset changes
     if (lastFramedMeshRef.current !== mesh) {
       lastFramedMeshRef.current = mesh;
-      const box = new THREE.Box3().setFromObject(primaryGroup);
-      const center = new THREE.Vector3(0, 9, 0);
-      const size = new THREE.Vector3(8, 16, 8);
-      if (!box.isEmpty()) {
-        box.getCenter(center);
-        box.getSize(size);
-      }
-      const maxDim = Math.max(size.x, size.y, size.z, 2);
-      modelBoundsRef.current = { center: center.clone(), maxDim };
-
-      camera.far = Math.max(maxDim * 35, 100);
-      camera.updateProjectionMatrix();
-      const frontPos = computePresetPosition('front', center, maxDim);
-      applyingExternalRef.current = true;
-      camera.position.copy(frontPos);
-      controls.target.copy(center);
-      controls.update();
-      applyingExternalRef.current = false;
+      frameCameraToGroup(primaryGroup, false);
     }
 
     requestRenderRef.current();
@@ -1047,6 +1247,24 @@ export default function ModelViewer3D({
       ghost.meshObj.visible = !hiddenMaterials[ghost.materialName];
     }
 
+    // Apply shading, wireframe & visibility updates on GLB meshes without re-fetching
+    const useClayForGlb = shadingMode === 'clay';
+    for (const rec of data.glbEntries) {
+      rec.meshObj.visible = !hiddenMaterials[rec.materialName];
+      if (rec.usingClay !== useClayForGlb) {
+        rec.meshObj.material = useClayForGlb ? rec.clayMaterial : rec.originalMaterial;
+        rec.usingClay = useClayForGlb;
+      }
+      const activeMats = Array.isArray(rec.meshObj.material)
+        ? rec.meshObj.material
+        : [rec.meshObj.material];
+      for (const m of activeMats) {
+        if ('wireframe' in m) {
+          (m as THREE.MeshStandardMaterial).wireframe = wireframe;
+        }
+      }
+    }
+
     if (data.bonesGroup) data.bonesGroup.visible = showBones;
     if (data.rigidBodiesGroup) data.rigidBodiesGroup.visible = showRigidBodies;
 
@@ -1093,24 +1311,43 @@ export default function ModelViewer3D({
         </div>
       )}
 
-      {webglError ? (
-        <div
-          data-testid="webgl-fallback-view"
-          className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2 text-[#9BA5B8]"
-        >
-          <div className="text-[13px] font-semibold text-[#E8EDF7]">
-            3D 几何载荷已就绪（无 WebGL 环境降级展示）
+      <div className="relative flex-1 w-full h-full min-h-0">
+        <div ref={containerRef} className="w-full h-full min-h-0" />
+        {unavailableText && (
+          <div
+            data-testid="preview3d-unavailable-card"
+            className="absolute inset-0 z-20 bg-[#0D1016] flex flex-col items-center justify-center p-6 text-center space-y-2 text-[#9BA5B8]"
+          >
+            <div className="text-[13px] font-semibold text-[#E8EDF7]">
+              暂无法渲染该 3D 预览
+            </div>
+            <div className="text-[12px] text-[#A2AFC6] max-w-md leading-relaxed">
+              {unavailableText}
+            </div>
           </div>
-          <div className="text-[11.5px] font-mono-num text-[#8792A7]">
-            {mesh.fileName} · {mesh.vertexCount} 顶点 · {mesh.faceCount} 面 ·{' '}
-            {mesh.submeshes.length} 材质组 · {mesh.bones.length} 骨骼 ·{' '}
-            {mesh.rigidBodies.length} 刚体
+        )}
+        {!unavailableText && webglError && (
+          <div
+            data-testid="webgl-fallback-view"
+            className="absolute inset-0 z-20 bg-[#0D1016] flex flex-col items-center justify-center p-6 text-center space-y-2 text-[#9BA5B8]"
+          >
+            <div className="text-[13px] font-semibold text-[#E8EDF7]">
+              3D 几何载荷已就绪（无 WebGL 环境降级展示）
+            </div>
+            <div className="text-[11.5px] font-mono-num text-[#8792A7]">
+              {mesh.fileName} · {mesh.vertexCount} 顶点 · {mesh.faceCount} 面 ·{' '}
+              {mesh.submeshes.length} 材质组 · {mesh.bones.length} 骨骼 ·{' '}
+              {mesh.rigidBodies.length} 刚体
+            </div>
+            <div className="text-[11px] text-[#6F798D]">{webglError}</div>
           </div>
-          <div className="text-[11px] text-[#6F798D]">{webglError}</div>
-        </div>
-      ) : (
-        <div ref={containerRef} className="flex-1 w-full h-full min-h-0" />
-      )}
+        )}
+        {!unavailableText && !webglError && glbLoading && (
+          <div className="absolute inset-0 z-20 bg-[#0D1016]/75 backdrop-blur-xs flex items-center justify-center text-[12.5px] text-[#C8D8F5]">
+            正在加载并解析 GLB 3D 预览…
+          </div>
+        )}
+      </div>
     </div>
   );
 }

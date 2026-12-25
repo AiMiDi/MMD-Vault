@@ -3,6 +3,7 @@ import {
   buildCommitFileDownloadUrl,
   buildDownloadContentUrl,
   buildRawFileUrl,
+  fetchBlobArrayBuffer,
   getActiveDataSource,
   getApiBaseUrl,
   HeadMovedError,
@@ -653,5 +654,118 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(restored.activeVersionLabel).toBe('v5');
     expect(fetchMock.mock.calls[6][0]).toBe('/api/v2/references/ref-skin-1/versions/v-1/restore');
     expect(fetchMock.mock.calls[6][1]?.method).toBe('POST');
+  });
+
+  it('calls markShadowSynced, headless getCommitPreviewSources, generateCommitPreviewGlb, and auth-safe fetchBlobArrayBuffer', async () => {
+    setStoredWebApiToken('glb-tok');
+
+    // 1. markShadowSynced
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: 'comp-sh-1',
+        assetId: 'asset-pmx',
+        branchName: 'pmx/main',
+        baseAssetId: 'asset-bl',
+        baseBranchName: 'main',
+        composeMode: 'file_overlay',
+        branchRole: 'export_shadow',
+        autoSync: false,
+        driftStatus: 'up_to_date',
+        lastSyncedBaseCommitId: 'c-bl-2',
+        lastSyncedBaseLabel: 'v2.0',
+        slots: [],
+      }),
+    );
+    const synced = await vaultApi.markShadowSynced('comp-sh-1', {
+      sourceCommitId: 'c-bl-2',
+      message: '已重导 PMX 并对齐',
+    });
+    expect(synced.branchRole).toBe('export_shadow');
+    expect(synced.driftStatus).toBe('up_to_date');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v2/branch-compositions/comp-sh-1/mark-synced');
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+
+    // 2. getCommitPreviewSources (headless-safe!)
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        commitId: 'c-bl-2',
+        assetId: 'asset-bl',
+        branchName: 'main',
+        versionLabel: 'v2.0',
+        canGenerateGlbOnServer: false,
+        pmxFiles: [],
+        blendFiles: [
+          {
+            fileId: 'f-bl-1',
+            relPath: 'model.blend',
+            fileName: 'model.blend',
+            blake3Hash: 'b'.repeat(64),
+            rawSize: 1024,
+            isPrimary: true,
+            availableInVault: true,
+            glbPreview: {
+              sourceBlake3Hash: 'b'.repeat(64),
+              glbBlake3Hash: 'c'.repeat(64),
+              glbUrl: `/api/blobs/${'c'.repeat(64)}`,
+              vertexCount: 42000,
+              faceCount: 38000,
+              fileSize: 3145728,
+              generator: 'blender-4.2-preview-v2',
+              createdAt: '2026-12-25T00:00:00Z',
+              availableInVault: true,
+            },
+          },
+        ],
+        linkedShadows: [],
+        upstreamSource: null,
+      }),
+    );
+    const sources = await vaultApi.getCommitPreviewSources('c-bl-2');
+    expect(sources.canGenerateGlbOnServer).toBe(false);
+    expect(sources.blendFiles[0].glbPreview?.glbUrl).toBe(
+      `/api/blobs/${'c'.repeat(64)}?token=glb-tok`,
+    );
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v2/commits/c-bl-2/preview-sources');
+
+    // 3. generateCommitPreviewGlb
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        commitId: 'c-bl-2',
+        fileId: 'f-bl-1',
+        fileName: 'model.blend',
+        generated: true,
+        cached: false,
+        preview: {
+          sourceBlake3Hash: 'b'.repeat(64),
+          glbBlake3Hash: 'c'.repeat(64),
+          glbUrl: `/api/blobs/${'c'.repeat(64)}`,
+          vertexCount: 42000,
+          faceCount: 38000,
+          fileSize: 3145728,
+          generator: 'blender-4.2-preview-v2',
+          createdAt: '2026-12-25T00:00:00Z',
+          availableInVault: true,
+        },
+      }),
+    );
+    const gen = await vaultApi.generateCommitPreviewGlb('c-bl-2', { fileId: 'f-bl-1' });
+    expect(gen.generated).toBe(true);
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v2/commits/c-bl-2/preview-glb');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('POST');
+
+    // 4. fetchBlobArrayBuffer sends Bearer Authorization & X-Vault-Token
+    const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46]);
+    fetchMock.mockResolvedValueOnce(
+      new Response(glbBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'model/gltf-binary', 'Content-Length': '4' },
+      }),
+    );
+    const buf = await fetchBlobArrayBuffer('c'.repeat(64));
+    expect(new Uint8Array(buf)).toEqual(glbBytes);
+    expect(fetchMock.mock.calls[3][0]).toBe(`/api/blobs/${'c'.repeat(64)}`);
+    const headers = fetchMock.mock.calls[3][1]?.headers as Record<string, string>;
+    expect(headers['Authorization']).toBe('Bearer glb-tok');
+    expect(headers['X-Vault-Token']).toBe('glb-tok');
   });
 });

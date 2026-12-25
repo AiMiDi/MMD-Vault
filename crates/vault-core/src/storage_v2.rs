@@ -594,6 +594,47 @@ pub fn sweep_unreferenced_storage_with_options(
         }
     }
 
+    let now_sys = SystemTime::now();
+
+    // 4. Protect live Blender 3D preview GLB sidecars whose source `.blend` is protected;
+    //    clean up dead sidecar rows outside the grace window (or explicitly released).
+    let mut released_preview_glbs: HashSet<String> = HashSet::new();
+    for preview in db.list_all_blob_preview_glbs()? {
+        if protected_files.contains(&preview.source_blake3_hash) {
+            if !preview.glb_blake3_hash.is_empty() {
+                protected_files.insert(preview.glb_blake3_hash);
+            }
+            continue;
+        }
+        let source_explicitly_released = explicitly_released_files
+            .map(|set| set.contains(&preview.source_blake3_hash))
+            .unwrap_or(false);
+        let within_grace = !source_explicitly_released
+            && (is_rfc3339_within_grace(&preview.created_at, in_flight_grace)
+                || is_blob_file_within_grace(cas, &preview.glb_blake3_hash, now_sys, in_flight_grace));
+        if within_grace {
+            if !preview.glb_blake3_hash.is_empty() {
+                protected_files.insert(preview.glb_blake3_hash);
+            }
+            continue;
+        }
+        let source_still_used: i64 = db.connection().query_row(
+            "SELECT COUNT(*) FROM version_files WHERE blake3_hash = ?1",
+            rusqlite::params![preview.source_blake3_hash],
+            |row| row.get(0),
+        )?;
+        if source_still_used > 0 {
+            if !preview.glb_blake3_hash.is_empty() {
+                protected_files.insert(preview.glb_blake3_hash);
+            }
+            continue;
+        }
+        let _ = db.delete_blob_preview_glb(&preview.source_blake3_hash);
+        if source_explicitly_released && !preview.glb_blake3_hash.is_empty() {
+            released_preview_glbs.insert(preview.glb_blake3_hash);
+        }
+    }
+
     let all_blobs = db.list_blobs()?;
     let all_layouts = db.list_all_file_layouts()?;
     // Also protect any `legacy_blob_hash` backing a protected `file_hash`
@@ -611,7 +652,6 @@ pub fn sweep_unreferenced_storage_with_options(
         .map(|l| (l.file_hash.clone(), l.layout_kind))
         .collect();
 
-    let now_sys = SystemTime::now();
     let mut released_chunk_hashes: HashSet<String> = HashSet::new();
     let mut removed_blobs: u64 = 0;
     let mut removed_chunks: u64 = 0;
@@ -624,7 +664,8 @@ pub fn sweep_unreferenced_storage_with_options(
         }
         let explicitly_released = explicitly_released_files
             .map(|set| set.contains(&b.blake3_hash))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || released_preview_glbs.contains(&b.blake3_hash);
         if !explicitly_released
             && (is_rfc3339_within_grace(&b.created_at, in_flight_grace)
                 || is_blob_file_within_grace(cas, &b.blake3_hash, now_sys, in_flight_grace))
@@ -1381,8 +1422,47 @@ pub fn root_tracing_gc_with_options(
         }
     }
 
-    // Identify unreachable whole blobs & chunked file layouts + unreachable physical chunks
+    // Protect live Blender 3D preview GLB sidecars whose source `.blend` is reachable;
+    // collect dead sidecar rows to clean up when `!dry_run` (outside grace or owned by purged versions).
     let now_sys = SystemTime::now();
+    let mut protected_preview_glb_count = 0usize;
+    let mut dead_preview_glb_sources: Vec<String> = Vec::new();
+    let preview_glbs = db.list_all_blob_preview_glbs()?;
+    for preview in &preview_glbs {
+        if reachable_files.contains(&preview.source_blake3_hash) {
+            if !preview.glb_blake3_hash.is_empty() {
+                reachable_files.insert(preview.glb_blake3_hash.clone());
+            }
+            protected_preview_glb_count += 1;
+        }
+    }
+    for preview in &preview_glbs {
+        if reachable_files.contains(&preview.source_blake3_hash) {
+            continue;
+        }
+        let from_unreachable_ver = released_by_unreachable_files.contains(&preview.source_blake3_hash);
+        let within_grace = !from_unreachable_ver
+            && (is_rfc3339_within_grace(&preview.created_at, grace)
+                || is_blob_file_within_grace(cas, &preview.glb_blake3_hash, now_sys, grace));
+        if within_grace {
+            continue;
+        }
+        dead_preview_glb_sources.push(preview.source_blake3_hash.clone());
+        if from_unreachable_ver
+            && !preview.glb_blake3_hash.is_empty()
+            && !reachable_files.contains(&preview.glb_blake3_hash)
+        {
+            released_by_unreachable_files.insert(preview.glb_blake3_hash.clone());
+        }
+    }
+    if protected_preview_glb_count > 0 {
+        retained_reasons.push(format!(
+            "Blender 3D 预览 GLB 侧车保护: {} 项",
+            protected_preview_glb_count
+        ));
+    }
+
+    // Identify unreachable whole blobs & chunked file layouts + unreachable physical chunks
     let all_blobs = db.list_blobs()?;
     let db_blob_hashes: HashSet<String> = all_blobs.iter().map(|b| b.blake3_hash.clone()).collect();
     let layout_map: HashMap<String, LayoutKind> = all_layouts
@@ -1481,6 +1561,15 @@ pub fn root_tracing_gc_with_options(
     let mut reclaimed_bytes: u64 = 0;
 
     if !dry_run {
+        // Delete dead Blender 3D preview GLB sidecar rows before blob sweep so unreferenced GLBs
+        // are cleanly reclaimed in the same run.
+        let mut removed_preview_rows = 0u64;
+        for src_hash in &dead_preview_glb_sources {
+            if db.delete_blob_preview_glb(src_hash).unwrap_or(false) {
+                removed_preview_rows += 1;
+            }
+        }
+
         // Delete unreachable versions first so version_files FK releases unreachable blobs safely!
         for v in &unreachable_versions {
             if db.delete_version(&v.id).is_ok() {
@@ -1553,6 +1642,7 @@ pub fn root_tracing_gc_with_options(
         if removed_versions > 0
             || removed_blobs > 0
             || removed_chunks > 0
+            || removed_preview_rows > 0
             || orphan_disk_files > 0
             || expired_export_files > 0
             || orphan_thumbnail_files > 0

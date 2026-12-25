@@ -212,6 +212,60 @@ impl VaultEngine {
             .upsert_blob_image_meta(blake3_hash, width, height, format, mime)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_blob_preview_glb(
+        &self,
+        source_blake3_hash: &str,
+        glb_blake3_hash: &str,
+        vertex_count: u64,
+        face_count: u64,
+        file_size: u64,
+        generator: &str,
+    ) -> VaultResult<BlobPreviewGlbRecord> {
+        self.db.upsert_blob_preview_glb(
+            source_blake3_hash,
+            glb_blake3_hash,
+            vertex_count,
+            face_count,
+            file_size,
+            generator,
+        )
+    }
+
+    pub fn get_blob_preview_glb(
+        &self,
+        source_blake3_hash: &str,
+    ) -> VaultResult<Option<BlobPreviewGlbRecord>> {
+        self.db.get_blob_preview_glb(source_blake3_hash)
+    }
+
+    pub fn list_all_blob_preview_glbs(&self) -> VaultResult<Vec<BlobPreviewGlbRecord>> {
+        self.db.list_all_blob_preview_glbs()
+    }
+
+    pub fn delete_blob_preview_glb(&self, source_blake3_hash: &str) -> VaultResult<bool> {
+        self.db.delete_blob_preview_glb(source_blake3_hash)
+    }
+
+    pub fn upsert_commit_dependency_by_role(
+        &self,
+        owner_commit_id: &str,
+        role: &str,
+        dep: &DependencyRecord,
+    ) -> VaultResult<DependencyRecord> {
+        self.db
+            .upsert_commit_dependency_by_role(owner_commit_id, role, dep)
+    }
+
+    pub fn list_dependents_by_target_commit(
+        &self,
+        target_commit_id: &str,
+        role_filter: Option<&str>,
+    ) -> VaultResult<Vec<DependencyRecord>> {
+        self.db
+            .list_dependents_by_target_commit(target_commit_id, role_filter)
+    }
+
     pub fn list_parts_wardrobe_filtered(
         &self,
         filter: &PartWardrobeFilter<'_>,
@@ -304,6 +358,32 @@ impl VaultEngine {
             branch_name,
             base_asset_id,
             base_branch_name,
+            compose_mode,
+            auto_sync,
+            preserve_local_overlays,
+            slots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_branch_composition_with_role(
+        &self,
+        asset_id: &str,
+        branch_name: &str,
+        base_asset_id: &str,
+        base_branch_name: &str,
+        branch_role: BranchRole,
+        compose_mode: BranchComposeMode,
+        auto_sync: bool,
+        preserve_local_overlays: bool,
+        slots: &[BranchCompositionSlotInput],
+    ) -> VaultResult<(BranchCompositionRecord, Vec<BranchCompositionSlotRecord>)> {
+        self.db.upsert_branch_composition_with_role(
+            asset_id,
+            branch_name,
+            base_asset_id,
+            base_branch_name,
+            branch_role,
             compose_mode,
             auto_sync,
             preserve_local_overlays,
@@ -3986,5 +4066,396 @@ mod tests {
         assert!(engine
             .put_verified_blob_file(&"f".repeat(64), &zstd_file, true, None)
             .is_err());
+    }
+
+    #[test]
+    fn export_shadow_invariants_cross_asset_main_and_drift() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let ch = engine.db().upsert_character("Shinano", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+        let src_var = engine
+            .db()
+            .upsert_variant(&sk.id, "SourceBL", "work/src", None, None, None, None, None)
+            .unwrap();
+        let pmx_var = engine
+            .db()
+            .upsert_variant(&sk.id, "ExportPMX", "work/pmx", None, None, None, None, None)
+            .unwrap();
+
+        let src_dir = tmp.path().join("src_bl");
+        let pmx_dir = tmp.path().join("pmx_out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&pmx_dir).unwrap();
+        write_test_file(&src_dir, "model.blend", b"BLENDER-v1");
+        write_test_file(&pmx_dir, "model.pmx", b"PMX-v1");
+
+        let (src_v1, _) = engine
+            .create_version_from_dir(
+                &src_var.id,
+                &src_dir,
+                Some("main".to_string()),
+                Some("v1.0".to_string()),
+                "source v1".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let (pmx_v1, _) = engine
+            .create_version_from_dir(
+                &pmx_var.id,
+                &pmx_dir,
+                Some("main".to_string()),
+                Some("v1.0".to_string()),
+                "pmx v1".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+
+        // Same-asset `main` remains forbidden even for export_shadow
+        assert!(engine
+            .upsert_branch_composition_with_role(
+                &src_var.id,
+                "main",
+                &src_var.id,
+                "main",
+                BranchRole::ExportShadow,
+                BranchComposeMode::Auto,
+                true,
+                true,
+                &[],
+            )
+            .is_err());
+
+        // Cross-asset `main` allowed for export_shadow and ALWAYS forces auto_sync = false
+        let (comp, _) = engine
+            .upsert_branch_composition_with_role(
+                &pmx_var.id,
+                "main",
+                &src_var.id,
+                "main",
+                BranchRole::ExportShadow,
+                BranchComposeMode::Auto,
+                true, // requested true, must be forced false
+                true,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(comp.branch_role, BranchRole::ExportShadow);
+        assert!(!comp.auto_sync);
+
+        // Cycle check must reject src_var:main -> pmx_var:main
+        assert!(engine
+            .upsert_branch_composition_with_role(
+                &src_var.id,
+                "main",
+                &pmx_var.id,
+                "main",
+                BranchRole::ExportShadow,
+                BranchComposeMode::Auto,
+                false,
+                true,
+                &[],
+            )
+            .is_err());
+
+        // Drift starts as BaseUpdated before first sync alignment
+        let summary_before = engine.get_branch_composition_summary(&comp.id).unwrap();
+        assert_eq!(summary_before.branch_role, BranchRole::ExportShadow);
+        assert!(!summary_before.auto_sync);
+        assert_eq!(summary_before.drift_status, BranchDriftStatus::BaseUpdated);
+
+        // Align to src_v1 -> UpToDate
+        engine
+            .update_branch_composition_sync_state(
+                &comp.id,
+                Some(&src_v1.id),
+                Some(&pmx_v1.id),
+                "synced",
+                "aligned to v1.0",
+                None,
+            )
+            .unwrap();
+        let summary_synced = engine.get_branch_composition_summary(&comp.id).unwrap();
+        assert_eq!(summary_synced.drift_status, BranchDriftStatus::UpToDate);
+
+        // Verify serde roundtrip uses snake_case branchRole
+        let json = serde_json::to_value(&summary_synced).unwrap();
+        assert_eq!(json["branchRole"], "export_shadow");
+
+        // Advance source branch -> BaseUpdated on both summary & dependent listing
+        write_test_file(&src_dir, "model.blend", b"BLENDER-v2");
+        let (src_v2, _) = engine
+            .create_version_from_dir(
+                &src_var.id,
+                &src_dir,
+                Some("main".to_string()),
+                Some("v2.0".to_string()),
+                "source v2".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let deps = engine
+            .list_dependent_branch_compositions(&src_var.id, Some("main"))
+            .unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].branch_role, BranchRole::ExportShadow);
+        assert!(!deps[0].auto_sync);
+        assert_eq!(deps[0].drift_status, BranchDriftStatus::BaseUpdated);
+        assert!(deps[0].is_cross_asset);
+
+        // Non-main upstream branch deleted -> UpstreamMissing
+        engine
+            .create_ref(&src_var.id, RefKind::Branch, "dev-bl", &src_v2.id, false)
+            .unwrap();
+        let (comp_dev, _) = engine
+            .upsert_branch_composition_with_role(
+                &pmx_var.id,
+                "pmx/dev-bl",
+                &src_var.id,
+                "dev-bl",
+                BranchRole::ExportShadow,
+                BranchComposeMode::Auto,
+                false,
+                true,
+                &[],
+            )
+            .unwrap();
+        engine.delete_ref(&src_var.id, RefKind::Branch, "dev-bl").unwrap();
+        let summary_missing = engine.get_branch_composition_summary(&comp_dev.id).unwrap();
+        assert_eq!(summary_missing.drift_status, BranchDriftStatus::UpstreamMissing);
+    }
+
+    #[test]
+    fn upsert_commit_dependency_by_role_preserves_other_roles() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let ch = engine.db().upsert_character("Test", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+        let src_var = engine.db().upsert_variant(&sk.id, "Src", "work/s", None, None, None, None, None).unwrap();
+        let part_var = engine.db().upsert_variant(&sk.id, "Part", "work/p", None, None, None, None, None).unwrap();
+        let pmx_var = engine.db().upsert_variant(&sk.id, "Pmx", "work/x", None, None, None, None, None).unwrap();
+
+        let d1 = tmp.path().join("d1");
+        let d2 = tmp.path().join("d2");
+        let d3 = tmp.path().join("d3");
+        for d in [&d1, &d2, &d3] {
+            fs::create_dir_all(d).unwrap();
+        }
+        write_test_file(&d1, "a.blend", b"A1");
+        write_test_file(&d2, "p.pmx", b"P1");
+        write_test_file(&d3, "o.pmx", b"O1");
+
+        let (src_v1, _) = engine
+            .create_version_from_dir(&src_var.id, &d1, None, Some("v1".into()), "s1".into(), false, None)
+            .unwrap();
+        write_test_file(&d1, "a.blend", b"A2");
+        let (src_v2, _) = engine
+            .create_version_from_dir(&src_var.id, &d1, None, Some("v2".into()), "s2".into(), false, None)
+            .unwrap();
+        let (part_v1, _) = engine
+            .create_version_from_dir(&part_var.id, &d2, None, Some("v1".into()), "p1".into(), false, None)
+            .unwrap();
+        let (pmx_v1, _) = engine
+            .create_version_from_dir(&pmx_var.id, &d3, None, Some("v1".into()), "x1".into(), false, None)
+            .unwrap();
+
+        // Seed an unrelated role
+        engine
+            .upsert_commit_dependency_by_role(
+                &pmx_v1.id,
+                "part_slot",
+                &DependencyRecord {
+                    id: String::new(),
+                    owner_commit_id: pmx_v1.id.clone(),
+                    target_asset_id: part_var.id.clone(),
+                    target_commit_id: part_v1.id.clone(),
+                    role: "part_slot".to_string(),
+                    required: true,
+                    rel_path_override: None,
+                    notes: "kept".to_string(),
+                },
+            )
+            .unwrap();
+
+        // Upsert exported_from -> src_v1
+        engine
+            .upsert_commit_dependency_by_role(
+                &pmx_v1.id,
+                "exported_from",
+                &DependencyRecord {
+                    id: String::new(),
+                    owner_commit_id: pmx_v1.id.clone(),
+                    target_asset_id: src_var.id.clone(),
+                    target_commit_id: src_v1.id.clone(),
+                    role: "exported_from".to_string(),
+                    required: false,
+                    rel_path_override: None,
+                    notes: "first".to_string(),
+                },
+            )
+            .unwrap();
+
+        // Update exported_from -> src_v2; part_slot must remain intact
+        engine
+            .upsert_commit_dependency_by_role(
+                &pmx_v1.id,
+                "exported_from",
+                &DependencyRecord {
+                    id: String::new(),
+                    owner_commit_id: pmx_v1.id.clone(),
+                    target_asset_id: src_var.id.clone(),
+                    target_commit_id: src_v2.id.clone(),
+                    role: "exported_from".to_string(),
+                    required: false,
+                    rel_path_override: None,
+                    notes: "updated".to_string(),
+                },
+            )
+            .unwrap();
+
+        let all_deps = engine.db().list_commit_dependencies(&pmx_v1.id).unwrap();
+        assert_eq!(all_deps.len(), 2);
+        assert!(all_deps
+            .iter()
+            .any(|d| d.role == "part_slot" && d.target_commit_id == part_v1.id));
+        assert!(all_deps
+            .iter()
+            .any(|d| d.role == "exported_from" && d.target_commit_id == src_v2.id));
+
+        assert!(engine
+            .list_dependents_by_target_commit(&src_v1.id, Some("exported_from"))
+            .unwrap()
+            .is_empty());
+        let found = engine
+            .list_dependents_by_target_commit(&src_v2.id, Some("exported_from"))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].owner_commit_id, pmx_v1.id);
+
+        let all_targeting_part = engine
+            .list_dependents_by_target_commit(&part_v1.id, None)
+            .unwrap();
+        assert_eq!(all_targeting_part.len(), 1);
+        assert_eq!(all_targeting_part[0].role, "part_slot");
+    }
+
+    #[test]
+    fn blob_preview_glbs_crud_and_gc_protection_and_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let ch = engine.db().upsert_character("GlbChar", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+        let var = engine.db().upsert_variant(&sk.id, "Main", "work/g", None, None, None, None, None).unwrap();
+
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let blend_bytes = b"BLENDER-LIVE-SOURCE-BYTES".repeat(16);
+        write_test_file(&src_dir, "char.blend", &blend_bytes);
+
+        let (v1, v1_files) = engine
+            .create_version_from_dir(
+                &var.id,
+                &src_dir,
+                Some("main".to_string()),
+                Some("v1.0".to_string()),
+                "blend commit".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let live_blend_hash = v1_files[0].blake3_hash.clone();
+
+        // Store a live GLB sidecar blob in CAS
+        let live_glb_bytes = [b"glTF\x02\x00\x00\x00".as_slice(), b"LIVE_GLB_DATA"].concat();
+        let live_glb_hash = CasStore::hash_bytes(&live_glb_bytes);
+        engine.put_verified_blob(&live_glb_hash, &live_glb_bytes).unwrap();
+        let rec = engine
+            .upsert_blob_preview_glb(
+                &live_blend_hash.to_ascii_uppercase(),
+                &live_glb_hash.to_ascii_uppercase(),
+                1234,
+                987,
+                live_glb_bytes.len() as u64,
+                "blender-4.2-preview-v2",
+            )
+            .unwrap();
+        assert_eq!(rec.source_blake3_hash, live_blend_hash);
+        assert_eq!(rec.glb_blake3_hash, live_glb_hash);
+        assert!(engine.get_blob_preview_glb(&live_blend_hash).unwrap().is_some());
+        assert_eq!(engine.list_all_blob_preview_glbs().unwrap().len(), 1);
+
+        // Also create an unreferenced `.blend` + `.glb` sidecar (simulating a purged version)
+        let dead_blend_bytes = b"BLENDER-DEAD-SOURCE-BYTES".repeat(16);
+        let dead_blend_hash = CasStore::hash_bytes(&dead_blend_bytes);
+        write_test_file(&src_dir, "char.blend", &dead_blend_bytes);
+        let (v_dead, _) = engine
+            .create_version_from_dir(
+                &var.id,
+                &src_dir,
+                Some("temp-preview".to_string()),
+                Some("v0.1".to_string()),
+                "dead commit".to_string(),
+                false,
+                None,
+            )
+            .unwrap();
+        let dead_glb_bytes = [b"glTF\x02\x00\x00\x00".as_slice(), b"DEAD_GLB_DATA"].concat();
+        let dead_glb_hash = CasStore::hash_bytes(&dead_glb_bytes);
+        engine.put_verified_blob(&dead_glb_hash, &dead_glb_bytes).unwrap();
+        engine
+            .upsert_blob_preview_glb(
+                &dead_blend_hash,
+                &dead_glb_hash,
+                100,
+                50,
+                dead_glb_bytes.len() as u64,
+                "blender-4.2-preview-v2",
+            )
+            .unwrap();
+
+        // Remove the temp branch ref so v_dead becomes unreachable while v1 stays live
+        engine
+            .delete_ref(&var.id, RefKind::Branch, "temp-preview")
+            .unwrap();
+        // Ensure active_version_id points at v1 so v_dead is unreachable
+        engine
+            .db()
+            .update_variant_active_version(&var.id, Some(&v1.id), None, None)
+            .unwrap();
+
+        // Dry-run GC must protect live GLB (and report retained reason) without deleting dead row
+        let dry = engine.gc_v2(true).unwrap();
+        assert!(
+            dry.retained_reasons
+                .iter()
+                .any(|r| r == "Blender 3D 预览 GLB 侧车保护: 1 项"),
+            "unexpected retained_reasons: {:?}",
+            dry.retained_reasons
+        );
+        assert!(engine.get_blob_preview_glb(&dead_blend_hash).unwrap().is_some());
+        assert!(engine.cas().locate_existing_blob(&live_glb_hash).unwrap().is_some());
+        assert!(engine.cas().locate_existing_blob(&dead_glb_hash).unwrap().is_some());
+
+        // Real GC must keep live GLB intact AND delete dead sidecar row + reclaim dead GLB blob
+        let real = engine.gc_v2(false).unwrap();
+        assert!(real.removed_versions >= 1, "expected v_dead to be removed");
+        assert!(engine.get_blob_preview_glb(&live_blend_hash).unwrap().is_some());
+        assert!(engine.cas().locate_existing_blob(&live_glb_hash).unwrap().is_some());
+        assert!(engine.get_blob_preview_glb(&dead_blend_hash).unwrap().is_none());
+        assert!(engine.cas().locate_existing_blob(&dead_glb_hash).unwrap().is_none());
+
+        // Legacy garbage_collect() also protects the live GLB sidecar
+        let _gc_legacy = engine.garbage_collect().unwrap();
+        assert!(engine.get_blob_preview_glb(&live_blend_hash).unwrap().is_some());
+        assert!(engine.cas().locate_existing_blob(&live_glb_hash).unwrap().is_some());
+
+        // Explicit delete CRUD works
+        assert!(engine.delete_blob_preview_glb(&live_blend_hash).unwrap());
+        assert!(!engine.delete_blob_preview_glb(&live_blend_hash).unwrap());
+        assert!(engine.list_all_blob_preview_glbs().unwrap().is_empty());
+        let _ = v_dead;
     }
 }

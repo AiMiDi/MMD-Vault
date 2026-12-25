@@ -1,7 +1,7 @@
 use crate::api_types::{
-    BlobCheckRequest, BlobCheckResponse, RestoreVersionHttpRequest, StartAsyncPushResponse,
-    SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncTestRequest,
-    SyncTestResponse, VersionBundleResponse,
+    BlobCheckRequest, BlobCheckResponse, BlobPreviewGlbDto, RestoreVersionHttpRequest,
+    StartAsyncPushResponse, SyncPullRequest, SyncPullResponse, SyncPushRequest, SyncPushResponse,
+    SyncTestRequest, SyncTestResponse, VersionBundleResponse,
 };
 use crate::service::{ApiError, AppState};
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use vault_core::{
-    CompressionKind, LibraryTree, SyncReceiveVersionPayload, SyncReceiveVersionResult,
+    CompressionKind, FileRole, LibraryTree, SyncReceiveVersionPayload, SyncReceiveVersionResult,
     SyncVersionFilePayload,
 };
 
@@ -719,6 +719,9 @@ async fn execute_push_version_to_nas(
             )));
         }
 
+        // Non-fatal: sync CAS-backed .blend GLB preview sidecars after version commit
+        sync_push_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &bundle.version.id).await;
+
         let push_res = SyncPushResponse {
             version_id: bundle.version.id,
             total_files: v2_bundle.total_files,
@@ -940,6 +943,9 @@ async fn execute_push_version_to_nas(
         .await
         .map_err(|e| ApiError::internal(format!("Invalid receive-version response: {e}")))?;
 
+    // Non-fatal: sync CAS-backed .blend GLB preview sidecars after version commit
+    sync_push_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &bundle.version.id).await;
+
     let push_res = SyncPushResponse {
         version_id: bundle.version.id,
         total_files: bundle.files.len() as u64,
@@ -1109,6 +1115,15 @@ pub async fn pull_version_from_nas(
     }
 
     // Step 4: Record synced version idempotently in local SQLite DB
+    let blend_hashes: Vec<String> = bundle
+        .files
+        .iter()
+        .filter(|f| f.role == FileRole::Blend)
+        .map(|f| f.blake3_hash.to_ascii_lowercase())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
     let payload = SyncReceiveVersionPayload {
         character_name: bundle.character.name,
         character_notes: bundle.character.notes,
@@ -1151,6 +1166,9 @@ pub async fn pull_version_from_nas(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))??;
 
+    // Step 4b (non-fatal): pull CAS-backed GLB preview sidecars for any `.blend` files in this version
+    sync_pull_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &blend_hashes).await;
+
     // Step 5: Optionally restore files to `targetDir` with safety backup
     let mut restored_files: u64 = 0;
     let mut restored_dir: Option<String> = None;
@@ -1186,4 +1204,250 @@ pub async fn pull_version_from_nas(
         target_dir: restored_dir,
         safety_backup_version_id,
     })
+}
+
+async fn sync_push_blend_preview_glbs(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    version_id: &str,
+) {
+    let st = Arc::clone(state);
+    let vid = version_id.to_string();
+    let local_sidecars = match tokio::task::spawn_blocking(move || {
+        st.list_local_blend_preview_glbs_for_version(&vid)
+    })
+    .await
+    {
+        Ok(Ok(list)) => list,
+        Ok(Err(e)) => {
+            tracing::warn!("Non-fatal: failed listing local GLB sidecars for {version_id}: {}", e.message);
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("Non-fatal: GLB sidecar list join error for {version_id}: {e}");
+            return;
+        }
+    };
+
+    for rec in local_sidecars {
+        let probe = apply_auth(
+            client
+                .get(format!("{base_url}/api/v2/previews/glb/{}", rec.source_blake3_hash))
+                .timeout(Duration::from_secs(15)),
+            token,
+        )
+        .send()
+        .await;
+        if let Ok(resp) = probe {
+            if resp.status().is_success() {
+                if let Ok(dto) = resp.json::<BlobPreviewGlbDto>().await {
+                    if dto
+                        .glb_blake3_hash
+                        .eq_ignore_ascii_case(&rec.glb_blake3_hash)
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let st_read = Arc::clone(state);
+        let glb_hash = rec.glb_blake3_hash.clone();
+        let glb_bytes = match tokio::task::spawn_blocking(move || st_read.read_blob_bytes(&glb_hash))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "Non-fatal: failed reading local GLB blob {} for push: {}",
+                    rec.glb_blake3_hash,
+                    e.message
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("Non-fatal: GLB read join error: {e}");
+                continue;
+            }
+        };
+
+        let mut req_builder = client
+            .put(format!("{base_url}/api/v2/previews/glb/{}", rec.source_blake3_hash))
+            .header("Content-Type", "model/gltf-binary")
+            .header("X-Vault-Glb-Hash", &rec.glb_blake3_hash)
+            .header("X-Vault-Vertex-Count", rec.vertex_count.to_string())
+            .header("X-Vault-Face-Count", rec.face_count.to_string())
+            .timeout(Duration::from_secs(120));
+        if !rec.generator.trim().is_empty() {
+            req_builder = req_builder.header("X-Vault-Generator", rec.generator.trim());
+        }
+        match apply_auth(req_builder.body(glb_bytes), token).send().await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                tracing::warn!(
+                    "Non-fatal: NAS PUT /api/v2/previews/glb/{} returned HTTP {}",
+                    rec.source_blake3_hash,
+                    resp.status().as_u16()
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Non-fatal: failed uploading GLB sidecar for {} to NAS: {e}",
+                    rec.source_blake3_hash
+                );
+            }
+        }
+    }
+}
+
+async fn sync_pull_blend_preview_glbs(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    blend_hashes: &[String],
+) {
+    for source_hash in blend_hashes {
+        let probe = match apply_auth(
+            client
+                .get(format!("{base_url}/api/v2/previews/glb/{source_hash}"))
+                .timeout(Duration::from_secs(15)),
+            token,
+        )
+        .send()
+        .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let dto = match probe.json::<BlobPreviewGlbDto>().await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("Non-fatal: invalid GLB sidecar JSON for {source_hash}: {e}");
+                continue;
+            }
+        };
+        let glb_hash = dto.glb_blake3_hash.trim().to_ascii_lowercase();
+        if !crate::v2_preview3d::is_valid_blake3_hex(&glb_hash) {
+            continue;
+        }
+        if dto.file_size > crate::v2_preview3d::MAX_PREVIEW_GLB_BYTES {
+            tracing::warn!(
+                "Non-fatal: remote GLB sidecar {glb_hash} for {source_hash} exceeds 128 MiB cap ({} bytes), skipping pull",
+                dto.file_size
+            );
+            continue;
+        }
+
+        // Skip downloading if we already have the exact GLB sidecar & blob locally
+        let st_chk = Arc::clone(state);
+        let src_chk = source_hash.clone();
+        let glb_chk = glb_hash.clone();
+        let already_present = tokio::task::spawn_blocking(move || {
+            let local_sidecar = st_chk.get_blob_preview_glb_v2(&src_chk).ok();
+            let matches_hash = local_sidecar
+                .as_ref()
+                .map(|s| s.glb_blake3_hash.eq_ignore_ascii_case(&glb_chk))
+                .unwrap_or(false);
+            let blob_ok = st_chk
+                .check_blobs(BlobCheckRequest {
+                    hashes: vec![glb_chk],
+                })
+                .map(|r| !r.existing.is_empty())
+                .unwrap_or(false);
+            (matches_hash && blob_ok, blob_ok)
+        })
+        .await
+        .unwrap_or((false, false));
+
+        if already_present.0 {
+            continue;
+        }
+
+        let file_size = if !already_present.1 {
+            let blob_resp = match apply_auth(
+                client
+                    .get(format!("{base_url}/api/blobs/{glb_hash}"))
+                    .timeout(Duration::from_secs(120)),
+                token,
+            )
+            .send()
+            .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    tracing::warn!(
+                        "Non-fatal: NAS GET /api/blobs/{glb_hash} for GLB sidecar returned HTTP {}",
+                        r.status().as_u16()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("Non-fatal: failed downloading GLB blob {glb_hash}: {e}");
+                    continue;
+                }
+            };
+            if let Some(cl) = blob_resp.content_length() {
+                if cl > crate::v2_preview3d::MAX_PREVIEW_GLB_BYTES {
+                    tracing::warn!(
+                        "Non-fatal: GLB blob {glb_hash} Content-Length exceeds 128 MiB cap ({cl} bytes), skipping pull"
+                    );
+                    continue;
+                }
+            }
+            let bytes = match blob_resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!("Non-fatal: failed reading GLB blob {glb_hash}: {e}");
+                    continue;
+                }
+            };
+            if (bytes.len() as u64) > crate::v2_preview3d::MAX_PREVIEW_GLB_BYTES {
+                tracing::warn!(
+                    "Non-fatal: downloaded GLB sidecar {glb_hash} exceeds 128 MiB cap ({} bytes), skipping pull",
+                    bytes.len()
+                );
+                continue;
+            }
+            if bytes.len() < 4 || &bytes[0..4] != b"glTF" {
+                tracing::warn!("Non-fatal: downloaded GLB sidecar {glb_hash} has invalid magic");
+                continue;
+            }
+            let sz = bytes.len() as u64;
+            let st_put = Arc::clone(state);
+            let h_put = glb_hash.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || st_put.put_verified_blob(&h_put, &bytes))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))
+                .and_then(|r| r)
+            {
+                tracing::warn!("Non-fatal: failed storing pulled GLB blob {glb_hash}: {}", e.message);
+                continue;
+            }
+            sz
+        } else {
+            dto.file_size
+        };
+
+        let st_rec = Arc::clone(state);
+        let src_rec = source_hash.clone();
+        let glb_rec = glb_hash.clone();
+        let gen_rec = dto.generator.clone();
+        let vc = dto.vertex_count;
+        let fc = dto.face_count;
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            st_rec.record_synced_blob_preview_glb(&src_rec, &glb_rec, vc, fc, file_size, &gen_rec)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+        .and_then(|r| r)
+        {
+            tracing::warn!(
+                "Non-fatal: failed recording pulled GLB sidecar for {source_hash}: {}",
+                e.message
+            );
+        }
+    }
 }

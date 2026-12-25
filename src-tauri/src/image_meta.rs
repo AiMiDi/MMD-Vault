@@ -180,6 +180,7 @@ pub fn content_type_for_path(path: &str) -> &'static str {
         "json" => "application/json",
         "txt" | "md" | "log" | "csv" => "text/plain; charset=utf-8",
         "mp4" => "video/mp4",
+        "glb" => "model/gltf-binary",
         _ => "application/octet-stream",
     }
 }
@@ -202,6 +203,9 @@ pub fn sniff_content_type(bytes: &[u8]) -> &'static str {
     }
     if bytes.len() >= 4 && &bytes[0..4] == b"DDS " {
         return "image/vnd-ms.dds";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"glTF" {
+        return "model/gltf-binary";
     }
     // TGA footer signature ("TRUEVISION-XFILE.\0") or valid uncompressed/RLE TGA header heuristic
     if bytes.len() >= 26 && &bytes[bytes.len() - 18..] == b"TRUEVISION-XFILE.\0" {

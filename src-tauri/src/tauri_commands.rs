@@ -1,9 +1,11 @@
 use crate::api_types::{
-    CapabilitiesV2Response, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
-    CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
-    DeleteVariantResponse, DeleteVersionsV2HttpRequest, ExportReleaseHttpRequest,
-    ExportReleaseResponse, GcV2HttpRequest, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
-    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse, MergePreviewV2Request,
+    CapabilitiesV2Response, CommitPreviewSourcesResponse, CompareVersionsRequest,
+    CreateCommitV2HttpRequest, CreateRefV2Request, CreateVersionHttpRequest,
+    DeleteCategoryHttpResponse, DeleteRefV2Response, DeleteVariantResponse,
+    DeleteVersionsV2HttpRequest, ExportReleaseHttpRequest, ExportReleaseResponse, GcV2HttpRequest,
+    GenerateCommitPreviewGlbRequest, GeneratePreviewGlbResponse, GenerateThumbnailsRequest,
+    GenerateThumbnailsResponse, ImportSavePointsResponse, LaunchExternalRequest,
+    LaunchExternalResponse, MarkShadowSyncedRequest, MergePreviewV2Request,
     RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
     SetAssetCategoriesHttpResponse, StartAsyncPushResponse, StorageEstimateHttpRequest,
     StorageEstimateHttpResponse, StorageStatsHttpResponse, SyncPullRequest, SyncPullResponse,
@@ -856,6 +858,25 @@ pub async fn get_preview_3d_v2(
 }
 
 #[tauri::command]
+pub async fn get_commit_preview_sources_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+) -> Result<CommitPreviewSourcesResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.get_commit_preview_sources_v2(&commit_id)).await
+}
+
+#[tauri::command]
+pub async fn generate_commit_preview_glb_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+    request: Option<GenerateCommitPreviewGlbRequest>,
+) -> Result<GeneratePreviewGlbResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.generate_commit_preview_glb_v2(&commit_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
 pub async fn resolve_assembly_v2(
     state: State<'_, Arc<AppState>>,
     request: ResolveAssemblyRequest,
@@ -983,6 +1004,16 @@ pub async fn propagate_branch_sync_v2(
 ) -> Result<vault_core::PropagateSyncResponse, String> {
     let s = Arc::clone(state.inner());
     run_cmd(move || s.propagate_branch_sync_v2(&asset_id, request.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn mark_shadow_synced_v2(
+    state: State<'_, Arc<AppState>>,
+    comp_id: String,
+    request: Option<MarkShadowSyncedRequest>,
+) -> Result<vault_core::BranchCompositionSummary, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || s.mark_shadow_synced_v2(&comp_id, request.unwrap_or_default())).await
 }
 
 #[tauri::command]

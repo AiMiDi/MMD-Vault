@@ -72,6 +72,12 @@ pub struct CreateVersionHttpRequest {
     pub auto_propagate_dependents: Option<bool>,
     #[serde(default)]
     pub auto_index_parts: Option<bool>,
+    #[serde(default)]
+    pub mark_shadow_synced: Option<bool>,
+    #[serde(default)]
+    pub synced_source_commit_id: Option<String>,
+    #[serde(default)]
+    pub generate_glb_preview: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -394,6 +400,10 @@ pub struct CapabilitiesV2Response {
     pub supports_commit_verify: bool,
     #[serde(default)]
     pub supports_branch_compose: bool,
+    #[serde(default)]
+    pub supports_export_shadow: bool,
+    #[serde(default)]
+    pub supports_glb_preview_sidecar: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
@@ -445,6 +455,12 @@ pub struct CreateCommitV2HttpRequest {
     pub auto_propagate_dependents: Option<bool>,
     #[serde(default)]
     pub auto_index_parts: Option<bool>,
+    #[serde(default)]
+    pub mark_shadow_synced: Option<bool>,
+    #[serde(default)]
+    pub synced_source_commit_id: Option<String>,
+    #[serde(default)]
+    pub generate_glb_preview: Option<bool>,
 }
 
 fn default_main_branch_req() -> String {
@@ -603,4 +619,134 @@ pub struct SetAssetCategoriesHttpResponse {
     pub category_ids: Vec<String>,
     pub asset_kind: String,
     pub asset: vault_core::AssetRecord,
+}
+
+// -----------------------------------------------------------------------------
+// PMX Export Shadow & Cross-Device .blend GLB Preview Sidecar DTOs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkShadowSyncedRequest {
+    pub source_commit_id: Option<String>,
+    pub shadow_commit_id: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSourceGlbMeta {
+    pub source_blake3_hash: String,
+    pub glb_blake3_hash: String,
+    pub glb_url: String,
+    pub vertex_count: u64,
+    pub face_count: u64,
+    pub file_size: u64,
+    pub generator: String,
+    pub created_at: String,
+    pub available_in_vault: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSourceFileItem {
+    pub file_id: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub blake3_hash: String,
+    pub raw_size: u64,
+    pub is_primary: bool,
+    pub available_in_vault: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSourceBlendFileItem {
+    pub file_id: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub blake3_hash: String,
+    pub raw_size: u64,
+    pub is_primary: bool,
+    pub available_in_vault: bool,
+    pub glb_preview: Option<PreviewSourceGlbMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedShadowPreviewItem {
+    pub composition_id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub branch_name: String,
+    pub shadow_commit_id: Option<String>,
+    pub shadow_version_label: Option<String>,
+    pub drift_status: String,
+    pub last_synced_base_commit_id: Option<String>,
+    pub last_synced_base_label: Option<String>,
+    pub is_synced_to_this_commit: bool,
+    pub has_pmx: bool,
+    pub primary_pmx_file_id: Option<String>,
+    pub primary_pmx_file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamSourcePreviewInfo {
+    pub composition_id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub branch_name: String,
+    pub source_commit_id: Option<String>,
+    pub source_version_label: Option<String>,
+    pub has_cached_glb: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitPreviewSourcesResponse {
+    pub commit_id: String,
+    pub asset_id: String,
+    pub branch_name: String,
+    pub version_label: String,
+    pub can_generate_glb_on_server: bool,
+    pub pmx_files: Vec<PreviewSourceFileItem>,
+    pub blend_files: Vec<PreviewSourceBlendFileItem>,
+    pub linked_shadows: Vec<LinkedShadowPreviewItem>,
+    pub upstream_source: Option<UpstreamSourcePreviewInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateCommitPreviewGlbRequest {
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
+    pub max_texture_size: Option<u32>,
+    pub image_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratePreviewGlbResponse {
+    pub commit_id: String,
+    pub file_id: String,
+    pub file_name: String,
+    pub generated: bool,
+    pub cached: bool,
+    pub preview: PreviewSourceGlbMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobPreviewGlbDto {
+    pub source_blake3_hash: String,
+    pub glb_blake3_hash: String,
+    pub glb_url: String,
+    pub vertex_count: u64,
+    pub face_count: u64,
+    pub file_size: u64,
+    pub generator: String,
+    pub created_at: String,
+    pub existed: bool,
 }

@@ -1,17 +1,18 @@
 use crate::api_types::{
-    BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, ChunkCheckRequest,
-    ChunkCheckResponse, CommitVerifyV2Request, CompareVersionsRequest, CreateCommitV2HttpRequest,
-    CreateRefV2Request,
+    BlobCheckRequest, BlobCheckResponse, BlobPreviewGlbDto, CapabilitiesV2Response,
+    ChunkCheckRequest, ChunkCheckResponse, CommitPreviewSourcesResponse, CommitVerifyV2Request,
+    CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
     CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
     DeleteThumbnailResponse, DeleteVariantResponse, DeleteVersionsV2HttpRequest,
     ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto,
-    FileEntryDto, GcV2HttpRequest, GenerateThumbnailsRequest, GenerateThumbnailsResponse,
-    HealthResponse, ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
-    MergePreviewV2Request, PutBlobResponse, PutChunkResponse, RestoreVersionHttpRequest,
-    ScanSummaryResponse, ScanWorkspaceRequest, SetAssetCategoriesHttpResponse,
-    StorageCharacterBreakdownDto, StorageEstimateHttpRequest, StorageEstimateHttpResponse,
-    StorageStatsHttpResponse, TextureItemDto, UpdateVariantHttpRequest, UploadThumbnailResponse,
-    VaultVerifyResponse, VersionBundleResponse,
+    FileEntryDto, GcV2HttpRequest, GenerateCommitPreviewGlbRequest, GeneratePreviewGlbResponse,
+    GenerateThumbnailsRequest, GenerateThumbnailsResponse, HealthResponse,
+    ImportSavePointsResponse, LaunchExternalRequest, LaunchExternalResponse,
+    MarkShadowSyncedRequest, MergePreviewV2Request, PutBlobResponse, PutChunkResponse,
+    RestoreVersionHttpRequest, ScanSummaryResponse, ScanWorkspaceRequest,
+    SetAssetCategoriesHttpResponse, StorageCharacterBreakdownDto, StorageEstimateHttpRequest,
+    StorageEstimateHttpResponse, StorageStatsHttpResponse, TextureItemDto,
+    UpdateVariantHttpRequest, UploadThumbnailResponse, VaultVerifyResponse, VersionBundleResponse,
 };
 use crate::auth_http::{
     AuthChangePasswordRequest, AuthLoginRequest, AuthRateLimiter, AuthRotateApiTokenResponse,
@@ -33,7 +34,8 @@ use crate::v2_assemblies::{
 };
 use crate::v2_branch_compose::{
     delete_branch_composition_v2, execute_branch_sync_v2, list_branch_compositions_v2,
-    preview_branch_sync_v2, propagate_branch_sync_v2, try_auto_propagate_after_commit,
+    mark_shadow_synced_v2, preview_branch_sync_v2, propagate_branch_sync_v2,
+    try_auto_propagate_after_commit, try_mark_shadow_synced_on_commit,
     upsert_branch_composition_v2, BranchCompositionsListResponse, DeleteBranchCompositionResponse,
     ExecuteBranchSyncRequest, PreviewBranchSyncRequest, PropagateBranchSyncRequest,
     UpsertBranchCompositionResponse,
@@ -58,7 +60,12 @@ use crate::v2_parts::{
     extract_part_v2, index_parts_v2, search_parts_v2, update_part_binding_v2, ExtractPartRequest,
     ExtractPartResponse, IndexPartsRequest, IndexPartsResponse, SearchPartsQuery,
 };
-use crate::v2_preview3d::{get_commit_preview_3d_v2, Preview3dQuery, Preview3dResponse};
+use crate::v2_preview3d::{
+    get_commit_preview_3d_v2, get_commit_preview_sources_v2, glb_record_to_dto, glb_record_to_meta,
+    is_blob_present_in_cas, is_valid_blake3_hex, run_staged_blend_glb_export,
+    select_primary_blend_vf, verify_glb_magic_file, Preview3dQuery, Preview3dResponse,
+    StagedBlendExportInput,
+};
 use crate::v2_references::{
     commit_create_reference_version, commit_delete_reference_image, commit_new_reference_set,
     commit_restore_reference_version, commit_update_reference_version,
@@ -149,6 +156,15 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             message: msg.into(),
             error_code: None,
+            extra: None,
+        }
+    }
+
+    pub fn bad_request_code(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+            error_code: Some(code),
             extra: None,
         }
     }
@@ -1270,44 +1286,80 @@ impl AppState {
         // Hold shared storage IO read guard from staging through commit so concurrent GC/delete cannot race.
         let auto_propagate = req.auto_propagate_dependents.unwrap_or(true);
         let auto_index = req.auto_index_parts.unwrap_or(false);
+        let mark_shadow_synced = req.mark_shadow_synced.unwrap_or(false);
+        let synced_source_commit_id = req.synced_source_commit_id;
+        let generate_glb_preview = req.generate_glb_preview.unwrap_or(false);
         let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let staged = stage_version_files(&cas, files)?;
         let settings = self.lock_settings()?.clone();
 
-        let engine = self.lock_engine()?;
-        let (version, _stored_files) = engine.commit_staged_version(
-            CreateVersionInput {
-                variant_id: variant_id.to_string(),
-                parent_version_id: req.parent_version_id,
-                branch_name: req.branch_name,
-                version_label: req.version_label,
-                message: req.message.unwrap_or_default(),
-                is_release: req.is_release.unwrap_or(false),
-                source_type: SourceType::Snapshot,
-                source_ref: None,
-                thumbnail_path: None,
-                pmx_stats,
-                files: Vec::new(),
-            },
-            staged,
-        )?;
-
-        if auto_index {
-            let _ = index_parts_v2(
-                &engine,
-                &settings,
-                IndexPartsRequest {
-                    commit_id: version.id.clone(),
-                    file_id: None,
-                    include_blend: false,
+        let (version, has_blend) = {
+            let engine = self.lock_engine()?;
+            let (version, stored_files) = engine.commit_staged_version(
+                CreateVersionInput {
+                    variant_id: variant_id.to_string(),
+                    parent_version_id: req.parent_version_id,
+                    branch_name: req.branch_name,
+                    version_label: req.version_label,
+                    message: req.message.unwrap_or_default(),
+                    is_release: req.is_release.unwrap_or(false),
+                    source_type: SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats,
+                    files: Vec::new(),
                 },
-            );
-        }
-        if auto_propagate {
+                staged,
+            )?;
+
+            if auto_index {
+                let _ = index_parts_v2(
+                    &engine,
+                    &settings,
+                    IndexPartsRequest {
+                        commit_id: version.id.clone(),
+                        file_id: None,
+                        include_blend: false,
+                    },
+                );
+            }
             if let Ok((aid, _)) = engine.db().resolve_asset_ids(variant_id) {
-                let _ =
-                    try_auto_propagate_after_commit(&engine, &settings, &aid, &version.branch_name);
+                try_mark_shadow_synced_on_commit(
+                    &engine,
+                    &aid,
+                    &version.branch_name,
+                    &version.id,
+                    mark_shadow_synced,
+                    synced_source_commit_id,
+                );
+                if auto_propagate {
+                    let _ = try_auto_propagate_after_commit(
+                        &engine,
+                        &settings,
+                        &aid,
+                        &version.branch_name,
+                    );
+                }
+            }
+            let has_blend = stored_files.iter().any(|f| f.role == FileRole::Blend);
+            (version, has_blend)
+        };
+
+        if generate_glb_preview
+            && has_blend
+            && self.runtime_mode == "desktop"
+            && crate::v2_assemblies::blender_available_on_host(&settings)
+        {
+            if let Err(err) = self.generate_commit_preview_glb_v2(
+                &version.id,
+                GenerateCommitPreviewGlbRequest::default(),
+            ) {
+                tracing::warn!(
+                    "Non-fatal GLB preview generation failed for version {}: {}",
+                    version.id,
+                    err.message
+                );
             }
         }
 
@@ -2458,6 +2510,8 @@ impl AppState {
             supports_history_prune: true,
             supports_commit_verify: true,
             supports_branch_compose: true,
+            supports_export_shadow: true,
+            supports_glb_preview_sidecar: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -2611,49 +2665,85 @@ impl AppState {
         // Heavy hashing, M3 chunking, Zstd compression & verification happen 100% LOCK-FREE!
         let auto_propagate = req.auto_propagate_dependents.unwrap_or(true);
         let auto_index = req.auto_index_parts.unwrap_or(false);
+        let mark_shadow_synced = req.mark_shadow_synced.unwrap_or(false);
+        let synced_source_commit_id = req.synced_source_commit_id;
+        let generate_glb_preview = req.generate_glb_preview.unwrap_or(false);
         let _io_read = self.acquire_storage_read()?;
         let cas = self.cas_snapshot()?;
         let empty_known = HashSet::new();
         let staged = stage_commit_v2_files(&cas, files, &empty_known)?;
         let settings = self.lock_settings()?.clone();
 
-        let engine = self.lock_engine()?;
-        let mut res = engine.commit_staged_v2(
-            CreateCommitV2Input {
-                asset_id: asset_id.clone(),
-                branch_name: req.branch_name,
-                expected_head_id: req.expected_head_id,
-                idempotency_key: req.idempotency_key,
-                version_label: req.version_label,
-                message: req.message,
-                is_release: req.is_release,
-                source_type: SourceType::Snapshot,
-                source_ref: None,
-                thumbnail_path: None,
-                pmx_stats,
-                files: Vec::new(),
-            },
-            staged,
-        )?;
-
-        if auto_index {
-            let _ = index_parts_v2(
-                &engine,
-                &settings,
-                IndexPartsRequest {
-                    commit_id: res.commit.id.clone(),
-                    file_id: None,
-                    include_blend: false,
+        let (res, has_blend) = {
+            let engine = self.lock_engine()?;
+            let mut res = engine.commit_staged_v2(
+                CreateCommitV2Input {
+                    asset_id: asset_id.clone(),
+                    branch_name: req.branch_name,
+                    expected_head_id: req.expected_head_id,
+                    idempotency_key: req.idempotency_key,
+                    version_label: req.version_label,
+                    message: req.message,
+                    is_release: req.is_release,
+                    source_type: SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats,
+                    files: Vec::new(),
                 },
-            );
-        }
-        if auto_propagate {
-            res.propagation_summary = try_auto_propagate_after_commit(
+                staged,
+            )?;
+
+            if auto_index {
+                let _ = index_parts_v2(
+                    &engine,
+                    &settings,
+                    IndexPartsRequest {
+                        commit_id: res.commit.id.clone(),
+                        file_id: None,
+                        include_blend: false,
+                    },
+                );
+            }
+            try_mark_shadow_synced_on_commit(
                 &engine,
-                &settings,
                 &asset_id,
                 &res.branch_ref.name,
+                &res.commit.id,
+                mark_shadow_synced,
+                synced_source_commit_id,
             );
+            if auto_propagate {
+                res.propagation_summary = try_auto_propagate_after_commit(
+                    &engine,
+                    &settings,
+                    &asset_id,
+                    &res.branch_ref.name,
+                );
+            }
+            let has_blend = engine
+                .db()
+                .list_version_files(&res.commit.id)
+                .map(|list| list.iter().any(|f| f.role == FileRole::Blend))
+                .unwrap_or(false);
+            (res, has_blend)
+        };
+
+        if generate_glb_preview
+            && has_blend
+            && self.runtime_mode == "desktop"
+            && crate::v2_assemblies::blender_available_on_host(&settings)
+        {
+            if let Err(err) = self.generate_commit_preview_glb_v2(
+                &res.commit.id,
+                GenerateCommitPreviewGlbRequest::default(),
+            ) {
+                tracing::warn!(
+                    "Non-fatal GLB preview generation failed for commit {}: {}",
+                    res.commit.id,
+                    err.message
+                );
+            }
         }
 
         Ok(res)
@@ -3862,6 +3952,255 @@ impl AppState {
         get_commit_preview_3d_v2(&engine, &settings, commit_id, query)
     }
 
+    /// HEADLESS-SAFE: Lists PMX/`.blend` preview sources, GLB sidecar availability,
+    /// linked PMX export shadow branches, and upstream source info.
+    pub fn get_commit_preview_sources_v2(
+        &self,
+        commit_id: &str,
+    ) -> Result<CommitPreviewSourcesResponse, ApiError> {
+        let settings = self.lock_settings()?.clone();
+        let can_gen = self.runtime_mode == "desktop"
+            && crate::v2_assemblies::blender_available_on_host(&settings);
+        let engine = self.lock_engine()?;
+        get_commit_preview_sources_v2(&engine, can_gen, commit_id)
+    }
+
+    /// Desktop-only: Generates (or returns cached) CAS-backed `.glb` preview sidecar for a commit's `.blend`.
+    pub fn generate_commit_preview_glb_v2(
+        &self,
+        commit_id: &str,
+        req: GenerateCommitPreviewGlbRequest,
+    ) -> Result<GeneratePreviewGlbResponse, ApiError> {
+        self.require_preview_client()?;
+        let settings = self.lock_settings()?.clone();
+        let force = req.force.unwrap_or(false);
+
+        // Phase 1: Brief lock to check cache & open source/texture handles
+        let staged_input = {
+            let engine = self.lock_engine()?;
+            let _ver = engine.db().get_version(commit_id)?;
+            let files = engine.db().list_version_files(commit_id)?;
+            let target_vf = if let Some(fid) = req
+                .file_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                files
+                    .iter()
+                    .find(|f| f.role == FileRole::Blend && (f.id == fid || f.rel_path == fid))
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!(
+                            "Blend file '{fid}' not found in commit {commit_id}"
+                        ))
+                    })?
+            } else {
+                select_primary_blend_vf(&files).ok_or_else(|| {
+                    ApiError::not_found(format!("No .blend file found in commit {commit_id}"))
+                })?
+            };
+
+            let file_name = Path::new(&target_vf.rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&target_vf.rel_path)
+                .to_string();
+
+            if !force {
+                if let Some(rec) = engine.get_blob_preview_glb(&target_vf.blake3_hash)? {
+                    if is_blob_present_in_cas(&engine, &rec.glb_blake3_hash) {
+                        return Ok(GeneratePreviewGlbResponse {
+                            commit_id: commit_id.to_string(),
+                            file_id: target_vf.id.clone(),
+                            file_name,
+                            generated: false,
+                            cached: true,
+                            preview: glb_record_to_meta(true, &rec),
+                        });
+                    }
+                }
+            }
+
+            let blend_handle = engine.open_archived_file(&target_vf.blake3_hash)?;
+            let mut texture_handles = Vec::new();
+            for tf in &files {
+                if tf.role == FileRole::Texture {
+                    if let Ok(th) = engine.open_archived_file(&tf.blake3_hash) {
+                        texture_handles.push((tf.rel_path.clone(), th));
+                    }
+                }
+            }
+            StagedBlendExportInput {
+                file_id: target_vf.id.clone(),
+                rel_path: target_vf.rel_path.clone(),
+                file_name,
+                source_blake3_hash: target_vf.blake3_hash.clone(),
+                blend_handle,
+                texture_handles,
+            }
+        };
+
+        // Phase 2: 100% lock-free staging, Python Blender GLB export, magic verification & CAS storage
+        let _io_read = self.acquire_storage_read()?;
+        let artifact = run_staged_blend_glb_export(&settings, &staged_input, &req)?;
+        let cas = self.cas_snapshot()?;
+        let stored = cas.put_file(&artifact.out_glb_path)?;
+        self.pin_cas_hashes([stored.blake3_hash.as_str()]);
+
+        // Phase 3: Brief lock to register CAS blob + `blob_preview_glbs` sidecar metadata
+        let rec = {
+            let engine = self.lock_engine()?;
+            engine.db().ensure_blob_present(
+                &stored.blake3_hash,
+                stored.raw_size,
+                stored.stored_size,
+                stored.compression,
+            )?;
+            engine.upsert_blob_preview_glb(
+                &staged_input.source_blake3_hash,
+                &stored.blake3_hash,
+                artifact.vertex_count,
+                artifact.face_count,
+                artifact.file_size,
+                &artifact.generator,
+            )?
+        };
+
+        Ok(GeneratePreviewGlbResponse {
+            commit_id: commit_id.to_string(),
+            file_id: staged_input.file_id,
+            file_name: staged_input.file_name,
+            generated: true,
+            cached: false,
+            preview: glb_record_to_meta(true, &rec),
+        })
+    }
+
+    /// HEADLESS-SAFE: Returns CAS-backed GLB preview sidecar metadata for a `.blend` BLAKE3 hash.
+    pub fn get_blob_preview_glb_v2(&self, source_hash: &str) -> Result<BlobPreviewGlbDto, ApiError> {
+        let clean = source_hash.trim().to_ascii_lowercase();
+        if !is_valid_blake3_hex(&clean) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid source BLAKE3 hash: '{source_hash}'"
+            )));
+        }
+        let engine = self.lock_engine()?;
+        let rec = engine
+            .get_blob_preview_glb(&clean)?
+            .ok_or_else(|| ApiError::not_found("No GLB preview sidecar found for this hash"))?;
+        if !is_blob_present_in_cas(&engine, &rec.glb_blake3_hash) {
+            return Err(ApiError::not_found(
+                "GLB preview sidecar record exists but CAS blob is missing",
+            ));
+        }
+        Ok(glb_record_to_dto(&rec, true))
+    }
+
+    /// HEADLESS-SAFE: Verifies streamed GLB temp file (magic, size <= 128 MiB, optional BLAKE3 match),
+    /// stores into CAS lock-free, pins briefly, and upserts `blob_preview_glbs`.
+    pub fn put_verified_blob_preview_glb_file_v2(
+        &self,
+        source_hash: &str,
+        tmp_path: &Path,
+        expected_glb_hash: Option<&str>,
+        vertex_count: u64,
+        face_count: u64,
+        generator: &str,
+    ) -> Result<BlobPreviewGlbDto, ApiError> {
+        let clean_source = source_hash.trim().to_ascii_lowercase();
+        if !is_valid_blake3_hex(&clean_source) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid source BLAKE3 hash: '{source_hash}'"
+            )));
+        }
+        let file_size = verify_glb_magic_file(tmp_path)?;
+        let (actual_glb_hash, _) = CasStore::hash_file(tmp_path)?;
+        if let Some(exp) = expected_glb_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            let exp_lower = exp.to_ascii_lowercase();
+            if !is_valid_blake3_hex(&exp_lower) {
+                return Err(ApiError::bad_request(format!(
+                    "Invalid X-Vault-Glb-Hash header: '{exp}'"
+                )));
+            }
+            if exp_lower != actual_glb_hash {
+                return Err(ApiError::bad_request(format!(
+                    "GLB BLAKE3 hash mismatch: expected {exp_lower}, got {actual_glb_hash}"
+                )));
+            }
+        }
+
+        let _io_read = self.acquire_storage_read()?;
+        self.pin_cas_hashes([actual_glb_hash.as_str()]);
+        let cas = self.cas_snapshot()?;
+        let info = cas.put_blob_file_verified(&actual_glb_hash, tmp_path, false, Some(file_size))?;
+
+        let (db_existed, rec) = {
+            let engine = self.lock_engine()?;
+            let db_existed = engine.db().ensure_blob_present(
+                &info.blake3_hash,
+                info.raw_size,
+                info.stored_size,
+                info.compression,
+            )?;
+            let rec = engine.upsert_blob_preview_glb(
+                &clean_source,
+                &info.blake3_hash,
+                vertex_count,
+                face_count,
+                file_size,
+                generator,
+            )?;
+            (db_existed, rec)
+        };
+        self.pin_cas_hashes([info.blake3_hash.as_str()]);
+        Ok(glb_record_to_dto(&rec, info.deduplicated && db_existed))
+    }
+
+    pub fn list_local_blend_preview_glbs_for_version(
+        &self,
+        version_id: &str,
+    ) -> Result<Vec<vault_core::BlobPreviewGlbRecord>, ApiError> {
+        let engine = self.lock_engine()?;
+        let files = engine.db().list_version_files(version_id)?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for f in files {
+            if f.role != FileRole::Blend {
+                continue;
+            }
+            let h = f.blake3_hash.to_ascii_lowercase();
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            if let Some(rec) = engine.get_blob_preview_glb(&h)? {
+                if is_blob_present_in_cas(&engine, &rec.glb_blake3_hash) {
+                    out.push(rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn record_synced_blob_preview_glb(
+        &self,
+        source_hash: &str,
+        glb_hash: &str,
+        vertex_count: u64,
+        face_count: u64,
+        file_size: u64,
+        generator: &str,
+    ) -> Result<vault_core::BlobPreviewGlbRecord, ApiError> {
+        let engine = self.lock_engine()?;
+        Ok(engine.upsert_blob_preview_glb(
+            source_hash,
+            glb_hash,
+            vertex_count,
+            face_count,
+            file_size,
+            generator,
+        )?)
+    }
+
     // Enforce before resolving a commit, reading the cache, or starting Blender.
     fn require_preview_client(&self) -> Result<(), ApiError> {
         if self.runtime_mode != "desktop" {
@@ -3991,6 +4330,15 @@ impl AppState {
         let settings = self.lock_settings()?.clone();
         let engine = self.lock_engine()?;
         propagate_branch_sync_v2(&engine, &settings, asset_id, req)
+    }
+
+    pub fn mark_shadow_synced_v2(
+        &self,
+        comp_id: &str,
+        req: MarkShadowSyncedRequest,
+    ) -> Result<vault_core::BranchCompositionSummary, ApiError> {
+        let engine = self.lock_engine()?;
+        mark_shadow_synced_v2(&engine, comp_id, req)
     }
 
     /// Creates a running `nas_push` job row (`progress: 0.0`, `stage: "prepare"`) for async push tracking.

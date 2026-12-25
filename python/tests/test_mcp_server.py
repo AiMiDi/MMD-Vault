@@ -184,17 +184,18 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 return
 
             if method == "POST" and self.path == "/api/variants/var-1/versions":
-                self._send_json(
-                    200,
-                    {
-                        "id": "ver-2",
-                        "variantId": "var-1",
-                        "versionLabel": body.get("versionLabel", "v1.1"),
-                        "branchName": body.get("branchName", "main"),
-                        "message": body.get("message", ""),
-                        "isRelease": body.get("isRelease", False),
-                    },
-                )
+                resp_obj: Dict[str, Any] = {
+                    "id": "ver-2",
+                    "variantId": "var-1",
+                    "versionLabel": body.get("versionLabel", "v1.1"),
+                    "branchName": body.get("branchName", "main"),
+                    "message": body.get("message", ""),
+                    "isRelease": body.get("isRelease", False),
+                }
+                for opt in ("markShadowSynced", "syncedSourceCommitId", "generateGlbPreview"):
+                    if opt in body:
+                        resp_obj[opt] = body[opt]
+                self._send_json(200, resp_obj)
                 return
 
             if method == "POST" and self.path == "/api/versions/compare":
@@ -339,16 +340,17 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                         },
                     )
                     return
-                self._send_json(
-                    200,
-                    {
-                        "id": "c-4",
-                        "versionLabel": body.get("versionLabel", "v2.2"),
-                        "branchName": body.get("branchName", "main"),
-                        "message": body.get("message", ""),
-                        "isRelease": bool(body.get("isRelease", False)),
-                    },
-                )
+                v2_resp: Dict[str, Any] = {
+                    "id": "c-4",
+                    "versionLabel": body.get("versionLabel", "v2.2"),
+                    "branchName": body.get("branchName", "main"),
+                    "message": body.get("message", ""),
+                    "isRelease": bool(body.get("isRelease", False)),
+                }
+                for opt in ("markShadowSynced", "syncedSourceCommitId", "generateGlbPreview"):
+                    if opt in body:
+                        v2_resp[opt] = body[opt]
+                self._send_json(200, v2_resp)
                 return
 
             if method == "POST" and self.path == "/api/v2/downloads/plan":
@@ -1335,20 +1337,132 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 return
 
             if method == "PUT" and self.path == "/api/v2/assets/asset-1/branch-compositions":
+                role = body.get("branchRole", "source")
                 self._send_json(
                     200,
                     {
-                        "id": "comp-1",
+                        "id": "comp-shadow" if role == "export_shadow" else "comp-1",
                         "assetId": "asset-1",
                         "branchName": body["branchName"],
                         "baseAssetId": body.get("baseAssetId", "asset-1"),
                         "baseBranchName": body.get("baseBranchName", "main"),
+                        "branchRole": role,
                         "composeMode": body.get("composeMode", "auto"),
-                        "autoSync": bool(body.get("autoSync", False)),
+                        "autoSync": False if role == "export_shadow" else bool(body.get("autoSync", False)),
                         "preserveLocalOverlays": bool(body.get("preserveLocalOverlays", True)),
+                        "lastSyncedBaseCommitId": body.get("sourceCommitId"),
                         "driftStatus": "up_to_date",
                         "outdatedSlots": [],
                         "slots": body.get("slots", []),
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/branch-compositions/comp-shadow/mark-synced":
+                self._send_json(
+                    200,
+                    {
+                        "id": "comp-shadow",
+                        "assetId": "pmx-asset-1",
+                        "branchName": "pmx/main",
+                        "baseAssetId": "asset-1",
+                        "baseBranchName": "main",
+                        "branchRole": "export_shadow",
+                        "autoSync": False,
+                        "lastSyncedBaseCommitId": (body or {}).get("sourceCommitId") or "c-2",
+                        "lastSyncedBranchCommitId": (body or {}).get("shadowCommitId") or "sh-2",
+                        "lastSyncStatus": "synced",
+                        "lastSyncMessage": (body or {}).get("message") or "",
+                        "driftStatus": "up_to_date",
+                        "slots": [],
+                    },
+                )
+                return
+
+            if method == "GET" and self.path == "/api/v2/commits/c-2/preview-sources":
+                self._send_json(
+                    200,
+                    {
+                        "commitId": "c-2",
+                        "assetId": "asset-1",
+                        "branchName": "main",
+                        "versionLabel": "v2.1",
+                        "canGenerateGlbOnServer": False,
+                        "pmxFiles": [
+                            {
+                                "fileId": "pmx-1",
+                                "relPath": "PMX/model.pmx",
+                                "fileName": "model.pmx",
+                                "blake3Hash": "1" * 64,
+                                "rawSize": 1024,
+                                "isPrimary": True,
+                                "availableInVault": True,
+                            }
+                        ],
+                        "blendFiles": [
+                            {
+                                "fileId": "bl-1",
+                                "relPath": "source/model.blend",
+                                "fileName": "model.blend",
+                                "blake3Hash": "2" * 64,
+                                "rawSize": 4096,
+                                "isPrimary": True,
+                                "availableInVault": True,
+                                "glbPreview": {
+                                    "sourceBlake3Hash": "2" * 64,
+                                    "glbBlake3Hash": "3" * 64,
+                                    "glbUrl": "/api/blobs/" + "3" * 64,
+                                    "vertexCount": 42000,
+                                    "faceCount": 38000,
+                                    "fileSize": 3145728,
+                                    "generator": "blender-4.2-preview-v2",
+                                    "createdAt": "2026-12-25T07:00:00Z",
+                                    "availableInVault": True,
+                                },
+                            }
+                        ],
+                        "linkedShadows": [
+                            {
+                                "compositionId": "comp-shadow",
+                                "assetId": "pmx-asset-1",
+                                "assetName": "安克雷奇_PMX",
+                                "branchName": "pmx/main",
+                                "shadowCommitId": "sh-1",
+                                "shadowVersionLabel": "v1.1",
+                                "driftStatus": "base_updated",
+                                "lastSyncedBaseCommitId": "c-1",
+                                "lastSyncedBaseLabel": "v2.0",
+                                "isSyncedToThisCommit": False,
+                                "hasPmx": True,
+                                "primaryPmxFileId": "pmx-1",
+                                "primaryPmxFileName": "model.pmx",
+                            }
+                        ],
+                        "upstreamSource": None,
+                    },
+                )
+                return
+
+            if method == "POST" and self.path == "/api/v2/commits/c-2/preview-glb":
+                self._send_json(
+                    200,
+                    {
+                        "commitId": "c-2",
+                        "fileId": (body or {}).get("fileId") or "bl-1",
+                        "fileName": "model.blend",
+                        "generated": True,
+                        "cached": False,
+                        "preview": {
+                            "sourceBlake3Hash": "2" * 64,
+                            "glbBlake3Hash": "3" * 64,
+                            "glbUrl": "/api/blobs/" + "3" * 64,
+                            "vertexCount": 42000,
+                            "faceCount": 38000,
+                            "fileSize": 3145728,
+                            "generator": "blender-4.2-preview-v2",
+                            "createdAt": "2026-12-25T07:00:00Z",
+                            "availableInVault": True,
+                        },
                     },
                 )
                 return
@@ -1582,13 +1696,16 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "resolve_ai_ref",
         "list_branch_compositions",
         "configure_branch_composition",
+        "mark_shadow_synced",
         "preview_branch_sync",
         "sync_branch_composition",
         "propagate_base_updates",
+        "get_commit_preview_sources",
+        "generate_commit_preview_glb",
         "list_saved_assemblies",
         "update_part_binding",
     }
-    assert len(tools) == 49
+    assert len(tools) == 52
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1727,7 +1844,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 49
+    assert len(json.loads(lines[1])["result"]["tools"]) == 52
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -3397,3 +3514,238 @@ def test_mvault_cli_branch_composition_and_outfits_subcommands(mock_api):
     assert ("POST", "/api/v2/branch-compositions/comp-1/sync") in seen
     assert ("POST", "/api/v2/assets/asset-1/propagate-sync") in seen
     assert ("GET", "/api/v2/assemblies") in seen
+
+
+def test_mcp_export_shadow_and_glb_preview_tools(mock_api):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    def call_raw(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+        assert resp is not None
+        return resp
+
+    def call_tool(req_id: int, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        resp = call_raw(req_id, name, args)
+        assert "result" in resp, resp
+        assert resp["result"]["isError"] is False, resp["result"]["content"][0]["text"]
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. configure_branch_composition with branchRole='export_shadow' forces autoSync=False
+    shadow_cfg = call_tool(
+        1101,
+        "configure_branch_composition",
+        {
+            "assetId": "asset-1",
+            "branchName": "pmx/main",
+            "baseAssetId": "asset-1",
+            "baseBranchName": "main",
+            "branchRole": "export_shadow",
+            "sourceCommitId": "c-1",
+            "autoSync": True,
+        },
+    )
+    assert shadow_cfg["id"] == "comp-shadow"
+    assert shadow_cfg["branchRole"] == "export_shadow"
+    assert shadow_cfg["autoSync"] is False
+    assert shadow_cfg["lastSyncedBaseCommitId"] == "c-1"
+    put_req = next(b for m, p, b in reversed(state.requests) if m == "PUT" and p == "/api/v2/assets/asset-1/branch-compositions")
+    assert put_req["branchRole"] == "export_shadow"
+    assert put_req["sourceCommitId"] == "c-1"
+    assert put_req["autoSync"] is False
+
+    bad_role = call_raw(
+        1102,
+        "configure_branch_composition",
+        {"assetId": "asset-1", "branchName": "pmx/bad", "branchRole": "invalid_role"},
+    )
+    assert bad_role["error"]["code"] == -32602
+
+    # 2. mark_shadow_synced
+    synced = call_tool(
+        1103,
+        "mark_shadow_synced",
+        {
+            "compositionId": "comp-shadow",
+            "sourceCommitId": "c-2",
+            "shadowCommitId": "sh-2",
+            "message": "重导 PMX 完成",
+        },
+    )
+    assert synced["lastSyncedBaseCommitId"] == "c-2"
+    assert synced["lastSyncedBranchCommitId"] == "sh-2"
+    assert synced["lastSyncStatus"] == "synced"
+    assert synced["lastSyncMessage"] == "重导 PMX 完成"
+    ms_body = next(b for m, p, b in reversed(state.requests) if m == "POST" and p == "/api/v2/branch-compositions/comp-shadow/mark-synced")
+    assert ms_body == {"sourceCommitId": "c-2", "shadowCommitId": "sh-2", "message": "重导 PMX 完成"}
+
+    assert call_raw(1104, "mark_shadow_synced", {"compositionId": ".."})["error"]["code"] == -32602
+
+    # 3. get_commit_preview_sources
+    sources = call_tool(1105, "get_commit_preview_sources", {"commitId": "c-2"})
+    assert sources["commitId"] == "c-2"
+    assert sources["canGenerateGlbOnServer"] is False
+    assert sources["blendFiles"][0]["glbPreview"]["glbUrl"] == "/api/blobs/" + "3" * 64
+    assert sources["linkedShadows"][0]["compositionId"] == "comp-shadow"
+    assert call_raw(1106, "get_commit_preview_sources", {"commitId": ""})["error"]["code"] == -32602
+
+    # 4. generate_commit_preview_glb
+    glb_res = call_tool(
+        1107,
+        "generate_commit_preview_glb",
+        {
+            "commitId": "c-2",
+            "fileId": "bl-1",
+            "force": True,
+            "maxTextureSize": 1024,
+            "imageFormat": "webp",
+        },
+    )
+    assert glb_res["generated"] is True
+    assert glb_res["preview"]["generator"] == "blender-4.2-preview-v2"
+    glb_body = next(b for m, p, b in reversed(state.requests) if m == "POST" and p == "/api/v2/commits/c-2/preview-glb")
+    assert glb_body == {
+        "fileId": "bl-1",
+        "force": True,
+        "maxTextureSize": 1024,
+        "imageFormat": "WEBP",
+    }
+
+    assert call_raw(1108, "generate_commit_preview_glb", {"commitId": "c-2", "maxTextureSize": -1})["error"]["code"] == -32602
+    assert call_raw(1109, "generate_commit_preview_glb", {"commitId": "c-2", "maxTextureSize": True})["error"]["code"] == -32602
+    assert call_raw(1110, "generate_commit_preview_glb", {"commitId": "c-2", "imageFormat": "PNG"})["error"]["code"] == -32602
+
+    # 5. create_version_snapshot (v1 & v2) forwards shadow & GLB preview hooks
+    snap_v1 = call_tool(
+        1111,
+        "create_version_snapshot",
+        {
+            "variantId": "var-1",
+            "branchName": "pmx/main",
+            "message": "重导 PMX",
+            "markShadowSynced": True,
+            "syncedSourceCommitId": "c-2",
+            "generateGlbPreview": True,
+        },
+    )
+    assert snap_v1["markShadowSynced"] is True
+    assert snap_v1["syncedSourceCommitId"] == "c-2"
+    assert snap_v1["generateGlbPreview"] is True
+
+    snap_v2 = call_tool(
+        1112,
+        "create_version_snapshot",
+        {
+            "variantId": "asset-1",
+            "branchName": "pmx/main",
+            "message": "v2 commit",
+            "expectedHeadId": "c-2",
+            "markShadowSynced": True,
+            "syncedSourceCommitId": "c-2",
+            "generateGlbPreview": False,
+        },
+    )
+    assert snap_v2["markShadowSynced"] is True
+    assert snap_v2["syncedSourceCommitId"] == "c-2"
+    assert snap_v2["generateGlbPreview"] is False
+
+
+def test_mvault_cli_shadow_and_glb_preview_subcommands(mock_api):
+    url, state = mock_api
+    mv_script = Path(r"f:\blender\.agents\skills\model-vault\scripts\mvault.py")
+    if not mv_script.is_file():
+        pytest.skip("Workspace skill mvault.py not present")
+
+    def run_mv(*mv_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(mv_script), "--url", url, *mv_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=True,
+        )
+
+    # branch-bind with --branch-role export_shadow & --source-commit-id
+    p_bb = run_mv(
+        "branch-bind",
+        "asset-1",
+        "pmx/main",
+        "--branch-role",
+        "export_shadow",
+        "--source-commit-id",
+        "c-1",
+        "--auto-sync",
+        "--json",
+    )
+    bb_obj = json.loads(p_bb.stdout)
+    assert bb_obj["branchRole"] == "export_shadow"
+    assert bb_obj["autoSync"] is False
+    assert bb_obj["lastSyncedBaseCommitId"] == "c-1"
+
+    # mark-shadow-synced
+    p_mss = run_mv(
+        "mark-shadow-synced",
+        "comp-shadow",
+        "--source-commit-id",
+        "c-2",
+        "--shadow-commit-id",
+        "sh-2",
+        "-m",
+        "对齐 c-2",
+    )
+    assert "PMX 导出影子对齐完成" in p_mss.stdout
+    assert "comp-shadow" in p_mss.stdout
+
+    # preview-sources
+    p_ps = run_mv("preview-sources", "c-2")
+    assert "3D 预览源" in p_ps.stdout
+    assert "无头只读" in p_ps.stdout
+    assert "model.blend" in p_ps.stdout
+    assert "comp-shadow" in p_ps.stdout
+
+    # generate-preview-glb
+    p_gpg = run_mv(
+        "generate-preview-glb",
+        "c-2",
+        "--file-id",
+        "bl-1",
+        "--force",
+        "--max-texture-size",
+        "1024",
+        "--image-format",
+        "WEBP",
+    )
+    assert "GLB 预览侧车新生成" in p_gpg.stdout
+    assert "blender-4.2-preview-v2" in p_gpg.stdout
+
+    # snapshot with shadow & GLB flags
+    p_snap = run_mv(
+        "snapshot",
+        "var-1",
+        "-m",
+        "重导并生成 GLB",
+        "--branch",
+        "pmx/main",
+        "--mark-shadow-synced",
+        "--synced-source-commit-id",
+        "c-2",
+        "--generate-glb-preview",
+        "--json",
+    )
+    snap_obj = json.loads(p_snap.stdout)
+    assert snap_obj["markShadowSynced"] is True
+    assert snap_obj["syncedSourceCommitId"] == "c-2"
+    assert snap_obj["generateGlbPreview"] is True
+
+    seen = [(m, p) for m, p, _ in state.requests]
+    assert ("POST", "/api/v2/branch-compositions/comp-shadow/mark-synced") in seen
+    assert ("GET", "/api/v2/commits/c-2/preview-sources") in seen
+    assert ("POST", "/api/v2/commits/c-2/preview-glb") in seen

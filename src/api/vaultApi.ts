@@ -29,6 +29,7 @@ import type {
   BranchCompositionSlotSummary,
   BranchCompositionSummary,
   BranchDriftStatus,
+  BranchRole,
   BranchSlotSourceKind,
   BranchSlotTrackingMode,
   BranchSyncExecuteRequest,
@@ -43,6 +44,7 @@ import type {
   CharacterNode,
   CommitManifestFile,
   CommitManifestResponse,
+  CommitPreviewSourcesResponse,
   CompatibilityPreviewRequest,
   CompatibilityPreviewResponse,
   CreateAdaptationRequest,
@@ -72,6 +74,8 @@ import type {
   FileCounts,
   FileRole,
   GcV2Report,
+  GenerateCommitPreviewGlbRequest,
+  GeneratePreviewGlbResponse,
   GenerateThumbnailsResponse,
   GraphCommitNode,
   HealthInfo,
@@ -80,6 +84,7 @@ import type {
   IndexPartsResponse,
   JobStatusRecord,
   LibraryTreeResponse,
+  MarkShadowSyncedRequest,
   MediaTracksResponse,
   MergeCommitRequest,
   MergeCommitResponse,
@@ -94,6 +99,11 @@ import type {
   PmxDiffReport,
   PmxQuickStats,
   Preview3dResponse,
+  PreviewLinkedShadowItem,
+  PreviewSourceBlendItem,
+  PreviewSourceGlbMeta,
+  PreviewSourcePmxItem,
+  PreviewUpstreamSourceItem,
   PropagateSyncItemOutcome,
   PropagateSyncRequest,
   PropagateSyncResponse,
@@ -405,6 +415,61 @@ export function buildDownloadContentUrl(downloadIdOrUrl: string): string {
   if (!token) return rawUrl;
   const sep = rawUrl.includes('?') ? '&' : '?';
   return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+}
+
+/**
+ * Auth-safe binary fetch for CAS blobs (e.g. `.glb` sidecars).
+ * Sends `Authorization: Bearer <token>` and `X-Vault-Token` when configured
+ * so WebGL GLB loading works on protected NAS/Tunnel endpoints without relying solely on cookies.
+ */
+export async function fetchBlobArrayBuffer(
+  urlOrHash: string,
+  opts?: { signal?: AbortSignal; maxBytes?: number },
+): Promise<ArrayBuffer> {
+  const trimmed = urlOrHash.trim();
+  if (!trimmed) {
+    throw new Error('缺少有效的 GLB 资源地址或哈希');
+  }
+  const isHash = /^[0-9a-f]{64}$/i.test(trimmed);
+  const base = getApiBaseUrl();
+  let url: string;
+  if (isHash) {
+    url = `${base}/api/blobs/${encodeURIComponent(trimmed)}`;
+  } else if (/^(https?:|data:|blob:)/i.test(trimmed)) {
+    url = trimmed;
+  } else if (trimmed.startsWith('/api/')) {
+    url = `${base}${trimmed}`;
+  } else {
+    url = buildRawFileUrl(trimmed) ?? trimmed;
+  }
+
+  const token = getActiveAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    headers['X-Vault-Token'] = token;
+  }
+
+  const response = await fetch(url, {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
+    signal: opts?.signal,
+  });
+  if (!response.ok) {
+    throw new ApiHttpError(`下载预览资源失败 (HTTP ${response.status})`, response.status);
+  }
+  const maxBytes = opts?.maxBytes ?? 128 * 1024 * 1024;
+  const contentLen = Number(response.headers.get('content-length') || '0');
+  if (contentLen > maxBytes) {
+    await response.body?.cancel();
+    throw new Error(`预览 GLB 文件超过大小上限 (${Math.round(maxBytes / 1024 / 1024)} MiB)`);
+  }
+  const buf = await response.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    throw new Error(`预览 GLB 文件超过大小上限 (${Math.round(maxBytes / 1024 / 1024)} MiB)`);
+  }
+  return buf;
 }
 
 async function callBackend<T>(
@@ -1560,6 +1625,8 @@ export const vaultApi = {
         supportsHistoryPrune: Boolean(data.supportsHistoryPrune ?? false),
         supportsCommitVerify: Boolean(data.supportsCommitVerify ?? false),
         supportsBranchCompose: Boolean(data.supportsBranchCompose ?? false),
+        supportsExportShadow: Boolean(data.supportsExportShadow ?? false),
+        supportsGlbPreviewSidecar: Boolean(data.supportsGlbPreviewSidecar ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1929,6 +1996,21 @@ export const vaultApi = {
       req,
     );
     return normalizePropagateSyncResponse(data);
+  },
+
+  async markShadowSynced(
+    compId: string,
+    req: MarkShadowSyncedRequest = {},
+  ): Promise<BranchCompositionSummary> {
+    const data = await callBackend<Record<string, unknown>>(
+      'mark_shadow_synced_v2',
+      { compId, request: req },
+      'POST',
+      `/api/v2/branch-compositions/${encodeURIComponent(compId)}/mark-synced`,
+      req,
+    );
+    const raw = (data.composition as Record<string, unknown>) ?? data;
+    return normalizeBranchCompositionSummary(raw);
   },
 
   async listSavedAssemblies(): Promise<SavedAssemblySummary[]> {
@@ -2900,6 +2982,40 @@ export const vaultApi = {
     };
   },
 
+  async getCommitPreviewSources(
+    commitId: string,
+  ): Promise<CommitPreviewSourcesResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'get_commit_preview_sources_v2',
+      { commitId },
+      'GET',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/preview-sources`,
+    );
+    return normalizeCommitPreviewSources(data, commitId);
+  },
+
+  async generateCommitPreviewGlb(
+    commitId: string,
+    req: GenerateCommitPreviewGlbRequest = {},
+  ): Promise<GeneratePreviewGlbResponse> {
+    const data = await callBackend<Record<string, unknown>>(
+      'generate_commit_preview_glb_v2',
+      { commitId, request: req },
+      'POST',
+      `/api/v2/commits/${encodeURIComponent(commitId)}/preview-glb`,
+      req,
+    );
+    const rawPreview = (data.preview as Record<string, unknown>) ?? {};
+    return {
+      commitId: String(data.commitId ?? commitId),
+      fileId: String(data.fileId ?? ''),
+      fileName: String(data.fileName ?? ''),
+      generated: Boolean(data.generated ?? false),
+      cached: Boolean(data.cached ?? false),
+      preview: normalizePreviewGlbMeta(rawPreview),
+    };
+  },
+
   // ===========================================================================
   // M7 + M8 + M9: Outfit Combiner, L3 Assembly, Adaptations & Jobs
   // ===========================================================================
@@ -3615,6 +3731,115 @@ function normalizeBranchCompositionSlotSummary(
   };
 }
 
+function normalizeBranchRole(raw: unknown): BranchRole {
+  return String(raw ?? 'source').toLowerCase() === 'export_shadow' ? 'export_shadow' : 'source';
+}
+
+function normalizePreviewGlbMeta(o: Record<string, unknown>): PreviewSourceGlbMeta {
+  const glbHash = String(o.glbBlake3Hash ?? '');
+  const rawUrl = o.glbUrl ? String(o.glbUrl) : glbHash ? `/api/blobs/${encodeURIComponent(glbHash)}` : '';
+  return {
+    sourceBlake3Hash: String(o.sourceBlake3Hash ?? ''),
+    glbBlake3Hash: glbHash,
+    glbUrl: buildRawFileUrl(rawUrl) ?? rawUrl,
+    vertexCount: Number(o.vertexCount ?? 0),
+    faceCount: Number(o.faceCount ?? 0),
+    fileSize: Number(o.fileSize ?? 0),
+    generator: String(o.generator ?? ''),
+    createdAt: String(o.createdAt ?? ''),
+    availableInVault: o.availableInVault !== false,
+  };
+}
+
+function normalizeCommitPreviewSources(
+  data: Record<string, unknown>,
+  fallbackCommitId: string,
+): CommitPreviewSourcesResponse {
+  const rawPmx = Array.isArray(data.pmxFiles) ? data.pmxFiles : [];
+  const rawBlend = Array.isArray(data.blendFiles) ? data.blendFiles : [];
+  const rawShadows = Array.isArray(data.linkedShadows) ? data.linkedShadows : [];
+  const rawUpstream =
+    data.upstreamSource && typeof data.upstreamSource === 'object'
+      ? (data.upstreamSource as Record<string, unknown>)
+      : null;
+
+  const pmxFiles: PreviewSourcePmxItem[] = rawPmx.map((item) => {
+    const o = item as Record<string, unknown>;
+    return {
+      fileId: String(o.fileId ?? ''),
+      relPath: String(o.relPath ?? ''),
+      fileName: String(o.fileName ?? ''),
+      blake3Hash: String(o.blake3Hash ?? ''),
+      rawSize: Number(o.rawSize ?? 0),
+      isPrimary: Boolean(o.isPrimary ?? false),
+      availableInVault: o.availableInVault !== false,
+    };
+  });
+
+  const blendFiles: PreviewSourceBlendItem[] = rawBlend.map((item) => {
+    const o = item as Record<string, unknown>;
+    const rawGlb =
+      o.glbPreview && typeof o.glbPreview === 'object'
+        ? (o.glbPreview as Record<string, unknown>)
+        : null;
+    return {
+      fileId: String(o.fileId ?? ''),
+      relPath: String(o.relPath ?? ''),
+      fileName: String(o.fileName ?? ''),
+      blake3Hash: String(o.blake3Hash ?? ''),
+      rawSize: Number(o.rawSize ?? 0),
+      isPrimary: Boolean(o.isPrimary ?? false),
+      availableInVault: o.availableInVault !== false,
+      glbPreview: rawGlb ? normalizePreviewGlbMeta(rawGlb) : null,
+    };
+  });
+
+  const linkedShadows: PreviewLinkedShadowItem[] = rawShadows.map((item) => {
+    const o = item as Record<string, unknown>;
+    return {
+      compositionId: String(o.compositionId ?? ''),
+      assetId: String(o.assetId ?? ''),
+      assetName: String(o.assetName ?? ''),
+      branchName: String(o.branchName ?? ''),
+      shadowCommitId: o.shadowCommitId ? String(o.shadowCommitId) : null,
+      shadowVersionLabel: o.shadowVersionLabel ? String(o.shadowVersionLabel) : null,
+      driftStatus: normalizeDriftStatus(o.driftStatus),
+      lastSyncedBaseCommitId: o.lastSyncedBaseCommitId ? String(o.lastSyncedBaseCommitId) : null,
+      lastSyncedBaseLabel: o.lastSyncedBaseLabel ? String(o.lastSyncedBaseLabel) : null,
+      isSyncedToThisCommit: Boolean(o.isSyncedToThisCommit ?? false),
+      hasPmx: Boolean(o.hasPmx ?? false),
+      primaryPmxFileId: o.primaryPmxFileId ? String(o.primaryPmxFileId) : null,
+      primaryPmxFileName: o.primaryPmxFileName ? String(o.primaryPmxFileName) : null,
+    };
+  });
+
+  const upstreamSource: PreviewUpstreamSourceItem | null = rawUpstream
+    ? {
+        compositionId: String(rawUpstream.compositionId ?? ''),
+        assetId: String(rawUpstream.assetId ?? ''),
+        assetName: String(rawUpstream.assetName ?? ''),
+        branchName: String(rawUpstream.branchName ?? 'main'),
+        sourceCommitId: rawUpstream.sourceCommitId ? String(rawUpstream.sourceCommitId) : null,
+        sourceVersionLabel: rawUpstream.sourceVersionLabel
+          ? String(rawUpstream.sourceVersionLabel)
+          : null,
+        hasCachedGlb: Boolean(rawUpstream.hasCachedGlb ?? false),
+      }
+    : null;
+
+  return {
+    commitId: String(data.commitId ?? fallbackCommitId),
+    assetId: String(data.assetId ?? ''),
+    branchName: String(data.branchName ?? 'main'),
+    versionLabel: String(data.versionLabel ?? ''),
+    canGenerateGlbOnServer: Boolean(data.canGenerateGlbOnServer ?? false),
+    pmxFiles,
+    blendFiles,
+    linkedShadows,
+    upstreamSource,
+  };
+}
+
 function normalizeBranchCompositionSummary(o: Record<string, unknown>): BranchCompositionSummary {
   const slots = Array.isArray(o.slots)
     ? o.slots.map((s) => normalizeBranchCompositionSlotSummary(s as Record<string, unknown>))
@@ -3636,6 +3861,7 @@ function normalizeBranchCompositionSummary(o: Record<string, unknown>): BranchCo
       ? String(o.lastSyncedBranchCommitId)
       : null,
     composeMode: normalizeComposeMode(o.composeMode),
+    branchRole: normalizeBranchRole(o.branchRole),
     autoSync: Boolean(o.autoSync ?? false),
     preserveLocalOverlays: o.preserveLocalOverlays !== false,
     driftStatus: normalizeDriftStatus(o.driftStatus),
@@ -3665,6 +3891,7 @@ function normalizeDependentBranchSummary(o: Record<string, unknown>): DependentB
     lastSyncedBaseCommitId: o.lastSyncedBaseCommitId ? String(o.lastSyncedBaseCommitId) : null,
     lastSyncedBaseLabel: o.lastSyncedBaseLabel ? String(o.lastSyncedBaseLabel) : null,
     composeMode: normalizeComposeMode(o.composeMode),
+    branchRole: normalizeBranchRole(o.branchRole),
     autoSync: Boolean(o.autoSync ?? false),
     driftStatus: normalizeDriftStatus(o.driftStatus),
     outdatedSlots: Array.isArray(o.outdatedSlots) ? o.outdatedSlots.map(String) : [],
