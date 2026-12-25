@@ -215,6 +215,7 @@ PROTECTED_CORE_BONES: Tuple[str, ...] = (
 )
 
 _PROTECTED_JP_EXACT: Set[str] = {
+    "操作中心",
     "全ての親",
     "センター",
     "グルーブ",
@@ -228,7 +229,7 @@ _PROTECTED_JP_EXACT: Set[str] = {
 
 _PROTECTED_JP_STEM_RE = re.compile(
     r"^(?:[左右])?(?:上半身|下半身|腰|首|頭|目|肩|腕捩|腕|ひじ|手捩|手首|足先[Ee][Xx]|足首|足|ひざ|つま先|親指|人指|中指|薬指|小指)"
-    r"(?:[0-9０-９]*[DdPpCcＥｅＸｘ]?|[._-][0-9０-９]+|親|先|[+-])?$"
+    r"(?:[0-9０-９]*[DdPpCcＥｅＸｘ]?|[._-][0-9０-９]+|親|先|[+-])?(?:\.[LR])?$"
 )
 
 _PROTECTED_JP_IK_RE = re.compile(r"(?:ＩＫ|(?<![A-Za-z])IK(?![A-Za-z])|(?:足|つま先|腰|腕|手|頭)IK)", re.IGNORECASE)
@@ -948,19 +949,22 @@ def _find_physics_container_and_collection(
 
     col: Optional["bpy.types.Collection"] = None
     scene_root = bpy.context.scene.collection
+    # Bullet world collections can be in users_collection without being
+    # reachable from the scene. They cannot replace a scene link.
+    scene_collections = set(scene_root.children_recursive)
     candidates: List["bpy.types.Object"] = []
     if container is not None:
         candidates.append(container)
     candidates.extend(objs)
     for obj in candidates:
         for c in getattr(obj, "users_collection", ()):
-            if c != scene_root:
+            if c in scene_collections:
                 col = c
                 break
         if col is not None:
             break
     if col is None:
-        for c in bpy.data.collections:
+        for c in scene_root.children_recursive:
             cl = c.name.lower()
             if kind == "rigidbodies" and ("rigidbod" in cl or "rigid_bod" in cl):
                 col = c
@@ -2720,6 +2724,14 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
             for vg_name in _compute_weighted_vertex_groups(obj, min_weight=1e-6):
                 if vg_name in all_base_bone_names:
                     seed_bones.add(vg_name)
+        # An imported chain can have unweighted terminal bones used only by
+        # its retained physics. Do not seed from obsolete base helpers.
+        for name in preserved_physics_names:
+            helper = bpy.data.objects.get(name)
+            if helper is not None and _is_rigid_body_obj(helper):
+                bone = _get_rigid_bound_bone(helper)
+                if bone in all_base_bone_names:
+                    seed_bones.add(bone)
         # (b) Protected MMD/humanoid core skeleton
         for bname in all_base_bone_names:
             if is_protected_core_bone(bname):

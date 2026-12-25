@@ -1352,6 +1352,9 @@ def test_protected_core_bones_and_prune_recipe_cli_forwarding(tmp_path: Path):
         "左足首",
         "左足先EX",
         "左つま先",
+        "つま先.L",
+        "つま先.R",
+        "操作中心",
         "左足ＩＫ",
         "右足IK",
         "左親指１",
@@ -1645,9 +1648,8 @@ lh_mesh.name = 'LongHairMesh'
 lh_mesh.parent = srig
 lh_mesh.modifiers.new('Armature', 'ARMATURE').object = srig
 lvg1 = lh_mesh.vertex_groups.new(name='LongHair_01')
-lvg1.add([0, 1], 1.0, 'REPLACE')
-lvg2 = lh_mesh.vertex_groups.new(name='LongHair_02')
-lvg2.add([2, 3], 1.0, 'REPLACE')
+# The terminal bone participates in physics but has no vertex weights.
+lvg1.add([0, 1, 2, 3], 1.0, 'REPLACE')
 
 s_rb_col = make_empty('rigidbodies')
 s_j_col = make_empty('joints')
@@ -1775,6 +1777,8 @@ assert bpy.data.objects['LongHair_RB_01'].parent == bpy.data.objects['rigidbodie
 assert j1.parent == bpy.data.objects['joints']
 
 # Registered in scene.rigidbody_world so Bullet physics simulates merged RBs/Joints
+assert 'LongHair_RB_01' in bpy.context.scene.objects
+assert 'LongHair_J_01' in bpy.context.scene.objects
 rbw = bpy.context.scene.rigidbody_world
 assert rbw is not None
 assert rbw.collection is not None
