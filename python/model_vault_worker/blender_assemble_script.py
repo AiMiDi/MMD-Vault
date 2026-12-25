@@ -345,14 +345,19 @@ def _remember_key_sources(keep):
             if owners and not any(o in keep for o in owners):
                 if len(owners) != 1:
                     raise ValueError(f"Ambiguous external shape key owner for {obj.name}")
-                names.append(owners[0].name)
+                entry = {"owner": owners[0].name, "path": target.data_path}
+                for key in target.id.key_blocks:
+                    if key.path_from_id("value") == target.data_path:
+                        entry["slider"] = [key.name, key.value, key.slider_min, key.slider_max]
+                        break
+                names.append(entry)
             else:
                 names.append("")
         if any(names):
             obj["_mv_key_sources_v1"] = json.dumps(names)
 
 
-def _restore_key_sources(obj, base_by_name):
+def _restore_key_sources(obj, base_by_name, warnings):
     raw = obj.get("_mv_key_sources_v1")
     if not raw:
         return
@@ -360,14 +365,33 @@ def _restore_key_sources(obj, base_by_name):
     targets = list(_key_inputs(obj))
     if not isinstance(names, list) or len(names) != len(targets):
         raise ValueError(f"Shape key driver layout changed on {obj.name}")
-    for name, target in zip(names, targets):
-        if not name:
+    for entry, target in zip(names, targets):
+        if not entry:
             continue
+        name = entry["owner"] if isinstance(entry, dict) else entry
+        if isinstance(entry, dict) and entry["path"] != target.data_path:
+            raise ValueError(f"Shape key driver path changed on {obj.name}")
         base = base_by_name.get(name)
         keys = base.data.shape_keys if base else None
         if not keys:
             raise ValueError(f"Missing base shape keys on {name!r}")
-        keys.path_resolve(target.data_path)
+        try:
+            keys.path_resolve(target.data_path)
+        except ValueError:
+            # A bare body may lack outfit-only controls (e.g. hide shirt).
+            # Retain these sliders without adding geometry to the base.
+            if not isinstance(entry, dict) or "slider" not in entry:
+                raise
+            label, value, low, high = entry["slider"]
+            prop = "MV: " + label
+            if prop not in base:
+                base[prop] = float(value)
+                base.id_properties_ui(prop).update(min=low, max=high)
+                warnings.append(f"Restored missing part control on {name} as {prop}")
+            target.id_type = "OBJECT"
+            target.id = base
+            target.data_path = '["' + bpy.utils.escape_identifier(prop) + '"]'
+            continue
         target.id = keys
     del obj["_mv_key_sources_v1"]
 
@@ -612,17 +636,21 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         rebound_rigs = set()
         used_appended_armatures: Set["bpy.types.Object"] = set()
 
+        # library.load does not evaluate world matrices. Link the hierarchy
+        # and snapshot all transforms before changing any parents.
+        for obj in appended_objs:
+            if obj.name not in assembled_col.objects:
+                assembled_col.objects.link(obj)
+        bpy.context.view_layer.update()
+        part_world = {obj: obj.matrix_world.copy() for obj in kept_part_meshes}
         for obj in kept_part_meshes:
             try:
-                _restore_key_sources(obj, base_by_name)
+                _restore_key_sources(obj, base_by_name, warnings)
             except (TypeError, ValueError) as exc:
                 print("MV_ASSEMBLY_RESULT:" + json.dumps({
                     "ok": False, "errorCode": "KEY_SOURCE_MISMATCH", "error": str(exc),
                 }, ensure_ascii=False), flush=True)
                 return 2
-            # Link cleanly into MV_AssembledParts
-            if obj.name not in assembled_col.objects:
-                assembled_col.objects.link(obj)
             try:
                 obj.hide_viewport = False
                 obj.hide_render = False
@@ -641,7 +669,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 # Re-bind mesh to base armature cleanly while preserving world transform
                 if part_orig_arm is not None:
                     rebound_rigs.add(part_orig_arm)
-                world_mat = obj.matrix_world.copy()
+                world_mat = part_world[obj]
                 obj.parent = base_armature
                 try:
                     obj.matrix_parent_inverse = base_armature.matrix_world.inverted()
