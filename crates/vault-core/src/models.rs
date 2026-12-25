@@ -445,6 +445,83 @@ pub struct VaultVerifyReport {
     pub total_bytes_verified: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitVerifyMode {
+    Full,
+    Fast,
+}
+
+impl Default for CommitVerifyMode {
+    fn default() -> Self {
+        Self::Full
+    }
+}
+
+impl CommitVerifyMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CommitVerifyMode::Full => "full",
+            CommitVerifyMode::Fast => "fast",
+        }
+    }
+
+    pub fn from_str_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("fast") | Some("quick") => CommitVerifyMode::Fast,
+            _ => CommitVerifyMode::Full,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitVerifyFileStatus {
+    Ok,
+    Missing,
+    Corrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitVerifyFileReport {
+    pub file_id: String,
+    pub rel_path: String,
+    pub role: FileRole,
+    pub expected_blake3: String,
+    pub actual_blake3: Option<String>,
+    pub raw_size: u64,
+    pub verified_size: u64,
+    pub layout_kind: LayoutKind,
+    pub status: CommitVerifyFileStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitVerifyReport {
+    pub ok: bool,
+    pub hash_verified: bool,
+    pub mode: CommitVerifyMode,
+    pub commit_id: String,
+    pub variant_id: String,
+    pub version_label: String,
+    pub branch_name: String,
+    pub parents: Vec<String>,
+    pub message: String,
+    pub manifest_digest: Option<String>,
+    pub total_files: u64,
+    pub verified_files: u64,
+    pub missing_files: u64,
+    pub corrupted_files: u64,
+    pub unique_objects_checked: u64,
+    pub deduplicated_reads_skipped: u64,
+    pub total_bytes_verified: u64,
+    pub concurrency: usize,
+    pub elapsed_ms: u64,
+    pub files: Vec<CommitVerifyFileReport>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GcReport {

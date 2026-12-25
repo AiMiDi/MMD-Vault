@@ -386,10 +386,20 @@ pub struct CapabilitiesV2Response {
     pub supports_references: bool,
     #[serde(default)]
     pub supports_history_prune: bool,
+    #[serde(default)]
+    pub supports_commit_verify: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,
     pub arch: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitVerifyV2Request {
+    pub mode: Option<String>,
+    pub concurrency: Option<usize>,
+    pub only_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

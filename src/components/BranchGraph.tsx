@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CloudOff,
@@ -31,17 +31,362 @@ interface BranchGraphProps {
   copiedCommitId?: string | null;
 }
 
-const LANE_COLORS = [
-  '#4F8CFF', // lane 0: main (sapphire)
-  '#34D399', // lane 1: experiment 1 (emerald)
-  '#C084FC', // lane 2: experiment 2 (violet)
-  '#F5B942', // lane 3: release / alt (amber)
-  '#2DD4BF', // lane 4: teal
-  '#F472B6', // lane 5: rose
+const BRANCH_PALETTE = [
+  '#5B9BFF', // main: vivid sapphire
+  '#34D399', // branch 1: emerald
+  '#C084FC', // branch 2: luminous violet
+  '#FB923C', // branch 3: tangerine (distinct from release gold)
+  '#22D3EE', // branch 4: cyan
+  '#F472B6', // branch 5: rose
+  '#A3E635', // branch 6: lime
 ];
 
-function laneColor(lane: number): string {
-  return LANE_COLORS[lane % LANE_COLORS.length];
+const PANEL_BG = '#14171D';
+const RELEASE_GOLD = '#F5B942';
+const SAVEPOINT_TEAL = '#2DD4BF';
+const NODE_Y_OFFSET = 20;
+const FALLBACK_ROW_HEIGHT = 96;
+const FALLBACK_ROW_GAP = 8;
+
+interface DagEdge {
+  id: string;
+  childIdx: number;
+  parentIdx: number;
+  childId: string;
+  parentId: string;
+  childLane: number;
+  parentLane: number;
+  railLane: number;
+  curveAt: 'none' | 'top' | 'bottom';
+  color: string;
+  isMergeEdge: boolean;
+}
+
+interface DagRow {
+  commit: GraphCommitNode;
+  idx: number;
+  lane: number;
+  color: string;
+  primaryBranch: string;
+  refsOnCommit: AssetRef[];
+  hasMissingParent: boolean;
+}
+
+interface BranchLegendItem {
+  name: string;
+  color: string;
+  headCommitId: string;
+  isMain: boolean;
+}
+
+interface RowMetric {
+  top: number;
+  height: number;
+}
+
+/**
+ * Build a clean, deterministic, non-overlapping DAG layout:
+ * - Lane 0 is strictly reserved for the primary spine (`main` first-parent lineage,
+ *   or `commits[0]`'s first-parent lineage when filtered to a non-main branch).
+ * - Other branches are dynamically assigned to active lanes with interval reservation
+ *   so concurrent branches never collide and finished lanes are recycled cleanly.
+ * - Every edge routes in a single continuous SVG coordinate space with C1-smooth curves.
+ */
+function buildDagLayout(
+  commits: GraphCommitNode[],
+  refs: AssetRef[],
+  mainHeadId: string | null,
+) {
+  const indexById = new Map<string, number>();
+  commits.forEach((c, idx) => indexById.set(c.id, idx));
+
+  const refsByCommit = new Map<string, AssetRef[]>();
+  for (const r of refs) {
+    const list = refsByCommit.get(r.targetVersionId) ?? [];
+    list.push(r);
+    refsByCommit.set(r.targetVersionId, list);
+  }
+
+  // 1. Identify primary spine (lane 0)
+  const mainLineage = new Set<string>();
+  const spineStartId =
+    (mainHeadId && indexById.has(mainHeadId) ? mainHeadId : null) ??
+    commits.find((c) => c.branches.includes('main') || c.branchName === 'main')?.id ??
+    commits[0]?.id ??
+    null;
+
+  if (spineStartId) {
+    let cursor: string | undefined = spineStartId;
+    const guard = new Set<string>();
+    while (cursor && !guard.has(cursor)) {
+      guard.add(cursor);
+      const idx = indexById.get(cursor);
+      if (idx === undefined) break;
+      mainLineage.add(cursor);
+      const nextParent = commits[idx].parents.find((pid) => {
+        const pIdx = indexById.get(pid);
+        return pIdx !== undefined && pIdx > idx;
+      });
+      cursor = nextParent;
+    }
+  }
+
+  // 2. Deterministic branch -> color registry
+  const branchColorMap = new Map<string, string>();
+  branchColorMap.set('main', BRANCH_PALETTE[0]);
+  let colorCursor = 1;
+
+  const getColorForBranch = (branchName: string, laneHint: number): string => {
+    const key = branchName || 'main';
+    const existing = branchColorMap.get(key);
+    if (existing) return existing;
+    if (laneHint === 0) {
+      branchColorMap.set(key, BRANCH_PALETTE[0]);
+      return BRANCH_PALETTE[0];
+    }
+    const color = BRANCH_PALETTE[1 + ((colorCursor - 1) % (BRANCH_PALETTE.length - 1))];
+    colorCursor += 1;
+    branchColorMap.set(key, color);
+    return color;
+  };
+
+  // 3. Active-lane allocation (top-to-bottom sweep)
+  // laneExpected[k] = commitId currently traveling down lane k (or null if free)
+  // laneBusyUntil[k] = max row index (exclusive of convergence row) for which lane k is reserved
+  const laneExpected: Array<string | null> = [null];
+  const laneBusyUntil: number[] = [-1];
+  const laneByIdx: number[] = new Array(commits.length).fill(0);
+  const edgeRailOverride = new Map<string, number>();
+
+  const allocateFreeLane = (currentIdx: number): number => {
+    for (let k = 1; k < laneExpected.length; k += 1) {
+      if (laneExpected[k] === null && laneBusyUntil[k] < currentIdx) {
+        return k;
+      }
+    }
+    const next = laneExpected.length;
+    laneExpected.push(null);
+    laneBusyUntil.push(-1);
+    return next;
+  };
+
+  commits.forEach((c, idx) => {
+    let lane = 0;
+
+    if (mainLineage.has(c.id)) {
+      lane = 0;
+    } else {
+      // Check if an active lane is already expecting this commit
+      const matchingLane = laneExpected.findIndex((target, k) => k >= 1 && target === c.id);
+      if (matchingLane >= 1) {
+        lane = matchingLane;
+      } else {
+        lane = allocateFreeLane(idx);
+      }
+    }
+
+    laneByIdx[idx] = lane;
+
+    // Release every lane that was converging onto this commit
+    for (let k = 0; k < laneExpected.length; k += 1) {
+      if (laneExpected[k] === c.id) {
+        laneExpected[k] = null;
+      }
+    }
+
+    // Reserve lanes for outgoing parent edges below this row
+    const downwardParents = c.parents
+      .map((pid, pOrder) => ({ pid, pIdx: indexById.get(pid), pOrder }))
+      .filter((item): item is { pid: string; pIdx: number; pOrder: number } =>
+        item.pIdx !== undefined && item.pIdx > idx,
+      );
+
+    downwardParents.forEach(({ pid, pIdx }, pos) => {
+      const parentIsMain = mainLineage.has(pid);
+
+      if (parentIsMain) {
+        if (lane === 0) {
+          laneExpected[0] = pid;
+        } else {
+          // Branch commit converging back to lane 0: keep its rail on `lane` until just before pIdx
+          laneBusyUntil[lane] = Math.max(laneBusyUntil[lane], pIdx - 1);
+          edgeRailOverride.set(`${c.id}->${pid}`, lane);
+        }
+        return;
+      }
+
+      // Parent is non-main: check if another lane already claimed it
+      const existingOwner = laneExpected.findIndex((target, k) => k >= 1 && target === pid);
+      if (existingOwner >= 1) {
+        // Keep current lane busy through intermediate rows if branching off an existing lane
+        if (lane !== existingOwner) {
+          laneBusyUntil[lane] = Math.max(laneBusyUntil[lane], pIdx - 1);
+          edgeRailOverride.set(`${c.id}->${pid}`, lane > existingOwner ? lane : existingOwner);
+        }
+        return;
+      }
+
+      // First parent of a non-main commit stays in the same lane (straight vertical rail)
+      if (pos === 0 && lane >= 1) {
+        laneExpected[lane] = pid;
+        laneBusyUntil[lane] = Math.max(laneBusyUntil[lane], pIdx - 1);
+      } else {
+        // Merge parent (or branch from main) allocates a dedicated lane right now
+        const newLane = allocateFreeLane(idx);
+        laneExpected[newLane] = pid;
+        laneBusyUntil[newLane] = Math.max(laneBusyUntil[newLane], pIdx - 1);
+        edgeRailOverride.set(`${c.id}->${pid}`, newLane);
+      }
+    });
+  });
+
+  // 4. Build rows with resolved colors
+  const rows: DagRow[] = commits.map((c, idx) => {
+    const lane = laneByIdx[idx];
+    const refsOnCommit = refsByCommit.get(c.id) ?? [];
+    const branchRef = refsOnCommit.find((r) => r.kind === 'branch');
+    const primaryBranch =
+      c.branches.includes('main') || branchRef?.name === 'main'
+        ? 'main'
+        : branchRef?.name || c.branches[0] || c.branchName || 'main';
+    const color = getColorForBranch(primaryBranch, lane);
+    const hasMissingParent =
+      c.parents.length > 0 && c.parents.every((pid) => !indexById.has(pid));
+
+    return {
+      commit: c,
+      idx,
+      lane,
+      color,
+      primaryBranch,
+      refsOnCommit,
+      hasMissingParent,
+    };
+  });
+
+  // 5. Build continuous SVG edges
+  const edges: DagEdge[] = [];
+  rows.forEach((row) => {
+    row.commit.parents.forEach((pid, pOrder) => {
+      const parentIdx = indexById.get(pid);
+      if (parentIdx === undefined) return;
+      const parentRow = rows[parentIdx];
+      const childLane = row.lane;
+      const parentLane = parentRow.lane;
+      const isMergeEdge = row.commit.parents.length > 1 && pOrder > 0;
+
+      let railLane = childLane;
+      let curveAt: 'none' | 'top' | 'bottom' = 'none';
+      let edgeColor = row.color;
+
+      if (childLane === parentLane) {
+        railLane = childLane;
+        curveAt = 'none';
+        edgeColor = row.color;
+      } else if (childLane > parentLane) {
+        // Branch diverging from parent below -> drop along child's lane, curve smoothly into parent at bottom
+        railLane = edgeRailOverride.get(`${row.commit.id}->${pid}`) ?? childLane;
+        curveAt = 'bottom';
+        edgeColor = row.color;
+      } else {
+        // Merge (or parent on outer lane) -> curve out at top into parent's lane, drop straight to parent
+        railLane = edgeRailOverride.get(`${row.commit.id}->${pid}`) ?? parentLane;
+        curveAt = 'top';
+        edgeColor = parentRow.color;
+      }
+
+      edges.push({
+        id: `${row.commit.id}__${pid}__${pOrder}`,
+        childIdx: row.idx,
+        parentIdx,
+        childId: row.commit.id,
+        parentId: pid,
+        childLane,
+        parentLane,
+        railLane,
+        curveAt,
+        color: edgeColor,
+        isMergeEdge,
+      });
+    });
+  });
+
+  // 6. Build branch legend (ordered: main first, then visible branch refs / commit branch heads)
+  const legendMap = new Map<string, BranchLegendItem>();
+  for (const r of refs) {
+    if (r.kind !== 'branch') continue;
+    const targetIdx = indexById.get(r.targetVersionId);
+    if (targetIdx === undefined) continue;
+    const lane = laneByIdx[targetIdx];
+    legendMap.set(r.name, {
+      name: r.name,
+      color: getColorForBranch(r.name, lane),
+      headCommitId: r.targetVersionId,
+      isMain: r.name === 'main',
+    });
+  }
+  for (const row of rows) {
+    const bName = row.primaryBranch;
+    if (!legendMap.has(bName)) {
+      legendMap.set(bName, {
+        name: bName,
+        color: row.color,
+        headCommitId: row.commit.id,
+        isMain: bName === 'main',
+      });
+    }
+  }
+  const branchLegend = Array.from(legendMap.values()).sort((a, b) => {
+    if (a.isMain) return -1;
+    if (b.isMain) return 1;
+    return 0;
+  });
+
+  const maxLane = Math.max(0, ...laneByIdx, ...edges.map((e) => e.railLane));
+  return {
+    rows,
+    edges,
+    branchLegend,
+    branchColorMap,
+    laneCount: maxLane + 1,
+  };
+}
+
+/**
+ * Generate a smooth, non-crossing SVG path for a DAG edge between exact pixel coordinates.
+ */
+function buildEdgePath(
+  childX: number,
+  childY: number,
+  parentX: number,
+  parentY: number,
+  curveAt: 'none' | 'top' | 'bottom',
+): string {
+  if (curveAt === 'none' || Math.abs(childX - parentX) < 0.5) {
+    return `M ${childX} ${childY} L ${parentX} ${parentY}`;
+  }
+
+  const dy = parentY - childY;
+  if (dy <= 0) {
+    // Safety fallback for non-topological ordering
+    const midY = (childY + parentY) / 2;
+    return `M ${childX} ${childY} C ${childX} ${midY}, ${parentX} ${midY}, ${parentX} ${parentY}`;
+  }
+
+  // Constant curve height ensures parallel outer lanes fan out without ever crossing inner lanes
+  const turnH = Math.min(dy, 36);
+  const ctrl = turnH * 0.56;
+
+  if (curveAt === 'bottom') {
+    const yTurn = parentY - turnH;
+    const seg1 = yTurn > childY + 0.5 ? `L ${childX} ${yTurn} ` : '';
+    return `M ${childX} ${childY} ${seg1}C ${childX} ${yTurn + ctrl}, ${parentX} ${parentY - ctrl}, ${parentX} ${parentY}`;
+  }
+
+  // curveAt === 'top'
+  const yTurn = childY + turnH;
+  const seg2 = parentY > yTurn + 0.5 ? ` L ${parentX} ${parentY}` : '';
+  return `M ${childX} ${childY} C ${childX} ${childY + ctrl}, ${parentX} ${yTurn - ctrl}, ${parentX} ${yTurn}${seg2}`;
 }
 
 export function BranchGraph({
@@ -59,6 +404,12 @@ export function BranchGraph({
   onCopyCommitRef,
   copiedCommitId = null,
 }: BranchGraphProps) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [metrics, setMetrics] = useState<RowMetric[]>([]);
+  const [listHeight, setListHeight] = useState<number>(0);
+  const [hoveredCommitId, setHoveredCommitId] = useState<string | null>(null);
+
   const mainHeadId = useMemo(
     () =>
       refs.find((r) => r.kind === 'branch' && r.name === 'main')?.targetVersionId ??
@@ -68,79 +419,10 @@ export function BranchGraph({
     [refs, activeVersionId, commits],
   );
 
-  // Compute deterministic lane assignment + incoming/outgoing edge lanes per commit
-  const layout = useMemo(() => {
-    const branchToLane = new Map<string, number>();
-    branchToLane.set('main', 0);
-    let nextLane = 1;
-
-    const getLaneForBranch = (branchName: string): number => {
-      const key = branchName || 'main';
-      if (branchToLane.has(key)) return branchToLane.get(key)!;
-      const assigned = Math.min(nextLane, 4);
-      nextLane += 1;
-      branchToLane.set(key, assigned);
-      return assigned;
-    };
-
-    const indexById = new Map<string, number>();
-    const laneById = new Map<string, number>();
-
-    commits.forEach((c, idx) => {
-      indexById.set(c.id, idx);
-      // Prefer lane 0 if main branch points here or branchName === 'main'
-      const primaryBranch = c.branches.includes('main') ? 'main' : c.branchName || 'main';
-      laneById.set(c.id, getLaneForBranch(primaryBranch));
-    });
-
-    // Determine which lanes have vertical pass-through bars at each row
-    const rows = commits.map((c, idx) => {
-      const lane = laneById.get(c.id) ?? 0;
-      const parentIndices = c.parents
-        .map((pid) => indexById.get(pid))
-        .filter((v): v is number => v !== undefined);
-      const parentLanes = c.parents
-        .map((pid) => laneById.get(pid))
-        .filter((v): v is number => v !== undefined);
-
-      // Find children above that connect to this commit
-      const incomingFromLanes: number[] = [];
-      for (let prev = 0; prev < idx; prev += 1) {
-        if (commits[prev].parents.includes(c.id)) {
-          const pLane = laneById.get(commits[prev].id) ?? 0;
-          if (!incomingFromLanes.includes(pLane)) incomingFromLanes.push(pLane);
-        }
-      }
-
-      // Active pass-through lanes (any edge spanning strictly across idx)
-      const passThroughLanes = new Set<number>();
-      for (let top = 0; top < idx; top += 1) {
-        const topLane = laneById.get(commits[top].id) ?? 0;
-        for (const pid of commits[top].parents) {
-          const bottom = indexById.get(pid);
-          if (bottom !== undefined && bottom > idx) {
-            passThroughLanes.add(topLane);
-          }
-        }
-      }
-
-      const refsOnCommit = refs.filter((r) => r.targetVersionId === c.id);
-
-      return {
-        commit: c,
-        idx,
-        lane,
-        hasParentBelow: parentIndices.some((pIdx) => pIdx > idx),
-        parentLanes,
-        incomingFromLanes,
-        passThroughLanes: Array.from(passThroughLanes),
-        refsOnCommit,
-      };
-    });
-
-    const maxLane = Math.max(0, ...rows.map((r) => r.lane));
-    return { rows, laneCount: maxLane + 1 };
-  }, [commits, refs]);
+  const layout = useMemo(
+    () => buildDagLayout(commits, refs, mainHeadId),
+    [commits, refs, mainHeadId],
+  );
 
   const selectedCommit = useMemo(
     () => commits.find((c) => c.id === selectedCommitId) ?? commits[0] ?? null,
@@ -152,7 +434,103 @@ export function BranchGraph({
     Boolean(mainHeadId) &&
     selectedCommit!.id !== mainHeadId;
 
-  const railWidth = Math.max(24, layout.laneCount * 16 + 10);
+  // Compact lane pitch that adapts gracefully when many branches are open
+  const laneGap = layout.laneCount <= 4 ? 16 : layout.laneCount <= 6 ? 13 : 11;
+  const railPadLeft = 11;
+  const railPadRight = 10;
+  const railWidth = Math.max(26, railPadLeft + (layout.laneCount - 1) * laneGap + railPadRight);
+  const laneToX = (lane: number) => railPadLeft + lane * laneGap;
+
+  // Measure actual DOM row positions so the unified SVG aligns with cards to the exact pixel
+  useLayoutEffect(() => {
+    const container = listRef.current;
+    if (!container) return;
+
+    const measure = () => {
+      const nextMetrics: RowMetric[] = layout.rows.map((row, idx) => {
+        const el = rowRefs.current.get(row.commit.id);
+        if (el && el.offsetHeight > 0) {
+          return { top: el.offsetTop, height: el.offsetHeight };
+        }
+        return {
+          top: idx * (FALLBACK_ROW_HEIGHT + FALLBACK_ROW_GAP),
+          height: FALLBACK_ROW_HEIGHT,
+        };
+      });
+
+      const measuredTotal =
+        container.scrollHeight > 0
+          ? container.scrollHeight
+          : nextMetrics.length > 0
+            ? nextMetrics[nextMetrics.length - 1].top +
+              nextMetrics[nextMetrics.length - 1].height
+            : 0;
+
+      setMetrics((prev) => {
+        if (
+          prev.length === nextMetrics.length &&
+          prev.every(
+            (m, i) => m.top === nextMetrics[i].top && m.height === nextMetrics[i].height,
+          )
+        ) {
+          return prev;
+        }
+        return nextMetrics;
+      });
+      setListHeight((prev) => (prev === measuredTotal ? prev : measuredTotal));
+    };
+
+    measure();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(container);
+    layout.rows.forEach((row) => {
+      const el = rowRefs.current.get(row.commit.id);
+      if (el) ro.observe(el);
+    });
+    return () => ro.disconnect();
+  }, [layout.rows, compareMode, selectedCommit?.id]);
+
+  const getRowMetric = (idx: number): RowMetric =>
+    metrics[idx] ?? {
+      top: idx * (FALLBACK_ROW_HEIGHT + FALLBACK_ROW_GAP),
+      height: FALLBACK_ROW_HEIGHT,
+    };
+
+  const getNodeY = (idx: number): number => getRowMetric(idx).top + NODE_Y_OFFSET;
+
+  const svgHeight =
+    listHeight > 0
+      ? listHeight
+      : layout.rows.length > 0
+        ? getRowMetric(layout.rows.length - 1).top + getRowMetric(layout.rows.length - 1).height
+        : 0;
+
+  const focusCommitId = hoveredCommitId ?? selectedCommit?.id ?? null;
+
+  const resolveBranchColor = (branchName: string, fallbackColor: string): string =>
+    layout.branchColorMap.get(branchName) ?? fallbackColor;
+
+  const handleJumpToBranch = (headCommitId: string) => {
+    onSelectCommit(headCommitId);
+    const rowEl = rowRefs.current.get(headCommitId);
+    rowEl?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+  };
+
+  // Sort edges: regular edges first, focused (selected/hovered) edges on top
+  const { regularEdges, activeEdges } = useMemo(() => {
+    const regular: DagEdge[] = [];
+    const active: DagEdge[] = [];
+    for (const edge of layout.edges) {
+      if (focusCommitId && (edge.childId === focusCommitId || edge.parentId === focusCommitId)) {
+        active.push(edge);
+      } else {
+        regular.push(edge);
+      }
+    }
+    return { regularEdges: regular, activeEdges: active };
+  }, [layout.edges, focusCommitId]);
 
   return (
     <div className="space-y-2.5">
@@ -186,260 +564,416 @@ export function BranchGraph({
         </div>
       )}
 
-      {/* Commit DAG Rows */}
-      <div className="space-y-1.5" role="list" aria-label="版本分支图">
-        {layout.rows.map(
-          ({
-            commit,
-            lane,
-            hasParentBelow,
-            parentLanes,
-            incomingFromLanes,
-            passThroughLanes,
-            refsOnCommit,
-          }) => {
-            const isSelected = selectedCommit?.id === commit.id;
-            const isMainHead = commit.id === mainHeadId;
-            const isChecked = compareSelection.includes(commit.id);
-            const isMerge = commit.parents.length > 1;
-            const isSavePoint = commit.sourceType === 'savepoints';
-            const color = laneColor(lane);
-            const nodeX = lane * 16 + 12;
-
-            // Merge refs with commit.branches/tags fallback if refs array is empty
-            const branchRefs = refsOnCommit.filter((r) => r.kind === 'branch');
-            const tagRefs = refsOnCommit.filter((r) => r.kind === 'tag');
-            const fallbackBranches =
-              branchRefs.length === 0 ? commit.branches : [];
-            const fallbackTags = tagRefs.length === 0 ? commit.tags : [];
-
+      {/* Compact Multi-Branch Color Legend + Quick Jump */}
+      {layout.branchLegend.length > 1 && (
+        <div
+          data-testid="branch-graph-legend"
+          className="flex flex-wrap items-center gap-1.5 pb-0.5"
+        >
+          {layout.branchLegend.map((item) => {
+            const isActiveHead = selectedCommit?.id === item.headCommitId;
             return (
-              <div
-                key={commit.id}
-                role="listitem"
-                data-testid={`commit-node-${commit.id}`}
-                className="flex items-stretch gap-1"
+              <button
+                key={item.name}
+                type="button"
+                onClick={() => handleJumpToBranch(item.headCommitId)}
+                title={`定位到分支 ${item.name} 最新提交`}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono-num transition cursor-pointer"
+                style={{
+                  backgroundColor: isActiveHead ? `${item.color}26` : '#11141B',
+                  border: `1px solid ${isActiveHead ? `${item.color}88` : `${item.color}38`}`,
+                  color: isActiveHead ? '#F4F7FC' : '#B9C4D8',
+                }}
               >
-                {/* SVG DAG Rail */}
-                <div
-                  className="shrink-0 relative select-none"
-                  style={{ width: `${railWidth}px` }}
-                  aria-hidden="true"
-                >
-                  <svg
-                    className="w-full h-full overflow-visible"
-                    viewBox={`0 0 ${railWidth} 100`}
-                    preserveAspectRatio="none"
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{
+                    backgroundColor: item.color,
+                    boxShadow: `0 0 6px ${item.color}88`,
+                  }}
+                />
+                <span className="truncate max-w-[100px]">{item.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Unified Continuous DAG Container */}
+      <div
+        ref={listRef}
+        className="relative space-y-2"
+        role="list"
+        aria-label="版本分支图"
+      >
+        {/* Single Continuous SVG Rail Layer */}
+        {layout.rows.length > 0 && svgHeight > 0 && (
+          <svg
+            data-testid="branch-graph-svg"
+            className="absolute left-0 top-0 pointer-events-none select-none overflow-visible"
+            width={railWidth}
+            height={svgHeight}
+            viewBox={`0 0 ${railWidth} ${svgHeight}`}
+            aria-hidden="true"
+          >
+            <defs>
+              {layout.rows
+                .filter((r) => r.hasMissingParent)
+                .map((r) => (
+                  <linearGradient
+                    key={`stub-grad-${r.commit.id}`}
+                    id={`stub-grad-${r.idx}`}
+                    x1="0"
+                    y1="0"
+                    x2="0"
+                    y2="1"
                   >
-                    {/* Pass-through vertical lines for other active branches */}
-                    {passThroughLanes.map((pLane) => {
-                      const px = pLane * 16 + 12;
-                      return (
-                        <line
-                          key={`pt-${pLane}`}
-                          x1={px}
-                          y1={0}
-                          x2={px}
-                          y2={100}
-                          stroke={laneColor(pLane)}
-                          strokeOpacity={0.4}
-                          strokeWidth={1.8}
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      );
-                    })}
+                    <stop offset="0%" stopColor={r.color} stopOpacity={0.75} />
+                    <stop offset="100%" stopColor={r.color} stopOpacity={0} />
+                  </linearGradient>
+                ))}
+            </defs>
 
-                    {/* Incoming edges from children above */}
-                    {incomingFromLanes.map((cLane) => {
-                      const cx = cLane * 16 + 12;
-                      if (cx === nodeX) {
-                        return (
-                          <line
-                            key={`in-${cLane}`}
-                            x1={nodeX}
-                            y1={0}
-                            x2={nodeX}
-                            y2={28}
-                            stroke={color}
-                            strokeOpacity={0.75}
-                            strokeWidth={2}
-                            vectorEffect="non-scaling-stroke"
-                          />
-                        );
-                      }
-                      return (
-                        <path
-                          key={`in-${cLane}`}
-                          d={`M ${cx} 0 C ${cx} 18, ${nodeX} 12, ${nodeX} 28`}
-                          fill="none"
-                          stroke={laneColor(cLane)}
-                          strokeOpacity={0.75}
-                          strokeWidth={1.8}
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      );
-                    })}
+            {/* Layer 1: Regular (non-focused) edges */}
+            {regularEdges.map((edge) => {
+              const x1 = laneToX(edge.childLane);
+              const y1 = getNodeY(edge.childIdx);
+              const x2 = laneToX(edge.parentLane);
+              const y2 = getNodeY(edge.parentIdx);
+              const d = buildEdgePath(x1, y1, x2, y2, edge.curveAt);
+              const isCurved = edge.curveAt !== 'none';
 
-                    {/* Outgoing edges to parent commits below (supports 2-parent merges!) */}
-                    {hasParentBelow &&
-                      parentLanes.map((pLane, pIdx) => {
-                        const px = pLane * 16 + 12;
-                        const edgeStroke = pIdx === 0 ? color : laneColor(pLane);
-                        if (px === nodeX) {
-                          return (
-                            <line
-                              key={`out-${pLane}-${pIdx}`}
-                              x1={nodeX}
-                              y1={28}
-                              x2={nodeX}
-                              y2={100}
-                              stroke={edgeStroke}
-                              strokeOpacity={0.75}
-                              strokeWidth={2}
-                              vectorEffect="non-scaling-stroke"
-                            />
-                          );
-                        }
-                        return (
-                          <path
-                            key={`out-${pLane}-${pIdx}`}
-                            d={`M ${nodeX} 28 C ${nodeX} 68, ${px} 56, ${px} 100`}
-                            fill="none"
-                            stroke={edgeStroke}
-                            strokeOpacity={0.8}
-                            strokeWidth={1.8}
-                            strokeDasharray={pIdx > 0 ? '4 2' : undefined}
-                            vectorEffect="non-scaling-stroke"
-                          />
-                        );
-                      })}
-                  </svg>
-
-                  {/* Node Circle Overlay (fixed aspect ratio so it never stretches vertically) */}
-                  <div
-                    className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none flex items-center justify-center"
-                    style={{ left: `${nodeX}px`, top: '20px' }}
-                  >
-                    <span
-                      className={`block rounded-full transition-transform ${
-                        isMerge
-                          ? 'w-3.5 h-3.5 border-2 border-[#0F1115] ring-2'
-                          : 'w-2.5 h-2.5 ring-4'
-                      }`}
-                      style={{
-                        backgroundColor: commit.isRelease
-                          ? '#F5B942'
-                          : isSavePoint
-                            ? '#2DD4BF'
-                            : color,
-                        boxShadow: isSelected
-                          ? `0 0 0 3px rgba(79, 140, 255, 0.35)`
-                          : `0 0 0 3px rgba(15, 17, 21, 0.9)`,
-                      }}
+              return (
+                <g key={edge.id}>
+                  {isCurved && (
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke={PANEL_BG}
+                      strokeWidth={4.6}
+                      strokeLinecap="round"
                     />
+                  )}
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={edge.color}
+                    strokeOpacity={focusCommitId ? 0.45 : 0.78}
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeDasharray={edge.isMergeEdge ? '4 3' : undefined}
+                    className="transition-[stroke-opacity] duration-150"
+                  />
+                </g>
+              );
+            })}
+
+            {/* Layer 2: Highlighted edges connected to selected or hovered commit */}
+            {activeEdges.map((edge) => {
+              const x1 = laneToX(edge.childLane);
+              const y1 = getNodeY(edge.childIdx);
+              const x2 = laneToX(edge.parentLane);
+              const y2 = getNodeY(edge.parentIdx);
+              const d = buildEdgePath(x1, y1, x2, y2, edge.curveAt);
+
+              return (
+                <g key={`active-${edge.id}`}>
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={PANEL_BG}
+                    strokeWidth={5}
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={edge.color}
+                    strokeOpacity={0.22}
+                    strokeWidth={5.5}
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={edge.color}
+                    strokeOpacity={1}
+                    strokeWidth={2.35}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeDasharray={edge.isMergeEdge ? '4 3' : undefined}
+                  />
+                </g>
+              );
+            })}
+
+            {/* Layer 3: Subtle fading stub when parent exists outside active branch filter */}
+            {layout.rows
+              .filter((r) => r.hasMissingParent)
+              .map((r) => {
+                const nx = laneToX(r.lane);
+                const ny = getNodeY(r.idx);
+                const stubEnd = Math.min(svgHeight, ny + 28);
+                return (
+                  <line
+                    key={`stub-${r.commit.id}`}
+                    x1={nx}
+                    y1={ny}
+                    x2={nx}
+                    y2={stubEnd}
+                    stroke={`url(#stub-grad-${r.idx})`}
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                    strokeDasharray="3 3"
+                  />
+                );
+              })}
+
+            {/* Layer 4: Crisp Commit Nodes in exact SVG coordinate space */}
+            {layout.rows.map((row) => {
+              const { commit, idx, lane, color, refsOnCommit } = row;
+              const nx = laneToX(lane);
+              const ny = getNodeY(idx);
+              const isSelected = selectedCommit?.id === commit.id;
+              const isHovered = hoveredCommitId === commit.id;
+              const isMerge = commit.parents.length > 1;
+              const isSavePoint = commit.sourceType === 'savepoints';
+              const isBranchHead =
+                refsOnCommit.some((r) => r.kind === 'branch') || commit.branches.length > 0;
+              const nodeFill = commit.isRelease
+                ? RELEASE_GOLD
+                : isSavePoint
+                  ? SAVEPOINT_TEAL
+                  : color;
+
+              return (
+                <g key={`node-${commit.id}`} data-testid={`graph-node-dot-${commit.id}`}>
+                  {/* Subtle halo for selected, hovered, or branch HEAD */}
+                  {(isSelected || isHovered) && (
+                    <circle
+                      cx={nx}
+                      cy={ny}
+                      r={isSelected ? 9.5 : 8}
+                      fill={nodeFill}
+                      fillOpacity={isSelected ? 0.2 : 0.14}
+                      stroke={nodeFill}
+                      strokeOpacity={isSelected ? 0.65 : 0.38}
+                      strokeWidth={1.2}
+                    />
+                  )}
+                  {!isSelected && !isHovered && isBranchHead && (
+                    <circle
+                      cx={nx}
+                      cy={ny}
+                      r={7.5}
+                      fill={nodeFill}
+                      fillOpacity={0.14}
+                    />
+                  )}
+
+                  {/* Background cutout so incoming/outgoing rails stop cleanly around the dot */}
+                  <circle cx={nx} cy={ny} r={isMerge ? 7.2 : 6.2} fill={PANEL_BG} />
+
+                  {/* Distinct node glyph per commit role */}
+                  {isMerge ? (
+                    <>
+                      <circle
+                        cx={nx}
+                        cy={ny}
+                        r={5.4}
+                        fill={PANEL_BG}
+                        stroke={nodeFill}
+                        strokeWidth={2}
+                      />
+                      <circle cx={nx} cy={ny} r={2.2} fill={nodeFill} />
+                    </>
+                  ) : isSavePoint ? (
+                    <rect
+                      x={nx - 4.1}
+                      y={ny - 4.1}
+                      width={8.2}
+                      height={8.2}
+                      rx={1.5}
+                      fill={nodeFill}
+                      transform={`rotate(45 ${nx} ${ny})`}
+                    />
+                  ) : (
+                    <>
+                      <circle
+                        cx={nx}
+                        cy={ny}
+                        r={isBranchHead || commit.isRelease ? 4.8 : 4.2}
+                        fill={nodeFill}
+                      />
+                      {(isSelected || commit.isRelease) && (
+                        <circle
+                          cx={nx}
+                          cy={ny}
+                          r={1.7}
+                          fill="#FFFDF7"
+                          fillOpacity={commit.isRelease ? 0.85 : 0.7}
+                        />
+                      )}
+                    </>
+                  )}
+                </g>
+              );
+            })}
+          </svg>
+        )}
+
+        {/* Interactive Commit Cards */}
+        {layout.rows.map(({ commit, color, refsOnCommit }) => {
+          const isSelected = selectedCommit?.id === commit.id;
+          const isMainHead = commit.id === mainHeadId;
+          const isChecked = compareSelection.includes(commit.id);
+          const isMerge = commit.parents.length > 1;
+          const isSavePoint = commit.sourceType === 'savepoints';
+
+          // Merge refs with commit.branches/tags fallback if refs array is empty
+          const branchRefs = refsOnCommit.filter((r) => r.kind === 'branch');
+          const tagRefs = refsOnCommit.filter((r) => r.kind === 'tag');
+          const fallbackBranches = branchRefs.length === 0 ? commit.branches : [];
+          const fallbackTags = tagRefs.length === 0 ? commit.tags : [];
+
+          return (
+            <div
+              key={commit.id}
+              ref={(el) => {
+                if (el) rowRefs.current.set(commit.id, el);
+                else rowRefs.current.delete(commit.id);
+              }}
+              role="listitem"
+              data-testid={`commit-node-${commit.id}`}
+              onMouseEnter={() => setHoveredCommitId(commit.id)}
+              onMouseLeave={() =>
+                setHoveredCommitId((prev) => (prev === commit.id ? null : prev))
+              }
+              className="flex items-stretch"
+            >
+              {/* Rail spacer matching the unified SVG column width */}
+              <div className="shrink-0" style={{ width: `${railWidth}px` }} aria-hidden="true" />
+
+              {/* Interactive Commit Card */}
+              <div
+                onClick={() => onSelectCommit(commit.id)}
+                className={`relative flex-1 min-w-0 rounded-xl p-2.5 border transition cursor-pointer overflow-hidden ${
+                  isSelected
+                    ? 'bg-[#1A2232] border-[#4F8CFF]/65 shadow-[0_4px_16px_rgba(0,0,0,0.34)]'
+                    : 'bg-[#11141B] border-[#212734] hover:border-[#343E54] hover:bg-[#161B24]'
+                }`}
+              >
+                {/* Subtle branch-colored left accent strip on selected commit */}
+                {isSelected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full"
+                    style={{ backgroundColor: commit.isRelease ? RELEASE_GOLD : color }}
+                  />
+                )}
+
+                {/* Top Row: label + refs + timestamp */}
+                <div className="flex items-start justify-between gap-1.5">
+                  <div className="flex items-center gap-1 flex-wrap min-w-0">
+                    {(compareMode || isChecked) && (
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => onToggleCompareSelection(commit.id)}
+                        className="w-3.5 h-3.5 accent-[#4F8CFF] rounded cursor-pointer"
+                      />
+                    )}
+                    <span className="font-mono-num text-[12.5px] font-semibold text-[#F1F4FA]">
+                      {commit.versionLabel}
+                    </span>
+
+                    {isMainHead && (
+                      <span className="px-1.5 py-0.2 rounded bg-[#4F8CFF]/20 text-[#8CB8FF] text-[9.5px] font-semibold">
+                        主线 HEAD
+                      </span>
+                    )}
+
+                    {isMerge && (
+                      <span
+                        title={`双父合并提交 (${commit.parents.length} 个父节点)`}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-purple-500/20 border border-purple-400/35 text-purple-200 text-[9.5px] font-medium"
+                      >
+                        <GitMerge className="w-2.5 h-2.5" />
+                        <span>合并</span>
+                      </span>
+                    )}
+
+                    {commit.isRelease && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#F5B942]/18 border border-[#F5B942]/40 text-[#FFD57A] text-[9.5px] font-semibold">
+                        <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+                        <span>正式版</span>
+                      </span>
+                    )}
+
+                    {isSavePoint && (
+                      <span className="px-1.5 py-0.2 rounded bg-teal-500/18 border border-teal-400/35 text-teal-300 text-[9.5px] font-medium">
+                        SavePoints
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span
+                      className="text-[10px] text-[#7D879B] mt-0.5"
+                      title={formatExactTime(commit.createdAt)}
+                    >
+                      {formatRelativeTime(commit.createdAt)}
+                    </span>
+                    {onCopyCommitRef && (
+                      <button
+                        type="button"
+                        data-testid={`commit-copy-ref-${commit.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCopyCommitRef(commit);
+                        }}
+                        title="复制该版本 AI 引用"
+                        aria-label={`复制版本 ${commit.versionLabel} AI 引用`}
+                        className={`p-1 rounded transition cursor-pointer ${
+                          copiedCommitId === commit.id
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'hover:bg-[#232D42] text-[#7D889E] hover:text-[#CFE0FF]'
+                        }`}
+                      >
+                        {copiedCommitId === commit.id ? (
+                          <Check className="w-3 h-3" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Interactive Commit Card */}
-                <div
-                  onClick={() => onSelectCommit(commit.id)}
-                  className={`flex-1 min-w-0 rounded-xl p-2.5 border transition cursor-pointer ${
-                    isSelected
-                      ? 'bg-[#1D2535] border-[#4F8CFF]/65 shadow-[0_2px_12px_rgba(0,0,0,0.3)]'
-                      : 'bg-[#11141B] border-[#212734] hover:border-[#323B4E] hover:bg-[#171C25]'
-                  }`}
-                >
-                  {/* Top Row: label + refs + timestamp */}
-                  <div className="flex items-start justify-between gap-1.5">
-                    <div className="flex items-center gap-1 flex-wrap min-w-0">
-                      {(compareMode || isChecked) && (
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => onToggleCompareSelection(commit.id)}
-                          className="w-3.5 h-3.5 accent-[#4F8CFF] rounded cursor-pointer"
-                        />
-                      )}
-                      <span className="font-mono-num text-[12.5px] font-semibold text-[#F1F4FA]">
-                        {commit.versionLabel}
-                      </span>
-
-                      {isMainHead && (
-                        <span className="px-1.5 py-0.2 rounded bg-[#4F8CFF]/20 text-[#8CB8FF] text-[9.5px] font-semibold">
-                          主线 HEAD
-                        </span>
-                      )}
-
-                      {isMerge && (
-                        <span
-                          title={`双父合并提交 (${commit.parents.length} 个父节点)`}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-purple-500/20 border border-purple-400/35 text-purple-200 text-[9.5px] font-medium"
-                        >
-                          <GitMerge className="w-2.5 h-2.5" />
-                          <span>合并</span>
-                        </span>
-                      )}
-
-                      {commit.isRelease && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#F5B942]/18 border border-[#F5B942]/40 text-[#FFD57A] text-[9.5px] font-semibold">
-                          <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
-                          <span>正式版</span>
-                        </span>
-                      )}
-
-                      {isSavePoint && (
-                        <span className="px-1.5 py-0.2 rounded bg-teal-500/18 border border-teal-400/35 text-teal-300 text-[9.5px] font-medium">
-                          SavePoints
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span
-                        className="text-[10px] text-[#7D879B] mt-0.5"
-                        title={formatExactTime(commit.createdAt)}
-                      >
-                        {formatRelativeTime(commit.createdAt)}
-                      </span>
-                      {onCopyCommitRef && (
-                        <button
-                          type="button"
-                          data-testid={`commit-copy-ref-${commit.id}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onCopyCommitRef(commit);
-                          }}
-                          title="复制该版本 AI 引用"
-                          aria-label={`复制版本 ${commit.versionLabel} AI 引用`}
-                          className={`p-1 rounded transition cursor-pointer ${
-                            copiedCommitId === commit.id
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'hover:bg-[#232D42] text-[#7D889E] hover:text-[#CFE0FF]'
-                          }`}
-                        >
-                          {copiedCommitId === commit.id ? (
-                            <Check className="w-3 h-3" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Branch & Tag Pointer Pins */}
-                  {(branchRefs.length > 0 ||
-                    tagRefs.length > 0 ||
-                    fallbackBranches.length > 0 ||
-                    fallbackTags.length > 0) && (
-                    <div className="flex flex-wrap items-center gap-1 mt-1.5">
-                      {branchRefs.map((ref) => (
+                {/* Branch & Tag Pointer Pins (color-matched to branch rail) */}
+                {(branchRefs.length > 0 ||
+                  tagRefs.length > 0 ||
+                  fallbackBranches.length > 0 ||
+                  fallbackTags.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                    {branchRefs.map((ref) => {
+                      const bColor = resolveBranchColor(ref.name, color);
+                      return (
                         <span
                           key={`br-${ref.name}`}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#182438] border border-[#324D7A] text-[#9CC2FF] text-[10px] font-mono-num"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-mono-num"
+                          style={{
+                            backgroundColor: `${bColor}1A`,
+                            border: `1px solid ${bColor}52`,
+                            color: '#E6EEFA',
+                          }}
                         >
-                          <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                          <GitBranch
+                            className="w-2.5 h-2.5 shrink-0"
+                            style={{ color: bColor }}
+                          />
                           <span className="truncate max-w-[120px]">{ref.name}</span>
                           {v2Enabled &&
                             onDeleteRef &&
@@ -452,93 +986,104 @@ export function BranchGraph({
                                   e.stopPropagation();
                                   onDeleteRef('branch', ref.name);
                                 }}
-                                className="hover:text-rose-300 transition cursor-pointer ml-0.5"
+                                className="text-[#8D99B0] hover:text-rose-300 transition cursor-pointer ml-0.5"
                               >
                                 <Trash2 className="w-2.5 h-2.5" />
                               </button>
                             )}
                         </span>
-                      ))}
+                      );
+                    })}
 
-                      {fallbackBranches.map((bName) => (
+                    {fallbackBranches.map((bName) => {
+                      const bColor = resolveBranchColor(bName, color);
+                      return (
                         <span
                           key={`fbr-${bName}`}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#182438] border border-[#324D7A] text-[#9CC2FF] text-[10px] font-mono-num"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-mono-num"
+                          style={{
+                            backgroundColor: `${bColor}1A`,
+                            border: `1px solid ${bColor}52`,
+                            color: '#E6EEFA',
+                          }}
                         >
-                          <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                          <GitBranch
+                            className="w-2.5 h-2.5 shrink-0"
+                            style={{ color: bColor }}
+                          />
                           <span>{bName}</span>
                         </span>
-                      ))}
+                      );
+                    })}
 
-                      {tagRefs.map((ref) => (
-                        <span
-                          key={`tg-${ref.name}`}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/12 border border-amber-400/35 text-amber-200 text-[10px] font-mono-num"
-                        >
-                          {ref.isProtected ? (
-                            <Lock className="w-2.5 h-2.5 shrink-0 text-amber-300" />
-                          ) : (
-                            <Tag className="w-2.5 h-2.5 shrink-0" />
-                          )}
-                          <span className="truncate max-w-[110px]">{ref.name}</span>
-                        </span>
-                      ))}
-
-                      {fallbackTags.map((tName) => (
-                        <span
-                          key={`ftg-${tName}`}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/12 border border-amber-400/35 text-amber-200 text-[10px] font-mono-num"
-                        >
+                    {tagRefs.map((ref) => (
+                      <span
+                        key={`tg-${ref.name}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/12 border border-amber-400/35 text-amber-200 text-[10px] font-mono-num"
+                      >
+                        {ref.isProtected ? (
+                          <Lock className="w-2.5 h-2.5 shrink-0 text-amber-300" />
+                        ) : (
                           <Tag className="w-2.5 h-2.5 shrink-0" />
-                          <span>{tName}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                        )}
+                        <span className="truncate max-w-[110px]">{ref.name}</span>
+                      </span>
+                    ))}
 
-                  {/* Changelog Message */}
-                  <p className="text-[11.5px] text-[#C6CFEA] mt-1 leading-snug line-clamp-2">
-                    {commit.message || '（无版本备注）'}
-                  </p>
+                    {fallbackTags.map((tName) => (
+                      <span
+                        key={`ftg-${tName}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/12 border border-amber-400/35 text-amber-200 text-[10px] font-mono-num"
+                      >
+                        <Tag className="w-2.5 h-2.5 shrink-0" />
+                        <span>{tName}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
 
-                  {/* Footer: file count + stored size + offline availability + quick branch button */}
-                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] font-mono-num text-[#778196]">
-                    <span className="truncate">
-                      {commit.fileCount} 文件 · 实占 {formatBytes(commit.totalStoredSize)}
-                    </span>
+                {/* Changelog Message */}
+                <p className="text-[11.5px] text-[#C6CFEA] mt-1 leading-snug line-clamp-2">
+                  {commit.message || '（无版本备注）'}
+                </p>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {commit.availability === 'source_offline' && (
-                        <span
-                          title="源工作目录离线，但仓库已归档，仍可直接下载此版本"
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-sky-500/12 border border-sky-400/30 text-sky-300 text-[9.5px]"
-                        >
-                          <CloudOff className="w-2.5 h-2.5" />
-                          <span>源离线·可下</span>
-                        </span>
-                      )}
+                {/* Footer: file count + stored size + offline availability + quick branch button */}
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] font-mono-num text-[#778196]">
+                  <span className="truncate">
+                    {commit.fileCount} 文件 · 实占 {formatBytes(commit.totalStoredSize)}
+                  </span>
 
-                      {v2Enabled && isSelected && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onCreateBranchFromCommit(commit);
-                          }}
-                          title="从该历史节点创建新分支或标签（不改动工作区）"
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#21304A] hover:bg-[#2B3F61] text-[#9AC0FF] text-[10px] font-sans font-medium transition cursor-pointer"
-                        >
-                          <Plus className="w-2.5 h-2.5" />
-                          <span>开分支</span>
-                        </button>
-                      )}
-                    </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {commit.availability === 'source_offline' && (
+                      <span
+                        title="源工作目录离线，但仓库已归档，仍可直接下载此版本"
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-sky-500/12 border border-sky-400/30 text-sky-300 text-[9.5px]"
+                      >
+                        <CloudOff className="w-2.5 h-2.5" />
+                        <span>源离线·可下</span>
+                      </span>
+                    )}
+
+                    {v2Enabled && isSelected && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCreateBranchFromCommit(commit);
+                        }}
+                        title="从该历史节点创建新分支或标签（不改动工作区）"
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#21304A] hover:bg-[#2B3F61] text-[#9AC0FF] text-[10px] font-sans font-medium transition cursor-pointer"
+                      >
+                        <Plus className="w-2.5 h-2.5" />
+                        <span>开分支</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
-            );
-          },
-        )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

@@ -1,6 +1,7 @@
 use crate::api_types::{
     BlobCheckRequest, BlobCheckResponse, CapabilitiesV2Response, ChunkCheckRequest,
-    ChunkCheckResponse, CompareVersionsRequest, CreateCommitV2HttpRequest, CreateRefV2Request,
+    ChunkCheckResponse, CommitVerifyV2Request, CompareVersionsRequest, CreateCommitV2HttpRequest,
+    CreateRefV2Request,
     CreateVersionHttpRequest, DeleteCategoryHttpResponse, DeleteRefV2Response,
     DeleteThumbnailResponse, DeleteVariantResponse, DeleteVersionsV2HttpRequest,
     ExportReleaseHttpRequest, ExportReleaseResponse, FileDiffEntryDto, FileDiffSummaryDto,
@@ -94,14 +95,15 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use vault_core::{
-    execute_verify_targets, finalize_storage_stats_disk_usage, normalize_rel_path,
-    stage_commit_v2_files, stage_version_files, AppSettings, ArchivedFileHandle,
-    AssetGraphResponse, AssetRecord, CasStore, CommitManifestResponse, CreateCommitV2Input,
-    CreateCommitV2Result, CreateVersionInput, FileRole, FileRoleCounts, LibraryTree,
-    MergeCommitInput, MergeCommitResult, MergePreviewResponse, PmxQuickStats, PruneEmptyReport,
-    RefKind, RefRecord, RestoreOptions, RestoreReport, SnapshotFileInput, SourceType,
-    SyncReceiveVersionPayload, SyncReceiveVersionResult, UpdateVariantInput, VariantSummary,
-    VaultEngine, VaultError, Version, VersionFile,
+    execute_commit_verify, execute_verify_targets, finalize_storage_stats_disk_usage,
+    normalize_rel_path, stage_commit_v2_files, stage_version_files, AppSettings,
+    ArchivedFileHandle, AssetGraphResponse, AssetRecord, CasStore, CommitManifestResponse,
+    CommitVerifyMode, CommitVerifyReport, CreateCommitV2Input, CreateCommitV2Result,
+    CreateVersionInput, FileRole, FileRoleCounts, LibraryTree, MergeCommitInput,
+    MergeCommitResult, MergePreviewResponse, PmxQuickStats, PruneEmptyReport, RefKind, RefRecord,
+    RestoreOptions, RestoreReport, SnapshotFileInput, SourceType, SyncReceiveVersionPayload,
+    SyncReceiveVersionResult, UpdateVariantInput, VariantSummary, VaultEngine, VaultError, Version,
+    VersionFile,
 };
 use walkdir::WalkDir;
 
@@ -2198,6 +2200,7 @@ impl AppState {
             supports_blend_assembly: has_blender,
             supports_references: true,
             supports_history_prune: true,
+            supports_commit_verify: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -2396,6 +2399,23 @@ impl AppState {
     ) -> Result<CommitManifestResponse, ApiError> {
         let engine = self.lock_engine()?;
         Ok(engine.get_commit_manifest(commit_id)?)
+    }
+
+    /// Server-side lock-free commit integrity verification:
+    /// snapshots only this commit's file targets under a sub-ms SQLite lock, then streams &
+    /// recomputes BLAKE3 directly from CAS on disk with bounded parallelism (0 LAN download).
+    pub fn verify_commit_v2(
+        &self,
+        commit_id: &str,
+        req: CommitVerifyV2Request,
+    ) -> Result<CommitVerifyReport, ApiError> {
+        let mode = CommitVerifyMode::from_str_opt(req.mode.as_deref());
+        let snapshot = {
+            let engine = self.lock_engine()?;
+            engine.snapshot_commit_verify_targets(commit_id, req.only_paths.as_deref())?
+        };
+        let cas = self.cas_snapshot()?;
+        Ok(execute_commit_verify(&cas, snapshot, mode, req.concurrency))
     }
 
     /// Resolves a commit file strictly from CAS via unified `archive_reader` (100% offline-safe).

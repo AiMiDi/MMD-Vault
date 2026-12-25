@@ -1,8 +1,9 @@
-use crate::archive_reader::{ArchivedFileHandle, ResolvedChunkSlice};
+use crate::archive_reader::{ArchivedFileHandle, ResolvedChunkSlice, VerifyScratch};
 use crate::cas::{CasStore, StoredBlobInfo};
 use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
+    CommitVerifyFileReport, CommitVerifyFileStatus, CommitVerifyMode, CommitVerifyReport,
     CompressionKind, CorruptedBlob, CreateVersionInput, FileRole, FileRoleCounts, GcReport,
     LayoutKind, ManifestDiff, ModifiedFileDiff, RestoreOptions, RestoreReport, SnapshotFileInput,
     SourceType, VaultVerifyReport, Version, VersionFile,
@@ -11,7 +12,9 @@ use chrono::Utc;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, UNIX_EPOCH};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -658,146 +661,331 @@ pub fn snapshot_verify_targets(db: &VaultDb) -> VaultResult<Vec<VerifyTarget>> {
     Ok(targets)
 }
 
-/// Streams and BLAKE3-verifies every `VerifyTarget` on disk completely lock-free.
+/// Maximum worker threads for parallel disk verification (bounded for 512 MiB ARM64 NAS containers).
+const MAX_VERIFY_CONCURRENCY: usize = 4;
+
+fn resolve_verify_concurrency(requested: Option<usize>, task_count: usize) -> usize {
+    if task_count <= 1 {
+        return 1;
+    }
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, MAX_VERIFY_CONCURRENCY);
+    requested
+        .unwrap_or(default_workers)
+        .clamp(1, MAX_VERIFY_CONCURRENCY)
+        .min(task_count)
+}
+
+impl VerifyTarget {
+    pub fn file_hash(&self) -> &str {
+        match self {
+            VerifyTarget::WholeBlob { file_hash, .. } => file_hash,
+            VerifyTarget::Chunked { file_hash, .. } => file_hash,
+        }
+    }
+
+    pub fn raw_size(&self) -> u64 {
+        match self {
+            VerifyTarget::WholeBlob { raw_size, .. } => *raw_size,
+            VerifyTarget::Chunked { raw_size, .. } => *raw_size,
+        }
+    }
+
+    pub fn layout_kind(&self) -> LayoutKind {
+        match self {
+            VerifyTarget::WholeBlob { .. } => LayoutKind::WholeBlob,
+            VerifyTarget::Chunked { .. } => LayoutKind::Chunked,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TargetVerifyOutcome {
+    Ok {
+        layout_kind: LayoutKind,
+        actual_blake3: Option<String>,
+        verified_bytes: u64,
+    },
+    Missing {
+        layout_kind: LayoutKind,
+        missing_hash: String,
+        reason: String,
+    },
+    Corrupted {
+        layout_kind: LayoutKind,
+        reason: String,
+    },
+}
+
+fn verify_single_target(
+    cas: &CasStore,
+    target: &VerifyTarget,
+    mode: CommitVerifyMode,
+    scratch: &mut VerifyScratch,
+) -> TargetVerifyOutcome {
+    match target {
+        VerifyTarget::WholeBlob {
+            file_hash,
+            raw_size,
+            blob_hash,
+            hint_compression,
+        } => {
+            let resolved = hint_compression
+                .and_then(|comp| {
+                    cas.blob_path(blob_hash, comp)
+                        .ok()
+                        .filter(|p| p.is_file())
+                        .map(|p| (p, comp))
+                })
+                .or_else(|| {
+                    cas.locate_existing_blob(blob_hash)
+                        .ok()
+                        .flatten()
+                        .map(|(p, comp, _)| (p, comp))
+                });
+
+            let Some((blob_path, compression)) = resolved else {
+                return TargetVerifyOutcome::Missing {
+                    layout_kind: LayoutKind::WholeBlob,
+                    missing_hash: blob_hash.clone(),
+                    reason: format!("Missing blob {blob_hash} on disk"),
+                };
+            };
+
+            let handle = ArchivedFileHandle::from_whole_blob(
+                file_hash.clone(),
+                *raw_size,
+                blob_path,
+                compression,
+            );
+            match mode {
+                CommitVerifyMode::Full => match handle.verify_with_scratch(scratch) {
+                    Ok((bytes, actual)) => TargetVerifyOutcome::Ok {
+                        layout_kind: LayoutKind::WholeBlob,
+                        actual_blake3: Some(actual),
+                        verified_bytes: bytes,
+                    },
+                    Err(VaultError::BlobMissing { hash, .. }) => TargetVerifyOutcome::Missing {
+                        layout_kind: LayoutKind::WholeBlob,
+                        missing_hash: hash.clone(),
+                        reason: format!("Missing blob {hash} on disk"),
+                    },
+                    Err(err) => TargetVerifyOutcome::Corrupted {
+                        layout_kind: LayoutKind::WholeBlob,
+                        reason: err.to_string(),
+                    },
+                },
+                CommitVerifyMode::Fast => match handle.quick_check_on_disk() {
+                    Ok(bytes) => TargetVerifyOutcome::Ok {
+                        layout_kind: LayoutKind::WholeBlob,
+                        actual_blake3: None,
+                        verified_bytes: bytes,
+                    },
+                    Err(VaultError::BlobMissing { hash, .. }) => TargetVerifyOutcome::Missing {
+                        layout_kind: LayoutKind::WholeBlob,
+                        missing_hash: hash.clone(),
+                        reason: format!("Missing blob {hash} on disk"),
+                    },
+                    Err(err) => TargetVerifyOutcome::Corrupted {
+                        layout_kind: LayoutKind::WholeBlob,
+                        reason: err.to_string(),
+                    },
+                },
+            }
+        }
+        VerifyTarget::Chunked {
+            file_hash,
+            raw_size,
+            chunks,
+        } => {
+            let mut resolved_slices = Vec::with_capacity(chunks.len());
+            let mut expected_offset: u64 = 0;
+
+            for (ordinal, offset, chunk_raw_size, chunk_hash, hint_codec) in chunks {
+                if *offset != expected_offset {
+                    return TargetVerifyOutcome::Corrupted {
+                        layout_kind: LayoutKind::Chunked,
+                        reason: format!(
+                            "Non-contiguous chunk offset {offset} (expected {expected_offset}) in file {file_hash}"
+                        ),
+                    };
+                }
+                let located = hint_codec
+                    .and_then(|codec| {
+                        cas.chunk_path(chunk_hash, codec)
+                            .ok()
+                            .filter(|p| p.is_file())
+                            .map(|p| (p, codec))
+                    })
+                    .or_else(|| {
+                        cas.locate_existing_chunk(chunk_hash)
+                            .ok()
+                            .flatten()
+                            .map(|(p, codec, _)| (p, codec))
+                    });
+
+                let Some((path, codec)) = located else {
+                    return TargetVerifyOutcome::Missing {
+                        layout_kind: LayoutKind::Chunked,
+                        missing_hash: chunk_hash.clone(),
+                        reason: format!("Missing chunk {chunk_hash} on disk"),
+                    };
+                };
+
+                resolved_slices.push(ResolvedChunkSlice {
+                    ordinal: *ordinal,
+                    offset: *offset,
+                    raw_size: *chunk_raw_size,
+                    chunk_hash: chunk_hash.clone(),
+                    path,
+                    codec,
+                });
+                expected_offset += *chunk_raw_size;
+            }
+
+            if expected_offset != *raw_size {
+                return TargetVerifyOutcome::Corrupted {
+                    layout_kind: LayoutKind::Chunked,
+                    reason: format!(
+                        "Chunk layout total size {expected_offset} != file raw_size {raw_size}"
+                    ),
+                };
+            }
+
+            let handle = ArchivedFileHandle::from_resolved_chunks(
+                file_hash.clone(),
+                *raw_size,
+                resolved_slices,
+            );
+            match mode {
+                CommitVerifyMode::Full => match handle.verify_with_scratch(scratch) {
+                    Ok((bytes, actual)) => TargetVerifyOutcome::Ok {
+                        layout_kind: LayoutKind::Chunked,
+                        actual_blake3: Some(actual),
+                        verified_bytes: bytes,
+                    },
+                    Err(VaultError::BlobMissing { hash, .. }) => TargetVerifyOutcome::Missing {
+                        layout_kind: LayoutKind::Chunked,
+                        missing_hash: hash.clone(),
+                        reason: format!("Missing chunk {hash} on disk"),
+                    },
+                    Err(err) => TargetVerifyOutcome::Corrupted {
+                        layout_kind: LayoutKind::Chunked,
+                        reason: err.to_string(),
+                    },
+                },
+                CommitVerifyMode::Fast => match handle.quick_check_on_disk() {
+                    Ok(bytes) => TargetVerifyOutcome::Ok {
+                        layout_kind: LayoutKind::Chunked,
+                        actual_blake3: None,
+                        verified_bytes: bytes,
+                    },
+                    Err(VaultError::BlobMissing { hash, .. }) => TargetVerifyOutcome::Missing {
+                        layout_kind: LayoutKind::Chunked,
+                        missing_hash: hash.clone(),
+                        reason: format!("Missing chunk {hash} on disk"),
+                    },
+                    Err(err) => TargetVerifyOutcome::Corrupted {
+                        layout_kind: LayoutKind::Chunked,
+                        reason: err.to_string(),
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Runs bounded parallel verification over `targets` using LPT (largest-first) scheduling and
+/// reusable per-worker `VerifyScratch` buffers (0 new crate deps, low RAM on ARM64 NAS).
+fn run_verify_targets_parallel(
+    cas: &CasStore,
+    targets: &[VerifyTarget],
+    mode: CommitVerifyMode,
+    concurrency: Option<usize>,
+) -> (Vec<(String, TargetVerifyOutcome)>, usize) {
+    let workers = resolve_verify_concurrency(concurrency, targets.len());
+    if targets.is_empty() {
+        return (Vec::new(), workers);
+    }
+
+    // LPT scheduling: verify largest objects first to avoid tail latency from a giant .blend
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by(|&a, &b| targets[b].raw_size().cmp(&targets[a].raw_size()));
+
+    if workers == 1 {
+        let mut scratch = VerifyScratch::new();
+        let results = order
+            .into_iter()
+            .map(|idx| {
+                let target = &targets[idx];
+                (
+                    target.file_hash().to_string(),
+                    verify_single_target(cas, target, mode, &mut scratch),
+                )
+            })
+            .collect();
+        return (results, 1);
+    }
+
+    let next_pos = AtomicUsize::new(0);
+    let results_mutex: Mutex<Vec<(String, TargetVerifyOutcome)>> =
+        Mutex::new(Vec::with_capacity(targets.len()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_pos_ref = &next_pos;
+            let results_ref = &results_mutex;
+            let order_ref = &order;
+            scope.spawn(move || {
+                let mut scratch = VerifyScratch::new();
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= order_ref.len() {
+                        break;
+                    }
+                    let target = &targets[order_ref[pos]];
+                    let outcome = verify_single_target(cas, target, mode, &mut scratch);
+                    local.push((target.file_hash().to_string(), outcome));
+                }
+                if let Ok(mut guard) = results_ref.lock() {
+                    guard.extend(local);
+                }
+            });
+        }
+    });
+
+    let results = results_mutex.into_inner().unwrap_or_default();
+    (results, workers)
+}
+
+/// Streams and BLAKE3-verifies every `VerifyTarget` on disk completely lock-free with bounded parallelism.
 pub fn execute_verify_targets(cas: &CasStore, targets: Vec<VerifyTarget>) -> VaultVerifyReport {
-    let mut checked_blobs: u64 = 0;
+    let checked_blobs = targets.len() as u64;
+    let (outcomes, _workers) =
+        run_verify_targets_parallel(cas, &targets, CommitVerifyMode::Full, None);
+
     let mut valid_blobs: u64 = 0;
     let mut missing_blobs = Vec::new();
     let mut corrupted_blobs = Vec::new();
     let mut total_bytes_verified: u64 = 0;
 
-    for target in targets {
-        checked_blobs += 1;
-        match target {
-            VerifyTarget::WholeBlob {
-                file_hash,
-                raw_size,
-                blob_hash,
-                hint_compression,
-            } => {
-                let resolved = hint_compression
-                    .and_then(|comp| {
-                        cas.blob_path(&blob_hash, comp)
-                            .ok()
-                            .filter(|p| p.is_file())
-                            .map(|p| (p, comp))
-                    })
-                    .or_else(|| {
-                        cas.locate_existing_blob(&blob_hash)
-                            .ok()
-                            .flatten()
-                            .map(|(p, comp, _)| (p, comp))
-                    });
-
-                let Some((blob_path, compression)) = resolved else {
-                    missing_blobs.push(blob_hash);
-                    continue;
-                };
-
-                let handle =
-                    ArchivedFileHandle::from_whole_blob(file_hash.clone(), raw_size, blob_path, compression);
-                let mut sink = std::io::sink();
-                match handle.stream_to_writer(&mut sink) {
-                    Ok((bytes, _)) => {
-                        valid_blobs += 1;
-                        total_bytes_verified += bytes;
-                    }
-                    Err(VaultError::BlobMissing { hash, .. }) => {
-                        missing_blobs.push(hash);
-                    }
-                    Err(err) => {
-                        corrupted_blobs.push(CorruptedBlob {
-                            blake3_hash: file_hash,
-                            reason: err.to_string(),
-                        });
-                    }
-                }
+    for (file_hash, outcome) in outcomes {
+        match outcome {
+            TargetVerifyOutcome::Ok { verified_bytes, .. } => {
+                valid_blobs += 1;
+                total_bytes_verified += verified_bytes;
             }
-            VerifyTarget::Chunked {
-                file_hash,
-                raw_size,
-                chunks,
-            } => {
-                let mut resolved_slices = Vec::with_capacity(chunks.len());
-                let mut expected_offset: u64 = 0;
-                let mut failed = false;
-
-                for (ordinal, offset, chunk_raw_size, chunk_hash, hint_codec) in chunks {
-                    if offset != expected_offset {
-                        corrupted_blobs.push(CorruptedBlob {
-                            blake3_hash: file_hash.clone(),
-                            reason: format!(
-                                "Non-contiguous chunk offset {offset} (expected {expected_offset}) in file {file_hash}"
-                            ),
-                        });
-                        failed = true;
-                        break;
-                    }
-                    let located = hint_codec
-                        .and_then(|codec| {
-                            cas.chunk_path(&chunk_hash, codec)
-                                .ok()
-                                .filter(|p| p.is_file())
-                                .map(|p| (p, codec))
-                        })
-                        .or_else(|| {
-                            cas.locate_existing_chunk(&chunk_hash)
-                                .ok()
-                                .flatten()
-                                .map(|(p, codec, _)| (p, codec))
-                        });
-
-                    let Some((path, codec)) = located else {
-                        missing_blobs.push(chunk_hash);
-                        failed = true;
-                        break;
-                    };
-
-                    resolved_slices.push(ResolvedChunkSlice {
-                        ordinal,
-                        offset,
-                        raw_size: chunk_raw_size,
-                        chunk_hash,
-                        path,
-                        codec,
-                    });
-                    expected_offset += chunk_raw_size;
-                }
-
-                if failed {
-                    continue;
-                }
-                if expected_offset != raw_size {
-                    corrupted_blobs.push(CorruptedBlob {
-                        blake3_hash: file_hash,
-                        reason: format!(
-                            "Chunk layout total size {expected_offset} != file raw_size {raw_size}"
-                        ),
-                    });
-                    continue;
-                }
-
-                let handle = ArchivedFileHandle::from_resolved_chunks(
-                    file_hash.clone(),
-                    raw_size,
-                    resolved_slices,
-                );
-                let mut sink = std::io::sink();
-                match handle.stream_to_writer(&mut sink) {
-                    Ok((bytes, _)) => {
-                        valid_blobs += 1;
-                        total_bytes_verified += bytes;
-                    }
-                    Err(VaultError::BlobMissing { hash, .. }) => {
-                        missing_blobs.push(hash);
-                    }
-                    Err(err) => {
-                        corrupted_blobs.push(CorruptedBlob {
-                            blake3_hash: file_hash,
-                            reason: err.to_string(),
-                        });
-                    }
-                }
+            TargetVerifyOutcome::Missing { missing_hash, .. } => {
+                missing_blobs.push(missing_hash);
+            }
+            TargetVerifyOutcome::Corrupted { reason, .. } => {
+                corrupted_blobs.push(CorruptedBlob {
+                    blake3_hash: file_hash,
+                    reason,
+                });
             }
         }
     }
@@ -811,6 +999,287 @@ pub fn execute_verify_targets(cas: &CasStore, targets: Vec<VerifyTarget>) -> Vau
         corrupted_blobs,
         total_bytes_verified,
     }
+}
+
+/// Pure SQLite snapshot for verifying a single commit's files completely lock-free on disk.
+#[derive(Debug, Clone)]
+pub struct CommitVerifySnapshot {
+    pub version: Version,
+    pub parents: Vec<String>,
+    pub files: Vec<VersionFile>,
+    pub unique_targets: Vec<VerifyTarget>,
+}
+
+/// Snapshots ONLY the metadata for a single commit (`commit_id`) from SQLite (0 disk I/O),
+/// deduplicating identical `blake3_hash` entries so repeated files are read & hashed once.
+pub fn snapshot_commit_verify_targets(
+    db: &VaultDb,
+    commit_id: &str,
+    only_paths: Option<&[String]>,
+) -> VaultResult<CommitVerifySnapshot> {
+    let version = db.get_version(commit_id)?;
+    let mut parents = db.list_commit_parents(&version.id)?;
+    if parents.is_empty() {
+        if let Some(ref pid) = version.parent_version_id {
+            parents.push(pid.clone());
+        }
+    }
+
+    let mut files = db.list_version_files(&version.id)?;
+    if let Some(filter) = only_paths {
+        if !filter.is_empty() {
+            let allowed: HashSet<String> = filter
+                .iter()
+                .filter_map(|p| normalize_rel_path(p).ok())
+                .collect();
+            files.retain(|f| {
+                let norm = f.rel_path.replace('\\', "/");
+                allowed.contains(&norm)
+            });
+        }
+    }
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let mut seen_hashes = HashSet::with_capacity(files.len());
+    let mut unique_targets = Vec::with_capacity(files.len());
+
+    for vf in &files {
+        let hash_lower = vf.blake3_hash.trim().to_ascii_lowercase();
+        if !seen_hashes.insert(hash_lower.clone()) {
+            continue;
+        }
+
+        if let Some(layout) = db.get_file_layout(&hash_lower)? {
+            match layout.layout_kind {
+                LayoutKind::WholeBlob => {
+                    let blob_hash = layout
+                        .legacy_blob_hash
+                        .clone()
+                        .unwrap_or_else(|| layout.file_hash.clone());
+                    let hint_comp = db.get_blob(&blob_hash)?.map(|b| b.compression);
+                    unique_targets.push(VerifyTarget::WholeBlob {
+                        file_hash: hash_lower,
+                        raw_size: layout.raw_size,
+                        blob_hash,
+                        hint_compression: hint_comp,
+                    });
+                }
+                LayoutKind::Chunked => {
+                    let chunk_refs = db.list_file_chunks(&hash_lower)?;
+                    let mut chunks = Vec::with_capacity(chunk_refs.len());
+                    for cr in chunk_refs {
+                        let hint = db.get_chunk(&cr.chunk_hash)?.map(|c| c.codec);
+                        chunks.push((cr.ordinal, cr.offset, cr.raw_size, cr.chunk_hash, hint));
+                    }
+                    unique_targets.push(VerifyTarget::Chunked {
+                        file_hash: hash_lower,
+                        raw_size: layout.raw_size,
+                        chunks,
+                    });
+                }
+            }
+        } else {
+            let hint_comp = db.get_blob(&hash_lower)?.map(|b| b.compression);
+            unique_targets.push(VerifyTarget::WholeBlob {
+                file_hash: hash_lower.clone(),
+                raw_size: vf.raw_size,
+                blob_hash: hash_lower,
+                hint_compression: hint_comp,
+            });
+        }
+    }
+
+    Ok(CommitVerifySnapshot {
+        version,
+        parents,
+        files,
+        unique_targets,
+    })
+}
+
+/// Verifies a single commit's archived files on disk completely lock-free using bounded parallelism,
+/// returning per-file server-recomputed BLAKE3 hashes and a deterministic `manifest_digest`.
+pub fn execute_commit_verify(
+    cas: &CasStore,
+    snapshot: CommitVerifySnapshot,
+    mode: CommitVerifyMode,
+    concurrency: Option<usize>,
+) -> CommitVerifyReport {
+    let started = Instant::now();
+    let unique_objects_checked = snapshot.unique_targets.len() as u64;
+    let total_files = snapshot.files.len() as u64;
+    let deduplicated_reads_skipped = total_files.saturating_sub(unique_objects_checked);
+
+    let (outcomes, workers) =
+        run_verify_targets_parallel(cas, &snapshot.unique_targets, mode, concurrency);
+
+    let mut outcome_by_hash: HashMap<String, TargetVerifyOutcome> =
+        HashMap::with_capacity(outcomes.len());
+    let mut total_bytes_verified: u64 = 0;
+    for (hash, outcome) in outcomes {
+        if let TargetVerifyOutcome::Ok { verified_bytes, .. } = &outcome {
+            total_bytes_verified += *verified_bytes;
+        }
+        outcome_by_hash.insert(hash, outcome);
+    }
+
+    let mut verified_files: u64 = 0;
+    let mut missing_files: u64 = 0;
+    let mut corrupted_files: u64 = 0;
+    let mut file_reports = Vec::with_capacity(snapshot.files.len());
+
+    for vf in &snapshot.files {
+        let hash_lower = vf.blake3_hash.trim().to_ascii_lowercase();
+        let report = match outcome_by_hash.get(&hash_lower) {
+            Some(TargetVerifyOutcome::Ok {
+                layout_kind,
+                actual_blake3,
+                verified_bytes,
+            }) => {
+                if *verified_bytes != vf.raw_size {
+                    corrupted_files += 1;
+                    CommitVerifyFileReport {
+                        file_id: vf.id.clone(),
+                        rel_path: vf.rel_path.clone(),
+                        role: vf.role,
+                        expected_blake3: hash_lower,
+                        actual_blake3: actual_blake3.clone(),
+                        raw_size: vf.raw_size,
+                        verified_size: *verified_bytes,
+                        layout_kind: *layout_kind,
+                        status: CommitVerifyFileStatus::Corrupted,
+                        error: Some(format!(
+                            "Verified size {verified_bytes} != version_file raw_size {}",
+                            vf.raw_size
+                        )),
+                    }
+                } else {
+                    verified_files += 1;
+                    CommitVerifyFileReport {
+                        file_id: vf.id.clone(),
+                        rel_path: vf.rel_path.clone(),
+                        role: vf.role,
+                        expected_blake3: hash_lower,
+                        actual_blake3: actual_blake3.clone(),
+                        raw_size: vf.raw_size,
+                        verified_size: *verified_bytes,
+                        layout_kind: *layout_kind,
+                        status: CommitVerifyFileStatus::Ok,
+                        error: None,
+                    }
+                }
+            }
+            Some(TargetVerifyOutcome::Missing {
+                layout_kind,
+                reason,
+                ..
+            }) => {
+                missing_files += 1;
+                CommitVerifyFileReport {
+                    file_id: vf.id.clone(),
+                    rel_path: vf.rel_path.clone(),
+                    role: vf.role,
+                    expected_blake3: hash_lower,
+                    actual_blake3: None,
+                    raw_size: vf.raw_size,
+                    verified_size: 0,
+                    layout_kind: *layout_kind,
+                    status: CommitVerifyFileStatus::Missing,
+                    error: Some(reason.clone()),
+                }
+            }
+            Some(TargetVerifyOutcome::Corrupted {
+                layout_kind,
+                reason,
+            }) => {
+                corrupted_files += 1;
+                CommitVerifyFileReport {
+                    file_id: vf.id.clone(),
+                    rel_path: vf.rel_path.clone(),
+                    role: vf.role,
+                    expected_blake3: hash_lower,
+                    actual_blake3: None,
+                    raw_size: vf.raw_size,
+                    verified_size: 0,
+                    layout_kind: *layout_kind,
+                    status: CommitVerifyFileStatus::Corrupted,
+                    error: Some(reason.clone()),
+                }
+            }
+            None => {
+                missing_files += 1;
+                CommitVerifyFileReport {
+                    file_id: vf.id.clone(),
+                    rel_path: vf.rel_path.clone(),
+                    role: vf.role,
+                    expected_blake3: hash_lower,
+                    actual_blake3: None,
+                    raw_size: vf.raw_size,
+                    verified_size: 0,
+                    layout_kind: LayoutKind::WholeBlob,
+                    status: CommitVerifyFileStatus::Missing,
+                    error: Some("Target missing from verification batch".to_string()),
+                }
+            }
+        };
+        file_reports.push(report);
+    }
+
+    let ok = missing_files == 0 && corrupted_files == 0;
+    let hash_verified = mode == CommitVerifyMode::Full && ok;
+
+    // Deterministic server-recomputed manifest digest (only emitted when every file passed Full BLAKE3)
+    let manifest_digest = if hash_verified {
+        let mut digest_hasher = blake3::Hasher::new();
+        for f in &file_reports {
+            let actual = f.actual_blake3.as_deref().unwrap_or("");
+            digest_hasher.update(f.rel_path.as_bytes());
+            digest_hasher.update(&[0u8]);
+            digest_hasher.update(f.raw_size.to_string().as_bytes());
+            digest_hasher.update(&[0u8]);
+            digest_hasher.update(actual.as_bytes());
+            digest_hasher.update(b"\n");
+        }
+        Some(digest_hasher.finalize().to_hex().to_string())
+    } else {
+        None
+    };
+
+    CommitVerifyReport {
+        ok,
+        hash_verified,
+        mode,
+        commit_id: snapshot.version.id,
+        variant_id: snapshot.version.variant_id,
+        version_label: snapshot.version.version_label,
+        branch_name: snapshot.version.branch_name,
+        parents: snapshot.parents,
+        message: snapshot.version.message,
+        manifest_digest,
+        total_files,
+        verified_files,
+        missing_files,
+        corrupted_files,
+        unique_objects_checked,
+        deduplicated_reads_skipped,
+        total_bytes_verified,
+        concurrency: workers,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        files: file_reports,
+    }
+}
+
+/// Convenience helper combining SQLite commit snapshot + lock-free disk verification.
+pub fn verify_commit(
+    db: &VaultDb,
+    cas: &CasStore,
+    commit_id: &str,
+    mode: CommitVerifyMode,
+    only_paths: Option<&[String]>,
+    concurrency: Option<usize>,
+) -> VaultResult<CommitVerifyReport> {
+    let snapshot = snapshot_commit_verify_targets(db, commit_id, only_paths)?;
+    Ok(execute_commit_verify(cas, snapshot, mode, concurrency))
 }
 
 /// Verifies every archived file (both WholeBlob and Chunked layouts) recorded in SQLite

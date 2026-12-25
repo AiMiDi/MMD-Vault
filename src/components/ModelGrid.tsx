@@ -23,6 +23,7 @@ import './gallery.css';
 import { copyTextToClipboard, formatAssetRef } from '../utils/aiRef';
 import { coverPaths, type CoverChoice, type CoverChoices } from '../utils/gallery';
 import { buildRawFileUrl } from '../api/vaultApi';
+import { ModelPreviewLightbox } from './ModelPreviewLightbox';
 import type {
   AssetAvailability,
   CardSizeKey,
@@ -143,7 +144,17 @@ function fitScene(image: HTMLImageElement) {
   }
 }
 
-function VariantThumbnail({ variant, kind, choice }: { variant: VariantSummary; kind?: string; choice?: CoverChoice }) {
+function VariantThumbnail({
+  variant,
+  kind,
+  choice,
+  onOpenLightbox,
+}: {
+  variant: VariantSummary;
+  kind?: string;
+  choice?: CoverChoice;
+  onOpenLightbox?: (images: string[], activeIndex: number) => void;
+}) {
   const Icon = kind === 'scene' ? Mountain : variant.fileCounts.vmd ? Footprints : UserRound;
   const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
   const [activeIndex, setActiveIndex] = useState(0);
@@ -181,12 +192,21 @@ function VariantThumbnail({ variant, kind, choice }: { variant: VariantSummary; 
 
   if (validUrls.length > 0) {
     return (
-      <div className="relative w-full h-full">
+      <div
+        className="relative w-full h-full"
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button')) return;
+          e.stopPropagation();
+          onOpenLightbox?.(validUrls, safeIndex);
+        }}
+      >
         {validUrls.map((url, idx) => idx === safeIndex && (
           <img
             key={url}
             src={url}
             alt={`${variant.name} 预览图 ${idx + 1}`}
+            title="双击查看大图"
             loading="lazy"
             onLoad={kind === 'scene' ? e => fitScene(e.currentTarget) : undefined}
             onError={() => setFailedUrls((prev) => ({ ...prev, [url]: true }))}
@@ -301,6 +321,12 @@ export function ModelGrid({
 }: ModelGridProps) {
   const [details, setDetails] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [lightboxState, setLightboxState] = useState<{
+    title: string;
+    subtitle: string;
+    images: string[];
+    initialIndex: number;
+  } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(
@@ -550,7 +576,21 @@ export function ModelGrid({
                       cardSize === 'compact' ? 'aspect-[4/3]' : 'aspect-[16/11]'
                     }`}
                   >
-                    <VariantThumbnail variant={variant} kind={kind} choice={coverChoices[variant.id]} />
+                    <VariantThumbnail
+                      variant={variant}
+                      kind={kind}
+                      choice={coverChoices[variant.id]}
+                      onOpenLightbox={(images, initialIndex) =>
+                        setLightboxState({
+                          title: variant.name,
+                          subtitle: [variant.characterName, variant.skinName]
+                            .filter(Boolean)
+                            .join(' / '),
+                          images,
+                          initialIndex,
+                        })
+                      }
+                    />
 
                     {/* Cover-First Subtle Quick-Copy AI Ref Button (#221) */}
                     {!details && (
@@ -611,7 +651,7 @@ export function ModelGrid({
                     )}
 
                     {/* Bottom overlay gradient + availability badge + relative time */}
-                    <div className="absolute inset-x-0 bottom-0 z-10 h-9 bg-gradient-to-t from-[#101319]/95 to-transparent flex items-end justify-between gap-1.5 px-2.5 pb-1.5">
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-9 bg-gradient-to-t from-[#101319]/95 to-transparent flex items-end justify-between gap-1.5 px-2.5 pb-1.5">
                       <AvailabilityBadge
                         availability={
                           variant.availability ??
@@ -763,6 +803,15 @@ export function ModelGrid({
           </div>
         )}
       </div>
+
+      <ModelPreviewLightbox
+        open={Boolean(lightboxState)}
+        title={lightboxState?.title ?? ''}
+        subtitle={lightboxState?.subtitle}
+        images={lightboxState?.images ?? []}
+        initialIndex={lightboxState?.initialIndex ?? 0}
+        onClose={() => setLightboxState(null)}
+      />
     </section>
   );
 }

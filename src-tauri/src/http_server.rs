@@ -1,5 +1,6 @@
 use crate::api_types::{
-    BlobCheckRequest, ChunkCheckRequest, CompareVersionsRequest, CreateCommitV2HttpRequest,
+    BlobCheckRequest, ChunkCheckRequest, CommitVerifyV2Request, CompareVersionsRequest,
+    CreateCommitV2HttpRequest,
     CreateRefV2Request, CreateVersionHttpRequest, DeleteVersionsV2HttpRequest,
     ExportReleaseHttpRequest, GcV2HttpRequest, GenerateThumbnailsRequest, LaunchExternalRequest,
     MergePreviewV2Request, RestoreVersionHttpRequest, ScanWorkspaceRequest, SetReleaseHttpRequest,
@@ -216,6 +217,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/v2/merges/preview", post(handle_v2_merge_preview))
         .route("/api/v2/merges/commit", post(handle_v2_merge_commit))
         .route("/api/v2/commits/:id/manifest", get(handle_v2_commit_manifest))
+        .route("/api/v2/commits/:id/verify", post(handle_v2_verify_commit))
         .route(
             "/api/v2/commits/:id/files/:file_id/content",
             get(handle_v2_commit_file_content),
@@ -793,6 +795,16 @@ async fn handle_v2_commit_manifest(
     AxumPath(id): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.get_commit_manifest_v2(&id)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_verify_commit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<CommitVerifyV2Request>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let res = run_blocking(move || state.verify_commit_v2(&id, req)).await?;
     Ok(Json(res))
 }
 

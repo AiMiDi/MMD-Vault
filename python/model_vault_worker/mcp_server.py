@@ -922,6 +922,43 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "verify_commit_integrity",
+        "description": (
+            "Run lock-free bounded-parallel server-side BLAKE3 integrity verification for a single "
+            "commit directly on NAS/local disk without downloading files over the network "
+            "(POST /api/v2/commits/:id/verify). Returns hashVerified, composite manifestDigest, "
+            "elapsedMs, and per-file actualBlake3 / verifiedSize / status."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commitId": {
+                    "type": "string",
+                    "description": "Target commit / version ID to verify on disk.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["full", "fast"],
+                    "description": "Verification mode: 'full' (default) decompresses and recomputes BLAKE3 from disk; 'fast' checks file presence & raw lengths only (hashVerified=false).",
+                    "default": "full",
+                },
+                "concurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "description": "Optional bounded server worker thread count (1..4; defaults to auto-tuned for ARM64 NAS).",
+                },
+                "onlyPaths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of relative paths within the commit to verify.",
+                },
+            },
+            "required": ["commitId"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "check_mmd_compatibility",
         "description": (
             "Preview PMX + VMD bone/morph name compatibility between an archived PMX file and "
@@ -2259,6 +2296,24 @@ class ModelVaultMcpServer:
 
         if name == "get_storage_stats":
             return self.api.request_json("GET", "/api/v2/storage/stats")
+
+        if name == "verify_commit_integrity":
+            commit_id = args.get("commitId")
+            if commit_id is None or str(commit_id).strip() == "":
+                raise ValueError("Missing required argument: commitId")
+            encoded_cid = urllib.parse.quote(str(commit_id).strip(), safe="")
+            body: Dict[str, Any] = {
+                "mode": str(args.get("mode", "full")).strip().lower() or "full",
+            }
+            if args.get("concurrency") is not None:
+                body["concurrency"] = int(args["concurrency"])
+            if args.get("onlyPaths") is not None:
+                if not isinstance(args["onlyPaths"], list):
+                    raise ValueError("'onlyPaths' must be a list of relative file path strings")
+                body["onlyPaths"] = [str(p) for p in args["onlyPaths"]]
+            return self.api.request_json(
+                "POST", f"/api/v2/commits/{encoded_cid}/verify", payload=body
+            )
 
         if name == "check_mmd_compatibility":
             pmx_cid = args.get("pmxCommitId")

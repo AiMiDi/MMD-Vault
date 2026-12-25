@@ -2,11 +2,41 @@ use crate::cas::CasStore;
 use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{CompressionKind, FileLayoutRecord, LayoutKind};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
+const VERIFY_IO_BUF_SIZE: usize = 128 * 1024;
+/// Upper bound for reusing a single bulk-decompression scratch buffer per worker thread
+/// so peak RAM stays strictly bounded even inside 512 MiB ARM64 NAS containers.
+const MAX_BULK_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reusable per-worker verification buffers + Zstd decompression context.
+/// Eliminates per-chunk `ZSTD_DCtx` creation and repeated heap allocations on ARM64 NAS.
+pub struct VerifyScratch {
+    io_buf: Vec<u8>,
+    compressed_buf: Vec<u8>,
+    chunk_buf: Vec<u8>,
+    zstd_decompressor: Option<zstd::bulk::Decompressor<'static>>,
+}
+
+impl Default for VerifyScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VerifyScratch {
+    pub fn new() -> Self {
+        Self {
+            io_buf: vec![0u8; VERIFY_IO_BUF_SIZE],
+            compressed_buf: Vec::new(),
+            chunk_buf: Vec::new(),
+            zstd_decompressor: zstd::bulk::Decompressor::new().ok(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedChunkSlice {
@@ -238,6 +268,184 @@ impl ArchivedFileHandle {
         Ok((total, actual))
     }
 
+    /// High-performance single-pass disk verification tailored for low-RAM ARM64 NAS hosts:
+    /// - Reuses the caller's `VerifyScratch` (128 KiB I/O buffer + reusable `ZSTD_DCtx` + chunk buffer).
+    /// - Computes the full reconstructed file BLAKE3 in a **single** pass (eliminates 2x hashing on
+    ///   chunked files; only runs per-chunk BLAKE3 diagnostics when the file hash actually mismatches).
+    /// - Returns `(verified_raw_bytes, actual_blake3_hex)` strictly computed from on-disk CAS bytes.
+    pub fn verify_with_scratch(&self, scratch: &mut VerifyScratch) -> VaultResult<(u64, String)> {
+        let mut hasher = blake3::Hasher::new();
+        let mut total: u64 = 0;
+
+        match &self.backend {
+            ArchivedBackend::WholeBlob {
+                blob_path,
+                compression,
+            } => {
+                let file = File::open(blob_path).map_err(|err| {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        VaultError::BlobMissing {
+                            hash: self.file_hash.clone(),
+                            path: blob_path.clone(),
+                        }
+                    } else {
+                        VaultError::Io(err)
+                    }
+                })?;
+                match compression {
+                    CompressionKind::Zstd => {
+                        let mut dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(
+                            VERIFY_IO_BUF_SIZE,
+                            file,
+                        ))?;
+                        loop {
+                            let n = dec.read(&mut scratch.io_buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&scratch.io_buf[..n]);
+                            total += n as u64;
+                        }
+                    }
+                    CompressionKind::None => {
+                        let mut reader = BufReader::with_capacity(VERIFY_IO_BUF_SIZE, file);
+                        loop {
+                            let n = reader.read(&mut scratch.io_buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&scratch.io_buf[..n]);
+                            total += n as u64;
+                        }
+                    }
+                }
+            }
+            ArchivedBackend::Chunked { chunks } => {
+                for chunk in chunks {
+                    let written = stream_chunk_into_hasher(chunk, &mut hasher, scratch)?;
+                    if written != chunk.raw_size {
+                        return Err(VaultError::CorruptChunk {
+                            hash: chunk.chunk_hash.clone(),
+                            reason: format!(
+                                "Decoded chunk size {written} != expected {}",
+                                chunk.raw_size
+                            ),
+                        });
+                    }
+                    total += written;
+                }
+            }
+        }
+
+        let actual = hasher.finalize().to_hex().to_string();
+        if total != self.raw_size {
+            return Err(VaultError::CorruptChunk {
+                hash: self.file_hash.clone(),
+                reason: format!("Decoded file size {total} != expected {}", self.raw_size),
+            });
+        }
+        if actual != self.file_hash {
+            // Diagnostic fallback on mismatch: pinpoint the exact corrupted chunk if chunked.
+            if let ArchivedBackend::Chunked { chunks } = &self.backend {
+                for chunk in chunks {
+                    if let Err(err) = read_and_verify_chunk_slice(chunk) {
+                        return Err(err);
+                    }
+                }
+            }
+            return Err(VaultError::IntegrityMismatch {
+                hash: self.file_hash.clone(),
+                actual,
+            });
+        }
+        Ok((total, actual))
+    }
+
+    /// Fast metadata-only liveness check on disk (verifies every blob/chunk file exists and raw
+    /// uncompressed sizes match, without decompressing or recomputing BLAKE3).
+    pub fn quick_check_on_disk(&self) -> VaultResult<u64> {
+        match &self.backend {
+            ArchivedBackend::WholeBlob {
+                blob_path,
+                compression,
+            } => {
+                let meta = fs::metadata(blob_path).map_err(|err| {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        VaultError::BlobMissing {
+                            hash: self.file_hash.clone(),
+                            path: blob_path.clone(),
+                        }
+                    } else {
+                        VaultError::Io(err)
+                    }
+                })?;
+                if !meta.is_file() {
+                    return Err(VaultError::BlobMissing {
+                        hash: self.file_hash.clone(),
+                        path: blob_path.clone(),
+                    });
+                }
+                if *compression == CompressionKind::None && meta.len() != self.raw_size {
+                    return Err(VaultError::CorruptChunk {
+                        hash: self.file_hash.clone(),
+                        reason: format!(
+                            "Raw blob size {} != expected {}",
+                            meta.len(),
+                            self.raw_size
+                        ),
+                    });
+                }
+                if *compression == CompressionKind::Zstd && self.raw_size > 0 && meta.len() == 0 {
+                    return Err(VaultError::CorruptChunk {
+                        hash: self.file_hash.clone(),
+                        reason: "Compressed blob file is empty (0 bytes)".to_string(),
+                    });
+                }
+                Ok(self.raw_size)
+            }
+            ArchivedBackend::Chunked { chunks } => {
+                let mut total = 0u64;
+                for chunk in chunks {
+                    let meta = fs::metadata(&chunk.path).map_err(|_| VaultError::BlobMissing {
+                        hash: chunk.chunk_hash.clone(),
+                        path: chunk.path.clone(),
+                    })?;
+                    if !meta.is_file() {
+                        return Err(VaultError::BlobMissing {
+                            hash: chunk.chunk_hash.clone(),
+                            path: chunk.path.clone(),
+                        });
+                    }
+                    if chunk.codec == CompressionKind::None && meta.len() != chunk.raw_size {
+                        return Err(VaultError::CorruptChunk {
+                            hash: chunk.chunk_hash.clone(),
+                            reason: format!(
+                                "Raw chunk size {} != expected {}",
+                                meta.len(),
+                                chunk.raw_size
+                            ),
+                        });
+                    }
+                    if chunk.codec == CompressionKind::Zstd && chunk.raw_size > 0 && meta.len() == 0
+                    {
+                        return Err(VaultError::CorruptChunk {
+                            hash: chunk.chunk_hash.clone(),
+                            reason: "Compressed chunk file is empty (0 bytes)".to_string(),
+                        });
+                    }
+                    total += chunk.raw_size;
+                }
+                if total != self.raw_size {
+                    return Err(VaultError::CorruptChunk {
+                        hash: self.file_hash.clone(),
+                        reason: format!("Chunk layout size {total} != expected {}", self.raw_size),
+                    });
+                }
+                Ok(total)
+            }
+        }
+    }
+
     /// Opens a bounded-memory `std::io::Read` stream over the archived file (supports both WholeBlob and Chunked).
     pub fn open_stream_reader(&self) -> VaultResult<ArchivedStreamReader> {
         match &self.backend {
@@ -403,6 +611,88 @@ pub fn open_archived_file(
 /// Checks whether an archived file is physically readable from CAS (independent of workspace disk).
 pub fn is_archived_file_available(db: &VaultDb, cas: &CasStore, file_hash: &str) -> bool {
     open_archived_file(db, cas, file_hash).is_ok()
+}
+
+fn stream_chunk_into_hasher(
+    slice: &ResolvedChunkSlice,
+    hasher: &mut blake3::Hasher,
+    scratch: &mut VerifyScratch,
+) -> VaultResult<u64> {
+    let mut file = File::open(&slice.path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            VaultError::BlobMissing {
+                hash: slice.chunk_hash.clone(),
+                path: slice.path.clone(),
+            }
+        } else {
+            VaultError::Io(err)
+        }
+    })?;
+
+    match slice.codec {
+        CompressionKind::None => {
+            let mut written: u64 = 0;
+            loop {
+                let n = file.read(&mut scratch.io_buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&scratch.io_buf[..n]);
+                written += n as u64;
+            }
+            Ok(written)
+        }
+        CompressionKind::Zstd => {
+            // Fast path: reuse worker's ZSTD_DCtx & chunk_buf for standard chunks (<= 16 MiB)
+            if slice.raw_size <= MAX_BULK_CHUNK_BYTES {
+                if let Some(ref mut decomp) = scratch.zstd_decompressor {
+                    scratch.compressed_buf.clear();
+                    file.read_to_end(&mut scratch.compressed_buf)?;
+                    let expected_len = slice.raw_size as usize;
+                    if scratch.chunk_buf.len() < expected_len {
+                        scratch.chunk_buf.resize(expected_len, 0);
+                    }
+                    if let Ok(decoded_len) = decomp.decompress_to_buffer(
+                        &scratch.compressed_buf,
+                        &mut scratch.chunk_buf[..expected_len],
+                    ) {
+                        if decoded_len == expected_len {
+                            hasher.update(&scratch.chunk_buf[..decoded_len]);
+                            return Ok(decoded_len as u64);
+                        }
+                    }
+                    // Multi-frame Zstd or size mismatch: fall back to streaming decoder over in-memory bytes
+                    let mut dec = zstd::stream::read::Decoder::new(&scratch.compressed_buf[..])?;
+                    let mut written: u64 = 0;
+                    loop {
+                        let n = dec.read(&mut scratch.io_buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&scratch.io_buf[..n]);
+                        written += n as u64;
+                    }
+                    return Ok(written);
+                }
+            }
+
+            // Large chunk fallback: bounded-RAM streaming decoder
+            let mut dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(
+                VERIFY_IO_BUF_SIZE,
+                file,
+            ))?;
+            let mut written: u64 = 0;
+            loop {
+                let n = dec.read(&mut scratch.io_buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&scratch.io_buf[..n]);
+                written += n as u64;
+            }
+            Ok(written)
+        }
+    }
 }
 
 fn read_and_verify_chunk_slice(slice: &ResolvedChunkSlice) -> VaultResult<Vec<u8>> {

@@ -344,6 +344,7 @@ export interface CapabilitiesV2 {
   supportsBlendAssembly?: boolean;
   supportsReferences?: boolean;
   supportsHistoryPrune?: boolean;
+  supportsCommitVerify?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;

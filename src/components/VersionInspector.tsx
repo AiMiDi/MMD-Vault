@@ -50,6 +50,7 @@ import {
   shortHash,
 } from '../utils/format';
 import { BranchGraph } from './BranchGraph';
+import { ModelPreviewLightbox } from './ModelPreviewLightbox';
 
 interface VersionInspectorProps {
   onClose?: () => void;
@@ -176,14 +177,14 @@ export function VersionInspector({
   const [savingCategories, setSavingCategories] = useState(false);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [previewSlot, setPreviewSlot] = useState<0 | 1>(0);
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const fileInputSlot0Ref = useRef<HTMLInputElement | null>(null);
   const fileInputSlot1Ref = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setFailedUrl(null);
     setPreviewSlot(coverChoice === 1 ? 1 : 0);
-    setLightboxUrl(null);
+    setLightboxOpen(false);
     setCopiedHeaderRef(false);
     setCopiedCommitId(null);
   }, [variant?.id, coverChoice]);
@@ -205,6 +206,18 @@ export function VersionInspector({
   const slot0Url = buildRawFileUrl(slot0Raw);
   const slot1Url = buildRawFileUrl(slot1Raw);
   const activePreviewUrl = previewSlot === 0 ? slot0Url : slot1Url;
+  const lightboxImages = useMemo(
+    () =>
+      [slot0Url, slot1Url].filter(
+        (u): u is string => Boolean(u) && u !== failedUrl,
+      ),
+    [slot0Url, slot1Url, failedUrl],
+  );
+  const lightboxInitialIndex = useMemo(() => {
+    if (!activePreviewUrl) return 0;
+    const idx = lightboxImages.indexOf(activePreviewUrl);
+    return idx >= 0 ? idx : 0;
+  }, [lightboxImages, activePreviewUrl]);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     blend: true,
     pmx: true,
@@ -478,12 +491,14 @@ export function VersionInspector({
                   src={activePreviewUrl}
                   onError={() => setFailedUrl(activePreviewUrl)}
                   alt={`${variant.name} 预览图 ${previewSlot + 1}`}
-                  onClick={() => setLightboxUrl(activePreviewUrl)}
+                  title="点击或双击查看大图"
+                  onClick={() => setLightboxOpen(true)}
+                  onDoubleClick={() => setLightboxOpen(true)}
                   className="w-full h-full object-contain cursor-zoom-in hover:scale-[1.02] transition-transform duration-200"
                 />
                 <button
                   type="button"
-                  onClick={() => setLightboxUrl(activePreviewUrl)}
+                  onClick={() => setLightboxOpen(true)}
                   title="放大查看预览图"
                   aria-label="放大查看预览图"
                   className="absolute top-2 right-2 p-1 rounded-md bg-[#0D1016]/80 hover:bg-[#1E2A40] border border-white/15 text-[#DCE5F5] cursor-pointer"
@@ -616,33 +631,14 @@ export function VersionInspector({
         </div>
 
         {/* Fullscreen Lightbox for Preview Image */}
-        {lightboxUrl && (
-          <div
-            role="dialog"
-            aria-label="预览图大图查看"
-            onClick={() => setLightboxUrl(null)}
-            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-6"
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="relative max-w-4xl max-h-[88vh] flex flex-col items-center gap-2"
-            >
-              <button
-                type="button"
-                onClick={() => setLightboxUrl(null)}
-                aria-label="关闭大图预览"
-                className="absolute -top-3 -right-3 w-8 h-8 rounded-full bg-[#181D27] hover:bg-[#262E3E] border border-white/15 text-white flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-              <img
-                src={lightboxUrl}
-                alt={`${variant.name} 大图预览`}
-                className="max-w-full max-h-[82vh] rounded-xl border border-white/15 object-contain shadow-2xl"
-              />
-            </div>
-          </div>
-        )}
+        <ModelPreviewLightbox
+          open={lightboxOpen && lightboxImages.length > 0}
+          title={variant.name}
+          subtitle={`${variant.characterName} / ${variant.skinName}`}
+          images={lightboxImages}
+          initialIndex={lightboxInitialIndex}
+          onClose={() => setLightboxOpen(false)}
+        />
 
         {/* Custom Groups & Asset Type Row (#109) */}
         <div className="space-y-1.5">

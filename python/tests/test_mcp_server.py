@@ -1024,6 +1024,62 @@ def _start_mock_api_server() -> Tuple[ThreadingHTTPServer, _MockApiState, str]:
                 )
                 return
 
+            if method == "POST" and route_path.startswith("/api/v2/commits/") and route_path.endswith("/verify"):
+                cid = urllib.parse.unquote(route_path[len("/api/v2/commits/") : -len("/verify")])
+                mode = str((body or {}).get("mode") or "full").strip().lower()
+                is_full = mode != "fast"
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "hashVerified": is_full,
+                        "mode": "full" if is_full else "fast",
+                        "commitId": cid,
+                        "variantId": "var-1",
+                        "versionLabel": "v2",
+                        "branchName": "main",
+                        "parents": ["c-1"],
+                        "message": "server-side verify test",
+                        "manifestDigest": ("a" * 64) if is_full else None,
+                        "totalFiles": 2,
+                        "verifiedFiles": 2,
+                        "missingFiles": 0,
+                        "corruptedFiles": 0,
+                        "uniqueObjectsChecked": 2,
+                        "deduplicatedReadsSkipped": 0,
+                        "totalBytesVerified": 4096,
+                        "concurrency": int((body or {}).get("concurrency") or 2),
+                        "elapsedMs": 12,
+                        "files": [
+                            {
+                                "fileId": "f-1",
+                                "relPath": "PMX/model.pmx",
+                                "role": "pmx",
+                                "expectedBlake3": "1" * 64,
+                                "actualBlake3": ("1" * 64) if is_full else None,
+                                "rawSize": 3072,
+                                "verifiedSize": 3072,
+                                "layoutKind": "chunked",
+                                "status": "ok",
+                                "error": None,
+                            },
+                            {
+                                "fileId": "f-2",
+                                "relPath": "PMX/tex/face.png",
+                                "role": "texture",
+                                "expectedBlake3": "2" * 64,
+                                "actualBlake3": ("2" * 64) if is_full else None,
+                                "rawSize": 1024,
+                                "verifiedSize": 1024,
+                                "layoutKind": "wholeBlob",
+                                "status": "ok",
+                                "error": None,
+                            },
+                        ],
+                    },
+                )
+                return
+
             if method == "POST" and route_path == "/api/v2/references":
                 state.ref_seq += 1
                 aid = f"ref-{state.ref_seq}"
@@ -1309,6 +1365,7 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "get_workspace_status",
         "submit_workspace_changes",
         "get_storage_stats",
+        "verify_commit_integrity",
         "check_mmd_compatibility",
         "index_parts",
         "search_parts",
@@ -1334,7 +1391,7 @@ def test_mcp_initialize_and_tools_list(mock_api):
         "run_vault_gc",
         "resolve_ai_ref",
     }
-    assert len(tools) == 41
+    assert len(tools) == 42
 
 
 def test_mcp_all_seven_tools_dispatch_to_http_api(mock_api):
@@ -1473,7 +1530,7 @@ def test_mcp_stdio_both_jsonl_and_content_length_framing(mock_api):
     lines = [ln for ln in jsonl_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2
     assert json.loads(lines[0])["id"] == 1
-    assert len(json.loads(lines[1])["result"]["tools"]) == 41
+    assert len(json.loads(lines[1])["result"]["tools"]) == 42
 
     # 2. Content-Length framed JSON-RPC
     msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -2832,3 +2889,55 @@ def test_mcp_history_prune_gc_and_ai_ref_resolution(mock_api):
     assert meta["assetId"] == "ref-1"
     assert meta["fileId"] == "rf-1"
     assert ("POST", "/api/v2/refs/resolve") in [(m, p) for m, p, _ in state.requests]
+
+
+def test_mcp_and_cli_verify_commit_integrity(mock_api, capsys):
+    url, state = mock_api
+    mcp = ModelVaultMcpServer(ModelVaultApiClient(base_url=url))
+
+    resp = mcp.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 910,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_commit_integrity",
+                "arguments": {"commitId": "c-nas-2", "mode": "full", "concurrency": 2},
+            },
+        }
+    )
+    assert resp is not None
+    assert resp["result"]["isError"] is False
+    data = json.loads(resp["result"]["content"][0]["text"])
+    assert data["ok"] is True
+    assert data["hashVerified"] is True
+    assert data["manifestDigest"] == "a" * 64
+    assert ("POST", "/api/v2/commits/c-nas-2/verify") in [(m, p) for m, p, _ in state.requests]
+
+    # mvault.py verify-commit with --compare-local against the mock server
+    mvault_path = Path(__file__).resolve().parents[2].parent / ".agents" / "skills" / "model-vault" / "scripts" / "mvault.py"
+    if mvault_path.is_file():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("mvault_verify_test", str(mvault_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rc = mod.main(
+            [
+                "--url",
+                url,
+                "--json",
+                "verify-commit",
+                "c-nas-2",
+                "--compare-local",
+                "c-local-2",
+                "--local-url",
+                url,
+            ]
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True
+        assert out["comparison"]["matched"] is True
+        assert out["comparison"]["digestMatched"] is True

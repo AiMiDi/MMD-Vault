@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub use archive_reader::{
     is_archived_file_available, open_archived_file, ArchivedFileHandle, ArchivedStreamReader,
-    ResolvedChunkSlice,
+    ResolvedChunkSlice, VerifyScratch,
 };
 pub use auth::{
     constant_time_eq, AuthAdminRecord, AuthApiTokenRecord, AuthSessionRecord,
@@ -33,8 +33,9 @@ pub use v2_engine::{
     stage_commit_v2_files, CommitEntrySource, StagedCommitV2File, SynthesizedCommitEntry,
 };
 pub use versioning::{
-    collect_directory_files, execute_verify_targets, normalize_rel_path, snapshot_verify_targets,
-    stage_version_files, StagedVersionFile, VerifyTarget, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
+    collect_directory_files, execute_commit_verify, execute_verify_targets, normalize_rel_path,
+    snapshot_commit_verify_targets, snapshot_verify_targets, stage_version_files, verify_commit,
+    CommitVerifySnapshot, StagedVersionFile, VerifyTarget, DEFAULT_BRANCH, SAFETY_BACKUP_BRANCH,
 };
 pub use workspace::{
     BindOrFetchInput, CreateShelfInput, PlanWorkspaceActionInput, RemoteVerificationContext,
@@ -141,6 +142,24 @@ impl VaultEngine {
 
     pub fn snapshot_verify_targets(&self) -> VaultResult<Vec<VerifyTarget>> {
         versioning::snapshot_verify_targets(&self.db)
+    }
+
+    pub fn snapshot_commit_verify_targets(
+        &self,
+        commit_id: &str,
+        only_paths: Option<&[String]>,
+    ) -> VaultResult<CommitVerifySnapshot> {
+        versioning::snapshot_commit_verify_targets(&self.db, commit_id, only_paths)
+    }
+
+    pub fn verify_commit(
+        &self,
+        commit_id: &str,
+        mode: CommitVerifyMode,
+        only_paths: Option<&[String]>,
+        concurrency: Option<usize>,
+    ) -> VaultResult<CommitVerifyReport> {
+        versioning::verify_commit(&self.db, &self.cas, commit_id, mode, only_paths, concurrency)
     }
 
     pub fn garbage_collect(&self) -> VaultResult<GcReport> {
@@ -2635,5 +2654,138 @@ mod tests {
             .unwrap();
         let (resolved_id, _) = engine.db().resolve_asset_by_id_or_prefix("ref_a").unwrap();
         assert_eq!(resolved_id, "ref_a_0001");
+    }
+
+    #[test]
+    fn verify_commit_deduplicates_hashes_chunked_single_pass_and_detects_corruption() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(work_dir.join("tex")).unwrap();
+
+        // 1. Large pseudo-random compressible PMX (> 1.5 MiB) -> triggers M3 FastCDC+Zstd chunked layout
+        let mut big_pmx = Vec::with_capacity(1_500_000);
+        let mut lcg: u64 = 0x1234_5678_9abc_def0;
+        for i in 0..1_500_000usize {
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
+            big_pmx.push(((lcg >> 56) as u8 & 0x3F) ^ ((i % 29) as u8));
+        }
+        fs::write(work_dir.join("model.pmx"), &big_pmx).unwrap();
+
+        // 2. Two identical textures -> should trigger within-commit unique-hash deduplication
+        let tex_bytes = b"\x89PNG\r\n\x1a\nIDENTICAL_TEXTURE_PAYLOAD_001122334455";
+        fs::write(work_dir.join("tex/a.png"), tex_bytes).unwrap();
+        fs::write(work_dir.join("tex/b.png"), tex_bytes).unwrap();
+
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let ch = engine.db().upsert_character("大凤", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "素体", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "大凤素体",
+                &work_dir.to_string_lossy(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let files = collect_directory_files(&work_dir).unwrap();
+        let created = engine
+            .create_commit_v2(CreateCommitV2Input {
+                asset_id: var.id.clone(),
+                branch_name: "main".to_string(),
+                expected_head_id: Some(String::new()),
+                idempotency_key: None,
+                version_label: Some("v1".to_string()),
+                message: "初版归档".to_string(),
+                is_release: true,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files,
+            })
+            .unwrap();
+        let v1_id = created.commit.id;
+
+        // Full verification with 2 worker threads
+        let full = engine
+            .verify_commit(&v1_id, CommitVerifyMode::Full, None, Some(2))
+            .unwrap();
+        assert!(full.ok, "full commit verify must pass: {:?}", full);
+        assert!(full.hash_verified);
+        assert_eq!(full.total_files, 3);
+        assert_eq!(full.verified_files, 3);
+        assert_eq!(full.missing_files, 0);
+        assert_eq!(full.corrupted_files, 0);
+        assert_eq!(full.unique_objects_checked, 2, "identical PNGs must be verified once");
+        assert_eq!(full.deduplicated_reads_skipped, 1);
+        assert!(full.manifest_digest.is_some());
+        assert_eq!(full.files.len(), 3);
+
+        let pmx_entry = full
+            .files
+            .iter()
+            .find(|f| f.rel_path == "model.pmx")
+            .expect("model.pmx entry");
+        assert_eq!(pmx_entry.layout_kind, LayoutKind::Chunked);
+        assert_eq!(
+            pmx_entry.actual_blake3.as_deref(),
+            Some(pmx_entry.expected_blake3.as_str())
+        );
+
+        // Fast mode skips decompression and must explicitly report hash_verified = false
+        let fast = engine
+            .verify_commit(&v1_id, CommitVerifyMode::Fast, None, Some(2))
+            .unwrap();
+        assert!(fast.ok);
+        assert!(!fast.hash_verified);
+        assert!(fast.manifest_digest.is_none());
+        assert!(fast.files.iter().all(|f| f.actual_blake3.is_none()));
+
+        // only_paths filter verifies only requested subset
+        let subset = engine
+            .verify_commit(
+                &v1_id,
+                CommitVerifyMode::Full,
+                Some(&["tex/a.png".to_string()]),
+                None,
+            )
+            .unwrap();
+        assert!(subset.ok);
+        assert_eq!(subset.total_files, 1);
+        assert_eq!(subset.files[0].rel_path, "tex/a.png");
+
+        // Corrupt one chunk of model.pmx on disk -> Full verification must catch it & report corrupted
+        let chunks = engine.db().list_file_chunks(&pmx_entry.expected_blake3).unwrap();
+        assert!(!chunks.is_empty());
+        let (chunk_path, _, _) = engine
+            .cas()
+            .locate_existing_chunk(&chunks[0].chunk_hash)
+            .unwrap()
+            .expect("chunk file on disk");
+        let mut raw_chunk = fs::read(&chunk_path).unwrap();
+        raw_chunk[0] ^= 0xFF;
+        fs::write(&chunk_path, &raw_chunk).unwrap();
+
+        let corrupted = engine
+            .verify_commit(&v1_id, CommitVerifyMode::Full, None, Some(2))
+            .unwrap();
+        assert!(!corrupted.ok);
+        assert!(!corrupted.hash_verified);
+        assert!(corrupted.manifest_digest.is_none());
+        assert_eq!(corrupted.corrupted_files, 1);
+        let bad_pmx = corrupted
+            .files
+            .iter()
+            .find(|f| f.rel_path == "model.pmx")
+            .unwrap();
+        assert_eq!(bad_pmx.status, CommitVerifyFileStatus::Corrupted);
+        assert!(bad_pmx.error.is_some());
     }
 }
