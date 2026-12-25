@@ -1,9 +1,12 @@
 use crate::api_types::MarkShadowSyncedRequest;
-use crate::python_bridge::{parse_consistency_report, run_python_assemble_blend};
+use crate::python_bridge::{
+    parse_assemble_prune_summary, parse_consistency_report, run_python_assemble_blend,
+};
 use crate::service::ApiError;
 use crate::v2_assemblies::{
     assemble_pmx_from_slot_docs_with_recipe, blender_available_on_host,
-    build_effective_blender_recipe, check_exact_restore_eligible, collect_slot_textures,
+    build_effective_blender_recipe, check_exact_restore_eligible, collect_merged_author_doc_files,
+    collect_slot_textures, effective_include_doc_files,
     extract_slot_override_from_params_and_recipe, load_pmx_exact_restore_manifest,
     resolve_assembly_v2, resolve_strip_base_materials_for_doc, sanitize_zip_segment,
     validate_and_resolve_hooks_dir, validate_recipe_hooks_only,
@@ -22,11 +25,11 @@ use std::path::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    v2_engine::build_commit_graph_node, AppSettings, AssemblyConsistencyReport,
-    AssemblyRecipeV1, AssemblySlotRecord, BranchComposeMode, BranchCompositionRecord,
-    BranchCompositionSlotInput, BranchCompositionSlotRecord, BranchCompositionSlotSummary,
-    BranchCompositionSummary, BranchDriftStatus, BranchRole, BranchSlotSourceKind,
-    BranchSlotTrackingMode, BranchSyncConflictItem, BranchSyncFileChange,
+    is_author_doc_rel_path, v2_engine::build_commit_graph_node, AppSettings,
+    AssemblyConsistencyReport, AssemblyRecipeV1, AssemblySlotRecord, BranchComposeMode,
+    BranchCompositionRecord, BranchCompositionSlotInput, BranchCompositionSlotRecord,
+    BranchCompositionSlotSummary, BranchCompositionSummary, BranchDriftStatus, BranchRole,
+    BranchSlotSourceKind, BranchSlotTrackingMode, BranchSyncConflictItem, BranchSyncFileChange,
     BranchSyncPreviewResponse, BranchSyncResult, CommitEntrySource, DependencyRecord,
     DependentBranchSummary, FileRole, PmxQuickStats, PropagateSyncItemOutcome,
     PropagateSyncResponse, RefKind, SlotAssemblyOverride, SynthesizedCommitEntry,
@@ -140,6 +143,8 @@ pub struct BranchSyncResultHttpResponse {
     pub fallback_reason: Option<String>,
     #[serde(default)]
     pub preserved_extra_assets: Vec<String>,
+    #[serde(default)]
+    pub preserved_doc_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency_report: Option<AssemblyConsistencyReport>,
 }
@@ -155,6 +160,7 @@ impl BranchSyncResultHttpResponse {
             fallback_to_free_compose: false,
             fallback_reason: None,
             preserved_extra_assets: Vec::new(),
+            preserved_doc_files: Vec::new(),
             consistency_report: None,
         }
     }
@@ -577,6 +583,8 @@ fn build_sync_context(
                                         version_label: current_head_label.clone(),
                                         character_name: asset.character_name.clone(),
                                         level: Some("L2".to_string()),
+                                        occurrence_id: None,
+                                        part_asset_id: None,
                                         parameters: None,
                                     });
                                 }
@@ -726,6 +734,8 @@ fn build_sync_context(
                         version_label: base_head_label.clone(),
                         character_name: None,
                         level: None,
+                        occurrence_id: None,
+                        part_asset_id: None,
                         parameters: None,
                     });
                     resolve_slots.extend(slot_pmx_inputs.clone());
@@ -767,6 +777,8 @@ fn build_sync_context(
                         version_label: base_head_label.clone(),
                         character_name: None,
                         level: None,
+                        occurrence_id: None,
+                        part_asset_id: None,
                         parameters: None,
                     });
                     resolve_slots.extend(slot_pmx_inputs.clone());
@@ -1679,6 +1691,8 @@ fn execute_branch_sync_inner(
     let mut fallback_to_free_compose = false;
     let mut fallback_reason: Option<String> = None;
     let mut preserved_extra_assets: Vec<String> = Vec::new();
+    let mut preserved_doc_files: Vec<String> = Vec::new();
+    let mut prune_summary_json: Option<Value> = None;
     let mut consistency_report: Option<AssemblyConsistencyReport> = None;
 
     let enabled_part_slots: Vec<&ResolvedSlot> = ctx
@@ -1886,6 +1900,7 @@ fn execute_branch_sync_inner(
                     fallback_to_free_compose,
                     fallback_reason,
                     preserved_extra_assets,
+                    preserved_doc_files,
                     consistency_report: None,
                 });
             }
@@ -1896,10 +1911,17 @@ fn execute_branch_sync_inner(
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .filter(|s| !s.is_empty() && s != ".")
                 .unwrap_or_default();
+            let include_doc_files = effective_include_doc_files(ctx.effective_recipe.as_ref());
 
-            // Copy non-PMX files from new base zero-copy
+            // Copy non-PMX files from new base zero-copy (skip author docs when explicitly disabled)
             for vf in ctx.new_base_map.values() {
                 if vf.role != FileRole::Pmx {
+                    if !include_doc_files
+                        && !matches!(vf.role, FileRole::Blend | FileRole::Texture)
+                        && is_author_doc_rel_path(&vf.rel_path)
+                    {
+                        continue;
+                    }
                     upsert_entry_ci(
                         &mut entry_map,
                         SynthesizedCommitEntry {
@@ -1956,12 +1978,14 @@ fn execute_branch_sync_inner(
                 record_generated(prefix_pmx_parent(&pmx_parent, p));
             }
 
-            // Also include non-PMX / non-texture helper files from part slots (excluding slot manifests)
+            // Also include non-PMX / non-texture helper files from part slots
+            // (author docs are handled below by the collision-aware bundler).
             for rs in &enabled_part_slots {
                 for vf in &rs.files {
                     if vf.role == FileRole::Pmx
                         || vf.role == FileRole::Texture
                         || is_slot_internal_manifest(&vf.rel_path)
+                        || is_author_doc_rel_path(&vf.rel_path)
                     {
                         continue;
                     }
@@ -1977,6 +2001,75 @@ fn execute_branch_sync_inner(
                                 },
                             },
                         );
+                    }
+                }
+            }
+
+            // Bundle author doc files zero-copy with deterministic collision handling
+            if include_doc_files {
+                let base_single_model =
+                    base_files.iter().filter(|f| f.role == FileRole::Pmx).count() <= 1;
+                let mut slot_doc_meta: Vec<(String, &[VersionFile], String, bool)> = Vec::new();
+                for rs in &enabled_part_slots {
+                    let s_parent = select_primary_pmx(&rs.files)
+                        .and_then(|p| Path::new(&p.rel_path).parent())
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty() && s != ".")
+                        .unwrap_or_default();
+                    let s_single = rs.files.iter().filter(|f| f.role == FileRole::Pmx).count() <= 1;
+                    slot_doc_meta.push((
+                        rs.record.slot.clone(),
+                        rs.files.as_slice(),
+                        s_parent,
+                        s_single,
+                    ));
+                }
+                let slot_refs: Vec<(&str, &[VersionFile], &str, bool)> = slot_doc_meta
+                    .iter()
+                    .map(|(k, fs, p, single)| (k.as_str(), *fs, p.as_str(), *single))
+                    .collect();
+                let mut reserved_ci: HashSet<String> = entry_map
+                    .keys()
+                    .filter(|k| !is_author_doc_rel_path(k))
+                    .map(|k| norm_rel_ci(k))
+                    .collect();
+                reserved_ci.insert(norm_rel_ci(&base_pmx_vf.rel_path));
+                let merged_docs = collect_merged_author_doc_files(
+                    &base_files,
+                    &pmx_parent,
+                    base_single_model,
+                    &slot_refs,
+                    &reserved_ci,
+                );
+                for (doc_rel, doc_vf) in merged_docs {
+                    let target_rel = prefix_pmx_parent(&pmx_parent, &doc_rel);
+                    let existing_rel = entry_map
+                        .iter()
+                        .find(|(k, e)| {
+                            (norm_rel_ci(k) == norm_rel_ci(&target_rel)
+                                || norm_rel_ci(k) == norm_rel_ci(&doc_rel))
+                                && matches!(
+                                    &e.source,
+                                    CommitEntrySource::ExistingHash { blake3_hash, .. }
+                                        if blake3_hash == &doc_vf.blake3_hash
+                                )
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(actual_rel) = existing_rel {
+                        preserved_doc_files.push(actual_rel);
+                    } else {
+                        upsert_entry_ci(
+                            &mut entry_map,
+                            SynthesizedCommitEntry {
+                                rel_path: target_rel.clone(),
+                                role: FileRole::Other,
+                                source: CommitEntrySource::ExistingHash {
+                                    blake3_hash: doc_vf.blake3_hash.clone(),
+                                    raw_size: doc_vf.raw_size,
+                                },
+                            },
+                        );
+                        preserved_doc_files.push(target_rel);
                     }
                 }
             }
@@ -2048,6 +2141,11 @@ fn execute_branch_sync_inner(
             )?;
             let (eff_recipe, hide_base_objects, policy_str, preserve_physics) =
                 build_effective_blender_recipe(ctx.effective_recipe.as_ref(), &slot_overrides);
+            let (prune_unused_bones, prune_orphan_physics_helpers) = eff_recipe
+                .blender
+                .as_ref()
+                .map(|b| (b.prune_unused_bones, b.prune_orphan_physics_helpers))
+                .unwrap_or((false, None));
             let recipe_path = tmp.path().join("recipe.json");
             let recipe_bytes = serde_json::to_vec_pretty(&eff_recipe)
                 .map_err(|e| ApiError::internal(format!("Serialize recipe.json failed: {e}")))?;
@@ -2065,8 +2163,12 @@ fn execute_branch_sync_inner(
                 hooks_dir_opt.as_deref(),
                 Some(&policy_str),
                 preserve_physics,
+                prune_unused_bones,
+                prune_orphan_physics_helpers,
             )
             .map_err(ApiError::bad_request)?;
+            let prune_summary = parse_assemble_prune_summary(&py_res);
+            prune_summary_json = serde_json::to_value(&prune_summary).ok();
             consistency_report = py_res
                 .get("verification")
                 .and_then(|v| parse_consistency_report(v, &out_blend));
@@ -2109,14 +2211,27 @@ fn execute_branch_sync_inner(
                     fallback_to_free_compose: false,
                     fallback_reason: None,
                     preserved_extra_assets: Vec::new(),
+                    preserved_doc_files: Vec::new(),
                     consistency_report,
                 });
             }
             let assembled_bytes =
                 fs::read(&out_blend).map_err(|e| ApiError::internal(e.to_string()))?;
+            let include_doc_files = effective_include_doc_files(ctx.effective_recipe.as_ref());
+            let blend_parent = Path::new(&base_blend_vf.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty() && s != ".")
+                .unwrap_or_default();
 
             for vf in ctx.new_base_map.values() {
                 if vf.role != FileRole::Blend {
+                    if !include_doc_files
+                        && !matches!(vf.role, FileRole::Pmx | FileRole::Texture)
+                        && is_author_doc_rel_path(&vf.rel_path)
+                    {
+                        continue;
+                    }
                     entry_map.insert(
                         vf.rel_path.clone(),
                         SynthesizedCommitEntry {
@@ -2128,6 +2243,73 @@ fn execute_branch_sync_inner(
                             },
                         },
                     );
+                }
+            }
+            if include_doc_files {
+                let base_single_model =
+                    base_files.iter().filter(|f| f.role == FileRole::Blend).count() <= 1;
+                let mut slot_doc_meta: Vec<(String, &[VersionFile], String, bool)> = Vec::new();
+                for rs in &enabled_part_slots {
+                    let s_parent = select_primary_blend(&rs.files)
+                        .and_then(|p| Path::new(&p.rel_path).parent())
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty() && s != ".")
+                        .unwrap_or_default();
+                    let s_single = rs.files.iter().filter(|f| f.role == FileRole::Blend).count() <= 1;
+                    slot_doc_meta.push((
+                        rs.record.slot.clone(),
+                        rs.files.as_slice(),
+                        s_parent,
+                        s_single,
+                    ));
+                }
+                let slot_refs: Vec<(&str, &[VersionFile], &str, bool)> = slot_doc_meta
+                    .iter()
+                    .map(|(k, fs, p, single)| (k.as_str(), *fs, p.as_str(), *single))
+                    .collect();
+                let mut reserved_ci: HashSet<String> = entry_map
+                    .keys()
+                    .filter(|k| !is_author_doc_rel_path(k))
+                    .map(|k| norm_rel_ci(k))
+                    .collect();
+                reserved_ci.insert(norm_rel_ci(&base_blend_vf.rel_path));
+                let merged_docs = collect_merged_author_doc_files(
+                    &base_files,
+                    &blend_parent,
+                    base_single_model,
+                    &slot_refs,
+                    &reserved_ci,
+                );
+                for (doc_rel, doc_vf) in merged_docs {
+                    let target_rel = prefix_pmx_parent(&blend_parent, &doc_rel);
+                    let existing_rel = entry_map
+                        .iter()
+                        .find(|(k, e)| {
+                            (norm_rel_ci(k) == norm_rel_ci(&target_rel)
+                                || norm_rel_ci(k) == norm_rel_ci(&doc_rel))
+                                && matches!(
+                                    &e.source,
+                                    CommitEntrySource::ExistingHash { blake3_hash, .. }
+                                        if blake3_hash == &doc_vf.blake3_hash
+                                )
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(actual_rel) = existing_rel {
+                        preserved_doc_files.push(actual_rel);
+                    } else {
+                        upsert_entry_ci(
+                            &mut entry_map,
+                            SynthesizedCommitEntry {
+                                rel_path: target_rel.clone(),
+                                role: FileRole::Other,
+                                source: CommitEntrySource::ExistingHash {
+                                    blake3_hash: doc_vf.blake3_hash.clone(),
+                                    raw_size: doc_vf.raw_size,
+                                },
+                            },
+                        );
+                        preserved_doc_files.push(target_rel);
+                    }
                 }
             }
             generated_paths.push(base_blend_vf.rel_path.clone());
@@ -2279,6 +2461,8 @@ fn execute_branch_sync_inner(
         "fallbackToFreeCompose": fallback_to_free_compose,
         "fallbackReason": fallback_reason,
         "preservedExtraAssets": preserved_extra_assets,
+        "preservedDocFiles": preserved_doc_files,
+        "pruneSummary": prune_summary_json,
         "consistencyReport": consistency_report,
         "warnings": warnings,
         "syncedAt": Utc::now().to_rfc3339(),
@@ -2336,6 +2520,7 @@ fn execute_branch_sync_inner(
         fallback_to_free_compose,
         fallback_reason,
         preserved_extra_assets,
+        preserved_doc_files,
         consistency_report,
     })
 }

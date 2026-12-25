@@ -1266,3 +1266,526 @@ bpy.ops.wm.save_as_mainfile()
     # Source .blend files remain untouched
     assert (base.stat().st_mtime_ns, base.stat().st_size) == before_base
     assert (part.stat().st_mtime_ns, part.stat().st_size) == before_part
+
+
+# ---------------------------------------------------------------------------
+# Wave A tests: Gap 4.1 keywords, Gap 1.1 physics extract, Gap 1.2 merge/prune
+# ---------------------------------------------------------------------------
+
+
+def test_refined_slot_keywords_anchorage_regression():
+    rules = blender_part_script.load_slot_rules(None)
+    keys = [k for k, _ in rules]
+    assert keys.index("accessory") < keys.index("body")
+    assert keys.index("head") < keys.index("body")
+
+    # Body compounds & anatomy (must NOT fall into head due to bare "头")
+    for name in (
+        "AC_乳头",
+        "AC_肩头",
+        "AC_指头",
+        "AC_脚趾",
+        "AC_脚趾甲",
+        "AC_骨头",
+        "AC_锁骨",
+        "AC_躯干",
+        "AC_体毛",
+        "AC_局部结构",
+        "AC_腰",
+        "AC_臀",
+        "AC_背",
+        "AC_腹",
+    ):
+        slot, _ = blender_part_script._guess_slot(name, [], [], rules)
+        assert slot == "body", f"Expected 'body' for {name!r}, got {slot!r}"
+
+    # Head materials & compounds
+    for name in (
+        "AC_头部",
+        "AC_头模",
+        "AC_头皮",
+        "AC_头顶修补",
+        "AC_素头",
+        "AC_裸头",
+        "AC_头骨",
+        "AC_含泪",
+        "AC_泪痕",
+        "AC_潮红",
+        "AC_浅绯",
+        "AC_红晕",
+        "AC_頬",
+        "AC_まつげ",
+        "AC_まゆ",
+        "原头_脸",
+    ):
+        slot, _ = blender_part_script._guess_slot(name, [], [], rules)
+        assert slot == "head", f"Expected 'head' for {name!r}, got {slot!r}"
+
+    # Accessory must beat body's "腰"
+    for name in ("腰_金飾", "帯_腰封织网", "飾_胸针", "腰封_前"):
+        slot, _ = blender_part_script._guess_slot(name, [], [], rules)
+        assert slot == "accessory", f"Expected 'accessory' for {name!r}, got {slot!r}"
+
+
+def test_protected_core_bones_and_prune_recipe_cli_forwarding(tmp_path: Path):
+    assert len(blender_assemble_script.PROTECTED_CORE_BONES) > 30
+    for core_bone in (
+        "全ての親",
+        "センター",
+        "グルーブ",
+        "腰",
+        "下半身",
+        "上半身",
+        "上半身2",
+        "首",
+        "頭",
+        "両目",
+        "左目",
+        "右目",
+        "左肩",
+        "右腕",
+        "左腕捩",
+        "左ひじ",
+        "左手首",
+        "左足",
+        "右ひざ",
+        "左足首",
+        "左足先EX",
+        "左つま先",
+        "左足ＩＫ",
+        "右足IK",
+        "左親指１",
+        "右人指２",
+        "左中指３",
+        "右薬指１",
+        "左小指２",
+        "root",
+        "Hips",
+        "pelvis",
+        "spine.001",
+        "chest",
+        "neck",
+        "head",
+        "shoulder.L",
+        "upper_arm.R",
+        "forearm.L",
+        "hand.R",
+        "thigh.L",
+        "shin.R",
+        "foot.L",
+        "toe.R",
+    ):
+        assert blender_assemble_script.is_protected_core_bone(core_bone), f"Expected protected: {core_bone}"
+
+    for dynamic_bone in (
+        "TwinTail_L_01",
+        "TwinTail_R_02",
+        "LongHair_01",
+        "HairRoot",
+        "Head_Hair_01",
+        "頭髪_01",
+        "前髪_1",
+        "後髪_02",
+        "Skirt_0_0",
+        "Ribbon_L_1",
+    ):
+        assert not blender_assemble_script.is_protected_core_bone(dynamic_bone), f"Should NOT be protected: {dynamic_bone}"
+
+    # Recipe defaults & effectivePruneOrphanPhysics
+    r_default = blender_assemble_script.load_recipe_config(None)
+    assert r_default["pruneUnusedBones"] is False
+    assert r_default["pruneOrphanPhysicsHelpers"] is None
+    assert r_default["effectivePruneOrphanPhysics"] is False
+
+    r_hide = blender_assemble_script.load_recipe_config(None, cli_hide_base_objects="OldHair")
+    assert r_hide["pruneUnusedBones"] is False
+    assert r_hide["effectivePruneOrphanPhysics"] is True
+
+    r_hide_no_orphan = blender_assemble_script.load_recipe_config(
+        None,
+        cli_hide_base_objects="OldHair",
+        cli_prune_orphan_physics_helpers=False,
+    )
+    assert r_hide_no_orphan["effectivePruneOrphanPhysics"] is False
+
+    r_prune_bones = blender_assemble_script.load_recipe_config(None, cli_prune_unused_bones=True)
+    assert r_prune_bones["pruneUnusedBones"] is True
+    assert r_prune_bones["effectivePruneOrphanPhysics"] is True
+
+    # Command builder & CLI forwarding
+    src = tmp_path / "src.blend"
+    part = tmp_path / "part.blend"
+    out = tmp_path / "out.blend"
+
+    ext_cmd_default = build_extract_part_command("blender", src, part, objects=["Hair"])
+    assert "--no-physics-helpers" not in ext_cmd_default
+    ext_cmd_no_phys = build_extract_part_command(
+        "blender", src, part, objects=["Hair"], include_physics_helpers=False
+    )
+    assert "--no-physics-helpers" in ext_cmd_no_phys
+
+    asm_cmd = build_assemble_blend_command(
+        "blender",
+        src,
+        [part],
+        out,
+        prune_unused_bones=True,
+        prune_orphan_physics_helpers=False,
+    )
+    assert "--prune-unused-bones" in asm_cmd
+    assert "--no-prune-orphan-physics" in asm_cmd
+    assert "--prune-orphan-physics" not in asm_cmd
+
+    asm_cmd_true = build_assemble_blend_command(
+        "blender", src, [part], out, prune_orphan_physics_helpers=True
+    )
+    assert "--prune-orphan-physics" in asm_cmd_true
+
+    with patch("model_vault_worker.blend_assembly.extract_blend_part") as mock_ext:
+        mock_ext.return_value = {"ok": True}
+        assert (
+            cli.main(
+                [
+                    "extract-blend-part",
+                    "--blend",
+                    str(src),
+                    "--out",
+                    str(part),
+                    "--objects",
+                    "Hair",
+                    "--no-physics-helpers",
+                ]
+            )
+            == 0
+        )
+        assert mock_ext.call_args.kwargs["include_physics_helpers"] is False
+
+    with patch("model_vault_worker.blend_assembly.assemble_blend") as mock_asm:
+        mock_asm.return_value = {"ok": True}
+        assert (
+            cli.main(
+                [
+                    "assemble-blend",
+                    "--base",
+                    str(src),
+                    "--part",
+                    str(part),
+                    "--out",
+                    str(out),
+                    "--prune-unused-bones",
+                    "--prune-orphan-physics",
+                ]
+            )
+            == 0
+        )
+        assert mock_asm.call_args.kwargs["prune_unused_bones"] is True
+        assert mock_asm.call_args.kwargs["prune_orphan_physics_helpers"] is True
+
+
+def test_real_blender_physics_extract_merge_dedup_and_prune(tmp_path: Path):
+    exe = find_blender_executable()
+    if not exe:
+        pytest.skip("Blender required")
+
+    def run_bl(code: str, *files: Path) -> None:
+        subprocess.run(
+            [
+                exe,
+                "-b",
+                "--factory-startup",
+                "--disable-autoexec",
+                *map(str, files),
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                code,
+            ],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            timeout=90,
+        )
+
+    # Build base.blend (core + TwinTail bones/RBs/Joints + driver on pruned bone + Head_RB collider)
+    # and source_hair.blend (core + LongHair bones/RBs/Joints attached to Head_RB + unrelated Earring physics)
+    run_bl(
+        """
+import bpy, os
+from mathutils import Vector
+
+def make_core_rig(name):
+    bpy.ops.object.armature_add(location=(0, 0, 0))
+    rig = bpy.context.object
+    rig.name = name
+    bpy.ops.object.mode_set(mode='EDIT')
+    ebs = rig.data.edit_bones
+    ebs[0].name = '全ての親'
+    ebs[0].head = Vector((0, 0, 0))
+    ebs[0].tail = Vector((0, 0, 0.2))
+    center = ebs.new('センター')
+    center.head = Vector((0, 0, 0.2))
+    center.tail = Vector((0, 0, 0.8))
+    center.parent = ebs['全ての親']
+    upper = ebs.new('上半身')
+    upper.head = Vector((0, 0, 0.8))
+    upper.tail = Vector((0, 0, 1.4))
+    upper.parent = center
+    neck = ebs.new('首')
+    neck.head = Vector((0, 0, 1.4))
+    neck.tail = Vector((0, 0, 1.55))
+    neck.parent = upper
+    head = ebs.new('頭')
+    head.head = Vector((0, 0, 1.55))
+    head.tail = Vector((0, 0, 1.85))
+    head.parent = neck
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return rig
+
+def make_empty(name, parent=None):
+    e = bpy.data.objects.new(name, None)
+    bpy.context.scene.collection.objects.link(e)
+    if parent is not None:
+        e.parent = parent
+    return e
+
+def make_rb(name, bone_name, loc, container, kinematic=False):
+    bpy.ops.mesh.primitive_cube_add(size=0.1, location=loc)
+    obj = bpy.context.object
+    obj.name = name
+    bpy.ops.rigidbody.object_add()
+    obj.rigid_body.type = 'PASSIVE' if kinematic else 'ACTIVE'
+    obj['mmd_type'] = 'RIGID_BODY'
+    obj['mmd_rigid'] = {'bone': bone_name, 'type': 0 if kinematic else 1}
+    obj.parent = container
+    return obj
+
+def make_joint(name, o1, o2, loc, container):
+    e = bpy.data.objects.new(name, None)
+    e.location = loc
+    bpy.context.scene.collection.objects.link(e)
+    bpy.context.view_layer.objects.active = e
+    bpy.ops.rigidbody.constraint_add(type='GENERIC_SPRING')
+    e.rigid_body_constraint.object1 = o1
+    e.rigid_body_constraint.object2 = o2
+    e['mmd_type'] = 'JOINT'
+    e.parent = container
+    return e
+
+# --- base.blend ---
+bpy.ops.wm.read_factory_settings(use_empty=True)
+rig = make_core_rig('CharRig')
+bpy.ops.object.mode_set(mode='EDIT')
+ebs = rig.data.edit_bones
+tt1 = ebs.new('TwinTail_L_01')
+tt1.head = Vector((0.2, 0.0, 1.75))
+tt1.tail = Vector((0.3, 0.0, 1.45))
+tt1.parent = ebs['頭']
+tt2 = ebs.new('TwinTail_L_02')
+tt2.head = Vector((0.3, 0.0, 1.45))
+tt2.tail = Vector((0.35, 0.0, 1.15))
+tt2.parent = tt1
+bpy.ops.object.mode_set(mode='OBJECT')
+
+# Add a driver on CharRig targeting/owned by TwinTail_L_02 so pruning must drop it cleanly
+drv = rig.pose.bones['TwinTail_L_02'].driver_add('rotation_euler', 0).driver
+drv.type = 'AVERAGE'
+dv = drv.variables.new()
+dv.type = 'TRANSFORMS'
+dv.targets[0].id = rig
+dv.targets[0].bone_target = 'TwinTail_L_01'
+
+bpy.ops.mesh.primitive_cube_add(size=0.6, location=(0, 0, 1.1))
+body = bpy.context.object
+body.name = 'BodyMesh'
+body.parent = rig
+body.modifiers.new('Armature', 'ARMATURE').object = rig
+bvg = body.vertex_groups.new(name='上半身')
+bvg.add([v.index for v in body.data.vertices], 1.0, 'REPLACE')
+
+bpy.ops.mesh.primitive_plane_add(size=0.3, location=(0.25, 0, 1.45))
+old_tt = bpy.context.object
+old_tt.name = 'OldTwinTailMesh'
+old_tt.parent = rig
+old_tt.modifiers.new('Armature', 'ARMATURE').object = rig
+tvg1 = old_tt.vertex_groups.new(name='TwinTail_L_01')
+tvg1.add([0, 1], 1.0, 'REPLACE')
+tvg2 = old_tt.vertex_groups.new(name='TwinTail_L_02')
+tvg2.add([2, 3], 1.0, 'REPLACE')
+
+rb_col = make_empty('rigidbodies')
+j_col = make_empty('joints')
+head_rb = make_rb('Head_RB', '頭', (0, 0, 1.7), rb_col, kinematic=True)
+tt_rb = make_rb('TwinTail_RB_01', 'TwinTail_L_01', (0.25, 0, 1.55), rb_col, kinematic=False)
+make_joint('TwinTail_J_01', head_rb, tt_rb, (0.2, 0, 1.7), j_col)
+
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath('base.blend'), copy=True)
+
+# --- source_hair.blend ---
+bpy.ops.wm.read_factory_settings(use_empty=True)
+srig = make_core_rig('CharRig')
+bpy.ops.object.mode_set(mode='EDIT')
+ebs = srig.data.edit_bones
+lh1 = ebs.new('LongHair_01')
+lh1.head = Vector((0, 0.15, 1.75))
+lh1.tail = Vector((0, 0.2, 1.4))
+lh1.parent = ebs['頭']
+lh2 = ebs.new('LongHair_02')
+lh2.head = Vector((0, 0.2, 1.4))
+lh2.tail = Vector((0, 0.25, 1.05))
+lh2.parent = lh1
+ear_b = ebs.new('Earring_L')
+ear_b.head = Vector((0.15, 0, 1.65))
+ear_b.tail = Vector((0.15, 0, 1.55))
+ear_b.parent = ebs['頭']
+bpy.ops.object.mode_set(mode='OBJECT')
+
+bpy.ops.mesh.primitive_plane_add(size=0.4, location=(0, 0.2, 1.4))
+lh_mesh = bpy.context.object
+lh_mesh.name = 'LongHairMesh'
+lh_mesh.parent = srig
+lh_mesh.modifiers.new('Armature', 'ARMATURE').object = srig
+lvg1 = lh_mesh.vertex_groups.new(name='LongHair_01')
+lvg1.add([0, 1], 1.0, 'REPLACE')
+lvg2 = lh_mesh.vertex_groups.new(name='LongHair_02')
+lvg2.add([2, 3], 1.0, 'REPLACE')
+
+s_rb_col = make_empty('rigidbodies')
+s_j_col = make_empty('joints')
+s_head_rb = make_rb('Head_RB', '頭', (0, 0, 1.7), s_rb_col, kinematic=True)
+lh_rb1 = make_rb('LongHair_RB_01', 'LongHair_01', (0, 0.18, 1.55), s_rb_col, kinematic=False)
+lh_rb2 = make_rb('LongHair_RB_02', 'LongHair_02', (0, 0.22, 1.2), s_rb_col, kinematic=False)
+make_joint('LongHair_J_01', s_head_rb, lh_rb1, (0, 0.15, 1.7), s_j_col)
+make_joint('LongHair_J_02', lh_rb1, lh_rb2, (0, 0.2, 1.4), s_j_col)
+
+# Unrelated earring physics sharing Head_RB: MUST NOT be pulled into LongHair extraction!
+ear_rb = make_rb('Earring_RB_01', 'Earring_L', (0.15, 0, 1.6), s_rb_col, kinematic=False)
+make_joint('Earring_J_01', s_head_rb, ear_rb, (0.15, 0, 1.65), s_j_col)
+
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath('source_hair.blend'), copy=True)
+"""
+    )
+
+    base = tmp_path / "base.blend"
+    src_hair = tmp_path / "source_hair.blend"
+    part_hair = tmp_path / "long_hair_part.blend"
+    part_no_phys = tmp_path / "long_hair_no_phys.blend"
+    assembled = tmp_path / "assembled_hair.blend"
+
+    # L2 extract with --no-physics-helpers
+    ext_off = extract_blend_part(
+        src_hair,
+        part_no_phys,
+        ["LongHairMesh"],
+        include_physics_helpers=False,
+        blender_exe=exe,
+    )
+    assert ext_off["ok"] is True, ext_off
+    assert ext_off["extractedPhysicsHelperCount"] == 0
+    assert ext_off["extractedMeshes"] == ["LongHairMesh"]
+
+    # L2 extract default (includes physics helpers + boundary RB)
+    ext = extract_blend_part(
+        src_hair,
+        part_hair,
+        ["LongHairMesh"],
+        blender_exe=exe,
+    )
+    assert ext["ok"] is True, ext
+    assert ext["verified"] is True, ext
+    assert ext["extractedMeshes"] == ["LongHairMesh"]
+    assert ext["extractedPhysicsHelperCount"] == 5, ext
+    assert set(ext["extractedPhysicsHelpers"]) == {
+        "Head_RB",
+        "LongHair_RB_01",
+        "LongHair_RB_02",
+        "LongHair_J_01",
+        "LongHair_J_02",
+    }
+    assert ext["boundaryRigidCount"] == 1
+    assert ext["boundaryRigids"] == ["Head_RB"]
+
+    # Verify extracted part internals: Head_RB tagged _mv_boundary_rigid = 1, zero dangling joints
+    run_bl(
+        """
+import bpy
+assert 'Earring_RB_01' not in bpy.data.objects
+assert 'Earring_J_01' not in bpy.data.objects
+assert bpy.data.objects['Head_RB'].get('_mv_boundary_rigid') == 1
+for jname in ('LongHair_J_01', 'LongHair_J_02'):
+    rbc = bpy.data.objects[jname].rigid_body_constraint
+    assert rbc.object1 is not None and rbc.object2 is not None, jname
+assert bpy.data.objects['LongHair_J_01'].rigid_body_constraint.object1 == bpy.data.objects['Head_RB']
+""",
+        part_hair,
+    )
+
+    # L3 assemble: hide OldTwinTailMesh + pruneUnusedBones=True (auto-merges physics because base has physics!)
+    asm = assemble_blend(
+        base,
+        [part_hair],
+        assembled,
+        hide_base_objects=["OldTwinTailMesh"],
+        prune_unused_bones=True,
+        blender_exe=exe,
+    )
+    assert asm["ok"] is True, asm
+    assert asm["verified"] is True, asm
+    assert asm["prunedBoneCount"] == 3, asm
+    assert set(asm["prunedBoneNames"]) == {"TwinTail_L_01", "TwinTail_L_02", "Earring_L"}
+    assert asm["prunedPhysicsHelperCount"] == 2, asm
+    assert set(asm["prunedPhysicsHelperNames"]) == {"TwinTail_RB_01", "TwinTail_J_01"}
+    assert {"LongHair_01", "LongHair_02"}.issubset(set(asm["mergedBoneNames"]))
+
+    ver = asm["verification"]
+    assert ver["passed"] is True, ver
+    assert ver["brokenDrivers"] == [], ver
+
+    # Verify final assembled scene: boundary Head_RB deduplicated, LongHair_J_01 -> base Head_RB, zero dangling joints
+    run_bl(
+        """
+import bpy
+rig = bpy.data.objects['CharRig']
+bones = {b.name for b in rig.data.bones}
+assert '頭' in bones
+assert 'LongHair_01' in bones and 'LongHair_02' in bones
+assert 'TwinTail_L_01' not in bones and 'TwinTail_L_02' not in bones
+assert 'TwinTail_RB_01' not in bpy.data.objects
+assert 'TwinTail_J_01' not in bpy.data.objects
+
+head_rbs = [o for o in bpy.data.objects if o.name.startswith('Head_RB')]
+assert len(head_rbs) == 1, head_rbs
+head_rb = head_rbs[0]
+assert head_rb.name == 'Head_RB'
+
+j1 = bpy.data.objects['LongHair_J_01']
+j2 = bpy.data.objects['LongHair_J_02']
+assert j1.rigid_body_constraint.object1 == head_rb
+assert j1.rigid_body_constraint.object2 == bpy.data.objects['LongHair_RB_01']
+assert j2.rigid_body_constraint.object1 == bpy.data.objects['LongHair_RB_01']
+assert j2.rigid_body_constraint.object2 == bpy.data.objects['LongHair_RB_02']
+
+# Zero dangling joints anywhere
+for obj in bpy.data.objects:
+    if obj.rigid_body_constraint is not None:
+        assert obj.rigid_body_constraint.object1 is not None, obj.name
+        assert obj.rigid_body_constraint.object2 is not None, obj.name
+
+# Parented into base rigidbodies/joints containers
+assert bpy.data.objects['LongHair_RB_01'].parent == bpy.data.objects['rigidbodies']
+assert j1.parent == bpy.data.objects['joints']
+
+# Registered in scene.rigidbody_world so Bullet physics simulates merged RBs/Joints
+rbw = bpy.context.scene.rigidbody_world
+assert rbw is not None
+assert rbw.collection is not None
+assert rbw.constraints is not None
+assert 'Head_RB' in rbw.collection.objects
+assert 'LongHair_RB_01' in rbw.collection.objects
+assert 'LongHair_RB_02' in rbw.collection.objects
+assert 'LongHair_J_01' in rbw.constraints.objects
+assert 'LongHair_J_02' in rbw.constraints.objects
+assert 'TwinTail_RB_01' not in rbw.collection.objects
+assert 'TwinTail_J_01' not in rbw.constraints.objects
+""",
+        assembled,
+    )

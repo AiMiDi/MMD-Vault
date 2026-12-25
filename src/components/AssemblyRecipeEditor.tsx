@@ -150,6 +150,44 @@ export function AssemblyRecipeEditor({
               </label>
             </div>
 
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#161B24] border border-[#2B3446] text-[#DCE3F0] cursor-pointer">
+                <span>换装时清理原基底未引用多余骨骼</span>
+                <input
+                  type="checkbox"
+                  checked={value.pruneUnusedBones}
+                  onChange={(e) => patch({ pruneUnusedBones: e.target.checked })}
+                  className="accent-[#4F8CFF] cursor-pointer shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#161B24] border border-[#2B3446] text-[#DCE3F0]">
+                <span className="truncate">清理被替换部件的孤立物理刚体/关节</span>
+                <select
+                  aria-label="清理孤立物理刚体/关节"
+                  value={
+                    value.pruneOrphanPhysicsHelpers === null
+                      ? 'auto'
+                      : value.pruneOrphanPhysicsHelpers
+                        ? 'on'
+                        : 'off'
+                  }
+                  onChange={(e) => {
+                    const nextVal =
+                      e.target.value === 'auto'
+                        ? null
+                        : e.target.value === 'on';
+                    patch({ pruneOrphanPhysicsHelpers: nextVal });
+                  }}
+                  className="h-6 px-1.5 rounded bg-[#0F1218] border border-[#2B3446] text-[11px] text-[#EEF2F9] shrink-0 cursor-pointer"
+                >
+                  <option value="auto">自动</option>
+                  <option value="on">开启</option>
+                  <option value="off">关闭</option>
+                </select>
+              </label>
+            </div>
+
             <label className="block space-y-1">
               <span className="block text-[#A9B5CA]">隐藏基础对象 (hideBaseObjects，逗号或换行分隔)</span>
               <input
@@ -222,15 +260,25 @@ export function AssemblyRecipeEditor({
                   className="accent-[#4F8CFF] cursor-pointer"
                 />
               </label>
-              <input
-                type="text"
-                aria-label="覆盖日文模型名"
-                value={value.modelNameJp}
-                onChange={(e) => patch({ modelNameJp: e.target.value })}
-                placeholder="可选：覆盖日文模型名 (nameJp)"
-                className="w-full h-7.5 px-2.5 rounded-lg bg-[#161B24] border border-[#2B3446] text-[#E4E9F2] placeholder:text-[#636C7E]"
-              />
+              <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[#161B24] border border-[#2B3446] text-[#DCE3F0] cursor-pointer">
+                <span>自动打包作者说明与使用规则</span>
+                <input
+                  type="checkbox"
+                  checked={value.includeDocFiles}
+                  onChange={(e) => patch({ includeDocFiles: e.target.checked })}
+                  className="accent-[#4F8CFF] cursor-pointer"
+                />
+              </label>
             </div>
+
+            <input
+              type="text"
+              aria-label="覆盖日文模型名"
+              value={value.modelNameJp}
+              onChange={(e) => patch({ modelNameJp: e.target.value })}
+              placeholder="可选：覆盖日文模型名 (nameJp)"
+              className="w-full h-7.5 px-2.5 rounded-lg bg-[#161B24] border border-[#2B3446] text-[#E4E9F2] placeholder:text-[#636C7E]"
+            />
 
             <input
               type="text"

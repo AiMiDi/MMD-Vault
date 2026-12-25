@@ -135,6 +135,113 @@ POSE_TEST_BONE_CANDIDATES = (
 
 HAIR_BONE_KEYWORDS = ("hair", "bang", "ponytail", "braid", "髪", "发", "前髪", "後髪", "后发", "辫")
 
+_BOUNDARY_RIGID_TAG = "_mv_boundary_rigid"
+
+PROTECTED_CORE_BONES: Tuple[str, ...] = (
+    # MMD Japanese core skeleton
+    "全ての親",
+    "センター",
+    "グルーブ",
+    "腰",
+    "下半身",
+    "上半身",
+    "上半身2",
+    "首",
+    "頭",
+    "両目",
+    "目",
+    "左目",
+    "右目",
+    "肩",
+    "左肩",
+    "右肩",
+    "腕",
+    "左腕",
+    "右腕",
+    "腕捩",
+    "左腕捩",
+    "右腕捩",
+    "ひじ",
+    "左ひじ",
+    "右ひじ",
+    "手捩",
+    "左手捩",
+    "右手捩",
+    "手首",
+    "左手首",
+    "右手首",
+    "足",
+    "左足",
+    "右足",
+    "ひざ",
+    "左ひざ",
+    "右ひざ",
+    "足首",
+    "左足首",
+    "右足首",
+    "足先EX",
+    "左足先EX",
+    "右足先EX",
+    "つま先",
+    "左つま先",
+    "右つま先",
+    "足IK",
+    "左足ＩＫ",
+    "右足ＩＫ",
+    "つま先IK",
+    "左つま先ＩＫ",
+    "右つま先ＩＫ",
+    "親指",
+    "人指",
+    "中指",
+    "薬指",
+    "小指",
+    # English humanoid core skeleton
+    "root",
+    "hips",
+    "pelvis",
+    "spine",
+    "chest",
+    "neck",
+    "head",
+    "shoulder",
+    "upper_arm",
+    "forearm",
+    "hand",
+    "thigh",
+    "shin",
+    "foot",
+    "toe",
+)
+
+_PROTECTED_JP_EXACT: Set[str] = {
+    "全ての親",
+    "センター",
+    "グルーブ",
+    "腰",
+    "下半身",
+    "首",
+    "頭",
+    "両目",
+    "目",
+}
+
+_PROTECTED_JP_STEM_RE = re.compile(
+    r"^(?:[左右])?(?:上半身|下半身|腰|首|頭|目|肩|腕捩|腕|ひじ|手捩|手首|足先[Ee][Xx]|足首|足|ひざ|つま先|親指|人指|中指|薬指|小指)"
+    r"(?:[0-9０-９]*[DdPpCcＥｅＸｘ]?|[._-][0-9０-９]+|親|先|[+-])?$"
+)
+
+_PROTECTED_JP_IK_RE = re.compile(r"(?:ＩＫ|(?<![A-Za-z])IK(?![A-Za-z])|(?:足|つま先|腰|腕|手|頭)IK)", re.IGNORECASE)
+
+_PROTECTED_EN_RE = re.compile(
+    r"^(?:(?:left|right|l|r)[._-])?"
+    r"(?:root|hips?|pelvis|spine|chest|neck|head|shoulder|upper_?arm|fore_?arm|hand|thigh|shin|foot|toe)"
+    r"(?:[._-]?\d+)?(?:[._-]?(?:l|r|left|right))?$",
+    re.IGNORECASE,
+)
+
+_DUPLICATE_SUFFIX_RE = re.compile(r"\.\d{3}$")
+
 VALID_ARMATURE_MERGE_POLICIES: Set[str] = {
     "merge_incremental_bones",
     "rebind_only",
@@ -311,11 +418,34 @@ def remap_bone_data_path(data_path: str, bone_remap: Dict[str, str]) -> str:
     return _BONE_DATA_PATH_RE.sub(_repl, data_path)
 
 
+def _normalize_obj_base_name(name: str) -> str:
+    """Strip trailing Blender duplicate suffix such as `.001`."""
+    return _DUPLICATE_SUFFIX_RE.sub("", name or "")
+
+
+def is_protected_core_bone(name: str) -> bool:
+    """Return True if `name` belongs to the protected MMD/humanoid core skeleton."""
+    s = (name or "").strip()
+    if not s:
+        return False
+    if s in _PROTECTED_JP_EXACT:
+        return True
+    if _PROTECTED_JP_IK_RE.search(s):
+        return True
+    if _PROTECTED_JP_STEM_RE.match(s):
+        return True
+    if _PROTECTED_EN_RE.match(s):
+        return True
+    return False
+
+
 def load_recipe_config(
     recipe_path: Optional[str],
     cli_hide_base_objects: Optional[str] = None,
     cli_armature_merge_policy: Optional[str] = None,
     cli_preserve_physics_helpers: bool = False,
+    cli_prune_unused_bones: bool = False,
+    cli_prune_orphan_physics_helpers: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Load and normalize an `AssemblyRecipeV1` JSON document merged with CLI flags."""
     raw: Dict[str, Any] = {}
@@ -403,15 +533,32 @@ def load_recipe_config(
     ref_blend = verify_raw.get("referenceBlendPath")
     ref_blend_str = str(ref_blend).strip() if isinstance(ref_blend, str) and ref_blend.strip() else None
 
+    deduped_hide = _dedupe_str_list(hide_list)
+    prune_unused_bones = bool(cli_prune_unused_bones or blender_cfg.get("pruneUnusedBones", False))
+    if cli_prune_orphan_physics_helpers is not None:
+        prune_orphan_opt: Optional[bool] = bool(cli_prune_orphan_physics_helpers)
+    elif blender_cfg.get("pruneOrphanPhysicsHelpers") is not None:
+        prune_orphan_opt = bool(blender_cfg.get("pruneOrphanPhysicsHelpers"))
+    else:
+        prune_orphan_opt = None
+    effective_prune_orphan = (
+        prune_orphan_opt
+        if prune_orphan_opt is not None
+        else bool(prune_unused_bones or len(deduped_hide) > 0)
+    )
+
     return {
         "schemaVersion": int(raw.get("schemaVersion") or 1),
         "mode": str(raw.get("mode") or "free_compose"),
         "baseSlot": str(raw.get("baseSlot") or "body"),
         "strictExactRestore": bool(raw.get("strictExactRestore", False)),
         "armatureMergePolicy": policy,
-        "hideBaseObjects": _dedupe_str_list(hide_list),
+        "hideBaseObjects": deduped_hide,
         "boneRemapMap": bone_remap,
         "preservePhysicsHelpers": bool(cli_preserve_physics_helpers or blender_cfg.get("preservePhysicsHelpers", False)),
+        "pruneUnusedBones": prune_unused_bones,
+        "pruneOrphanPhysicsHelpers": prune_orphan_opt,
+        "effectivePruneOrphanPhysics": effective_prune_orphan,
         "slots": slot_overrides,
         "hooks": hooks,
         "verify": {
@@ -466,6 +613,422 @@ def _build_collection_map(scene: "bpy.types.Scene") -> Dict[str, List[str]]:
 
     walk(scene.collection, "")
     return obj_cols
+
+
+def _physics_container_kind(obj: "bpy.types.Object") -> Optional[str]:
+    """Return `'rigidbodies'` or `'joints'` if `obj` is a physics container Empty."""
+    if obj.type != "EMPTY":
+        return None
+    if getattr(obj, "rigid_body", None) is not None or getattr(obj, "rigid_body_constraint", None) is not None:
+        return None
+    mmd_t = _mmd_type_of(obj)
+    if mmd_t in ("RIGID_BODY", "JOINT", "ROOT", "TRACK_TARGET"):
+        return None
+    norm = _normalize_obj_base_name(obj.name).strip().lower()
+    if norm in ("rigidbodies", "rigidbody") or "rigidbod" in norm:
+        return "rigidbodies"
+    if norm in ("joints", "joint") or norm.startswith("joints"):
+        return "joints"
+    return None
+
+
+def _is_joint_obj(obj: "bpy.types.Object", col_paths: Sequence[str] = ()) -> bool:
+    if _physics_container_kind(obj) is not None:
+        return False
+    if _mmd_type_of(obj) == "JOINT":
+        return True
+    if getattr(obj, "rigid_body_constraint", None) is not None:
+        return True
+    anc = obj.parent
+    seen: Set[str] = set()
+    while anc is not None and anc.name not in seen:
+        seen.add(anc.name)
+        if _mmd_type_of(anc) == "JOINT" or _physics_container_kind(anc) == "joints":
+            return True
+        anc = anc.parent
+    for cp in col_paths:
+        if "joint" in cp.lower():
+            return True
+    return False
+
+
+def _is_rigid_body_obj(obj: "bpy.types.Object", col_paths: Sequence[str] = ()) -> bool:
+    if _physics_container_kind(obj) is not None:
+        return False
+    if _is_joint_obj(obj, col_paths):
+        return False
+    if _mmd_type_of(obj) == "RIGID_BODY":
+        return True
+    if getattr(obj, "rigid_body", None) is not None:
+        return True
+    anc = obj.parent
+    seen: Set[str] = set()
+    while anc is not None and anc.name not in seen:
+        seen.add(anc.name)
+        if _mmd_type_of(anc) == "RIGID_BODY" or _physics_container_kind(anc) == "rigidbodies":
+            return True
+        anc = anc.parent
+    for cp in col_paths:
+        cp_l = cp.lower()
+        if "rigidbod" in cp_l or "rigid_bod" in cp_l:
+            return True
+    return False
+
+
+def _get_mmd_rigid_bone(obj: "bpy.types.Object") -> Optional[str]:
+    mr = getattr(obj, "mmd_rigid", None)
+    if mr is not None:
+        val = getattr(mr, "bone", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    try:
+        raw_mr = obj.get("mmd_rigid")
+        if raw_mr is not None and "bone" in raw_mr:
+            val = raw_mr["bone"]
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _get_rigid_bound_bone(obj: "bpy.types.Object") -> Optional[str]:
+    """Read the bone bound to a RigidBody from `mmd_rigid.bone`, `parent_bone`, or constraint `subtarget`."""
+    mmd_bone = _get_mmd_rigid_bone(obj)
+    if mmd_bone:
+        return mmd_bone
+    pb = getattr(obj, "parent_bone", None)
+    if isinstance(pb, str) and pb.strip():
+        return pb.strip()
+    for con in getattr(obj, "constraints", ()):
+        tgt = getattr(con, "target", None)
+        sub = getattr(con, "subtarget", None)
+        if tgt is not None and getattr(tgt, "type", None) == "ARMATURE" and isinstance(sub, str) and sub.strip():
+            return sub.strip()
+    return None
+
+
+def _set_mmd_rigid_bone(obj: "bpy.types.Object", new_bone: str) -> None:
+    """Update `mmd_rigid.bone` on both RNA property and IDProp dict if present."""
+    mr = getattr(obj, "mmd_rigid", None)
+    if mr is not None and hasattr(mr, "bone"):
+        try:
+            mr.bone = new_bone
+        except Exception:
+            pass
+    try:
+        raw_mr = obj.get("mmd_rigid")
+        if raw_mr is not None and "bone" in raw_mr:
+            raw_mr["bone"] = new_bone
+    except Exception:
+        pass
+
+
+def _is_boundary_rigid(obj: "bpy.types.Object") -> bool:
+    try:
+        return bool(obj.get(_BOUNDARY_RIGID_TAG))
+    except Exception:
+        return False
+
+
+def _is_kinematic_rb(obj: "bpy.types.Object") -> bool:
+    rb = getattr(obj, "rigid_body", None)
+    if rb is not None and getattr(rb, "type", None) == "PASSIVE":
+        return True
+    mr = getattr(obj, "mmd_rigid", None)
+    if mr is not None and str(getattr(mr, "type", "")) == "0":
+        return True
+    try:
+        raw_mr = obj.get("mmd_rigid")
+        if raw_mr is not None and "type" in raw_mr and str(raw_mr["type"]) == "0":
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _extract_bone_names_from_data_path(data_path: str) -> List[str]:
+    if not data_path:
+        return []
+    return [m.group(3) for m in _BONE_DATA_PATH_RE.finditer(data_path)]
+
+
+def _compute_weighted_vertex_groups(obj: "bpy.types.Object", min_weight: float = 1e-6) -> Set[str]:
+    """Return names of vertex groups on mesh `obj` that have >=1 vertex with weight > `min_weight`."""
+    if obj.type != "MESH" or obj.data is None or not obj.vertex_groups:
+        return set()
+    idx_to_name = {vg.index: vg.name for vg in obj.vertex_groups}
+    active: Set[str] = set()
+    needed = len(idx_to_name)
+    for v in obj.data.vertices:
+        for g in v.groups:
+            if g.weight > min_weight:
+                name = idx_to_name.get(g.group)
+                if name is not None:
+                    active.add(name)
+        if len(active) == needed:
+            break
+    return active
+
+
+def _expand_bone_targets_for_armatures(
+    seed_bones: Set[str],
+    armatures: Sequence["bpy.types.Object"],
+    include_descendants: bool = False,
+    include_parents: bool = False,
+) -> Set[str]:
+    """Fixed-point expand bone names across constraints, drivers, and optional parents/descendants."""
+    active: Set[str] = set(seed_bones)
+    arm_set = set(armatures)
+    changed = True
+    while changed:
+        changed = False
+        for arm in armatures:
+            if arm.data is None:
+                continue
+            bones_map = arm.data.bones
+            # Structural expansion
+            for bname in list(active):
+                bone = bones_map.get(bname)
+                if bone is None:
+                    continue
+                if include_descendants:
+                    for ch in bone.children_recursive:
+                        if ch.name not in active:
+                            active.add(ch.name)
+                            changed = True
+                if include_parents and bone.parent is not None:
+                    if bone.parent.name not in active:
+                        active.add(bone.parent.name)
+                        changed = True
+
+            # PoseBone constraint target expansion
+            if arm.pose is not None:
+                for bname in list(active):
+                    pb = arm.pose.bones.get(bname)
+                    if pb is None:
+                        continue
+                    for con in pb.constraints:
+                        tgt = getattr(con, "target", None)
+                        if tgt in arm_set:
+                            for attr in ("subtarget", "pole_subtarget"):
+                                st = getattr(con, attr, None)
+                                if isinstance(st, str) and st and st not in active:
+                                    if tgt.data is not None and st in tgt.data.bones:
+                                        active.add(st)
+                                        changed = True
+                        # Multi-target ARMATURE constraint
+                        targets = getattr(con, "targets", None)
+                        if targets is not None:
+                            for mt in targets:
+                                mt_tgt = getattr(mt, "target", None)
+                                mt_sub = getattr(mt, "subtarget", None)
+                                if mt_tgt in arm_set and isinstance(mt_sub, str) and mt_sub and mt_sub not in active:
+                                    if mt_tgt.data is not None and mt_sub in mt_tgt.data.bones:
+                                        active.add(mt_sub)
+                                        changed = True
+
+            # Armature driver target expansion for drivers owned by active bones
+            for anim in (arm.animation_data, arm.data.animation_data):
+                if anim is None or not getattr(anim, "drivers", None):
+                    continue
+                for fc in anim.drivers:
+                    owner_bones = _extract_bone_names_from_data_path(fc.data_path or "")
+                    if not owner_bones or not any(ob in active for ob in owner_bones):
+                        continue
+                    for var in getattr(fc.driver, "variables", ()):
+                        for t in getattr(var, "targets", ()):
+                            if t.id in arm_set:
+                                bt = getattr(t, "bone_target", None)
+                                if isinstance(bt, str) and bt and bt not in active:
+                                    if t.id.data is not None and bt in t.id.data.bones:
+                                        active.add(bt)
+                                        changed = True
+                                for dp_b in _extract_bone_names_from_data_path(getattr(t, "data_path", "") or ""):
+                                    if dp_b not in active and t.id.data is not None and dp_b in t.id.data.bones:
+                                        active.add(dp_b)
+                                        changed = True
+    return active
+
+
+def _collect_part_physics_helpers(
+    roots: Sequence["bpy.types.Object"],
+    part_active_bones: Set[str],
+    col_map: Dict[str, List[str]],
+) -> Tuple[Set["bpy.types.Object"], Set["bpy.types.Object"], Set["bpy.types.Object"]]:
+    """Collect RigidBodies, Joints, and boundary partner RBs associated with `roots`/`part_active_bones`.
+
+    Returns `(collected_rbs, collected_joints, boundary_rbs)`.
+    """
+    roots_set = set(roots)
+    all_objs = list(bpy.data.objects)
+    all_rbs: List["bpy.types.Object"] = []
+    all_joints: List["bpy.types.Object"] = []
+
+    for obj in all_objs:
+        cols = col_map.get(obj.name, [])
+        if _is_joint_obj(obj, cols):
+            all_joints.append(obj)
+        elif _is_rigid_body_obj(obj, cols):
+            all_rbs.append(obj)
+
+    active_rbs: Set["bpy.types.Object"] = set()
+    for rb in all_rbs:
+        bound_bone = _get_rigid_bound_bone(rb)
+        if (bound_bone and bound_bone in part_active_bones) or (rb.parent is not None and rb.parent in roots_set):
+            active_rbs.add(rb)
+
+    collected_rbs: Set["bpy.types.Object"] = set(active_rbs)
+    collected_joints: Set["bpy.types.Object"] = set()
+    boundary_rbs: Set["bpy.types.Object"] = set()
+
+    # Seed any joints directly parented to roots
+    for jnt in all_joints:
+        if jnt.parent is not None and jnt.parent in roots_set:
+            collected_joints.add(jnt)
+            rbc = getattr(jnt, "rigid_body_constraint", None)
+            if rbc is not None:
+                for partner in (rbc.object1, rbc.object2):
+                    if partner is None:
+                        continue
+                    collected_rbs.add(partner)
+                    p_bone = _get_rigid_bound_bone(partner)
+                    if (p_bone and p_bone in part_active_bones) or (partner.parent is not None and partner.parent in roots_set):
+                        active_rbs.add(partner)
+                    else:
+                        boundary_rbs.add(partner)
+
+    # Expand ONLY from active_rbs (never traverse unrelated joints attached to boundary colliders!)
+    changed = True
+    while changed:
+        changed = False
+        for jnt in all_joints:
+            if jnt in collected_joints:
+                continue
+            rbc = getattr(jnt, "rigid_body_constraint", None)
+            if rbc is None:
+                continue
+            o1, o2 = rbc.object1, rbc.object2
+            if o1 in active_rbs or o2 in active_rbs:
+                collected_joints.add(jnt)
+                changed = True
+                for partner in (o1, o2):
+                    if partner is None or partner in collected_rbs:
+                        continue
+                    collected_rbs.add(partner)
+                    p_bone = _get_rigid_bound_bone(partner)
+                    if (p_bone and p_bone in part_active_bones) or (partner.parent is not None and partner.parent in roots_set):
+                        active_rbs.add(partner)
+                    else:
+                        boundary_rbs.add(partner)
+
+    return collected_rbs, collected_joints, boundary_rbs
+
+
+def _find_physics_container_and_collection(
+    objs: Sequence["bpy.types.Object"],
+    kind: str,
+    col_map: Dict[str, List[str]],
+) -> Tuple[Optional["bpy.types.Object"], Optional["bpy.types.Collection"]]:
+    """Locate existing base `rigidbodies`/`joints` container Empty and Collection."""
+    parent_counts: Dict["bpy.types.Object", int] = {}
+    for obj in objs:
+        p = obj.parent
+        if p is not None and p.type == "EMPTY" and _physics_container_kind(p) == kind:
+            parent_counts[p] = parent_counts.get(p, 0) + 1
+
+    container: Optional["bpy.types.Object"] = None
+    if parent_counts:
+        container = max(parent_counts.items(), key=lambda kv: kv[1])[0]
+    else:
+        for obj in bpy.data.objects:
+            if _physics_container_kind(obj) == kind:
+                container = obj
+                break
+
+    col: Optional["bpy.types.Collection"] = None
+    scene_root = bpy.context.scene.collection
+    candidates: List["bpy.types.Object"] = []
+    if container is not None:
+        candidates.append(container)
+    candidates.extend(objs)
+    for obj in candidates:
+        for c in getattr(obj, "users_collection", ()):
+            if c != scene_root:
+                col = c
+                break
+        if col is not None:
+            break
+    if col is None:
+        for c in bpy.data.collections:
+            cl = c.name.lower()
+            if kind == "rigidbodies" and ("rigidbod" in cl or "rigid_bod" in cl):
+                col = c
+                break
+            if kind == "joints" and "joint" in cl:
+                col = c
+                break
+    return container, col
+
+
+def _ensure_rigidbody_world(
+    scene: "bpy.types.Scene",
+    need_collection: bool = False,
+    need_constraints: bool = False,
+) -> Optional[Any]:
+    """Ensure `scene.rigidbody_world` and its requested internal collections exist."""
+    rbw = getattr(scene, "rigidbody_world", None)
+    if rbw is None:
+        try:
+            bpy.ops.rigidbody.world_add()
+        except Exception:
+            pass
+        rbw = getattr(scene, "rigidbody_world", None)
+    if rbw is None:
+        return None
+    if need_collection and getattr(rbw, "collection", None) is None:
+        col = bpy.data.collections.get("RigidBodyWorld") or bpy.data.collections.new("RigidBodyWorld")
+        rbw.collection = col
+    if need_constraints and getattr(rbw, "constraints", None) is None:
+        con_col = bpy.data.collections.get("RigidBodyConstraints") or bpy.data.collections.new("RigidBodyConstraints")
+        rbw.constraints = con_col
+    return rbw
+
+
+def _reparent_preserving_world(
+    obj: "bpy.types.Object",
+    new_parent: Optional["bpy.types.Object"],
+    world_mat: Any,
+    parent_bone: Optional[str] = None,
+) -> None:
+    obj.parent = new_parent
+    if new_parent is None:
+        try:
+            obj.parent_type = "OBJECT"
+        except Exception:
+            pass
+        obj.parent_bone = ""
+    elif parent_bone:
+        try:
+            obj.parent_type = "BONE"
+        except Exception:
+            pass
+        obj.parent_bone = parent_bone
+    else:
+        try:
+            obj.parent_type = "OBJECT"
+        except Exception:
+            pass
+        obj.parent_bone = ""
+    if new_parent is not None:
+        try:
+            obj.matrix_parent_inverse = new_parent.matrix_world.inverted()
+        except Exception:
+            pass
+    try:
+        obj.matrix_world = world_mat
+    except Exception:
+        pass
 
 
 def _is_physics_helper(obj: "bpy.types.Object", col_paths: Sequence[str] = ()) -> bool:
@@ -1431,8 +1994,11 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         print("MV_ASSEMBLY_RESULT:" + json.dumps(payload, ensure_ascii=False), flush=True)
         return 2
 
+    include_armature = not bool(args.no_armature)
+    include_physics_helpers = not bool(getattr(args, "no_physics_helpers", False))
+
     roots = [by_name[name] for name in requested]
-    keep_objs = _collect_object_dependencies(roots, include_armature=not args.no_armature)
+    keep_objs = _collect_object_dependencies(roots, include_armature=include_armature)
     for obj in keep_objs:
         if _DRIVER_SOURCE in obj:
             del obj[_DRIVER_SOURCE]
@@ -1440,12 +2006,63 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         if source in keep_objs and source not in roots:
             source[_DRIVER_SOURCE] = source.name
 
+    # Collect associated physics helpers (RBs + connected Joints + boundary partner RBs)
+    collected_rbs: Set["bpy.types.Object"] = set()
+    collected_joints: Set["bpy.types.Object"] = set()
+    boundary_rbs: Set["bpy.types.Object"] = set()
+    kept_physics_containers: Set["bpy.types.Object"] = set()
+    if include_physics_helpers:
+        col_map = _build_collection_map(bpy.context.scene)
+        arm_objs = [o for o in keep_objs if o.type == "ARMATURE"]
+        if not arm_objs:
+            for r in roots:
+                a = _find_armature_obj(r)
+                if a is not None and a not in arm_objs:
+                    arm_objs.append(a)
+        seed_bones: Set[str] = set()
+        for r in roots:
+            seed_bones.update(_compute_weighted_vertex_groups(r))
+        part_active_bones = _expand_bone_targets_for_armatures(
+            seed_bones,
+            arm_objs,
+            include_descendants=True,
+            include_parents=False,
+        )
+        collected_rbs, collected_joints, boundary_rbs = _collect_part_physics_helpers(
+            roots, part_active_bones, col_map
+        )
+        # Tag boundary partner RBs so L3 merge deduplicates them cleanly
+        for rb in collected_rbs:
+            if rb in boundary_rbs:
+                rb[_BOUNDARY_RIGID_TAG] = 1
+            elif _BOUNDARY_RIGID_TAG in rb:
+                del rb[_BOUNDARY_RIGID_TAG]
+
+        extracted_physics_set = collected_rbs | collected_joints
+        keep_objs.update(extracted_physics_set)
+
+        # Keep rigidbodies/joints container Empties so hierarchy & world transforms stay clean
+        for ph in extracted_physics_set:
+            anc = ph.parent
+            seen_anc: Set[str] = set()
+            while anc is not None and anc.name not in seen_anc:
+                seen_anc.add(anc.name)
+                if _physics_container_kind(anc) is not None:
+                    kept_physics_containers.add(anc)
+                    keep_objs.add(anc)
+                anc = anc.parent
+    else:
+        extracted_physics_set = set()
+
+    bpy.context.view_layer.update()
     saved_world: Dict[str, Any] = {}
+    to_detach: List["bpy.types.Object"] = []
     for obj in keep_objs:
         if obj.parent is not None and obj.parent not in keep_objs:
             saved_world[obj.name] = obj.matrix_world.copy()
-            obj.parent = None
-            obj.matrix_world = saved_world[obj.name]
+            to_detach.append(obj)
+    for obj in to_detach:
+        _reparent_preserving_world(obj, None, saved_world[obj.name])
 
     _remember_key_sources(keep_objs)
     for obj in list(bpy.data.objects):
@@ -1459,13 +2076,17 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     for obj in keep_objs:
         if obj.name not in scene_obj_names:
             scene.collection.objects.link(obj)
-        try:
-            obj.hide_viewport = False
-            obj.hide_render = False
-        except Exception:
-            pass
+        if obj not in extracted_physics_set and obj not in kept_physics_containers:
+            try:
+                obj.hide_viewport = False
+                obj.hide_render = False
+            except Exception:
+                pass
 
-    used_images = _collect_material_images(list(keep_objs))
+    non_physics_meshes = [
+        o for o in keep_objs if o.type == "MESH" and o not in extracted_physics_set
+    ]
+    used_images = _collect_material_images(non_physics_meshes)
     packed_count, missing_images = _pack_or_absolutize_images(
         list(used_images), pack_images=not args.no_pack_images
     )
@@ -1489,8 +2110,10 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
     bpy.ops.wm.save_as_mainfile(filepath=out_path, copy=True, compress=True)
 
-    kept_meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+    kept_meshes = [o for o in bpy.data.objects if o.type == "MESH" and o not in extracted_physics_set]
     kept_armatures = [o for o in bpy.data.objects if o.type == "ARMATURE"]
+    extracted_physics_names = sorted(o.name for o in extracted_physics_set)
+    boundary_rigid_names = sorted(o.name for o in boundary_rbs)
     shape_key_counts = {
         o.name: (len(o.data.shape_keys.key_blocks) if getattr(o.data, "shape_keys", None) else 0)
         for o in kept_meshes
@@ -1508,6 +2131,10 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         "requestedObjects": requested,
         "extractedMeshes": [o.name for o in kept_meshes],
         "extractedArmatures": [o.name for o in kept_armatures],
+        "extractedPhysicsHelperCount": len(extracted_physics_names),
+        "extractedPhysicsHelpers": extracted_physics_names[:256],
+        "boundaryRigidCount": len(boundary_rigid_names),
+        "boundaryRigids": boundary_rigid_names[:64],
         "vertexCount": sum(len(o.data.vertices) for o in kept_meshes if o.data is not None),
         "faceCount": sum(len(o.data.polygons) for o in kept_meshes if o.data is not None),
         "shapeKeyCounts": shape_key_counts,
@@ -1543,6 +2170,8 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
             cli_hide_base_objects=args.hide_base_objects,
             cli_armature_merge_policy=args.armature_merge_policy,
             cli_preserve_physics_helpers=bool(args.preserve_physics_helpers),
+            cli_prune_unused_bones=bool(getattr(args, "prune_unused_bones", False)),
+            cli_prune_orphan_physics_helpers=getattr(args, "prune_orphan_physics_helpers", None),
         )
     except Exception as exc:
         print("MV_ASSEMBLY_RESULT:" + json.dumps({
@@ -1582,6 +2211,8 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
     merge_policy: str = recipe["armatureMergePolicy"]
     bone_remap: Dict[str, str] = recipe["boneRemapMap"]
     preserve_physics: bool = recipe["preservePhysicsHelpers"]
+    prune_unused_bones: bool = bool(recipe.get("pruneUnusedBones", False))
+    effective_prune_orphan_physics: bool = bool(recipe.get("effectivePruneOrphanPhysics", False))
 
     scene = bpy.context.scene
     base_col_map = _build_collection_map(scene)
@@ -1591,6 +2222,27 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         if base_armature is not None and base_armature.data is not None
         else set()
     )
+
+    # Index existing base physics helpers for auto-merge & boundary RB deduplication
+    base_rbs: List["bpy.types.Object"] = []
+    base_joints: List["bpy.types.Object"] = []
+    for obj in bpy.data.objects:
+        cols = base_col_map.get(obj.name, [])
+        if _is_joint_obj(obj, cols):
+            base_joints.append(obj)
+        elif _is_rigid_body_obj(obj, cols):
+            base_rbs.append(obj)
+    base_has_physics = bool(base_rbs or base_joints)
+    base_rb_container, base_rb_col = _find_physics_container_and_collection(base_rbs, "rigidbodies", base_col_map)
+    base_joint_container, base_joint_col = _find_physics_container_and_collection(base_joints, "joints", base_col_map)
+    rb_by_key: Dict[Tuple[Optional[str], str], "bpy.types.Object"] = {}
+    rbs_by_bone: Dict[str, List["bpy.types.Object"]] = {}
+    for rb in base_rbs:
+        rb_bone = _get_rigid_bound_bone(rb)
+        rb_norm = _normalize_obj_base_name(rb.name)
+        rb_by_key[(rb_bone, rb_norm)] = rb
+        if rb_bone:
+            rbs_by_bone.setdefault(rb_bone, []).append(rb)
 
     warnings: List[str] = []
     hook_results: List[Dict[str, Any]] = []
@@ -1702,7 +2354,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
 
         kept_part_meshes: List["bpy.types.Object"] = []
         appended_armatures: List["bpy.types.Object"] = []
-        kept_physics_helpers: List["bpy.types.Object"] = []
+        candidate_physics_helpers: List["bpy.types.Object"] = []
         discarded_helpers: List["bpy.types.Object"] = []
 
         for obj in appended_objs:
@@ -1710,10 +2362,17 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 appended_armatures.append(obj)
             elif obj.type == "MESH" and not _is_helper_mesh(obj):
                 kept_part_meshes.append(obj)
-            elif preserve_physics and _is_physics_helper(obj):
-                kept_physics_helpers.append(obj)
+            elif _physics_container_kind(obj) is None and (_is_joint_obj(obj) or _is_rigid_body_obj(obj) or _is_physics_helper(obj)):
+                candidate_physics_helpers.append(obj)
             else:
                 discarded_helpers.append(obj)
+
+        should_merge_physics = bool(preserve_physics or (base_has_physics and candidate_physics_helpers))
+        if should_merge_physics:
+            kept_physics_helpers: List["bpy.types.Object"] = candidate_physics_helpers
+        else:
+            kept_physics_helpers = []
+            discarded_helpers.extend(candidate_physics_helpers)
 
         # Link hierarchy so world matrices evaluate cleanly
         for obj in appended_objs:
@@ -1843,30 +2502,175 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 }
             )
 
-        # Preserve physics helpers in MV_AssembledPhysics when requested
-        if preserve_physics and kept_physics_helpers:
-            if physics_col is None:
-                physics_col = _get_or_create_collection("MV_AssembledPhysics", hidden=False)
-            for ph in kept_physics_helpers:
+        # Merge, deduplicate & reparent physics helpers when requested or auto-detected
+        if should_merge_physics and kept_physics_helpers:
+            target_rb_col = base_rb_col
+            target_joint_col = base_joint_col
+            if target_rb_col is None or target_joint_col is None:
+                if physics_col is None:
+                    physics_col = _get_or_create_collection("MV_AssembledPhysics", hidden=False)
+                if target_rb_col is None:
+                    target_rb_col = physics_col
+                if target_joint_col is None:
+                    target_joint_col = physics_col
+
+            incoming_rbs = [ph for ph in kept_physics_helpers if _is_rigid_body_obj(ph)]
+            incoming_joints = [ph for ph in kept_physics_helpers if _is_joint_obj(ph)]
+            incoming_other = [
+                ph for ph in kept_physics_helpers
+                if ph not in incoming_rbs and ph not in incoming_joints
+            ]
+
+            incoming_rb_remap: Dict["bpy.types.Object", "bpy.types.Object"] = {}
+            duplicate_incoming_rbs: List["bpy.types.Object"] = []
+            kept_bullet_rbs: List["bpy.types.Object"] = []
+            kept_bullet_joints: List["bpy.types.Object"] = []
+
+            for rb in incoming_rbs:
+                orig_bone = _get_rigid_bound_bone(rb)
+                remapped_bone = bone_remap.get(orig_bone, orig_bone) if orig_bone else None
+                norm_name = _normalize_obj_base_name(rb.name)
+                is_boundary = _is_boundary_rigid(rb)
+
+                existing_rb = rb_by_key.get((remapped_bone, norm_name))
+                if existing_rb is None and is_boundary and remapped_bone:
+                    cands = rbs_by_bone.get(remapped_bone, [])
+                    kin_cands = [c for c in cands if _is_kinematic_rb(c)]
+                    if len(kin_cands) == 1:
+                        existing_rb = kin_cands[0]
+                    elif len(cands) == 1:
+                        existing_rb = cands[0]
+
+                if existing_rb is not None:
+                    incoming_rb_remap[rb] = existing_rb
+                    duplicate_incoming_rbs.append(rb)
+                    continue
+
+                if remapped_bone:
+                    _set_mmd_rigid_bone(rb, remapped_bone)
+                if _BOUNDARY_RIGID_TAG in rb:
+                    try:
+                        del rb[_BOUNDARY_RIGID_TAG]
+                    except Exception:
+                        pass
+
+                for con in getattr(rb, "constraints", ()):
+                    if hasattr(con, "target") and con.target in rebound_rigs and base_armature is not None:
+                        con.target = base_armature
+                    if hasattr(con, "subtarget") and con.subtarget:
+                        if con.target in (base_armature, *rebound_rigs):
+                            con.subtarget = bone_remap.get(con.subtarget, con.subtarget)
+
+                w_ph = phys_world[rb]
+                old_pb = rb.parent_bone
+                if base_armature is not None and rb.parent in rebound_rigs:
+                    new_pb = bone_remap.get(old_pb, old_pb) if old_pb else None
+                    _reparent_preserving_world(rb, base_armature, w_ph, parent_bone=new_pb)
+                elif base_rb_container is not None:
+                    _reparent_preserving_world(rb, base_rb_container, w_ph)
+                elif rb.parent is not None and _physics_container_kind(rb.parent) is not None:
+                    _reparent_preserving_world(rb, None, w_ph)
+
                 try:
-                    if ph.name not in physics_col.objects:
-                        physics_col.objects.link(ph)
-                    if ph.name in assembled_col.objects:
+                    if rb.name not in target_rb_col.objects:
+                        target_rb_col.objects.link(rb)
+                    if target_rb_col != assembled_col and rb.name in assembled_col.objects:
+                        assembled_col.objects.unlink(rb)
+                except Exception:
+                    pass
+
+                rb_by_key[(remapped_bone, norm_name)] = rb
+                if remapped_bone:
+                    rbs_by_bone.setdefault(remapped_bone, []).append(rb)
+                if getattr(rb, "rigid_body", None) is not None:
+                    kept_bullet_rbs.append(rb)
+                preserved_physics_names.append(rb.name)
+
+            # Remap joint object1/object2 references onto deduplicated base RBs and reparent
+            for jnt in incoming_joints:
+                rbc = getattr(jnt, "rigid_body_constraint", None)
+                if rbc is not None:
+                    if rbc.object1 in incoming_rb_remap:
+                        rbc.object1 = incoming_rb_remap[rbc.object1]
+                    if rbc.object2 in incoming_rb_remap:
+                        rbc.object2 = incoming_rb_remap[rbc.object2]
+
+                for con in getattr(jnt, "constraints", ()):
+                    if hasattr(con, "target") and con.target in rebound_rigs and base_armature is not None:
+                        con.target = base_armature
+                    if hasattr(con, "subtarget") and con.subtarget:
+                        if con.target in (base_armature, *rebound_rigs):
+                            con.subtarget = bone_remap.get(con.subtarget, con.subtarget)
+
+                w_ph = phys_world[jnt]
+                old_pb = jnt.parent_bone
+                if base_armature is not None and jnt.parent in rebound_rigs:
+                    new_pb = bone_remap.get(old_pb, old_pb) if old_pb else None
+                    _reparent_preserving_world(jnt, base_armature, w_ph, parent_bone=new_pb)
+                elif base_joint_container is not None:
+                    _reparent_preserving_world(jnt, base_joint_container, w_ph)
+                elif jnt.parent is not None and _physics_container_kind(jnt.parent) is not None:
+                    _reparent_preserving_world(jnt, None, w_ph)
+
+                try:
+                    if jnt.name not in target_joint_col.objects:
+                        target_joint_col.objects.link(jnt)
+                    if target_joint_col != assembled_col and jnt.name in assembled_col.objects:
+                        assembled_col.objects.unlink(jnt)
+                except Exception:
+                    pass
+                if getattr(jnt, "rigid_body_constraint", None) is not None:
+                    kept_bullet_joints.append(jnt)
+                preserved_physics_names.append(jnt.name)
+
+            # Fallback for generic physics helpers that are neither RB nor Joint
+            for ph in incoming_other:
+                try:
+                    if ph.name not in target_rb_col.objects:
+                        target_rb_col.objects.link(ph)
+                    if target_rb_col != assembled_col and ph.name in assembled_col.objects:
                         assembled_col.objects.unlink(ph)
                 except Exception:
                     pass
                 if base_armature is not None and ph.parent in rebound_rigs:
                     w_ph = phys_world[ph]
                     old_pb = ph.parent_bone
-                    ph.parent = base_armature
-                    if old_pb:
-                        ph.parent_bone = bone_remap.get(old_pb, old_pb)
-                    try:
-                        ph.matrix_parent_inverse = base_armature.matrix_world.inverted()
-                    except Exception:
-                        pass
-                    ph.matrix_world = w_ph
+                    new_pb = bone_remap.get(old_pb, old_pb) if old_pb else None
+                    _reparent_preserving_world(ph, base_armature, w_ph, parent_bone=new_pb)
                 preserved_physics_names.append(ph.name)
+
+            # Register kept Bullet RigidBodies & Constraints with scene.rigidbody_world
+            # so Blender's physics solver actually simulates merged part physics.
+            if kept_bullet_rbs or kept_bullet_joints:
+                rbw = _ensure_rigidbody_world(
+                    scene,
+                    need_collection=bool(kept_bullet_rbs),
+                    need_constraints=bool(kept_bullet_joints),
+                )
+                if rbw is not None:
+                    rbw_col = getattr(rbw, "collection", None)
+                    if rbw_col is not None:
+                        for rb in kept_bullet_rbs:
+                            try:
+                                if rb.name not in rbw_col.objects:
+                                    rbw_col.objects.link(rb)
+                            except Exception:
+                                pass
+                    rbw_cons = getattr(rbw, "constraints", None)
+                    if rbw_cons is not None:
+                        for jnt in kept_bullet_joints:
+                            try:
+                                if jnt.name not in rbw_cons.objects:
+                                    rbw_cons.objects.link(jnt)
+                            except Exception:
+                                pass
+
+            # Remove duplicate incoming RBs after all joint references are remapped
+            for dup_rb in duplicate_incoming_rbs:
+                try:
+                    bpy.data.objects.remove(dup_rb, do_unlink=True)
+                except Exception:
+                    pass
 
         # Cleanly remove discarded helpers (never remove custom_shape objects used by merged bones!)
         for helper in discarded_helpers:
@@ -1892,6 +2696,187 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 "meshes": part_mesh_entries,
             }
         )
+
+    # --- Unused bone pruning (when pruneUnusedBones == True) ---
+    pruned_bone_names: List[str] = []
+    hidden_base_set = set(hidden_base)
+    if prune_unused_bones and base_armature is not None and base_armature.data is not None:
+        cur_col_map = _build_collection_map(scene)
+        all_base_bone_names = {b.name for b in base_armature.data.bones}
+        active_kept_meshes: List["bpy.types.Object"] = []
+        for obj in bpy.data.objects:
+            if obj.type != "MESH":
+                continue
+            if obj.name in hidden_base_set or (obj.hide_viewport and obj.hide_render):
+                continue
+            if _is_helper_mesh(obj, cur_col_map.get(obj.name, [])):
+                continue
+            if _find_armature_obj(obj) == base_armature:
+                active_kept_meshes.append(obj)
+
+        seed_bones: Set[str] = set()
+        # (a) Weighted vertex groups (> 1e-6) on active kept meshes
+        for obj in active_kept_meshes:
+            for vg_name in _compute_weighted_vertex_groups(obj, min_weight=1e-6):
+                if vg_name in all_base_bone_names:
+                    seed_bones.add(vg_name)
+        # (b) Protected MMD/humanoid core skeleton
+        for bname in all_base_bone_names:
+            if is_protected_core_bone(bname):
+                seed_bones.add(bname)
+        # (c) Bones referenced by drivers on kept non-physics objects/meshes/shape_keys
+        #     or non-physics parent_bone (do NOT seed from base physics helpers!)
+        for obj in bpy.data.objects:
+            if obj.name in hidden_base_set or (obj.hide_viewport and obj.hide_render):
+                continue
+            obj_cols = cur_col_map.get(obj.name, [])
+            if _physics_container_kind(obj) is not None or _is_joint_obj(obj, obj_cols) or _is_rigid_body_obj(obj, obj_cols) or _is_physics_helper(obj, obj_cols):
+                continue
+            if obj.parent == base_armature and obj.parent_bone and obj.parent_bone in all_base_bone_names:
+                seed_bones.add(obj.parent_bone)
+            if obj == base_armature:
+                continue
+            for owner in (obj, obj.data, getattr(obj.data, "shape_keys", None) if obj.data is not None else None):
+                anim = getattr(owner, "animation_data", None)
+                if anim is None or not getattr(anim, "drivers", None):
+                    continue
+                for fc in anim.drivers:
+                    for var in getattr(fc.driver, "variables", ()):
+                        for t in getattr(var, "targets", ()):
+                            if t.id == base_armature:
+                                bt = getattr(t, "bone_target", None)
+                                if bt and bt in all_base_bone_names:
+                                    seed_bones.add(bt)
+                                for dp_b in _extract_bone_names_from_data_path(getattr(t, "data_path", "") or ""):
+                                    if dp_b in all_base_bone_names:
+                                        seed_bones.add(dp_b)
+                            elif t.id == base_armature.data:
+                                for dp_b in _extract_bone_names_from_data_path(getattr(t, "data_path", "") or ""):
+                                    if dp_b in all_base_bone_names:
+                                        seed_bones.add(dp_b)
+
+        keep_bones = _expand_bone_targets_for_armatures(
+            seed_bones,
+            [base_armature],
+            include_descendants=False,
+            include_parents=True,
+        )
+        pruned_bone_names = sorted(bname for bname in all_base_bone_names if bname not in keep_bones)
+
+        if pruned_bone_names:
+            pruned_set = set(pruned_bone_names)
+            # Delete base_armature drivers targeting or owned by pruned bones so Pass-2 brokenDrivers == 0
+            for owner in (base_armature, base_armature.data):
+                anim = getattr(owner, "animation_data", None)
+                if anim is None or not getattr(anim, "drivers", None):
+                    continue
+                for fc in list(anim.drivers):
+                    dp_bones = set(_extract_bone_names_from_data_path(fc.data_path or ""))
+                    drop = bool(dp_bones & pruned_set)
+                    if not drop:
+                        for var in getattr(fc.driver, "variables", ()):
+                            for t in getattr(var, "targets", ()):
+                                if t.id == base_armature:
+                                    if getattr(t, "bone_target", "") in pruned_set:
+                                        drop = True
+                                        break
+                                    if set(_extract_bone_names_from_data_path(getattr(t, "data_path", "") or "")) & pruned_set:
+                                        drop = True
+                                        break
+                                elif t.id == base_armature.data:
+                                    if set(_extract_bone_names_from_data_path(getattr(t, "data_path", "") or "")) & pruned_set:
+                                        drop = True
+                                        break
+                            if drop:
+                                break
+                    if drop:
+                        try:
+                            anim.drivers.remove(fc)
+                        except Exception:
+                            pass
+
+            _enter_object_mode()
+            prev_base_vis = _activate_for_mode(base_armature)
+            try:
+                bpy.ops.object.mode_set(mode="EDIT")
+                ebs = base_armature.data.edit_bones
+                for bname in pruned_bone_names:
+                    eb = ebs.get(bname)
+                    if eb is not None:
+                        ebs.remove(eb)
+            finally:
+                _enter_object_mode()
+                _restore_visibility(base_armature, prev_base_vis)
+
+            base_bones = {b.name for b in base_armature.data.bones}
+
+    # --- Orphan physics helper pruning ---
+    pruned_physics_names: List[str] = []
+    if effective_prune_orphan_physics:
+        cur_col_map = _build_collection_map(scene)
+        valid_bones: Set[str] = set()
+        if merge_policy == "keep_separate":
+            for obj in bpy.data.objects:
+                if obj.type == "ARMATURE" and obj.data is not None:
+                    valid_bones.update(b.name for b in obj.data.bones)
+        elif base_armature is not None and base_armature.data is not None:
+            valid_bones = {b.name for b in base_armature.data.bones}
+
+        def _has_hidden_ancestor(obj: "bpy.types.Object") -> bool:
+            anc = obj.parent
+            seen_a: Set[str] = set()
+            while anc is not None and anc.name not in seen_a:
+                seen_a.add(anc.name)
+                if anc.name in hidden_base_set:
+                    return True
+                anc = anc.parent
+            return False
+
+        all_cur_rbs: List["bpy.types.Object"] = []
+        all_cur_joints: List["bpy.types.Object"] = []
+        for obj in bpy.data.objects:
+            cols = cur_col_map.get(obj.name, [])
+            if _is_joint_obj(obj, cols):
+                all_cur_joints.append(obj)
+            elif _is_rigid_body_obj(obj, cols):
+                all_cur_rbs.append(obj)
+
+        orphan_rbs: Set["bpy.types.Object"] = set()
+        for rb in all_cur_rbs:
+            if _has_hidden_ancestor(rb):
+                orphan_rbs.add(rb)
+                continue
+            bound_bone = _get_rigid_bound_bone(rb)
+            if bound_bone and (not valid_bones or bound_bone not in valid_bones):
+                orphan_rbs.add(rb)
+
+        orphan_joints: Set["bpy.types.Object"] = set()
+        for jnt in all_cur_joints:
+            if _has_hidden_ancestor(jnt):
+                orphan_joints.add(jnt)
+                continue
+            rbc = getattr(jnt, "rigid_body_constraint", None)
+            if rbc is not None:
+                o1, o2 = rbc.object1, rbc.object2
+                if o1 is None or o2 is None or o1 in orphan_rbs or o2 in orphan_rbs:
+                    orphan_joints.add(jnt)
+
+        for obj in sorted(orphan_joints, key=lambda o: o.name):
+            pruned_physics_names.append(obj.name)
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+        for obj in sorted(orphan_rbs, key=lambda o: o.name):
+            pruned_physics_names.append(obj.name)
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+        pruned_physics_names = sorted(set(pruned_physics_names))
+        if pruned_physics_names:
+            pruned_ph_set = set(pruned_physics_names)
+            preserved_physics_names = [n for n in preserved_physics_names if n not in pruned_ph_set]
 
     if hooks_cfg.get("postMerge"):
         try:
@@ -1965,6 +2950,10 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         "assembledMeshes": assembled_mesh_names,
         "preservedPhysicsHelperCount": len(preserved_physics_names),
         "preservedPhysicsHelpers": preserved_physics_names[:128],
+        "prunedBoneCount": len(pruned_bone_names),
+        "prunedBoneNames": pruned_bone_names[:256],
+        "prunedPhysicsHelperCount": len(pruned_physics_names),
+        "prunedPhysicsHelperNames": pruned_physics_names[:256],
         "parts": assembled_parts_report,
         "packedImageCount": packed_count,
         "missingImages": missing_images,
@@ -2884,6 +3873,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p_ext.add_argument("--objects", required=True, help="Comma-separated object names to extract")
     p_ext.add_argument("--no-armature", action="store_true")
     p_ext.add_argument("--no-pack-images", action="store_true")
+    p_ext.add_argument("--no-physics-helpers", dest="no_physics_helpers", action="store_true")
 
     p_asm = sub.add_parser("assemble")
     p_asm.add_argument("--out", required=True)
@@ -2898,6 +3888,19 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=None,
     )
     p_asm.add_argument("--preserve-physics-helpers", dest="preserve_physics_helpers", action="store_true")
+    p_asm.add_argument("--prune-unused-bones", dest="prune_unused_bones", action="store_true")
+    p_asm_orphan = p_asm.add_mutually_exclusive_group()
+    p_asm_orphan.add_argument(
+        "--prune-orphan-physics",
+        dest="prune_orphan_physics_helpers",
+        action="store_true",
+        default=None,
+    )
+    p_asm_orphan.add_argument(
+        "--no-prune-orphan-physics",
+        dest="prune_orphan_physics_helpers",
+        action="store_false",
+    )
     p_asm.add_argument("--no-pack-images", action="store_true")
 
     p_ver = sub.add_parser("verify")

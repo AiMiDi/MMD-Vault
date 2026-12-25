@@ -4,24 +4,30 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clapperboard,
   Download,
+  FileText,
   GitFork,
   HelpCircle,
   Layers,
   Loader2,
+  Lock,
   Package,
+  Plus,
   RefreshCw,
   Save,
   Search,
   ShieldAlert,
   Sparkles,
   Trash2,
+  Unlock,
   Wand2,
   X,
   XCircle,
 } from 'lucide-react';
-import { vaultApi } from '../api/vaultApi';
+import { buildRawFileUrl, vaultApi } from '../api/vaultApi';
 import type {
   AssemblyConsistencyReport,
   AssemblySlotInput,
@@ -179,6 +185,75 @@ function jobStatusBadge(status: JobStatusRecord['status']) {
   }
 }
 
+function slotEntryMatchesPart(entry: AssemblySlotInput, part: PartItem): boolean {
+  const candidateAssetId = part.partAssetId || part.assetId;
+  const candidateCommitId = part.partCommitId || part.commitId;
+  if (entry.slot !== part.slot) return false;
+  if (entry.assetId !== candidateAssetId || entry.commitId !== candidateCommitId) return false;
+  const partOcc = part.occurrenceId ?? (part.partAssetId ? null : part.id);
+  const entryOcc = entry.occurrenceId ?? null;
+  if (part.level === 'L1' || entryOcc !== null) {
+    return entryOcc === partOcc;
+  }
+  return true;
+}
+
+function levelRank(level: PartItem['level']): number {
+  if (level === 'L3') return 0;
+  if (level === 'L2') return 1;
+  return 2;
+}
+
+function formatBadgeMeta(fmt?: 'pmx' | 'blend' | string | null): { label: string; cls: string } {
+  if (fmt === 'blend') {
+    return {
+      label: 'BL',
+      cls: 'bg-purple-500/15 border-purple-500/35 text-purple-300',
+    };
+  }
+  return {
+    label: 'PMX',
+    cls: 'bg-cyan-500/12 border-cyan-500/30 text-cyan-300',
+  };
+}
+
+function levelBadgeMeta(level: PartItem['level']): { short: string; label: string; cls: string } {
+  if (level === 'L3') {
+    return {
+      short: 'L3',
+      label: 'L3 装配',
+      cls: 'bg-sky-500/15 border-sky-500/40 text-sky-300',
+    };
+  }
+  if (level === 'L2') {
+    return {
+      short: 'L2',
+      label: 'L2 整件',
+      cls: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300',
+    };
+  }
+  return {
+    short: 'L1',
+    label: 'L1 切片',
+    cls: 'bg-amber-500/10 border-amber-500/30 text-amber-300/90',
+  };
+}
+
+type LevelFilterMode = 'L2' | 'all' | 'L1';
+type FormatFilterMode = 'all' | 'blend' | 'pmx';
+
+interface L1SliceGroup {
+  groupId: string;
+  assetId: string;
+  commitId: string;
+  slot: PartSlot;
+  title: string;
+  characterName?: string;
+  versionLabel: string;
+  sourceFormat: 'pmx' | 'blend';
+  items: PartItem[];
+}
+
 export function OutfitBuilderView({
   parts,
   initialSlots,
@@ -217,6 +292,18 @@ export function OutfitBuilderView({
   const [saveMessage, setSaveMessage] = useState('');
   const [activeSlot, setActiveSlot] = useState<PartSlot>('body');
   const [candidateQuery, setCandidateQuery] = useState('');
+  const [characterFilter, setCharacterFilter] = useState<string>('all');
+  const [formatFilter, setFormatFilter] = useState<FormatFilterMode>('all');
+  const [levelFilter, setLevelFilter] = useState<LevelFilterMode>(() =>
+    parts.some((p) => !p.excluded && p.level === 'L2') ? 'L2' : 'all',
+  );
+  const [levelFilterTouched, setLevelFilterTouched] = useState(false);
+  const [autoLockState, setAutoLockState] = useState<{
+    active: boolean;
+    characterName: string | null;
+    format: 'blend' | 'pmx' | null;
+  }>({ active: false, characterName: null, format: null });
+  const [expandedL1Groups, setExpandedL1Groups] = useState<Record<string, boolean>>({});
   const [showAllSlotCandidates, setShowAllSlotCandidates] = useState(false);
   const [show3dPreview, setShow3dPreview] = useState(false);
   const [showSavedDrawer, setShowSavedDrawer] = useState(false);
@@ -229,6 +316,49 @@ export function OutfitBuilderView({
   const [selectedSceneTrackIds, setSelectedSceneTrackIds] = useState<string[]>(() =>
     availableTracks.map((t) => t.id),
   );
+
+  const hasAnyL2Parts = useMemo(
+    () => parts.some((p) => !p.excluded && p.level === 'L2'),
+    [parts],
+  );
+
+  // Auto-select L2 default when parts load asynchronously with L2 items
+  useEffect(() => {
+    if (levelFilterTouched) return;
+    setLevelFilter(hasAnyL2Parts ? 'L2' : 'all');
+  }, [hasAnyL2Parts, levelFilterTouched]);
+
+  const distinctCharacters = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of parts) {
+      if (p.excluded) continue;
+      const name = p.characterName?.trim();
+      if (name) set.add(name);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [parts]);
+
+  const partsByKey = useMemo(() => {
+    const map = new Map<string, PartItem>();
+    for (const p of parts) {
+      const aid = p.partAssetId || p.assetId;
+      const cid = p.partCommitId || p.commitId;
+      const occ = p.occurrenceId ?? (p.partAssetId ? '' : p.id);
+      map.set(`${p.slot}|${aid}|${cid}|${occ}`, p);
+      if (!map.has(`${p.slot}|${aid}|${cid}`)) {
+        map.set(`${p.slot}|${aid}|${cid}`, p);
+      }
+    }
+    return map;
+  }, [parts]);
+
+  const findMatchingPart = (entry: AssemblySlotInput): PartItem | undefined => {
+    const occ = entry.occurrenceId ?? '';
+    return (
+      partsByKey.get(`${entry.slot}|${entry.assetId}|${entry.commitId}|${occ}`) ??
+      partsByKey.get(`${entry.slot}|${entry.assetId}|${entry.commitId}`)
+    );
+  };
 
   // Sync external slot registry prop or fetch from API
   useEffect(() => {
@@ -326,6 +456,77 @@ export function OutfitBuilderView({
     }
   };
 
+  const applyAutoLockFromBody = (
+    characterName?: string | null,
+    format?: 'blend' | 'pmx' | null,
+  ) => {
+    const charVal = characterName?.trim() || null;
+    const fmtVal = format === 'blend' || format === 'pmx' ? format : null;
+    if (!charVal && !fmtVal) return;
+    setAutoLockState({ active: true, characterName: charVal, format: fmtVal });
+    if (charVal) setCharacterFilter(charVal);
+    if (fmtVal) setFormatFilter(fmtVal);
+  };
+
+  const handleUnlockFilters = () => {
+    setAutoLockState({ active: false, characterName: null, format: null });
+    setCharacterFilter('all');
+    setFormatFilter('all');
+  };
+
+  const handleLoadSavedAssembly = (item: SavedAssemblySummary) => {
+    const loadedSlots: AssemblySlotInput[] = item.slots.map((s) => {
+      let resolvedOccurrenceId = s.occurrenceId ?? null;
+      let resolvedPartAssetId = s.partAssetId ?? null;
+      if (!resolvedOccurrenceId && s.level === 'L1') {
+        const candidates = parts.filter(
+          (p) =>
+            p.level === 'L1' &&
+            !p.partAssetId &&
+            p.slot === s.slot &&
+            (p.partAssetId || p.assetId) === s.assetId &&
+            (p.partCommitId || p.commitId) === s.commitId,
+        );
+        const byName = s.assetName
+          ? candidates.find((p) => (p.displayName || p.name) === s.assetName)
+          : undefined;
+        const matched = byName ?? (candidates.length === 1 ? candidates[0] : undefined);
+        if (matched) {
+          resolvedOccurrenceId = matched.occurrenceId ?? matched.id;
+          resolvedPartAssetId = matched.partAssetId ?? null;
+        }
+      }
+      return {
+        slot: s.slot as PartSlot,
+        assetId: s.assetId,
+        commitId: s.commitId,
+        occurrenceId: resolvedOccurrenceId,
+        partAssetId: resolvedPartAssetId,
+        assetName: s.assetName ?? s.assetId,
+        versionLabel: s.versionLabel ?? undefined,
+        characterName: s.characterName ?? undefined,
+        level: s.level ?? undefined,
+      };
+    });
+    setOutfitName(item.name);
+    setBuilderMode(item.kind === 'scene' ? 'scene' : 'outfit');
+    applySlotsAndResolve(loadedSlots, item.name);
+    const loadedBody = loadedSlots.find((s) => isSlotBase(s.slot, effectiveSlotDefs));
+    if (loadedBody) {
+      const matched = findMatchingPart(loadedBody);
+      applyAutoLockFromBody(
+        loadedBody.characterName || matched?.characterName,
+        matched?.sourceFormat ?? null,
+      );
+    }
+    setShowSavedDrawer(false);
+  };
+
+  const focusSlotInPicker = (slotKey: PartSlot) => {
+    setShowAllSlotCandidates(false);
+    setActiveSlot(slotKey);
+  };
+
   const handleSelectPart = (part: PartItem) => {
     const entry: AssemblySlotInput = {
       slot: part.slot,
@@ -339,43 +540,182 @@ export function OutfitBuilderView({
       level: part.level,
     };
 
-    const isSelected = slots.some(
-      (s) => s.slot === entry.slot && s.assetId === entry.assetId && s.commitId === entry.commitId,
-    );
+    const isSelected = slots.some((s) => slotEntryMatchesPart(s, part));
 
     if (isSelected) {
-      const next = slots.filter(
-        (s) =>
-          !(s.slot === entry.slot && s.assetId === entry.assetId && s.commitId === entry.commitId),
-      );
+      const next = slots.filter((s) => !slotEntryMatchesPart(s, part));
+      if (isSlotBase(part.slot, effectiveSlotDefs)) {
+        setAutoLockState({ active: false, characterName: null, format: null });
+      }
       applySlotsAndResolve(next);
       return;
     }
 
-    // Respect slot registry role: multi allows stacking multiple items; base/exclusive replaces
+    // Respect slot registry role:
+    // - `multi` allows stacking arbitrary items
+    // - `exclusive`/`base` allows same-source L1 slices to coexist while replacing any other commit/L2 part
+    const isSameSourceL1 = (existing: AssemblySlotInput) =>
+      part.level === 'L1' &&
+      !part.partAssetId &&
+      existing.slot === part.slot &&
+      existing.level === 'L1' &&
+      !existing.partAssetId &&
+      existing.assetId === entry.assetId &&
+      existing.commitId === entry.commitId;
+
     const next = isSlotMulti(part.slot, effectiveSlotDefs)
       ? [...slots, entry]
-      : [...slots.filter((s) => s.slot !== part.slot), entry];
+      : [
+          ...slots.filter((s) => s.slot !== part.slot || isSameSourceL1(s)),
+          entry,
+        ];
+    if (isSlotBase(part.slot, effectiveSlotDefs)) {
+      applyAutoLockFromBody(part.characterName, part.sourceFormat);
+    }
     applySlotsAndResolve(next);
+  };
+
+  const handleToggleL1Group = (group: L1SliceGroup) => {
+    const allSelected = group.items.every((item) =>
+      slots.some((s) => slotEntryMatchesPart(s, item)),
+    );
+    if (allSelected) {
+      const next = slots.filter(
+        (s) => !group.items.some((item) => slotEntryMatchesPart(s, item)),
+      );
+      applySlotsAndResolve(next);
+      return;
+    }
+    const newEntries: AssemblySlotInput[] = group.items
+      .filter((item) => !slots.some((s) => slotEntryMatchesPart(s, item)))
+      .map((part) => ({
+        slot: part.slot,
+        assetId: part.partAssetId || part.assetId,
+        commitId: part.partCommitId || part.commitId,
+        occurrenceId: part.occurrenceId ?? (part.partAssetId ? null : part.id),
+        partAssetId: part.partAssetId ?? null,
+        assetName: part.displayName || part.name,
+        versionLabel: part.versionLabel,
+        characterName: part.characterName,
+        level: part.level,
+      }));
+    const baseFiltered = isSlotMulti(group.slot, effectiveSlotDefs)
+      ? slots
+      : slots.filter(
+          (s) =>
+            s.slot !== group.slot ||
+            group.items.some((item) => slotEntryMatchesPart(s, item)),
+        );
+    applySlotsAndResolve([...baseFiltered, ...newEntries]);
   };
 
   const handleRemoveSlot = (index: number) => {
+    const target = slots[index];
     const next = slots.filter((_, i) => i !== index);
+    if (target && isSlotBase(target.slot, effectiveSlotDefs) && !next.some((s) => isSlotBase(s.slot, effectiveSlotDefs))) {
+      setAutoLockState({ active: false, characterName: null, format: null });
+    }
     applySlotsAndResolve(next);
   };
 
-  const filteredCandidates = useMemo(() => {
+  // Candidates matching slot, search, character & format (before level filter)
+  const baseFilteredCandidates = useMemo(() => {
     const q = candidateQuery.trim().toLowerCase();
-    return parts.filter((p) => {
-      if (p.excluded) return false;
-      if (!showAllSlotCandidates && p.slot !== activeSlot) return false;
-      if (!q) return true;
-      return [p.displayName, p.name, p.assetName, p.characterName ?? '', ...p.tags]
-        .join(' ')
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [parts, activeSlot, candidateQuery, showAllSlotCandidates]);
+    return parts
+      .filter((p) => {
+        if (p.excluded) return false;
+        if (!showAllSlotCandidates && p.slot !== activeSlot) return false;
+        if (characterFilter !== 'all' && (p.characterName?.trim() || '') !== characterFilter) {
+          return false;
+        }
+        if (formatFilter !== 'all' && p.sourceFormat !== formatFilter) return false;
+        if (!q) return true;
+        return [p.displayName, p.name, p.assetName, p.characterName ?? '', ...p.tags]
+          .join(' ')
+          .toLowerCase()
+          .includes(q);
+      })
+      .sort((a, b) => {
+        const lvlDiff = levelRank(a.level) - levelRank(b.level);
+        if (lvlDiff !== 0) return lvlDiff;
+        const assetDiff = a.assetName.localeCompare(b.assetName, 'zh-CN');
+        if (assetDiff !== 0) return assetDiff;
+        return (a.displayName || a.name).localeCompare(b.displayName || b.name, 'zh-CN');
+      });
+  }, [parts, activeSlot, candidateQuery, showAllSlotCandidates, characterFilter, formatFilter]);
+
+  const l2CountInScope = useMemo(
+    () => baseFilteredCandidates.filter((p) => p.level === 'L2' || p.level === 'L3').length,
+    [baseFilteredCandidates],
+  );
+  const l1CountInScope = useMemo(
+    () => baseFilteredCandidates.filter((p) => p.level === 'L1').length,
+    [baseFilteredCandidates],
+  );
+
+  // Smart fallback: if auto-selected L2 has 0 items for the active slot while L1 items exist, show L1 transparently
+  const autoFallbackToL1 =
+    !levelFilterTouched &&
+    levelFilter === 'L2' &&
+    l2CountInScope === 0 &&
+    l1CountInScope > 0;
+
+  const effectiveLevelFilter: LevelFilterMode = autoFallbackToL1 ? 'L1' : levelFilter;
+
+  const filteredCandidates = useMemo(() => {
+    if (effectiveLevelFilter === 'L2') {
+      return baseFilteredCandidates.filter((p) => p.level === 'L2' || p.level === 'L3');
+    }
+    if (effectiveLevelFilter === 'L1') {
+      return baseFilteredCandidates.filter((p) => p.level === 'L1');
+    }
+    return baseFilteredCandidates;
+  }, [baseFilteredCandidates, effectiveLevelFilter]);
+
+  const l2DisplayItems = useMemo(
+    () => filteredCandidates.filter((p) => p.level === 'L2' || p.level === 'L3'),
+    [filteredCandidates],
+  );
+
+  const l1Groups = useMemo<L1SliceGroup[]>(() => {
+    const map = new Map<string, L1SliceGroup>();
+    for (const p of filteredCandidates) {
+      if (p.level !== 'L1') continue;
+      const groupId = `${p.assetId}::${p.commitId}::${p.slot}`;
+      let g = map.get(groupId);
+      if (!g) {
+        g = {
+          groupId,
+          assetId: p.assetId,
+          commitId: p.commitId,
+          slot: p.slot,
+          title: `${p.assetName}·${slotLabel(p.slot, effectiveSlotDefs)}`,
+          characterName: p.characterName,
+          versionLabel: p.versionLabel,
+          sourceFormat: p.sourceFormat,
+          items: [],
+        };
+        map.set(groupId, g);
+      }
+      g.items.push(p);
+    }
+    return Array.from(map.values());
+  }, [filteredCandidates, effectiveSlotDefs]);
+
+  const isL1GroupExpanded = (group: L1SliceGroup, index: number): boolean => {
+    if (Object.prototype.hasOwnProperty.call(expandedL1Groups, group.groupId)) {
+      return expandedL1Groups[group.groupId];
+    }
+    // Auto-expand small groups or first 2 groups for immediate discoverability
+    return index < 2 || group.items.length <= 6;
+  };
+
+  const recentSavedAssemblies = useMemo(() => {
+    if (savedAssemblies.length <= 6) return savedAssemblies;
+    return [...savedAssemblies]
+      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+      .slice(0, 6);
+  }, [savedAssemblies]);
 
   const slotCounts = useMemo(() => {
     const map = new Map<PartSlot, number>();
@@ -616,21 +956,7 @@ export function OutfitBuilderView({
                 <button
                   key={item.assetId}
                   type="button"
-                  onClick={() => {
-                    const loadedSlots: AssemblySlotInput[] = item.slots.map((s) => ({
-                      slot: s.slot as PartSlot,
-                      assetId: s.assetId,
-                      commitId: s.commitId,
-                      assetName: s.assetName ?? s.assetId,
-                      versionLabel: s.versionLabel ?? undefined,
-                      characterName: s.characterName ?? undefined,
-                      level: s.level ?? undefined,
-                    }));
-                    setOutfitName(item.name);
-                    setBuilderMode(item.kind === 'scene' ? 'scene' : 'outfit');
-                    applySlotsAndResolve(loadedSlots, item.name);
-                    setShowSavedDrawer(false);
-                  }}
+                  onClick={() => handleLoadSavedAssembly(item)}
                   className="text-left px-3 py-1.5 rounded-lg bg-[#181D27] hover:bg-[#222B3B] border border-[#2A3346] transition cursor-pointer"
                 >
                   <div className="text-[12px] font-medium text-[#EEF2F9]">{item.name}</div>
@@ -714,11 +1040,150 @@ export function OutfitBuilderView({
       {/* Main 3-Column Studio Body */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
         {/* Left Column: Slot Selector & Candidate Wardrobe */}
-        <aside className="w-full lg:w-[320px] shrink-0 bg-[#12151C] border-b lg:border-b-0 lg:border-r border-[#232834] flex flex-col overflow-hidden">
-          <div className="p-3 border-b border-[#202531] space-y-2.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#7A8499]">
-              1. 选择槽位与部件候选
+        <aside className="w-full lg:w-[360px] shrink-0 bg-[#12151C] border-b lg:border-b-0 lg:border-r border-[#232834] flex flex-col overflow-hidden">
+          <div className="p-3 border-b border-[#202531] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#7A8499]">
+                1. 选择槽位与部件候选
+              </div>
+              <span className="text-[10.5px] font-mono-num text-[#748096]">
+                {filteredCandidates.length} 项
+              </span>
             </div>
+
+            {/* Compact Filter Bar: Character + Level + Format */}
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="角色筛选"
+                  data-testid="outfit-character-filter"
+                  value={characterFilter}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCharacterFilter(val);
+                    if (autoLockState.active && val !== autoLockState.characterName) {
+                      setAutoLockState((prev) => ({
+                        ...prev,
+                        characterName: null,
+                        active: Boolean(prev.format),
+                      }));
+                    }
+                  }}
+                  className="flex-1 min-w-0 h-7 px-2 rounded-lg bg-[#0F1218] border border-[#262D3B] text-[11.5px] text-[#E6ECF7] focus:outline-none focus:border-[#4F8CFF]"
+                >
+                  <option value="all">全部角色</option>
+                  {distinctCharacters.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Format Segmented Pills */}
+                <div
+                  data-testid="outfit-format-filter"
+                  className="flex items-center gap-0.5 bg-[#0F1218] p-0.5 rounded-lg border border-[#262D3B] shrink-0"
+                >
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['blend', 'BL'],
+                      ['pmx', 'PMX'],
+                    ] as Array<[FormatFilterMode, string]>
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setFormatFilter(val);
+                        if (autoLockState.active && val !== autoLockState.format) {
+                          setAutoLockState((prev) => ({
+                            ...prev,
+                            format: null,
+                            active: Boolean(prev.characterName),
+                          }));
+                        }
+                      }}
+                      className={`px-2 py-0.5 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                        formatFilter === val
+                          ? 'bg-[#263552] text-[#A8C9FF]'
+                          : 'text-[#8490A6] hover:text-white'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Level Segmented Toggle: L2 First Default */}
+              <div
+                data-testid="outfit-level-filter"
+                className="grid grid-cols-3 gap-0.5 bg-[#0F1218] p-0.5 rounded-lg border border-[#262D3B]"
+              >
+                {(
+                  [
+                    ['L2', 'L2 独立部件'],
+                    ['all', '全部'],
+                    ['L1', 'L1 材质切片'],
+                  ] as Array<[LevelFilterMode, string]>
+                ).map(([val, lbl]) => {
+                  const active = levelFilter === val;
+                  return (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setLevelFilterTouched(true);
+                        setLevelFilter(val);
+                      }}
+                      className={`py-1 px-1.5 rounded-md text-[10.5px] font-medium transition cursor-pointer truncate ${
+                        active
+                          ? val === 'L2'
+                            ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/35'
+                            : val === 'L1'
+                              ? 'bg-amber-500/18 text-amber-200 border border-amber-500/35'
+                              : 'bg-[#25324A] text-[#A8C9FF] border border-[#3E588A]'
+                          : 'text-[#8490A6] hover:text-white border border-transparent'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Auto-lock pill when body slot locks character & format */}
+              {autoLockState.active && (autoLockState.characterName || autoLockState.format) && (
+                <div
+                  data-testid="outfit-autolock-pill"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-[#162336] border border-[#2E4B78] text-[10.5px] text-[#AFCBFF]"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0 truncate">
+                    <Lock className="w-3 h-3 text-[#78ADFF] shrink-0" />
+                    <span className="truncate">
+                      已锁定:{' '}
+                      {[
+                        autoLockState.characterName,
+                        autoLockState.format ? autoLockState.format.toUpperCase() : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="解锁筛选"
+                    onClick={handleUnlockFilters}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#0F1724] hover:bg-[#1E2E47] border border-[#3A5A8E] text-[#D7E6FF] font-semibold shrink-0 cursor-pointer"
+                  >
+                    <Unlock className="w-2.5 h-2.5" />
+                    <span>解锁</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-wrap gap-1">
               {builderSlotKeys.map((slot) => {
                 const count = slotCounts.get(slot) ?? 0;
@@ -727,10 +1192,7 @@ export function OutfitBuilderView({
                   <button
                     key={slot}
                     type="button"
-                    onClick={() => {
-                      setShowAllSlotCandidates(false);
-                      setActiveSlot(slot);
-                    }}
+                    onClick={() => focusSlotInPicker(slot)}
                     className={`px-2 py-1 rounded-md text-[11px] font-medium border flex items-center gap-1 transition cursor-pointer ${
                       active
                         ? 'bg-[#212D44] border-[#4F8CFF]/50 text-[#9EC2FF]'
@@ -771,84 +1233,303 @@ export function OutfitBuilderView({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
+          <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+            {autoFallbackToL1 && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+                <span>当前槽位暂无 L2 独立部件，已自动展示 L1 材质切片</span>
+              </div>
+            )}
+
             {filteredCandidates.length === 0 ? (
-              <div className="py-10 px-4 text-center rounded-xl bg-[#0F1218] border border-dashed border-[#252C3A] text-[12px] text-[#7D879B]">
-                当前槽位暂无可选部件，可切换槽位或在「部件衣柜」先索引部件。
+              <div className="py-8 px-4 text-center rounded-xl bg-[#0F1218] border border-dashed border-[#252C3A] text-[12px] text-[#7D879B] space-y-2.5">
+                <div>当前筛选条件下暂无可选部件。</div>
+                {effectiveLevelFilter === 'L2' && l1CountInScope > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLevelFilterTouched(true);
+                      setLevelFilter('L1');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[11px] text-amber-200 font-medium cursor-pointer"
+                  >
+                    查看该槽位 {l1CountInScope} 个 L1 材质切片
+                  </button>
+                )}
+                {(characterFilter !== 'all' || formatFilter !== 'all') && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={handleUnlockFilters}
+                      className="px-2.5 py-1 rounded-lg bg-[#1A2438] hover:bg-[#23324D] border border-[#324B7A] text-[11px] text-[#A8C9FF] cursor-pointer"
+                    >
+                      清空角色与格式筛选
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
-              filteredCandidates.map((part) => {
-                const candidateAssetId = part.partAssetId || part.assetId;
-                const candidateCommitId = part.partCommitId || part.commitId;
-                const selected = slots.some(
-                  (s) =>
-                    s.slot === part.slot &&
-                    s.assetId === candidateAssetId &&
-                    s.commitId === candidateCommitId,
-                );
-                const levelCls =
-                  part.level === 'L3'
-                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                    : part.level === 'L2'
-                      ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
-                      : 'bg-amber-500/15 border-amber-500/35 text-amber-300';
+              <>
+                {/* Standalone L3/L2 Parts Section (always sorted above L1) */}
+                {l2DisplayItems.length > 0 && (
+                  <div className="space-y-1.5">
+                    {l1Groups.length > 0 && (
+                      <div className="px-1 text-[10.5px] font-semibold text-emerald-300/90 flex items-center justify-between">
+                        <span>独立部件包 (L2 整件优先)</span>
+                        <span className="font-mono-num">{l2DisplayItems.length}</span>
+                      </div>
+                    )}
+                    {l2DisplayItems.map((part) => {
+                      const selected = slots.some((s) => slotEntryMatchesPart(s, part));
+                      const lvlMeta = levelBadgeMeta(part.level);
+                      const fmtMeta = formatBadgeMeta(part.sourceFormat);
 
-                return (
-                  <button
-                    key={part.id}
-                    type="button"
-                    onClick={() => handleSelectPart(part)}
-                    className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
-                      selected
-                        ? 'bg-[#1A2538] border-[#4F8CFF]/60 shadow-[inset_0_0_0_1px_rgba(79,140,255,0.25)]'
-                        : 'bg-[#151922] border-[#232936] hover:border-[#344057] hover:bg-[#191F2B]'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-[12.5px] font-medium text-[#EEF2F9] truncate">
-                          {part.displayName || part.name}
-                        </div>
-                        <div className="text-[11px] text-[#838DA2] truncate mt-0.5">
-                          {part.characterName ? `${part.characterName} · ` : ''}
-                          {part.assetName} ({part.versionLabel})
-                        </div>
-                      </div>
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-semibold shrink-0 ${levelCls}`}
-                      >
-                        {part.level}
-                      </span>
-                    </div>
-                    <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#7D879C] font-mono-num">
-                      <div className="flex items-center gap-1.5">
-                        <span className="px-1.5 py-0.2 rounded bg-[#0F1218] border border-[#242B39] text-[#A9B5CA]">
-                          {slotLabel(part.slot, effectiveSlotDefs)}
+                      return (
+                        <button
+                          key={part.id}
+                          type="button"
+                          onClick={() => handleSelectPart(part)}
+                          className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                            selected
+                              ? 'bg-[#17283A] border-emerald-400/60 shadow-[inset_0_0_0_1px_rgba(52,211,153,0.2)]'
+                              : 'bg-[#151922] border-[#242D3C] hover:border-emerald-500/40 hover:bg-[#18202B]'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5">
+                            {part.thumbnailPath && (
+                              <img
+                                src={buildRawFileUrl(part.thumbnailPath) ?? undefined}
+                                alt=""
+                                className="w-10 h-10 rounded-lg object-cover bg-[#0D1016] border border-[#283142] shrink-0"
+                              />
+                            )}
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-[12.5px] font-medium text-[#EEF2F9] truncate">
+                                    {part.displayName || part.name}
+                                  </div>
+                                  <div className="text-[11px] text-[#838DA2] truncate mt-0.5">
+                                    {part.characterName ? `${part.characterName} · ` : ''}
+                                    {part.assetName} ({part.versionLabel})
+                                  </div>
+                                </div>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${lvlMeta.cls}`}
+                                >
+                                  {lvlMeta.label}
+                                </span>
+                              </div>
+                              <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#7D879C] font-mono-num">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="px-1.5 py-0.2 rounded bg-[#0F1218] border border-[#242B39] text-[#A9B5CA] shrink-0">
+                                    {slotLabel(part.slot, effectiveSlotDefs)}
+                                  </span>
+                                  <span className={`px-1.5 py-0.2 rounded border text-[10px] font-semibold shrink-0 ${fmtMeta.cls}`}>
+                                    {fmtMeta.label}
+                                  </span>
+                                  <span className="truncate">
+                                    {formatCompactCount(part.vertexCount)} 顶点 · {part.materials.length} 材质
+                                  </span>
+                                </div>
+                                <span className={`shrink-0 ml-1 ${selected ? 'text-emerald-300 font-semibold' : 'text-[#738099]'}`}>
+                                  {selected ? '已选入 ✓' : '+ 选入'}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Grouped L1 Material Slices Section */}
+                {l1Groups.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    {l2DisplayItems.length > 0 && (
+                      <div className="px-1 text-[10.5px] font-semibold text-amber-300/80 flex items-center justify-between">
+                        <span>材质切片 (L1 按源模型分组)</span>
+                        <span className="font-mono-num">
+                          {l1Groups.reduce((acc, g) => acc + g.items.length, 0)}
                         </span>
-                        <span className="uppercase">{part.sourceFormat}</span>
-                        <span>{formatCompactCount(part.vertexCount)} 顶点</span>
                       </div>
-                      <span className={selected ? 'text-[#8AB4FF] font-semibold' : 'text-[#738099]'}>
-                        {selected ? '已选入 ✓' : '+ 选入'}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })
+                    )}
+                    {l1Groups.map((group, gIdx) => {
+                      const expanded = isL1GroupExpanded(group, gIdx);
+                      const selectedCount = group.items.filter((item) =>
+                        slots.some((s) => slotEntryMatchesPart(s, item)),
+                      ).length;
+                      const allSelected = selectedCount === group.items.length;
+                      const fmtMeta = formatBadgeMeta(group.sourceFormat);
+
+                      return (
+                        <div
+                          key={group.groupId}
+                          data-testid={`l1-group-${group.assetId}-${group.slot}`}
+                          className="rounded-xl bg-[#131720] border border-[#262C3B] overflow-hidden"
+                        >
+                          <div className="px-2.5 py-2 bg-[#171C26] flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              onClick={() =>
+                                setExpandedL1Groups((prev) => ({
+                                  ...prev,
+                                  [group.groupId]: !expanded,
+                                }))
+                              }
+                              className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              {expanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-amber-300/80 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-[#7E899F] shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="text-[11.5px] font-medium text-[#E5ECF7] truncate">
+                                  {group.title}{' '}
+                                  <span className="text-[#8B97AD] font-mono-num text-[10.5px]">
+                                    ({group.items.length} 个材质切片)
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5 text-[10px] text-[#7D889E] mt-0.5">
+                                  <span className={`px-1 rounded border font-semibold ${fmtMeta.cls}`}>
+                                    {fmtMeta.label}
+                                  </span>
+                                  {group.characterName && <span>{group.characterName}</span>}
+                                  <span className="font-mono-num">{group.versionLabel}</span>
+                                  {selectedCount > 0 && (
+                                    <span className="text-emerald-300 font-mono-num">
+                                      已选 {selectedCount}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleL1Group(group)}
+                              className={`px-2 py-1 rounded-md border text-[10.5px] font-semibold shrink-0 transition cursor-pointer ${
+                                allSelected
+                                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-200 hover:bg-rose-500/15 hover:border-rose-500/35 hover:text-rose-200'
+                                  : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-200'
+                              }`}
+                            >
+                              {allSelected ? '取消整组' : '整组选入'}
+                            </button>
+                          </div>
+
+                          {expanded && (
+                            <div className="p-1.5 space-y-1 border-t border-[#202634]">
+                              {group.items.map((part) => {
+                                const selected = slots.some((s) => slotEntryMatchesPart(s, part));
+                                const lvlMeta = levelBadgeMeta(part.level);
+                                return (
+                                  <button
+                                    key={part.id}
+                                    type="button"
+                                    onClick={() => handleSelectPart(part)}
+                                    className={`w-full text-left px-2.5 py-2 rounded-lg border transition cursor-pointer ${
+                                      selected
+                                        ? 'bg-[#1A2538] border-[#4F8CFF]/60'
+                                        : 'bg-[#0F131A] border-[#212836] hover:border-amber-500/35 hover:bg-[#161C27]'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        {part.thumbnailPath && (
+                                          <img
+                                            src={buildRawFileUrl(part.thumbnailPath) ?? undefined}
+                                            alt=""
+                                            className="w-7 h-7 rounded object-cover bg-[#0A0D12] border border-[#252D3D] shrink-0"
+                                          />
+                                        )}
+                                        <span className="text-[12px] text-[#E6ECF7] truncate">
+                                          {part.displayName || part.name}
+                                        </span>
+                                      </div>
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded border text-[9.5px] font-semibold shrink-0 ${lvlMeta.cls}`}
+                                      >
+                                        {lvlMeta.label}
+                                      </span>
+                                    </div>
+                                    <div className="mt-1 flex items-center justify-between text-[10px] font-mono-num text-[#7B869B]">
+                                      <span>
+                                        {formatCompactCount(part.vertexCount)} 顶点 · {part.materials.length} 材质
+                                      </span>
+                                      <span className={selected ? 'text-[#8AB4FF] font-semibold' : 'text-[#6F7B93]'}>
+                                        {selected ? '已选入 ✓' : '+ 选入'}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </aside>
 
-        {/* Center Column: Active Slot Stack + Optional 3D Preview + M9 Stage Tracks */}
+        {/* Center Column: Quick Saved Bar + Interactive RPG Slot Grid + Optional 3D Preview + M9 Stage Tracks */}
         <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-4">
-          {/* Active Slots Card */}
+          {/* Quick Saved Outfits Bar */}
+          {savedAssemblies.length > 0 && (
+            <div
+              data-testid="quick-saved-outfits-bar"
+              className="rounded-xl bg-[#141821] border border-[#252D3E] px-3.5 py-2.5 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#DCE5F5]">
+                  <Layers className="w-3.5 h-3.5 text-[#7CA8FF]" />
+                  <span>快速载入已保存搭配</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSavedDrawer(true);
+                    onRefreshSavedAssemblies?.();
+                  }}
+                  className="text-[11px] font-medium text-[#8FB7FF] hover:text-[#B8D2FF] cursor-pointer"
+                >
+                  查看全部 ({savedAssemblies.length})
+                </button>
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                {recentSavedAssemblies.map((item) => (
+                  <button
+                    key={item.assetId}
+                    type="button"
+                    onClick={() => handleLoadSavedAssembly(item)}
+                    className="shrink-0 text-left px-2.5 py-1.5 rounded-lg bg-[#0F131B] hover:bg-[#1B2435] border border-[#273145] hover:border-[#4F8CFF]/50 transition cursor-pointer max-w-[200px]"
+                  >
+                    <div className="text-[11.5px] font-medium text-[#EEF2F9] truncate">
+                      {item.name}
+                    </div>
+                    <div className="text-[10px] font-mono-num text-[#7E8AA1] mt-0.5 truncate">
+                      {item.slots.length} 槽位 · {item.latestVersionLabel}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Interactive RPG Equipment Slot Grid */}
           <div className="rounded-xl bg-[#14171D] border border-[#242A36] p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-[#78ADFF]" />
                 <h3 className="text-[13px] font-semibold text-[#EEF2F9]">
                   已锁定搭配槽位 ({slots.length})
                 </h3>
+                <span className="text-[11px] text-[#7D879B]">点击任意槽位卡片切换左侧候选</span>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -870,6 +1551,7 @@ export function OutfitBuilderView({
                     type="button"
                     onClick={() => {
                       setSlots([]);
+                      setAutoLockState({ active: false, characterName: null, format: null });
                       onClearSlots?.();
                     }}
                     className="h-7 px-2 rounded-lg bg-[#1A1E28] hover:bg-rose-500/15 border border-[#293040] hover:border-rose-500/35 text-[11px] text-[#9AA4B8] hover:text-rose-300 transition cursor-pointer"
@@ -880,51 +1562,177 @@ export function OutfitBuilderView({
               </div>
             </div>
 
-            {slots.length === 0 ? (
-              <div className="py-10 rounded-xl bg-[#0F1218] border border-dashed border-[#272F40] text-center space-y-1.5">
-                <div className="text-[13px] font-medium text-[#CBD4E3]">尚未选择任何部件槽位</div>
-                <p className="text-[11.5px] text-[#7B859A]">
-                  在左侧先选择「素体 (body)」，再依次叠加发型、服装与饰品；系统将自动锁定版本并校验兼容性。
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {slots.map((slotItem, idx) => (
-                  <div
-                    key={`${slotItem.slot}-${slotItem.assetId}-${slotItem.commitId}-${idx}`}
-                    className="rounded-lg bg-[#0F1218] border border-[#252C3B] px-3 py-2.5 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="px-1.5 py-0.5 rounded bg-[#1B2539] border border-[#324B7A] text-[#9CC0FF] text-[10px] font-semibold shrink-0">
-                          {slotLabel(slotItem.slot, effectiveSlotDefs)}
+            <div
+              data-testid="outfit-rpg-slot-grid"
+              className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5"
+            >
+              {effectiveSlotDefs.map((slotDef) => {
+                const slotEntries = slots
+                  .map((item, globalIndex) => ({ item, globalIndex }))
+                  .filter(({ item }) => item.slot === slotDef.key);
+                const isFocused = !showAllSlotCandidates && activeSlot === slotDef.key;
+                const isMulti = slotDef.role === 'multi';
+                const isBase = slotDef.role === 'base';
+                const label = slotLabel(slotDef.key, effectiveSlotDefs);
+
+                if (slotEntries.length === 0) {
+                  return (
+                    <button
+                      key={slotDef.key}
+                      type="button"
+                      data-testid={`rpg-slot-${slotDef.key}`}
+                      aria-label={`槽位卡片 ${label}`}
+                      onClick={() => focusSlotInPicker(slotDef.key)}
+                      className={`text-left rounded-xl p-3 border border-dashed transition cursor-pointer min-h-[78px] flex flex-col justify-between ${
+                        isFocused
+                          ? 'bg-[#151D2C] border-[#4F8CFF]/70 shadow-[inset_0_0_0_1px_rgba(79,140,255,0.2)]'
+                          : isBase
+                            ? 'bg-[#10141C] border-emerald-500/30 hover:border-emerald-400/55 hover:bg-[#131A24]'
+                            : 'bg-[#0F1218] border-[#262E3F] hover:border-[#3E4F6E] hover:bg-[#131823]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`text-[11.5px] font-semibold ${
+                            isFocused
+                              ? 'text-[#A8C9FF]'
+                              : isBase
+                                ? 'text-emerald-300/90'
+                                : 'text-[#AEB9CE]'
+                          }`}
+                        >
+                          {label}
                         </span>
-                        {slotItem.level && (
-                          <span className="px-1.5 py-0.5 rounded bg-[#1A1F2B] border border-[#2C3548] text-[#B8C4DA] text-[10px] font-mono-num shrink-0">
-                            {slotItem.level}
+                        <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-[#181E2B] border border-[#283145] text-[#7D89A0]">
+                          {isBase ? '基底' : isMulti ? '可叠加' : '单选'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px] text-[#728099] mt-2">
+                        <Plus className="w-3.5 h-3.5 shrink-0" />
+                        <span>点击选择{label}</span>
+                      </div>
+                    </button>
+                  );
+                }
+
+                // Filled slot card (single or stacked multi / grouped L1 slices)
+                const primary = slotEntries[0];
+                const primaryMatched = findMatchingPart(primary.item);
+                const primaryLvlMeta = primary.item.level
+                  ? levelBadgeMeta(primary.item.level)
+                  : null;
+                const primaryFmtMeta = primaryMatched
+                  ? formatBadgeMeta(primaryMatched.sourceFormat)
+                  : null;
+
+                return (
+                  <div
+                    key={slotDef.key}
+                    data-testid={`rpg-slot-${slotDef.key}`}
+                    onClick={() => focusSlotInPicker(slotDef.key)}
+                    className={`rounded-xl p-3 border transition cursor-pointer min-h-[78px] flex flex-col justify-between gap-2 ${
+                      isFocused
+                        ? 'bg-[#162032] border-[#4F8CFF]/75 shadow-[inset_0_0_0_1px_rgba(79,140,255,0.22)]'
+                        : 'bg-[#101620] border-[#2E3C56] hover:border-[#4B638E]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.5 rounded bg-[#1B2539] border border-[#324B7A] text-[#9CC0FF] text-[10px] font-semibold shrink-0">
+                          {label}
+                        </span>
+                        {slotEntries.length > 1 && (
+                          <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-num text-[9.5px] shrink-0">
+                            {slotEntries.length} 项
                           </span>
                         )}
-                        <span className="text-[12.5px] font-medium text-[#EEF2F9] truncate">
-                          {slotItem.assetName || slotItem.assetId}
-                        </span>
                       </div>
-                      <div className="text-[11px] text-[#7F899E] font-mono-num mt-1 truncate">
-                        {slotItem.characterName ? `${slotItem.characterName} · ` : ''}
-                        版本 {slotItem.versionLabel || shortHash(slotItem.commitId, 8)}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            focusSlotInPicker(slotDef.key);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-[#1A2233] hover:bg-[#243047] border border-[#2F3D57] text-[10px] text-[#AFCBFF] cursor-pointer"
+                        >
+                          {isMulti ? '叠加/更换' : '更换'}
+                        </button>
+                        {slotEntries.length === 1 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveSlot(primary.globalIndex);
+                            }}
+                            title="移除该槽位"
+                            aria-label={`移除${label}`}
+                            className="p-1 rounded hover:bg-rose-500/15 text-[#7F899E] hover:text-rose-300 transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveSlot(idx)}
-                      title="移除该槽位"
-                      className="p-1.5 rounded-md hover:bg-rose-500/15 text-[#7F899E] hover:text-rose-300 transition cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+
+                    {slotEntries.length === 1 ? (
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-[12px] font-medium text-[#EEF2F9] truncate">
+                          {primary.item.assetName || primary.item.assetId}
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono-num text-[#8794AC]">
+                          {primaryLvlMeta && (
+                            <span className={`px-1 rounded border font-semibold ${primaryLvlMeta.cls}`}>
+                              {primaryLvlMeta.short}
+                            </span>
+                          )}
+                          {primaryFmtMeta && (
+                            <span className={`px-1 rounded border font-semibold ${primaryFmtMeta.cls}`}>
+                              {primaryFmtMeta.label}
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {primary.item.versionLabel || shortHash(primary.item.commitId, 8)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {slotEntries.map(({ item, globalIndex }) => {
+                          const chipLvl = item.level ? levelBadgeMeta(item.level) : null;
+                          return (
+                            <span
+                              key={`${item.slot}-${item.assetId}-${item.commitId}-${item.occurrenceId ?? globalIndex}`}
+                              className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded-md bg-[#182132] border border-[#2D3C57] text-[10.5px] text-[#DCE6F7] max-w-full"
+                            >
+                              {chipLvl && (
+                                <span className={`px-1 rounded border text-[9px] font-semibold shrink-0 ${chipLvl.cls}`}>
+                                  {chipLvl.short}
+                                </span>
+                              )}
+                              <span className="truncate max-w-[120px]">
+                                {item.assetName || item.assetId}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`移除 ${item.assetName || item.assetId}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRemoveSlot(globalIndex);
+                                }}
+                                className="p-0.5 rounded hover:bg-rose-500/20 text-[#8694AE] hover:text-rose-300 cursor-pointer shrink-0"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
+                );
+              })}
+            </div>
 
             {/* Optional Save Note */}
             <div className="pt-1 flex items-center gap-2">
@@ -1403,6 +2211,24 @@ export function OutfitBuilderView({
 
               {verificationReport.consistencyReport && (
                 <ConsistencySummaryCard report={verificationReport.consistencyReport} />
+              )}
+
+              {((verificationReport.preservedDocFiles?.length ?? 0) > 0 ||
+                (lastBuildResult?.preservedDocFiles?.length ?? 0) > 0) && (
+                <div
+                  data-testid="outfit-preserved-docs"
+                  className="px-2.5 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/25 text-[11px] text-sky-200 flex items-start gap-1.5"
+                >
+                  <FileText className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5" />
+                  <span className="break-all">
+                    已打包作者说明：
+                    {(
+                      verificationReport.preservedDocFiles ??
+                      lastBuildResult?.preservedDocFiles ??
+                      []
+                    ).join('、')}
+                  </span>
+                </div>
               )}
 
               <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200">

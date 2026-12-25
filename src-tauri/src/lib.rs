@@ -7799,6 +7799,7 @@ mod tests {
                 variant_name: bundle.variant.name,
                 variant_work_dir: bundle.variant.work_dir,
                 variant_tags: bundle.variant.tags,
+                asset_kind: bundle.asset_kind.clone(),
                 thumbnail_path: bundle.version.thumbnail_path.or(bundle.variant.thumbnail_path),
                 version_id: bundle.version.id.clone(),
                 parent_version_id: bundle.version.parent_version_id,

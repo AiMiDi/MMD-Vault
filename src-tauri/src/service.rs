@@ -2261,12 +2261,14 @@ impl AppState {
         let version = db.get_version(version_id)?;
         let (character, skin, variant) = db.get_character_and_skin_for_variant(&version.variant_id)?;
         let files = db.list_version_files(&version.id)?;
+        let asset_kind = db.get_asset_record(&version.variant_id).ok().map(|a| a.kind);
         Ok(VersionBundleResponse {
             character,
             skin,
             variant,
             version,
             files,
+            asset_kind,
         })
     }
 
@@ -3817,12 +3819,21 @@ impl AppState {
             }));
         }
 
+        let asset_kind = engine
+            .db()
+            .get_asset_record(&asset_id)
+            .ok()
+            .map(|a| a.kind)
+            .unwrap_or_else(|| "model".to_string());
+
         let finalize_payload = serde_json::json!({
             "characterName": summary.character_name,
             "skinName": summary.skin_name,
             "variantName": summary.name,
             "variantWorkDir": summary.work_dir,
+            "variantTags": summary.tags,
             "assetId": asset_id,
+            "assetKind": asset_kind,
             "commitId": ver.id,
             "parentCommitIds": parents,
             "branchName": branch_name,
@@ -4527,11 +4538,17 @@ impl AppState {
             }
         }
 
+        let part_slots = engine
+            .db()
+            .get_part_slot_registry()
+            .unwrap_or_else(|_| vault_core::default_part_slot_definitions());
+
         Ok(SyncCompositionsBundleResponse {
             asset_id: resolved_asset_id,
             compositions,
             assembly_slots,
             dependencies,
+            part_slots,
         })
     }
 
@@ -4556,6 +4573,7 @@ impl AppState {
             compositions: bundle.compositions,
             assembly_slots: bundle.assembly_slots,
             dependencies: bundle.dependencies,
+            part_slots: bundle.part_slots,
             force_overwrite: false,
         })
     }
@@ -4793,10 +4811,146 @@ impl AppState {
             }
         }
 
+        let mut synced_part_slots = 0u64;
+        if !req.part_slots.is_empty() {
+            let mut merged = db
+                .get_part_slot_registry()
+                .unwrap_or_else(|_| vault_core::default_part_slot_definitions());
+            let mut changed = false;
+
+            let normalize_keywords =
+                |slot_key: &str, kws: &[String], warnings: &mut Vec<String>| -> Vec<String> {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    let mut dropped = 0usize;
+                    for raw in kws {
+                        let kw = raw.trim().to_lowercase();
+                        if !kw.is_empty() && seen.insert(kw.clone()) {
+                            if out.len() < vault_core::MAX_PART_SLOT_KEYWORDS {
+                                out.push(kw);
+                            } else {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    if dropped > 0 {
+                        warnings.push(format!(
+                            "part_slot_registry slot '{slot_key}': capped keywords at {} (dropped {dropped} overflow keyword(s))",
+                            vault_core::MAX_PART_SLOT_KEYWORDS
+                        ));
+                    }
+                    out
+                };
+
+            let union_keywords = |slot_key: &str,
+                                  existing: &[String],
+                                  incoming: &[String],
+                                  warnings: &mut Vec<String>|
+             -> Vec<String> {
+                let mut out = normalize_keywords(slot_key, existing, warnings);
+                let mut seen: HashSet<String> = out.iter().cloned().collect();
+                let mut dropped = 0usize;
+                for raw in incoming {
+                    let kw = raw.trim().to_lowercase();
+                    if !kw.is_empty() && seen.insert(kw.clone()) {
+                        if out.len() < vault_core::MAX_PART_SLOT_KEYWORDS {
+                            out.push(kw);
+                        } else {
+                            dropped += 1;
+                        }
+                    }
+                }
+                if dropped > 0 {
+                    warnings.push(format!(
+                        "part_slot_registry slot '{slot_key}': capped keywords at {} (dropped {dropped} overflow keyword(s))",
+                        vault_core::MAX_PART_SLOT_KEYWORDS
+                    ));
+                }
+                out
+            };
+
+            for incoming in &req.part_slots {
+                let key = incoming.key.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = merged.iter_mut().find(|s| s.key == key) {
+                    if existing.builtin {
+                        let new_kws = if req.force_overwrite {
+                            normalize_keywords(&key, &incoming.keywords, &mut warnings)
+                        } else {
+                            union_keywords(&key, &existing.keywords, &incoming.keywords, &mut warnings)
+                        };
+                        if new_kws != existing.keywords {
+                            existing.keywords = new_kws;
+                            changed = true;
+                            synced_part_slots += 1;
+                        }
+                    } else if !incoming.builtin {
+                        let mut slot_changed = false;
+                        let new_label = incoming.label.trim();
+                        if !new_label.is_empty() && new_label != existing.label {
+                            existing.label = new_label.to_string();
+                            slot_changed = true;
+                        }
+                        if incoming.role != existing.role {
+                            existing.role = incoming.role;
+                            slot_changed = true;
+                        }
+                        if incoming.default_draw_order != existing.default_draw_order {
+                            existing.default_draw_order = incoming.default_draw_order;
+                            slot_changed = true;
+                        }
+                        let new_kws = if req.force_overwrite {
+                            normalize_keywords(&key, &incoming.keywords, &mut warnings)
+                        } else {
+                            union_keywords(&key, &existing.keywords, &incoming.keywords, &mut warnings)
+                        };
+                        if new_kws != existing.keywords {
+                            existing.keywords = new_kws;
+                            slot_changed = true;
+                        }
+                        if slot_changed {
+                            changed = true;
+                            synced_part_slots += 1;
+                        }
+                    }
+                } else if !incoming.builtin {
+                    let kws = normalize_keywords(&key, &incoming.keywords, &mut warnings);
+                    merged.push(vault_core::PartSlotDefinition {
+                        key,
+                        label: incoming.label.trim().to_string(),
+                        role: incoming.role,
+                        keywords: kws,
+                        default_draw_order: incoming.default_draw_order,
+                        builtin: false,
+                    });
+                    changed = true;
+                    synced_part_slots += 1;
+                }
+            }
+
+            if changed {
+                match vault_core::validate_part_slot_definitions(&merged) {
+                    Ok(validated) => {
+                        if let Err(e) = db.save_part_slot_registry(&validated) {
+                            warnings.push(format!("part_slot_registry save failed: {e}"));
+                            synced_part_slots = 0;
+                        }
+                    }
+                    Err(e) => {
+                        warnings.push(format!("part_slot_registry merge rejected: {e}"));
+                        synced_part_slots = 0;
+                    }
+                }
+            }
+        }
+
         Ok(SyncCompositionsResponse {
             synced_compositions,
             synced_assembly_slots,
             synced_dependencies,
+            synced_part_slots,
             skipped_items,
             warnings,
         })

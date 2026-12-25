@@ -2010,6 +2010,9 @@ export const vaultApi = {
       sourceBlake3: data.sourceBlake3 ? String(data.sourceBlake3) : null,
       outputBlake3: data.outputBlake3 ? String(data.outputBlake3) : null,
       fallbackReason: data.fallbackReason ? String(data.fallbackReason) : null,
+      preservedDocFiles: Array.isArray(data.preservedDocFiles)
+        ? data.preservedDocFiles.map(String)
+        : undefined,
       consistencyReport:
         data.consistencyReport && typeof data.consistencyReport === 'object'
           ? (data.consistencyReport as AssemblyConsistencyReport)
@@ -2076,6 +2079,16 @@ export const vaultApi = {
                   ? String(params.assetName)
                   : null,
               commitId: String(so.targetCommitId ?? so.commitId ?? ''),
+              occurrenceId: so.occurrenceId
+                ? String(so.occurrenceId)
+                : params?.occurrenceId
+                  ? String(params.occurrenceId)
+                  : null,
+              partAssetId: so.partAssetId
+                ? String(so.partAssetId)
+                : params?.partAssetId
+                  ? String(params.partAssetId)
+                  : null,
               versionLabel: so.versionLabel
                 ? String(so.versionLabel)
                 : params?.versionLabel
@@ -2961,6 +2974,9 @@ export const vaultApi = {
       fileCount: Number(data.fileCount ?? 0),
       totalBytes: Number(data.totalBytes ?? 0),
       warnings: Array.isArray(data.warnings) ? data.warnings.map(String) : [],
+      preservedDocFiles: Array.isArray(data.preservedDocFiles)
+        ? data.preservedDocFiles.map(String)
+        : undefined,
     };
   },
 
@@ -3236,6 +3252,9 @@ export const vaultApi = {
           sourceBlake3: rawReport.sourceBlake3 ? String(rawReport.sourceBlake3) : null,
           outputBlake3: rawReport.outputBlake3 ? String(rawReport.outputBlake3) : null,
           fallbackReason: rawReport.fallbackReason ? String(rawReport.fallbackReason) : null,
+          preservedDocFiles: Array.isArray(rawReport.preservedDocFiles)
+            ? rawReport.preservedDocFiles.map(String)
+            : undefined,
           consistencyReport:
             rawReport.consistencyReport && typeof rawReport.consistencyReport === 'object'
               ? (rawReport.consistencyReport as AssemblyConsistencyReport)
@@ -3252,6 +3271,11 @@ export const vaultApi = {
       downloadUrl: rawUrl ? buildDownloadContentUrl(rawUrl) : null,
       outputAssetId: data.outputAssetId ? String(data.outputAssetId) : null,
       outputCommitId: data.outputCommitId ? String(data.outputCommitId) : null,
+      preservedDocFiles: Array.isArray(data.preservedDocFiles)
+        ? data.preservedDocFiles.map(String)
+        : rawReport && Array.isArray(rawReport.preservedDocFiles)
+          ? rawReport.preservedDocFiles.map(String)
+          : undefined,
       verificationReport,
     };
   },

@@ -95,15 +95,18 @@ pub fn default_pmx_slot_rules() -> Vec<SlotClassificationRule> {
             "body",
             &[
                 "body", "base", "skin", "nail", "hand", "arm", "leg", "foot", "素体", "身体",
-                "体", "肌", "爪", "指甲",
+                "体", "肌", "爪", "指甲", "乳头", "肩头", "指头", "脚趾", "趾甲", "骨头",
+                "锁骨", "躯干", "乳", "臀", "腰", "背", "腹", "局部结构", "体毛",
             ],
         ),
         rule(
             "head",
             &[
                 "head", "face", "eye", "iris", "pupil", "eyelash", "lash", "brow", "mouth",
-                "tooth", "teeth", "tongue", "blush", "cheek", "原头", "头", "脸", "顔", "目",
-                "眼", "瞳", "睫", "眉", "口", "齿", "歯", "舌", "白目", "ハイライト",
+                "tooth", "teeth", "tongue", "blush", "cheek", "原头", "头部", "头模", "头皮",
+                "头顶", "素头", "裸头", "头骨", "脸", "顔", "目", "眼", "瞳", "睫", "眉",
+                "口", "齿", "歯", "舌", "白目", "ハイライト", "含泪", "泪", "潮红", "浅绯",
+                "红晕", "頬", "まつげ", "まゆ",
             ],
         ),
         rule(
@@ -152,9 +155,9 @@ pub fn default_pmx_slot_rules() -> Vec<SlotClassificationRule> {
                 "clip", "hat", "cap", "crown", "tiara", "glasses", "glove", "collar", "choker",
                 "ear", "earring", "ring", "necklace", "bracelet", "badge", "buckle", "horn",
                 "wing", "tail", "belt", "cuff", "flower", "petal", "bell", "chain", "acc",
-                "眼罩", "蕾丝", "花边", "头饰", "发饰", "饰", "配饰", "飘带", "丝带",
-                "蝴蝶结", "手套", "颈", "项链", "耳环", "挂件", "吊坠", "腰带", "领", "扣",
-                "镶边",
+                "眼罩", "蕾丝", "花边", "头饰", "发饰", "饰", "飾", "配饰", "飘带", "丝带",
+                "蝴蝶结", "手套", "颈", "项链", "耳环", "挂件", "吊坠", "腰带", "腰封", "帯",
+                "领", "扣", "镶边",
             ],
         ),
         rule(
@@ -753,8 +756,14 @@ mod tests {
             "Face_Skin",
             "eye_iris",
             "原头",
+            "头部",
+            "头模",
+            "头皮",
+            "头顶",
+            "素头",
+            "裸头",
+            "头骨",
             "脸",
-            "头",
             "眼",
             "瞳",
             "睫毛",
@@ -764,6 +773,14 @@ mod tests {
             "舌",
             "白目",
             "ハイライト",
+            "AC_头顶修补",
+            "AC_含泪",
+            "AC_潮红",
+            "AC_浅绯",
+            "红晕",
+            "頬",
+            "まつげ",
+            "まゆ",
         ] {
             assert_eq!(
                 classify_material_slot_with_rules(mat, &defaults),
@@ -772,8 +789,30 @@ mod tests {
             );
         }
 
-        // Body/skin/nail materials stay in `body`.
-        for mat in ["body", "素体", "身体", "肌", "nail", "指甲"] {
+        // Body/skin/nail and Anchorage torso/limb materials stay in `body`.
+        for mat in [
+            "body",
+            "素体",
+            "身体",
+            "肌",
+            "nail",
+            "指甲",
+            "AC_乳头",
+            "AC_肩头",
+            "AC_指头",
+            "AC_脚趾",
+            "AC_脚趾甲",
+            "AC_骨头",
+            "AC_锁骨",
+            "AC_躯干",
+            "AC_乳",
+            "AC_臀",
+            "AC_腰",
+            "AC_背",
+            "AC_腹",
+            "AC_体毛",
+            "AC_局部结构",
+        ] {
             assert_eq!(
                 classify_material_slot_with_rules(mat, &defaults),
                 "body",
@@ -781,13 +820,25 @@ mod tests {
             );
         }
 
-        // Specificity guard: `eyepatch` matches `accessory` before `head`.
+        // Specificity guard: `eyepatch` matches `accessory` before `head`, and `腰_金飾`/`帯_腰封织网` beat `body`'s `腰`.
         assert_eq!(
             classify_material_slot_with_rules("eyepatch_L", &defaults),
             "accessory"
         );
         assert_eq!(
             classify_material_slot_with_rules("眼罩", &defaults),
+            "accessory"
+        );
+        assert_eq!(
+            classify_material_slot_with_rules("腰_金飾", &defaults),
+            "accessory"
+        );
+        assert_eq!(
+            classify_material_slot_with_rules("帯_腰封织网", &defaults),
+            "accessory"
+        );
+        assert_eq!(
+            classify_material_slot_with_rules("飾_金扣", &defaults),
             "accessory"
         );
 

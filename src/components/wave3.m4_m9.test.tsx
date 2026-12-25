@@ -1,15 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import {
-  buildDemoCategories,
-  buildDemoMediaTracks,
-  buildDemoParts,
-  buildDemoPreview3d,
-  buildDemoReferences,
-  buildDemoReferenceVersionDetail,
-  buildDemoReferenceVersions,
-  buildDemoResolveAssembly,
-} from '../data/wave3DemoData';
+import { buildDemoParts, buildDemoSavedAssemblies, buildDemoCategories, buildDemoMediaTracks, buildDemoPreview3d, buildDemoReferences, buildDemoReferenceVersionDetail, buildDemoReferenceVersions, buildDemoResolveAssembly } from '../data/wave3DemoData';
 import { DEMO_LIBRARY, buildDemoVariantDetail, buildDemoAssetGraph } from '../data/demoData';
 import { matchesLibraryScope } from '../App';
 import { MediaStudioView, type MediaAssetOption } from './MediaStudioView';
@@ -1841,6 +1832,308 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
       expect(onUpdateBinding).toHaveBeenCalledWith(
         'part-kw-1',
         expect.objectContaining({ slot: 'fox_tail' }),
+      );
+    });
+  });
+
+  it('syncs Gap 4.1 DEFAULT_PART_SLOTS keywords and verifies AssemblyRecipeEditor toggles round-trip cleanly', async () => {
+    const bodyDef = DEFAULT_PART_SLOTS.find((s) => s.key === 'body')!;
+    const headDef = DEFAULT_PART_SLOTS.find((s) => s.key === 'head')!;
+    const accDef = DEFAULT_PART_SLOTS.find((s) => s.key === 'accessory')!;
+
+    for (const kw of ['乳头', '肩头', '指头', '脚趾', '趾甲', '骨头', '锁骨', '躯干', '乳', '臀', '腰', '背', '腹', '局部结构', '体毛']) {
+      expect(bodyDef.keywords).toContain(kw);
+    }
+    expect(headDef.keywords).not.toContain('头');
+    for (const kw of ['头部', '头模', '头皮', '头顶', '素头', '裸头', '头骨', '含泪', '泪', '潮红', '浅绯', '红晕', '頬', 'まつげ', 'まゆ']) {
+      expect(headDef.keywords).toContain(kw);
+    }
+    for (const kw of ['飾', '腰封', '帯']) {
+      expect(accDef.keywords).toContain(kw);
+    }
+
+    const onBuildAssembly = vi.fn().mockResolvedValue(undefined);
+    const bodyPart = buildDemoParts()[0];
+
+    render(
+      <OutfitBuilderView
+        parts={[bodyPart]}
+        initialSlots={[
+          { slot: 'body', assetId: bodyPart.assetId, commitId: bodyPart.commitId, assetName: bodyPart.displayName, level: 'L2' },
+        ]}
+        resolved={buildDemoResolveAssembly({
+          name: '配方开关测试',
+          slots: [{ slot: 'body', assetId: bodyPart.assetId, commitId: bodyPart.commitId }],
+          requestedOutputs: ['sources', 'pmx', 'blend'],
+        })}
+        resolving={false}
+        building={false}
+        saving={false}
+        activeJob={null}
+        lastBuildResult={{
+          jobId: 'job-docs-1',
+          status: 'succeeded',
+          targetFormat: 'pmx',
+          verificationReport: {
+            ok: true,
+            preservedDocFiles: ['Read me.txt', '原皮使用规则.txt'],
+          },
+        }}
+        onResolve={vi.fn()}
+        onSaveAssembly={vi.fn()}
+        onBuildAssembly={onBuildAssembly}
+        onCancelJob={vi.fn()}
+      />,
+    );
+
+    const recipeEditor = screen.getByTestId('outfit-recipe-editor');
+    fireEvent.click(within(recipeEditor).getByRole('button', { name: /装配配方（高级）/ }));
+
+    const pruneBones = within(recipeEditor).getByLabelText('换装时清理原基底未引用多余骨骼') as HTMLInputElement;
+    const prunePhysics = within(recipeEditor).getByLabelText('清理孤立物理刚体/关节') as HTMLSelectElement;
+    const includeDocs = within(recipeEditor).getByLabelText('自动打包作者说明与使用规则') as HTMLInputElement;
+
+    expect(pruneBones.checked).toBe(false);
+    expect(prunePhysics.value).toBe('auto');
+    expect(includeDocs.checked).toBe(true);
+
+    // Entering hideBaseObjects + enabling pruneUnusedBones while keeping prunePhysics on 'auto'
+    // MUST omit explicit pruneOrphanPhysicsHelpers so backend smart default applies!
+    fireEvent.change(within(recipeEditor).getByLabelText('隐藏基础对象'), {
+      target: { value: 'Base_OldTop' },
+    });
+    fireEvent.click(pruneBones);
+    expect(prunePhysics.value).toBe('auto');
+    fireEvent.click(includeDocs);
+    expect(includeDocs.checked).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: '生成 L3 装配模型 (PMX)' }));
+    await waitFor(() => {
+      expect(onBuildAssembly).toHaveBeenCalledTimes(1);
+    });
+    const firstRecipe = onBuildAssembly.mock.calls[0][0].recipe;
+    expect(firstRecipe.blender.pruneUnusedBones).toBe(true);
+    expect(firstRecipe.blender.hideBaseObjects).toEqual(['Base_OldTop']);
+    expect('pruneOrphanPhysicsHelpers' in firstRecipe.blender).toBe(false);
+    expect(firstRecipe.pmx.includeDocFiles).toBe(false);
+
+    // Explicitly toggling 'off' / 'on' serializes boolean false / true
+    fireEvent.change(prunePhysics, { target: { value: 'off' } });
+    fireEvent.click(screen.getByRole('button', { name: '生成 L3 装配模型 (PMX)' }));
+    await waitFor(() => {
+      expect(onBuildAssembly).toHaveBeenCalledTimes(2);
+    });
+    expect(onBuildAssembly.mock.calls[1][0].recipe.blender.pruneOrphanPhysicsHelpers).toBe(false);
+
+    fireEvent.change(prunePhysics, { target: { value: 'on' } });
+    fireEvent.click(screen.getByRole('button', { name: '生成 L3 装配模型 (PMX)' }));
+    await waitFor(() => {
+      expect(onBuildAssembly).toHaveBeenCalledTimes(3);
+    });
+    expect(onBuildAssembly.mock.calls[2][0].recipe.blender.pruneOrphanPhysicsHelpers).toBe(true);
+
+    expect(screen.getByTestId('outfit-preserved-docs')).toHaveTextContent('Read me.txt');
+    expect(screen.getByTestId('outfit-preserved-docs')).toHaveTextContent('原皮使用规则.txt');
+  });
+
+  it('OutfitBuilderView UX overhaul: L2-first default, L1 grouped 1-click select, body auto-lock/unlock, RPG slot grid & quick saved bar', async () => {
+    const bodyAc: PartItem = {
+      ...buildDemoParts()[0],
+      id: 'p-body-ac',
+      assetId: 'asset-body-ac',
+      commitId: 'c-body-ac',
+      partAssetId: 'part-body-ac',
+      partCommitId: 'pc-body-ac',
+      characterName: '安克雷奇',
+      assetName: '12 睡衣新版',
+      displayName: '安克雷奇素体 L2',
+      slot: 'body',
+      level: 'L2',
+      sourceFormat: 'pmx',
+    };
+    const headL2Ac: PartItem = {
+      ...bodyAc,
+      id: 'p-head-l2',
+      assetId: 'asset-head-l2',
+      commitId: 'c-head-l2',
+      partAssetId: 'part-head-l2',
+      partCommitId: 'pc-head-l2',
+      displayName: '12 睡衣新版整头 L2',
+      slot: 'head',
+      level: 'L2',
+      sourceFormat: 'pmx',
+    };
+    const headL1Blush: PartItem = {
+      ...bodyAc,
+      id: 'occ-head-blush',
+      occurrenceId: 'occ-head-blush',
+      assetId: 'asset-src-12',
+      commitId: 'c-src-12',
+      partAssetId: null,
+      partCommitId: null,
+      assetName: '12 睡衣新版',
+      displayName: 'AC_潮红',
+      slot: 'head',
+      level: 'L1',
+      sourceFormat: 'pmx',
+    };
+    const headL1Tear: PartItem = {
+      ...headL1Blush,
+      id: 'occ-head-tear',
+      occurrenceId: 'occ-head-tear',
+      displayName: 'AC_含泪',
+    };
+    const hairOtherChar: PartItem = {
+      ...bodyAc,
+      id: 'p-hair-nakh',
+      assetId: 'asset-hair-nakh',
+      commitId: 'c-hair-nakh',
+      partAssetId: 'part-hair-nakh',
+      partCommitId: 'pc-hair-nakh',
+      characterName: '纳西莫夫',
+      assetName: '赛车服',
+      displayName: '纳西莫夫双马尾 BL',
+      slot: 'hair',
+      level: 'L2',
+      sourceFormat: 'blend',
+    };
+
+    const saved = buildDemoSavedAssemblies();
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+    const onRefreshSaved = vi.fn();
+
+    // 1. L2-first default + auto-lock + RPG slot click-to-focus + quick saved bar + L1 group select
+    const { unmount } = render(
+      <OutfitBuilderView
+        parts={[headL1Blush, headL1Tear, headL2Ac, bodyAc, hairOtherChar]}
+        resolved={null}
+        resolving={false}
+        building={false}
+        saving={false}
+        activeJob={null}
+        lastBuildResult={null}
+        savedAssemblies={saved}
+        onRefreshSavedAssemblies={onRefreshSaved}
+        onResolve={onResolve}
+        onSaveAssembly={vi.fn()}
+        onBuildAssembly={vi.fn()}
+        onCancelJob={vi.fn()}
+      />,
+    );
+
+    // Quick saved outfits bar renders and loads in 1 click
+    const quickBar = screen.getByTestId('quick-saved-outfits-bar');
+    expect(within(quickBar).getByText(saved[0].name)).toBeInTheDocument();
+    expect(within(quickBar).getByRole('button', { name: `查看全部 (${saved.length})` })).toBeInTheDocument();
+
+    // Pick body -> auto-locks character to 安克雷奇 and format to PMX
+    fireEvent.click(screen.getByRole('button', { name: /安克雷奇素体 L2/ }));
+    const lockPill = screen.getByTestId('outfit-autolock-pill');
+    expect(lockPill).toHaveTextContent('已锁定: 安克雷奇 · PMX');
+    expect((screen.getByTestId('outfit-character-filter') as HTMLSelectElement).value).toBe('安克雷奇');
+
+    // Click RPG empty slot card for head -> focuses left panel on head slot
+    fireEvent.click(screen.getByTestId('rpg-slot-head'));
+    // L2 standalone head part is shown by default while L1 slices are hidden
+    expect(screen.getByRole('button', { name: /12 睡衣新版整头 L2/ })).toBeInTheDocument();
+    expect(screen.queryByText('AC_潮红')).not.toBeInTheDocument();
+
+    // Switch to 全部 -> L2 appears before L1 group
+    fireEvent.click(within(screen.getByTestId('outfit-level-filter')).getByRole('button', { name: '全部' }));
+    const l2Node = screen.getByRole('button', { name: /12 睡衣新版整头 L2/ });
+    const l1Group = screen.getByTestId('l1-group-asset-src-12-head');
+    expect(Boolean(l2Node.compareDocumentPosition(l1Group) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Switch to L1 材质切片 -> 1-click 「整组选入」 selects both AC_潮红 and AC_含泪
+    fireEvent.click(within(screen.getByTestId('outfit-level-filter')).getByRole('button', { name: 'L1 材质切片' }));
+    expect(within(l1Group).getByText('(2 个材质切片)')).toBeInTheDocument();
+    fireEvent.click(within(l1Group).getByRole('button', { name: '整组选入' }));
+    expect(screen.getByText('已锁定搭配槽位 (3)')).toBeInTheDocument();
+    expect(within(l1Group).getByRole('button', { name: '取消整组' })).toBeInTheDocument();
+
+    // Unchecking and re-selecting a single L1 slice preserves its same-group sibling!
+    fireEvent.click(within(l1Group).getByRole('button', { name: /AC_潮红/ }));
+    expect(screen.getByText('已锁定搭配槽位 (2)')).toBeInTheDocument();
+    fireEvent.click(within(l1Group).getByRole('button', { name: /AC_潮红/ }));
+    expect(screen.getByText('已锁定搭配槽位 (3)')).toBeInTheDocument();
+    expect(within(l1Group).getByRole('button', { name: '取消整组' })).toBeInTheDocument();
+
+    // Selecting an L2 part on the same exclusive slot replaces the L1 slices
+    fireEvent.click(within(screen.getByTestId('outfit-level-filter')).getByRole('button', { name: 'L2 独立部件' }));
+    fireEvent.click(screen.getByRole('button', { name: /12 睡衣新版整头 L2/ }));
+    expect(screen.getByText('已锁定搭配槽位 (2)')).toBeInTheDocument();
+
+    // Click RPG slot card for hair -> locked out 纳西莫夫 BL part until unlocked
+    fireEvent.click(screen.getByTestId('rpg-slot-hair'));
+    expect(screen.queryByRole('button', { name: /纳西莫夫双马尾 BL/ })).not.toBeInTheDocument();
+
+    // 1-click unlock restores cross-character & cross-format kitbash
+    fireEvent.click(within(lockPill).getByRole('button', { name: '解锁筛选' }));
+    expect(screen.queryByTestId('outfit-autolock-pill')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /纳西莫夫双马尾 BL/ })).toBeInTheDocument();
+
+    unmount();
+
+    // 2. When only L1 items exist, level toggle falls back cleanly to 全部
+    //    AND reloading a saved L1 outfit preserves explicit occurrenceId & falls back for legacy omitted occurrenceId
+    const onResolveReload = vi.fn().mockResolvedValue(undefined);
+    render(
+      <OutfitBuilderView
+        parts={[headL1Blush, headL1Tear]}
+        resolved={null}
+        resolving={false}
+        building={false}
+        saving={false}
+        activeJob={null}
+        lastBuildResult={null}
+        savedAssemblies={[
+          {
+            assetId: 'saved-l1-with-occ',
+            name: 'L1头部切片搭配',
+            kind: 'outfit',
+            latestCommitId: 'c-saved-1',
+            latestVersionLabel: 'v1.0',
+            totalRawSize: 1024,
+            updatedAt: '2026-12-25T10:00:00Z',
+            slots: [
+              {
+                slot: 'head',
+                assetId: headL1Blush.assetId,
+                commitId: headL1Blush.commitId,
+                occurrenceId: 'occ-head-blush',
+                assetName: 'AC_潮红',
+                level: 'L1',
+              },
+              {
+                slot: 'head',
+                assetId: headL1Tear.assetId,
+                commitId: headL1Tear.commitId,
+                occurrenceId: null,
+                assetName: 'AC_含泪',
+                level: 'L1',
+              },
+            ],
+          },
+        ]}
+        onResolve={onResolveReload}
+        onSaveAssembly={vi.fn()}
+        onBuildAssembly={vi.fn()}
+        onCancelJob={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('rpg-slot-head'));
+    expect(screen.getByText('AC_潮红')).toBeInTheDocument();
+    expect(screen.getByText('AC_含泪')).toBeInTheDocument();
+
+    fireEvent.click(within(screen.getByTestId('quick-saved-outfits-bar')).getByRole('button', { name: /L1头部切片搭配/ }));
+    await waitFor(() => {
+      expect(onResolveReload).toHaveBeenCalledWith(
+        expect.objectContaining({
+          slots: [
+            expect.objectContaining({ occurrenceId: 'occ-head-blush', assetName: 'AC_潮红' }),
+            expect.objectContaining({ occurrenceId: 'occ-head-tear', assetName: 'AC_含泪' }),
+          ],
+        }),
       );
     });
   });

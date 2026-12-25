@@ -843,6 +843,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--object", dest="object_list", action="append", default=[], help="Repeatable mesh object name to extract")
     p_ext.add_argument("--no-armature", action="store_true", help="Exclude parent/modifier armature from extracted part")
     p_ext.add_argument("--no-pack-images", action="store_true", help="Absolutize instead of packing external image textures")
+    p_ext.add_argument(
+        "--no-physics-helpers",
+        dest="no_physics_helpers",
+        action="store_true",
+        help="Exclude associated MMD/Blender physics helpers (rigidbodies/joints) from extracted part",
+    )
     p_ext.add_argument("--no-verify", action="store_true", help="Skip Pass-2 re-open verification")
     p_ext.add_argument("--blender-exe", dest="blender_exe", default=None, help="Optional Blender executable path")
     p_ext.add_argument("--timeout", type=float, default=120.0, help="Per-pass Blender timeout in seconds")
@@ -871,6 +877,26 @@ def build_parser() -> argparse.ArgumentParser:
         dest="preserve_physics_helpers",
         action="store_true",
         help="Preserve part MMD/Blender rigidbody and joint helper objects in MV_AssembledPhysics",
+    )
+    p_asm.add_argument(
+        "--prune-unused-bones",
+        dest="prune_unused_bones",
+        action="store_true",
+        help="Prune non-core bones not weighted by active kept meshes (and matching armature drivers)",
+    )
+    p_asm_orphan = p_asm.add_mutually_exclusive_group()
+    p_asm_orphan.add_argument(
+        "--prune-orphan-physics",
+        dest="prune_orphan_physics_helpers",
+        action="store_true",
+        default=None,
+        help="Prune orphan rigidbodies/joints whose bound bones or partner rigidbodies were removed",
+    )
+    p_asm_orphan.add_argument(
+        "--no-prune-orphan-physics",
+        dest="prune_orphan_physics_helpers",
+        action="store_false",
+        help="Disable orphan physics helper pruning even when hiding base objects or pruning bones",
     )
     p_asm.add_argument("--no-pack-images", action="store_true", help="Absolutize instead of packing external image textures")
     p_asm.add_argument("--no-verify", action="store_true", help="Skip Pass-2 re-open verification")
@@ -1004,6 +1030,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             objects=objs,
             include_armature=not bool(args.no_armature),
             pack_images=not bool(args.no_pack_images),
+            include_physics_helpers=not bool(args.no_physics_helpers),
             verify=not bool(args.no_verify),
             blender_exe=args.blender_exe,
             timeout=args.timeout,
@@ -1027,6 +1054,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hooks_dir=args.hooks_dir,
             armature_merge_policy=args.armature_merge_policy,
             preserve_physics_helpers=bool(args.preserve_physics_helpers),
+            prune_unused_bones=bool(args.prune_unused_bones),
+            prune_orphan_physics_helpers=args.prune_orphan_physics_helpers,
             blender_exe=args.blender_exe,
             timeout=args.timeout,
         )

@@ -1,7 +1,7 @@
 use crate::api_types::VerifyCommitAssemblyRequest;
 use crate::python_bridge::{
-    parse_consistency_report, run_python_assemble_blend, run_python_verify_assembly,
-    BlendVerifyOptions,
+    parse_assemble_prune_summary, parse_consistency_report, run_python_assemble_blend,
+    run_python_verify_assembly, BlendVerifyOptions,
 };
 use crate::security::validate_allowed_file_path;
 use crate::service::ApiError;
@@ -9,12 +9,13 @@ use crate::v2_downloads::{DownloadAndRestoreRegistry, ReadyDownloadArtifact};
 use crate::v2_jobs::{cancel_job_record, complete_job, fail_job, start_job, JobCancelRegistry};
 use crate::v2_m4l::detect_mmd_analyzer_path;
 use crate::v2_media::MediaTrackItemDto;
+use crate::v2_parts::select_commit_author_docs;
 use chrono::{Duration, Utc};
 use scanner_pmx::pmx::{normalize_pmx_rel_path, parse_pmx_bytes};
 use scanner_pmx::pmx_codec::{
-    assemble_pmx_parts_with_options_and_manifests, parse_full_pmx_bytes, FullPmxDocument,
-    PmxAssemblyInput, PmxAssemblyMode, PmxAssemblyOptions, PmxDisplayFramePolicy,
-    PmxExactRestoreManifest, PmxModelInfoOverride, PmxTexturePolicy,
+    assemble_pmx_parts_with_options_and_manifests, extract_pmx_part, parse_full_pmx_bytes,
+    FullPmxDocument, PmxAssemblyInput, PmxAssemblyMode, PmxAssemblyOptions,
+    PmxDisplayFramePolicy, PmxExactRestoreManifest, PmxModelInfoOverride, PmxTexturePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,10 +27,10 @@ use std::process::Command;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    validate_assembly_hooks, AppSettings, ArmatureMergePolicy, AssemblyConsistencyReport,
-    AssemblyRecipeMode, AssemblyRecipeV1, AssemblySlotRecord, BlenderAssemblyRecipe, CasStore,
-    CommitEntrySource, DependencyRecord, FileRole, JobRecord, MediaTrackRecord,
-    PartSlotDefinition, PartSlotRole, SavedAssemblySummary, SlotAssemblyOverride,
+    is_author_doc_rel_path, validate_assembly_hooks, AppSettings, ArmatureMergePolicy,
+    AssemblyConsistencyReport, AssemblyRecipeMode, AssemblyRecipeV1, AssemblySlotRecord,
+    BlenderAssemblyRecipe, CasStore, CommitEntrySource, DependencyRecord, FileRole, JobRecord,
+    MediaTrackRecord, PartSlotDefinition, PartSlotRole, SavedAssemblySummary, SlotAssemblyOverride,
     SynthesizedCommitEntry, VaultEngine, VersionFile,
 };
 use zip::write::SimpleFileOptions;
@@ -49,8 +50,118 @@ pub struct AssemblySlotInput {
     pub version_label: Option<String>,
     pub character_name: Option<String>,
     pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_asset_id: Option<String>,
     #[serde(default)]
     pub parameters: Option<Value>,
+}
+
+fn slot_occurrence_id(slot: &AssemblySlotInput) -> Option<String> {
+    slot.occurrence_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            slot.parameters
+                .as_ref()
+                .and_then(|v| v.get("occurrenceId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+fn slot_part_asset_id(slot: &AssemblySlotInput) -> Option<String> {
+    slot.part_asset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            slot.parameters
+                .as_ref()
+                .and_then(|v| v.get("partAssetId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+struct GroupedSlotInput {
+    slot: AssemblySlotInput,
+    occurrence_ids: Vec<String>,
+    slot_override: SlotAssemblyOverride,
+}
+
+fn merge_slot_override(dst: &mut SlotAssemblyOverride, src: &SlotAssemblyOverride) {
+    for item in &src.hide_base_objects {
+        if !item.trim().is_empty() && !dst.hide_base_objects.contains(item) {
+            dst.hide_base_objects.push(item.clone());
+        }
+    }
+    for item in &src.strip_base_materials {
+        if !item.trim().is_empty() && !dst.strip_base_materials.contains(item) {
+            dst.strip_base_materials.push(item.clone());
+        }
+    }
+    if src.armature_merge_policy.is_some() {
+        dst.armature_merge_policy = src.armature_merge_policy;
+    }
+    for (k, v) in &src.bone_remap_map {
+        dst.bone_remap_map.insert(k.clone(), v.clone());
+    }
+    if src.allow_texture_rewrite.is_some() {
+        dst.allow_texture_rewrite = src.allow_texture_rewrite;
+    }
+    for item in &src.overlay_paths {
+        if !item.trim().is_empty() && !dst.overlay_paths.contains(item) {
+            dst.overlay_paths.push(item.clone());
+        }
+    }
+    for (k, v) in &src.extra_options {
+        dst.extra_options.insert(k.clone(), v.clone());
+    }
+}
+
+/// Groups multiple L1 slice selections sharing `(slot_ci, commit_id)` so unextracted source
+/// commits are never merged K times in `build_l3_pmx` or `build_l3_blend`.
+fn group_assembly_slots(
+    slots: &[AssemblySlotInput],
+    recipe: Option<&AssemblyRecipeV1>,
+) -> Vec<GroupedSlotInput> {
+    let mut groups: Vec<GroupedSlotInput> = Vec::new();
+    let mut key_to_idx: HashMap<(String, String), usize> = HashMap::new();
+    for s in slots {
+        let key = (
+            s.slot.trim().to_ascii_lowercase(),
+            s.commit_id.trim().to_string(),
+        );
+        let ov = extract_slot_override_from_params_and_recipe(&s.slot, s.parameters.as_ref(), recipe);
+        let occ_id = slot_occurrence_id(s);
+        if let Some(&idx) = key_to_idx.get(&key) {
+            let g = &mut groups[idx];
+            if let Some(oid) = occ_id {
+                if !g.occurrence_ids.contains(&oid) {
+                    g.occurrence_ids.push(oid);
+                }
+            }
+            merge_slot_override(&mut g.slot_override, &ov);
+        } else {
+            let idx = groups.len();
+            key_to_idx.insert(key, idx);
+            groups.push(GroupedSlotInput {
+                slot: s.clone(),
+                occurrence_ids: occ_id.into_iter().collect(),
+                slot_override: ov,
+            });
+        }
+    }
+    groups
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +297,8 @@ pub struct VerificationReportDto {
     pub fallback_reason: Option<String>,
     #[serde(default)]
     pub preserved_extra_assets: Vec<String>,
+    #[serde(default)]
+    pub preserved_doc_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency_report: Option<AssemblyConsistencyReport>,
 }
@@ -209,6 +322,7 @@ impl VerificationReportDto {
             fallback_to_free_compose: false,
             fallback_reason: None,
             preserved_extra_assets: Vec::new(),
+            preserved_doc_files: Vec::new(),
             consistency_report: None,
         }
     }
@@ -238,6 +352,8 @@ pub struct BuildAssemblyResponse {
     pub fallback_reason: Option<String>,
     #[serde(default)]
     pub preserved_extra_assets: Vec<String>,
+    #[serde(default)]
+    pub preserved_doc_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency_report: Option<AssemblyConsistencyReport>,
 }
@@ -798,10 +914,102 @@ pub(crate) fn build_effective_blender_recipe(
         ArmatureMergePolicy::KeepSeparate => "keep_separate",
     }
     .to_string();
+    // Explicitly preserve Gap 1 pruning fields on the effective Blender recipe.
+    let prune_unused_bones = blender_cfg.prune_unused_bones;
+    let prune_orphan_physics_helpers = blender_cfg.prune_orphan_physics_helpers;
+    blender_cfg.prune_unused_bones = prune_unused_bones;
+    blender_cfg.prune_orphan_physics_helpers = prune_orphan_physics_helpers;
+
     let hide_objs = blender_cfg.hide_base_objects.clone();
     let preserve_physics = blender_cfg.preserve_physics_helpers;
     eff.blender = Some(blender_cfg);
     (eff, hide_objs, policy_str, preserve_physics)
+}
+
+pub(crate) fn effective_include_doc_files(recipe: Option<&AssemblyRecipeV1>) -> bool {
+    recipe
+        .and_then(|r| r.pmx.as_ref())
+        .map(|p| p.include_doc_files)
+        .unwrap_or(true)
+}
+
+fn collision_doc_rel_path(slot_key: &str, orig_rel: &str, attempt: usize) -> String {
+    let safe_slot = sanitize_zip_segment(slot_key);
+    let fname = Path::new(orig_rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(orig_rel);
+    if attempt == 0 {
+        return format!("docs/{safe_slot}_{fname}");
+    }
+    let p = Path::new(fname);
+    match (
+        p.file_stem().and_then(|s| s.to_str()),
+        p.extension().and_then(|e| e.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !ext.is_empty() => {
+            format!("docs/{safe_slot}_{stem}_{}.{ext}", attempt + 1)
+        }
+        _ => format!("docs/{safe_slot}_{fname}_{}", attempt + 1),
+    }
+}
+
+/// Collects author doc files (`.txt`/`.md`/`.pdf` matching `vault_core::is_author_doc_rel_path`)
+/// from a base commit and participating part slot commits.
+/// Deduplicates identical `(rel_path_ci, blake3_hash)`. When two commits share a doc path with
+/// different `blake3_hash`, keeps the base/earlier file at `<rel>` and places the colliding slot
+/// copy at `docs/<slot>_<filename>` (disambiguating with `_2`, `_3`, ... if needed).
+pub(crate) fn collect_merged_author_doc_files<'a>(
+    base_files: &'a [VersionFile],
+    base_parent: &str,
+    base_single_model: bool,
+    slot_sources: &[(&str, &'a [VersionFile], &str, bool)],
+    reserved_paths_ci: &HashSet<String>,
+) -> Vec<(String, &'a VersionFile)> {
+    let mut occupied: HashMap<String, String> = HashMap::new(); // norm_rel_ci -> blake3_hash
+    let mut out: Vec<(String, &'a VersionFile)> = Vec::new();
+
+    for (orig_rel, vf) in select_commit_author_docs(base_files, base_parent, base_single_model) {
+        let ci = normalize_pmx_rel_path(&orig_rel).to_ascii_lowercase();
+        if reserved_paths_ci.contains(&ci) {
+            continue;
+        }
+        if occupied.get(&ci).map(String::as_str) == Some(vf.blake3_hash.as_str()) {
+            continue;
+        }
+        if !occupied.contains_key(&ci) {
+            occupied.insert(ci, vf.blake3_hash.clone());
+            out.push((orig_rel, vf));
+        }
+    }
+
+    for (slot_key, files, parent, single_model) in slot_sources {
+        for (orig_rel, vf) in select_commit_author_docs(files, parent, *single_model) {
+            let orig_ci = normalize_pmx_rel_path(&orig_rel).to_ascii_lowercase();
+            if occupied.get(&orig_ci).map(String::as_str) == Some(vf.blake3_hash.as_str()) {
+                continue;
+            }
+            if !reserved_paths_ci.contains(&orig_ci) && !occupied.contains_key(&orig_ci) {
+                occupied.insert(orig_ci, vf.blake3_hash.clone());
+                out.push((orig_rel, vf));
+                continue;
+            }
+            for attempt in 0..100usize {
+                let candidate = collision_doc_rel_path(slot_key, &orig_rel, attempt);
+                let cand_ci = normalize_pmx_rel_path(&candidate).to_ascii_lowercase();
+                if occupied.get(&cand_ci).map(String::as_str) == Some(vf.blake3_hash.as_str()) {
+                    break;
+                }
+                if !reserved_paths_ci.contains(&cand_ci) && !occupied.contains_key(&cand_ci) {
+                    occupied.insert(cand_ci, vf.blake3_hash.clone());
+                    out.push((candidate, vf));
+                    break;
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn worst_compat(levels: &[&str]) -> String {
@@ -837,7 +1045,8 @@ pub fn resolve_assembly_v2(
     let mut issues: Vec<AssemblyIssueDto> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    let mut slot_counts: HashMap<String, usize> = HashMap::new();
+    let mut slot_sources: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    let mut seen_slot_commits: HashSet<(String, String, String)> = HashSet::new();
     let mut distinct_chars: HashSet<String> = HashSet::new();
     let mut has_any_pmx = false;
     let mut has_any_blend = false;
@@ -855,7 +1064,15 @@ pub fn resolve_assembly_v2(
 
     for slot_in in &req.slots {
         let slot_key = slot_in.slot.trim().to_ascii_lowercase();
-        *slot_counts.entry(slot_key.clone()).or_insert(0) += 1;
+        slot_sources
+            .entry(slot_key.clone())
+            .or_default()
+            .insert((slot_in.asset_id.clone(), slot_in.commit_id.clone()));
+        let is_first_for_slot_commit = seen_slot_commits.insert((
+            slot_key.clone(),
+            slot_in.asset_id.clone(),
+            slot_in.commit_id.clone(),
+        ));
 
         let asset_res = engine.db().get_asset_record(&slot_in.asset_id);
         let ver_res = engine.db().get_version(&slot_in.commit_id);
@@ -892,9 +1109,9 @@ pub fn resolve_assembly_v2(
 
         let files = engine.db().list_version_files(&slot_in.commit_id)?;
         let slot_bytes: u64 = files.iter().map(|f| f.raw_size).sum();
-        total_bytes += slot_bytes;
 
         if seen_dep_commits.insert(slot_in.commit_id.clone()) {
+            total_bytes += slot_bytes;
             dependencies.push(AssemblyDependencyItemDto {
                 asset_id: slot_in.asset_id.clone(),
                 asset_name: asset_name.clone(),
@@ -991,6 +1208,8 @@ pub fn resolve_assembly_v2(
         }
 
         // Inspect primary PMX of this slot for bones, missing textures, and unsupported softbodies
+        // (only once per `(slot, asset_id, commit_id)` so multi-slice L1 selections do not repeat work).
+        if is_first_for_slot_commit {
         if let Some(pmx_vf) = files
             .iter()
             .filter(|f| f.role == FileRole::Pmx)
@@ -1074,6 +1293,7 @@ pub fn resolve_assembly_v2(
                 }
             }
         }
+        }
 
         enriched_slots.push(AssemblySlotInput {
             slot: slot_in.slot.clone(),
@@ -1083,17 +1303,21 @@ pub fn resolve_assembly_v2(
             version_label: Some(version_label),
             character_name: char_name,
             level: slot_in.level.clone(),
+            occurrence_id: slot_occurrence_id(slot_in),
+            part_asset_id: slot_part_asset_id(slot_in),
             parameters: slot_in.parameters.clone(),
         });
     }
 
-    // Slot conflict check for exclusive slots defined in the part slot registry
-    for (slot_name, cnt) in &slot_counts {
+    // Slot conflict check for exclusive slots defined in the part slot registry.
+    // Multiple L1 slices from the SAME `(slot, asset_id, commit_id)` are not a conflict.
+    for (slot_name, sources) in &slot_sources {
+        let cnt = sources.len();
         let is_exclusive = slot_registry
             .get(slot_name)
             .map(|d| d.role == PartSlotRole::Exclusive)
             .unwrap_or(false);
-        if *cnt > 1 && is_exclusive {
+        if cnt > 1 && is_exclusive {
             issues.push(AssemblyIssueDto {
                 severity: "warning".to_string(),
                 code: "SLOT_CONFLICT".to_string(),
@@ -1310,6 +1534,20 @@ pub fn save_assembly_v2(
             .db()
             .resolve_asset_ids(&s.asset_id)
             .unwrap_or_else(|_| (s.asset_id.clone(), None));
+        let mut params_val = s.parameters.clone().unwrap_or_else(|| json!({}));
+        if !params_val.is_object() {
+            params_val = json!({});
+        }
+        if let Some(obj) = params_val.as_object_mut() {
+            if let Some(occ_id) = slot_occurrence_id(s) {
+                obj.entry("occurrenceId".to_string())
+                    .or_insert_with(|| Value::String(occ_id));
+            }
+            if let Some(paid) = slot_part_asset_id(s) {
+                obj.entry("partAssetId".to_string())
+                    .or_insert_with(|| Value::String(paid));
+            }
+        }
         slot_rows.push(AssemblySlotRecord {
             id: Uuid::new_v4().to_string(),
             owner_commit_id: commit_id.clone(),
@@ -1317,7 +1555,7 @@ pub fn save_assembly_v2(
             ordinal: idx as i64,
             target_asset_id: resolved_asset_id.clone(),
             target_commit_id: s.commit_id.clone(),
-            parameters: s.parameters.clone().unwrap_or_else(|| json!({})),
+            parameters: params_val,
         });
         if seen_deps.insert((resolved_asset_id.clone(), s.commit_id.clone())) {
             dep_rows.push(DependencyRecord {
@@ -1446,15 +1684,33 @@ pub fn build_assembly_v2(
             .and_then(|rv| serde_json::from_value::<AssemblyRecipeV1>(rv).ok());
         let mapped: Vec<AssemblySlotInput> = saved_slots
             .into_iter()
-            .map(|s| AssemblySlotInput {
-                slot: s.slot,
-                asset_id: s.target_asset_id,
-                commit_id: s.target_commit_id,
-                asset_name: None,
-                version_label: None,
-                character_name: None,
-                level: None,
-                parameters: Some(s.parameters),
+            .map(|s| {
+                let occ_id = s
+                    .parameters
+                    .get("occurrenceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned);
+                let part_aid = s
+                    .parameters
+                    .get("partAssetId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned);
+                AssemblySlotInput {
+                    slot: s.slot,
+                    asset_id: s.target_asset_id,
+                    commit_id: s.target_commit_id,
+                    asset_name: None,
+                    version_label: None,
+                    character_name: None,
+                    level: None,
+                    occurrence_id: occ_id,
+                    part_asset_id: part_aid,
+                    parameters: Some(s.parameters),
+                }
             })
             .collect();
         (asset.name, mapped, manifest_recipe)
@@ -1680,6 +1936,7 @@ fn build_sources_zip(
         fallback_to_free_compose: false,
         fallback_reason: None,
         preserved_extra_assets: Vec::new(),
+        preserved_doc_files: Vec::new(),
         consistency_report: None,
     })
 }
@@ -1735,15 +1992,20 @@ fn build_l3_pmx(
         tex_hashes: HashMap<String, String>,
         tex_files_ci: HashMap<String, VersionFile>,
         all_files_ci: HashMap<String, VersionFile>,
+        raw_files: Vec<VersionFile>,
+        pmx_parent: String,
+        single_model: bool,
         manifest: Option<PmxExactRestoreManifest>,
         slot_override: SlotAssemblyOverride,
     }
 
+    let grouped_slots = group_assembly_slots(slots, recipe);
     let mut loaded: Vec<LoadedSlotPmx> = Vec::new();
-    for s in slots {
+    for group in grouped_slots {
         if cancel_reg.is_cancelled(&job.id) {
             return Err(ApiError::conflict("JOB_CANCELLED: 用户已取消构建任务"));
         }
+        let s = group.slot;
         let files = engine.db().list_version_files(&s.commit_id)?;
         let Some(pmx_vf) = files
             .iter()
@@ -1752,9 +2014,48 @@ fn build_l3_pmx(
         else {
             continue;
         };
-        let pmx_bytes = engine.read_blob(&pmx_vf.blake3_hash)?;
-        let doc = parse_full_pmx_bytes(&pmx_bytes)
+        let mut pmx_bytes = engine.read_blob(&pmx_vf.blake3_hash)?;
+        let mut pmx_blake3 = pmx_vf.blake3_hash.clone();
+        let mut doc = parse_full_pmx_bytes(&pmx_bytes)
             .map_err(|e| ApiError::bad_request(format!("槽位 '{}' PMX 解析失败: {e}", s.slot)))?;
+        let mut manifest = load_pmx_exact_restore_manifest(engine, &files);
+
+        // If grouped L1 occurrences target this full unextracted source commit with materialIndices,
+        // union them and extract that exact subset ONCE in memory (never merging K full copies).
+        if !group.occurrence_ids.is_empty() && !doc.materials.is_empty() {
+            let mut mat_set: HashSet<usize> = HashSet::new();
+            for occ_id in &group.occurrence_ids {
+                if let Ok(occ_item) = engine.db().get_part_wardrobe_item(occ_id) {
+                    if occ_item.commit_id == s.commit_id {
+                        if let Some(arr) = occ_item
+                            .locator
+                            .get("materialIndices")
+                            .and_then(Value::as_array)
+                        {
+                            for v in arr {
+                                if let Some(idx) = v.as_u64().map(|n| n as usize) {
+                                    if idx < doc.materials.len() {
+                                        mat_set.insert(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !mat_set.is_empty() && mat_set.len() < doc.materials.len() {
+                let mut union_indices: Vec<usize> = mat_set.into_iter().collect();
+                union_indices.sort_unstable();
+                let extracted = extract_pmx_part(&doc, &union_indices, &s.slot)?;
+                doc = parse_full_pmx_bytes(&extracted.pmx_bytes).map_err(|e| {
+                    ApiError::bad_request(format!("槽位 '{}' L1 切片 PMX 重读失败: {e}", s.slot))
+                })?;
+                pmx_bytes = extracted.pmx_bytes;
+                pmx_blake3 = extracted.pmx_blake3;
+                manifest = None;
+            }
+        }
+
         let (tex_hashes, tex_files_ci) = collect_slot_textures(&files, &pmx_vf.rel_path);
         let pmx_parent = Path::new(&pmx_vf.rel_path)
             .parent()
@@ -1772,19 +2073,20 @@ fn build_l3_pmx(
                 }
             }
         }
-        let manifest = load_pmx_exact_restore_manifest(engine, &files);
-        let slot_override =
-            extract_slot_override_from_params_and_recipe(&s.slot, s.parameters.as_ref(), recipe);
+        let single_model = files.iter().filter(|f| f.role == FileRole::Pmx).count() <= 1;
         loaded.push(LoadedSlotPmx {
-            slot: s.clone(),
+            slot: s,
             pmx_bytes,
-            pmx_blake3: pmx_vf.blake3_hash.clone(),
+            pmx_blake3,
             doc,
             tex_hashes,
             tex_files_ci,
             all_files_ci,
+            raw_files: files,
+            pmx_parent,
+            single_model,
             manifest,
-            slot_override,
+            slot_override: group.slot_override,
         });
     }
 
@@ -1806,11 +2108,19 @@ fn build_l3_pmx(
     let mut effective_allow_rewrite = allow_texture_rewrite;
     let mut addons: Vec<PmxAssemblyInput> = Vec::with_capacity(loaded.len());
     let mut addon_tex_maps: HashMap<String, HashMap<String, VersionFile>> = HashMap::new();
+    let mut addon_doc_sources: Vec<(String, Vec<VersionFile>, String, bool)> =
+        Vec::with_capacity(loaded.len());
     let mut extra_file_pool_ci: HashMap<String, VersionFile> = base.all_files_ci.clone();
 
     for (idx, item) in loaded.into_iter().enumerate() {
         let label = format!("{}_{}", sanitize_zip_segment(&item.slot.slot), idx + 1);
         addon_tex_maps.insert(label.clone(), item.tex_files_ci);
+        addon_doc_sources.push((
+            item.slot.slot.clone(),
+            item.raw_files,
+            item.pmx_parent,
+            item.single_model,
+        ));
         for (k, v) in item.all_files_ci {
             extra_file_pool_ci.entry(k).or_insert(v);
         }
@@ -2061,6 +2371,39 @@ fn build_l3_pmx(
     let fallback_to_free_compose = assembled.verification.fallback_to_free_compose;
     let fallback_reason = assembled.verification.fallback_reason.clone();
 
+    let safe_name = sanitize_zip_segment(assembly_name);
+    let pmx_filename = format!("{safe_name}.pmx");
+    let zip_name = format!("{safe_name}_L3_pmx.zip");
+
+    // Collect author doc files zero-copy (deduplicating identical `(rel, hash)` and
+    // placing colliding slot docs under `docs/<slot>_<filename>`).
+    let include_doc_files = effective_include_doc_files(recipe);
+    let merged_doc_files: Vec<(String, &VersionFile)> = if include_doc_files {
+        let mut reserved_ci: HashSet<String> = final_textures
+            .keys()
+            .map(|k| normalize_pmx_rel_path(k).to_ascii_lowercase())
+            .collect();
+        reserved_ci.insert(normalize_pmx_rel_path(&pmx_filename).to_ascii_lowercase());
+        reserved_ci.insert("assembly_verification_report.json".to_string());
+        let slot_refs: Vec<(&str, &[VersionFile], &str, bool)> = addon_doc_sources
+            .iter()
+            .map(|(slot_k, rfiles, parent, single)| {
+                (slot_k.as_str(), rfiles.as_slice(), parent.as_str(), *single)
+            })
+            .collect();
+        collect_merged_author_doc_files(
+            &base.raw_files,
+            &base.pmx_parent,
+            base.single_model,
+            &slot_refs,
+            &reserved_ci,
+        )
+    } else {
+        Vec::new()
+    };
+    let preserved_doc_files: Vec<String> =
+        merged_doc_files.iter().map(|(rel, _)| rel.clone()).collect();
+
     let verification_report = VerificationReportDto {
         ok: verified_ok,
         engine: engine_label,
@@ -2078,15 +2421,13 @@ fn build_l3_pmx(
         fallback_to_free_compose,
         fallback_reason: fallback_reason.clone(),
         preserved_extra_assets: preserved_extra_assets.clone(),
+        preserved_doc_files: preserved_doc_files.clone(),
         consistency_report: None,
     };
 
-    // Write verified L3 PMX + textures + report into downloadable ZIP in `<vault_root>/exports/`
+    // Write verified L3 PMX + textures + author docs + report into downloadable ZIP in `<vault_root>/exports/`
     let exports_dir = engine.vault_root().join("exports");
     fs::create_dir_all(&exports_dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    let safe_name = sanitize_zip_segment(assembly_name);
-    let pmx_filename = format!("{safe_name}.pmx");
-    let zip_name = format!("{safe_name}_L3_pmx.zip");
     let zip_path = exports_dir.join(format!("asm_pmx_{}_{}.zip", job.id, safe_name));
 
     let file = File::create(&zip_path).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -2105,6 +2446,14 @@ fn build_l3_pmx(
         zip.start_file(rel, opts)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         zip.write_all(&tb)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+
+    for (rel, vf) in &merged_doc_files {
+        let db = engine.read_blob(&vf.blake3_hash)?;
+        zip.start_file(rel, opts)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        zip.write_all(&db)
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
 
@@ -2159,6 +2508,16 @@ fn build_l3_pmx(
             commit_entries.push(SynthesizedCommitEntry {
                 rel_path: rel.clone(),
                 role: FileRole::Texture,
+                source: CommitEntrySource::ExistingHash {
+                    blake3_hash: vf.blake3_hash.clone(),
+                    raw_size: vf.raw_size,
+                },
+            });
+        }
+        for (rel, vf) in &merged_doc_files {
+            commit_entries.push(SynthesizedCommitEntry {
+                rel_path: rel.clone(),
+                role: FileRole::Other,
                 source: CommitEntrySource::ExistingHash {
                     blake3_hash: vf.blake3_hash.clone(),
                     raw_size: vf.raw_size,
@@ -2220,6 +2579,7 @@ fn build_l3_pmx(
             fallback_to_free_compose,
             fallback_reason,
             preserved_extra_assets,
+            preserved_doc_files,
             consistency_report: None,
         });
     }
@@ -2240,6 +2600,7 @@ fn build_l3_pmx(
             "fallbackToFreeCompose": fallback_to_free_compose,
             "fallbackReason": fallback_reason,
             "preservedExtraAssets": preserved_extra_assets,
+            "preservedDocFiles": preserved_doc_files,
             "verificationReport": verification_report,
         })),
         Some(zip_path.to_string_lossy().to_string()),
@@ -2260,6 +2621,7 @@ fn build_l3_pmx(
         fallback_to_free_compose,
         fallback_reason,
         preserved_extra_assets,
+        preserved_doc_files,
         consistency_report: None,
     })
 }
@@ -2287,14 +2649,15 @@ fn build_l3_blend(
     }
 
     let tmp = TempDir::new().map_err(|e| ApiError::internal(e.to_string()))?;
-    let mut blend_paths: Vec<(String, PathBuf)> = Vec::new();
+    let grouped_slots = group_assembly_slots(slots, recipe);
+    let mut blend_paths: Vec<(String, PathBuf, Vec<VersionFile>, String, bool)> = Vec::new();
     let mut slot_overrides: Vec<SlotAssemblyOverride> = Vec::new();
-    for (idx, s) in slots.iter().enumerate() {
+    for (idx, group) in grouped_slots.into_iter().enumerate() {
         if cancel_reg.is_cancelled(&job.id) {
             return Err(ApiError::conflict("JOB_CANCELLED: 用户已取消构建任务"));
         }
-        let ov = extract_slot_override_from_params_and_recipe(&s.slot, s.parameters.as_ref(), recipe);
-        slot_overrides.push(ov);
+        let s = group.slot;
+        slot_overrides.push(group.slot_override);
         let files = engine.db().list_version_files(&s.commit_id)?;
         let Some(blend_vf) = files
             .iter()
@@ -2303,10 +2666,16 @@ fn build_l3_blend(
         else {
             continue;
         };
+        let blend_parent = Path::new(&blend_vf.rel_path)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|p| !p.is_empty() && p != ".")
+            .unwrap_or_default();
+        let single_model = files.iter().filter(|f| f.role == FileRole::Blend).count() <= 1;
         let bytes = engine.read_blob(&blend_vf.blake3_hash)?;
         let dst = tmp.path().join(format!("{:02}_{}.blend", idx, sanitize_zip_segment(&s.slot)));
         fs::write(&dst, &bytes).map_err(|e| ApiError::internal(e.to_string()))?;
-        blend_paths.push((s.slot.clone(), dst));
+        blend_paths.push((s.slot.clone(), dst, files, blend_parent, single_model));
     }
 
     if blend_paths.len() < 2 {
@@ -2316,17 +2685,29 @@ fn build_l3_blend(
     }
 
     let slot_registry = load_slot_registry_map(engine);
-    let slot_keys: Vec<String> = blend_paths.iter().map(|(k, _)| k.clone()).collect();
+    let slot_keys: Vec<String> = blend_paths.iter().map(|(k, _, _, _, _)| k.clone()).collect();
     let base_slot_key = resolve_base_slot_key(recipe, &slot_keys, &slot_registry);
     let base_idx = blend_paths
         .iter()
-        .position(|(slot, _)| slot.eq_ignore_ascii_case(&base_slot_key))
+        .position(|(slot, _, _, _, _)| slot.eq_ignore_ascii_case(&base_slot_key))
         .unwrap_or(0);
-    let (_, base_blend) = blend_paths.remove(base_idx);
-    let part_blends: Vec<PathBuf> = blend_paths.into_iter().map(|(_, p)| p).collect();
+    let (_, base_blend, base_files, base_parent, base_single_model) =
+        blend_paths.remove(base_idx);
+    let mut part_blends: Vec<PathBuf> = Vec::with_capacity(blend_paths.len());
+    let mut addon_doc_sources: Vec<(String, Vec<VersionFile>, String, bool)> =
+        Vec::with_capacity(blend_paths.len());
+    for (slot_k, p, rfiles, parent, single) in blend_paths {
+        part_blends.push(p);
+        addon_doc_sources.push((slot_k, rfiles, parent, single));
+    }
 
     let (eff_recipe, hide_base_objects, policy_str, preserve_physics) =
         build_effective_blender_recipe(recipe, &slot_overrides);
+    let (prune_unused_bones, prune_orphan_physics_helpers) = eff_recipe
+        .blender
+        .as_ref()
+        .map(|b| (b.prune_unused_bones, b.prune_orphan_physics_helpers))
+        .unwrap_or((false, None));
     let recipe_path = tmp.path().join("recipe.json");
     let recipe_bytes = serde_json::to_vec_pretty(&eff_recipe)
         .map_err(|e| ApiError::internal(format!("Serialize recipe.json failed: {e}")))?;
@@ -2348,8 +2729,11 @@ fn build_l3_blend(
         hooks_dir_opt.as_deref(),
         Some(&policy_str),
         preserve_physics,
+        prune_unused_bones,
+        prune_orphan_physics_helpers,
     )
     .map_err(ApiError::bad_request)?;
+    let prune_summary = parse_assemble_prune_summary(&py_res);
 
     let ok = py_res.get("ok").and_then(Value::as_bool).unwrap_or(false)
         && py_res.get("verified").and_then(Value::as_bool).unwrap_or(false)
@@ -2418,6 +2802,29 @@ fn build_l3_blend(
         );
     }
 
+    let include_doc_files = effective_include_doc_files(recipe);
+    let merged_doc_files: Vec<(String, &VersionFile)> = if include_doc_files {
+        let mut reserved_ci = HashSet::new();
+        reserved_ci.insert(normalize_pmx_rel_path(&format!("{safe_name}.blend")).to_ascii_lowercase());
+        let slot_refs: Vec<(&str, &[VersionFile], &str, bool)> = addon_doc_sources
+            .iter()
+            .map(|(slot_k, rfiles, parent, single)| {
+                (slot_k.as_str(), rfiles.as_slice(), parent.as_str(), *single)
+            })
+            .collect();
+        collect_merged_author_doc_files(
+            &base_files,
+            &base_parent,
+            base_single_model,
+            &slot_refs,
+            &reserved_ci,
+        )
+    } else {
+        Vec::new()
+    };
+    let preserved_doc_files: Vec<String> =
+        merged_doc_files.iter().map(|(rel, _)| rel.clone()).collect();
+
     let report = VerificationReportDto {
         ok,
         engine: "blender-reopen-verify".to_string(),
@@ -2442,6 +2849,7 @@ fn build_l3_blend(
         fallback_to_free_compose: false,
         fallback_reason: None,
         preserved_extra_assets: Vec::new(),
+        preserved_doc_files: preserved_doc_files.clone(),
         consistency_report: consistency_report.clone(),
     };
 
@@ -2468,6 +2876,21 @@ fn build_l3_blend(
                 "assembly_l3_blend",
                 &["L3".to_string(), "blend".to_string()],
             )?;
+            let mut commit_entries = vec![SynthesizedCommitEntry {
+                rel_path: format!("{safe_name}.blend"),
+                role: FileRole::Blend,
+                source: CommitEntrySource::RawBytes { bytes: blend_bytes },
+            }];
+            for (rel, vf) in &merged_doc_files {
+                commit_entries.push(SynthesizedCommitEntry {
+                    rel_path: rel.clone(),
+                    role: FileRole::Other,
+                    source: CommitEntrySource::ExistingHash {
+                        blake3_hash: vf.blake3_hash.clone(),
+                        raw_size: vf.raw_size,
+                    },
+                });
+            }
             let cres = engine.create_commit_from_entries(
                 &aid,
                 "main",
@@ -2476,11 +2899,7 @@ fn build_l3_blend(
                 &format!("L3 Blender 校验合装: {save_name}"),
                 false,
                 Some("assembly_l3_blend"),
-                vec![SynthesizedCommitEntry {
-                    rel_path: format!("{safe_name}.blend"),
-                    role: FileRole::Blend,
-                    source: CommitEntrySource::RawBytes { bytes: blend_bytes },
-                }],
+                commit_entries,
             )?;
             output_asset_id = Some(aid);
             output_commit_id = Some(cres.commit.id);
@@ -2519,6 +2938,7 @@ fn build_l3_blend(
             fallback_to_free_compose: false,
             fallback_reason: None,
             preserved_extra_assets: Vec::new(),
+            preserved_doc_files,
             consistency_report,
         });
     }
@@ -2532,6 +2952,11 @@ fn build_l3_blend(
             "targetFormat": "blend",
             "outputAssetId": output_asset_id,
             "outputCommitId": output_commit_id,
+            "preservedDocFiles": preserved_doc_files,
+            "prunedBoneCount": prune_summary.pruned_bone_count,
+            "prunedBoneNames": prune_summary.pruned_bone_names,
+            "prunedPhysicsHelperCount": prune_summary.pruned_physics_helper_count,
+            "prunedPhysicsHelperNames": prune_summary.pruned_physics_helper_names,
             "verificationReport": report,
             "consistencyReport": consistency_report,
         })),
@@ -2553,6 +2978,7 @@ fn build_l3_blend(
         fallback_to_free_compose: false,
         fallback_reason: None,
         preserved_extra_assets: Vec::new(),
+        preserved_doc_files,
         consistency_report,
     })
 }
@@ -2708,6 +3134,8 @@ pub(crate) struct AssembledPmxForCompose {
     pub final_textures: BTreeMap<String, VersionFile>,
     pub rewritten_paths: Vec<String>,
     pub preserved_extra_assets: Vec<String>,
+    #[allow(dead_code)]
+    pub preserved_doc_files: Vec<String>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     pub missing_textures: Vec<String>,
@@ -2898,12 +3326,42 @@ pub(crate) fn assemble_pmx_from_slot_docs_with_recipe(
         }
     }
 
+    let mut preserved_doc_files: Vec<String> = Vec::new();
+    if effective_include_doc_files(recipe) {
+        let mut seen_doc_keys: HashSet<String> = HashSet::new();
+        let mut collect_from_ci = |map: &HashMap<String, VersionFile>| {
+            let mut items: Vec<(&String, &VersionFile)> = map.iter().collect();
+            items.sort_by_key(|(k, _)| k.as_str());
+            for (_, vf) in items {
+                if matches!(vf.role, FileRole::Pmx | FileRole::Blend | FileRole::Texture) {
+                    continue;
+                }
+                let norm = normalize_pmx_rel_path(&vf.rel_path);
+                if is_author_doc_rel_path(&norm) && seen_doc_keys.insert(vf.blake3_hash.clone()) {
+                    preserved_doc_files.push(norm);
+                }
+            }
+        };
+        collect_from_ci(base_all_files_ci);
+        for addon_map in extra_file_pool_ci.values() {
+            if matches!(addon_map.role, FileRole::Pmx | FileRole::Blend | FileRole::Texture) {
+                continue;
+            }
+            let norm = normalize_pmx_rel_path(&addon_map.rel_path);
+            if is_author_doc_rel_path(&norm) && seen_doc_keys.insert(addon_map.blake3_hash.clone()) {
+                preserved_doc_files.push(norm);
+            }
+        }
+        preserved_doc_files.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    }
+
     Ok(AssembledPmxForCompose {
         pmx_bytes: assembled.pmx_bytes,
         stats: assembled.stats,
         final_textures,
         rewritten_paths,
         preserved_extra_assets,
+        preserved_doc_files,
         errors,
         warnings,
         missing_textures,

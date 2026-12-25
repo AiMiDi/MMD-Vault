@@ -35,6 +35,7 @@ def build_extract_part_command(
     objects: Sequence[str],
     include_armature: bool = True,
     pack_images: bool = True,
+    include_physics_helpers: bool = True,
     script_path: Path = ASSEMBLE_SCRIPT_PATH,
 ) -> List[str]:
     cmd = [
@@ -56,6 +57,8 @@ def build_extract_part_command(
         cmd.append("--no-armature")
     if not pack_images:
         cmd.append("--no-pack-images")
+    if not include_physics_helpers:
+        cmd.append("--no-physics-helpers")
     return cmd
 
 
@@ -70,6 +73,8 @@ def build_assemble_blend_command(
     hooks_dir: Optional[str | os.PathLike[str]] = None,
     armature_merge_policy: Optional[str] = None,
     preserve_physics_helpers: bool = False,
+    prune_unused_bones: bool = False,
+    prune_orphan_physics_helpers: Optional[bool] = None,
     script_path: Path = ASSEMBLE_SCRIPT_PATH,
 ) -> List[str]:
     cmd = [
@@ -99,6 +104,12 @@ def build_assemble_blend_command(
         cmd.extend(["--armature-merge-policy", str(armature_merge_policy).strip()])
     if preserve_physics_helpers:
         cmd.append("--preserve-physics-helpers")
+    if prune_unused_bones:
+        cmd.append("--prune-unused-bones")
+    if prune_orphan_physics_helpers is True:
+        cmd.append("--prune-orphan-physics")
+    elif prune_orphan_physics_helpers is False:
+        cmd.append("--no-prune-orphan-physics")
     if not pack_images:
         cmd.append("--no-pack-images")
     return cmd
@@ -366,6 +377,7 @@ def extract_blend_part(
     objects: Sequence[str],
     include_armature: bool = True,
     pack_images: bool = True,
+    include_physics_helpers: bool = True,
     verify: bool = True,
     blender_exe: Optional[str | os.PathLike[str]] = None,
     timeout: float = 120.0,
@@ -406,6 +418,7 @@ def extract_blend_part(
         objects=cleaned_objs,
         include_armature=include_armature,
         pack_images=pack_images,
+        include_physics_helpers=include_physics_helpers,
     )
     res = _run_blender_json(cmd, timeout=timeout)
     res["blenderExe"] = exe
@@ -446,6 +459,8 @@ def assemble_blend(
     hooks_dir: Optional[str | os.PathLike[str]] = None,
     armature_merge_policy: Optional[str] = None,
     preserve_physics_helpers: bool = False,
+    prune_unused_bones: bool = False,
+    prune_orphan_physics_helpers: Optional[bool] = None,
     blender_exe: Optional[str | os.PathLike[str]] = None,
     timeout: float = 180.0,
 ) -> Dict[str, Any]:
@@ -539,6 +554,8 @@ def assemble_blend(
             hooks_dir=hooks_dir,
             armature_merge_policy=armature_merge_policy,
             preserve_physics_helpers=preserve_physics_helpers,
+            prune_unused_bones=prune_unused_bones,
+            prune_orphan_physics_helpers=prune_orphan_physics_helpers,
         )
         res = _run_blender_json(cmd, timeout=timeout)
         res["blenderExe"] = exe

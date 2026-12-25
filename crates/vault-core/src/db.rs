@@ -6098,20 +6098,6 @@ impl VaultDb {
         }
         sql.push_str(" ORDER BY po.created_at DESC, po.name ASC");
 
-        if let Some(lim) = filter.limit {
-            bound.push(rusqlite::types::Value::Integer(lim as i64));
-            sql.push_str(&format!(" LIMIT ?{}", bound.len()));
-            if let Some(off) = filter.offset {
-                bound.push(rusqlite::types::Value::Integer(off as i64));
-                sql.push_str(&format!(" OFFSET ?{}", bound.len()));
-            }
-        } else if let Some(off) = filter.offset {
-            if off > 0 {
-                bound.push(rusqlite::types::Value::Integer(off as i64));
-                sql.push_str(&format!(" LIMIT -1 OFFSET ?{}", bound.len()));
-            }
-        }
-
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(bound.iter()),
@@ -6121,7 +6107,393 @@ impl VaultDb {
         for item_res in rows {
             out.push(item_res?);
         }
+
+        // Synthesize standalone `assets WHERE kind = 'part'` not already bound via `part_bindings.part_asset_id`.
+        if lvl_low.as_deref() != Some("L1") {
+            let standalone = self.collect_standalone_l2_parts(
+                q_low.as_deref(),
+                slot_low.as_deref(),
+                char_low.as_deref(),
+                fmt_low.as_deref(),
+                asset_id_clean,
+                commit_id_clean,
+            )?;
+            out.extend(standalone);
+        }
+
+        // Sort L2 before L1, preserving newest-first creation ordering within each level.
+        out.sort_by(|a, b| {
+            let rank = |lvl: &str| match lvl {
+                "L2" => 0u8,
+                "L1" => 1u8,
+                _ => 2u8,
+            };
+            rank(&a.level)
+                .cmp(&rank(&b.level))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        let offset = filter.offset.unwrap_or(0);
+        if offset > 0 {
+            if offset >= out.len() {
+                return Ok(Vec::new());
+            }
+            out.drain(0..offset);
+        }
+        if let Some(lim) = filter.limit {
+            out.truncate(lim);
+        }
         Ok(out)
+    }
+
+    fn collect_standalone_l2_parts(
+        &self,
+        q_low: Option<&str>,
+        slot_low: Option<&str>,
+        char_low: Option<&str>,
+        fmt_low: Option<&str>,
+        asset_id_clean: Option<&str>,
+        commit_id_clean: Option<&str>,
+    ) -> VaultResult<Vec<PartWardrobeItem>> {
+        use std::collections::HashSet;
+
+        let mut bound_ids: HashSet<String> = HashSet::new();
+        {
+            let mut bst = self.conn.prepare(
+                "SELECT DISTINCT part_asset_id FROM part_bindings WHERE part_asset_id IS NOT NULL",
+            )?;
+            let brows = bst.query_map([], |row| row.get::<_, String>(0))?;
+            for r in brows {
+                bound_ids.insert(r?);
+            }
+        }
+
+        let slot_defs = self
+            .get_part_slot_registry()
+            .unwrap_or_else(|_| default_part_slot_definitions());
+        let known_slot_keys: HashSet<String> = slot_defs
+            .iter()
+            .map(|d| d.key.trim().to_ascii_lowercase())
+            .collect();
+
+        let known_chars: HashSet<String> = {
+            let mut cst = self.conn.prepare("SELECT name FROM characters")?;
+            let crows = cst.query_map([], |row| row.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for r in crows {
+                let n = r?;
+                let t = n.trim();
+                if !t.is_empty() && !t.starts_with('_') {
+                    set.insert(t.to_lowercase());
+                }
+            }
+            set
+        };
+
+        let mut astmt = self.conn.prepare(
+            "SELECT
+                a.id, a.name, a.legacy_variant_id, a.created_at, a.updated_at,
+                v.active_version_id, v.tags_json, c.name
+             FROM assets a
+             LEFT JOIN variants v ON v.id = a.legacy_variant_id
+             LEFT JOIN skins s ON s.id = v.skin_id
+             LEFT JOIN characters c ON c.id = s.character_id
+             WHERE a.kind = 'part'
+             ORDER BY a.created_at DESC, a.name ASC",
+        )?;
+        let part_rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = astmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(astmt);
+
+        let mut results = Vec::new();
+        for (
+            asset_id,
+            asset_name,
+            legacy_variant_id,
+            created_at,
+            updated_at,
+            active_version_id,
+            tags_json,
+            raw_char_name,
+        ) in part_rows
+        {
+            if bound_ids.contains(&asset_id) {
+                continue;
+            }
+            if let Some(aid) = asset_id_clean {
+                if asset_id != aid {
+                    continue;
+                }
+            }
+
+            let resolved_ver: Option<(String, String)> = if let Some(ref vid) = active_version_id {
+                self.conn
+                    .query_row(
+                        "SELECT id, version_label FROM versions WHERE id = ?1",
+                        params![vid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+            } else if let Some(ref lvid) = legacy_variant_id {
+                self.conn
+                    .query_row(
+                        "SELECT id, version_label FROM versions WHERE variant_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                        params![lvid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+
+            let (part_commit_id, version_label) = match resolved_ver {
+                Some((cid, label)) => (Some(cid), label),
+                None => continue,
+            };
+
+            if let Some(cid_filter) = commit_id_clean {
+                if part_commit_id.as_deref() != Some(cid_filter) {
+                    continue;
+                }
+            }
+
+            let tags: Vec<String> = tags_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+
+            let mut file_id = String::new();
+            let mut file_hash = String::new();
+            let mut inferred_format = String::new();
+            if let Some(ref cid) = part_commit_id {
+                let mut fstmt = self.conn.prepare(
+                    "SELECT id, rel_path, role, blake3_hash
+                     FROM version_files
+                     WHERE version_id = ?1
+                     ORDER BY rel_path ASC",
+                )?;
+                let files: Vec<(String, String, String, String)> = fstmt
+                    .query_map(params![cid], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(fstmt);
+
+                if let Some((fid, _, _, fhash)) = files.iter().find(|(_, rel, role, _)| {
+                    role.eq_ignore_ascii_case("pmx") || rel.to_ascii_lowercase().ends_with(".pmx")
+                }) {
+                    inferred_format = "pmx".to_string();
+                    file_id = fid.clone();
+                    file_hash = fhash.clone();
+                } else if let Some((fid, _, _, fhash)) = files.iter().find(|(_, rel, role, _)| {
+                    role.eq_ignore_ascii_case("blend")
+                        || rel.to_ascii_lowercase().ends_with(".blend")
+                }) {
+                    inferred_format = "blend".to_string();
+                    file_id = fid.clone();
+                    file_hash = fhash.clone();
+                } else if let Some((fid, _, _, fhash)) = files.first() {
+                    file_id = fid.clone();
+                    file_hash = fhash.clone();
+                }
+            }
+
+            if inferred_format.is_empty() {
+                if tags.iter().any(|t| t.eq_ignore_ascii_case("pmx")) {
+                    inferred_format = "pmx".to_string();
+                } else if tags.iter().any(|t| t.eq_ignore_ascii_case("blend")) {
+                    inferred_format = "blend".to_string();
+                } else {
+                    inferred_format = "pmx".to_string();
+                }
+            }
+
+            let slot = Self::infer_standalone_part_slot(
+                &asset_name,
+                &tags,
+                &slot_defs,
+                &known_slot_keys,
+            );
+
+            let character_name = raw_char_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.starts_with('_'))
+                .or_else(|| {
+                    let is_meta = |t: &str| {
+                        let tl = t.trim().to_ascii_lowercase();
+                        tl.is_empty()
+                            || matches!(
+                                tl.as_str(),
+                                "l1" | "l2" | "l3" | "pmx" | "blend" | "part" | "model" | "adaptation"
+                            )
+                            || tl.starts_with("from:")
+                            || tl.starts_with("slot:")
+                            || known_slot_keys.contains(&tl)
+                    };
+                    tags.iter()
+                        .find(|t| !is_meta(t) && known_chars.contains(&t.trim().to_lowercase()))
+                        .or_else(|| tags.iter().find(|t| !is_meta(t)))
+                        .map(|s| s.trim().to_string())
+                });
+
+            if let Some(sl) = slot_low {
+                if slot.to_ascii_lowercase() != sl {
+                    continue;
+                }
+            }
+            if let Some(fm) = fmt_low {
+                if inferred_format.to_ascii_lowercase() != fm {
+                    continue;
+                }
+            }
+            if let Some(ch) = char_low {
+                let char_hit = character_name
+                    .as_deref()
+                    .is_some_and(|cn| cn.to_lowercase().contains(ch))
+                    || tags.iter().any(|t| t.to_lowercase().contains(ch));
+                if !char_hit {
+                    continue;
+                }
+            }
+            if let Some(q) = q_low {
+                let q_hit = asset_name.to_lowercase().contains(q)
+                    || slot.to_lowercase().contains(q)
+                    || character_name
+                        .as_deref()
+                        .is_some_and(|cn| cn.to_lowercase().contains(q))
+                    || tags.iter().any(|t| t.to_lowercase().contains(q));
+                if !q_hit {
+                    continue;
+                }
+            }
+
+            results.push(PartWardrobeItem {
+                id: asset_id.clone(),
+                occurrence_id: format!("standalone:{asset_id}"),
+                asset_id: asset_id.clone(),
+                asset_name: asset_name.clone(),
+                character_name,
+                commit_id: part_commit_id.clone().unwrap_or_default(),
+                version_label,
+                file_id,
+                file_hash,
+                source_format: inferred_format,
+                name: asset_name.clone(),
+                display_name: asset_name,
+                slot,
+                level: "L2".to_string(),
+                part_asset_id: Some(asset_id),
+                part_commit_id,
+                group_key: None,
+                excluded: false,
+                review_state: "confirmed".to_string(),
+                locator: serde_json::json!({ "standalone": true }),
+                fingerprint: String::new(),
+                vertex_count: 0,
+                face_count: 0,
+                materials: Vec::new(),
+                textures: Vec::new(),
+                bones: Vec::new(),
+                dependencies: Vec::new(),
+                compatible_chars: Vec::new(),
+                tags,
+                notes: String::new(),
+                confidence: 1.0,
+                needs_review: false,
+                warnings: Vec::new(),
+                created_at,
+                updated_at,
+            });
+        }
+
+        Ok(results)
+    }
+
+    fn infer_standalone_part_slot(
+        asset_name: &str,
+        tags: &[String],
+        slot_defs: &[PartSlotDefinition],
+        known_slot_keys: &std::collections::HashSet<String>,
+    ) -> String {
+        // 1. Prefer explicit registered slot key in variant tags (stripping optional `slot:` prefix, excluding `"other"` first).
+        for tag in tags {
+            let tl = tag.trim().to_ascii_lowercase();
+            let candidate = tl.strip_prefix("slot:").unwrap_or(&tl);
+            if candidate != "other" && known_slot_keys.contains(candidate) {
+                return candidate.to_string();
+            }
+        }
+
+        // 2. Fallback to slot registry keyword matching against asset name:
+        //    custom slots first, then built-ins in specificity order.
+        let lower_name = asset_name.to_lowercase();
+        for def in slot_defs {
+            if def.builtin {
+                continue;
+            }
+            let key = def.key.trim().to_ascii_lowercase();
+            if key.is_empty() || key == "other" {
+                continue;
+            }
+            if def
+                .keywords
+                .iter()
+                .any(|kw| !kw.trim().is_empty() && lower_name.contains(&kw.trim().to_lowercase()))
+            {
+                return key;
+            }
+        }
+
+        const BUILTIN_ORDER: &[&str] = &[
+            "hair",
+            "shoes",
+            "accessory",
+            "outfit",
+            "top",
+            "bottom",
+            "head",
+            "body",
+            "material",
+            "physics",
+        ];
+        let builtin_by_key: HashMap<String, &PartSlotDefinition> = slot_defs
+            .iter()
+            .filter(|d| d.builtin)
+            .map(|d| (d.key.trim().to_ascii_lowercase(), d))
+            .collect();
+        for &spec_key in BUILTIN_ORDER {
+            if let Some(def) = builtin_by_key.get(spec_key) {
+                if def.keywords.iter().any(|kw| {
+                    !kw.trim().is_empty() && lower_name.contains(&kw.trim().to_lowercase())
+                }) {
+                    return spec_key.to_string();
+                }
+            }
+        }
+
+        "other".to_string()
     }
 
     fn map_part_wardrobe_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PartWardrobeItem> {

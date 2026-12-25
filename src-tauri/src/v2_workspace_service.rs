@@ -1421,6 +1421,69 @@ pub enum PreverifiedSyncFile {
     },
 }
 
+const ALLOWED_ASSET_KINDS: &[&str] = &[
+    "model",
+    "part",
+    "assembly",
+    "outfit",
+    "scene",
+    "media",
+    "reference",
+    "audio",
+];
+
+const SELF_HEALABLE_ASSET_KINDS: &[&str] = &[
+    "part",
+    "assembly",
+    "outfit",
+    "scene",
+    "media",
+    "reference",
+    "audio",
+];
+
+fn apply_synced_asset_kind(
+    engine: &VaultEngine,
+    asset_id: &str,
+    requested_kind: Option<&str>,
+) {
+    let Some(clean_k) = requested_kind
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if !ALLOWED_ASSET_KINDS.contains(&clean_k.as_str()) {
+        return;
+    }
+    if let Ok(asset) = engine.db().get_asset_record(asset_id) {
+        if clean_k != "model" || asset.kind == "model" {
+            let _ = engine.db().set_asset_kind(asset_id, &clean_k);
+        }
+    }
+}
+
+fn maybe_self_heal_asset_kind(
+    engine: &VaultEngine,
+    asset_id: &str,
+    requested_kind: Option<&str>,
+) {
+    let Some(clean_k) = requested_kind
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if !SELF_HEALABLE_ASSET_KINDS.contains(&clean_k.as_str()) {
+        return;
+    }
+    if let Ok(asset) = engine.db().get_asset_record(asset_id) {
+        if asset.kind == "model" {
+            let _ = engine.db().set_asset_kind(asset_id, &clean_k);
+        }
+    }
+}
+
 /// Fast read-only idempotency check before running expensive disk verification on `sync_finalize`.
 pub fn check_sync_finalize_idempotent(
     engine: &VaultEngine,
@@ -1437,6 +1500,11 @@ pub fn check_sync_finalize_idempotent(
                     if let Some(existing_vid) =
                         engine.db().get_idempotent_commit(clean, &resolved_aid)?
                     {
+                        maybe_self_heal_asset_kind(
+                            engine,
+                            &resolved_aid,
+                            req.asset_kind.as_deref(),
+                        );
                         let existing_files = engine.db().list_version_files(&existing_vid)?;
                         return Ok(Some(SyncFinalizeResponse {
                             asset_id: resolved_aid,
@@ -1457,6 +1525,7 @@ pub fn check_sync_finalize_idempotent(
             .resolve_asset_ids(&existing_ver.variant_id)
             .map(|(a, _)| a)
             .unwrap_or_else(|_| req.asset_id.clone().unwrap_or_default());
+        maybe_self_heal_asset_kind(engine, &asset_id, req.asset_kind.as_deref());
         return Ok(Some(SyncFinalizeResponse {
             asset_id,
             commit_id: existing_ver.id,
@@ -1829,12 +1898,7 @@ pub fn handle_sync_finalize_preverified(
                 req.thumbnail_path.as_deref(),
             )?;
         }
-        if let Some(ref k) = req.asset_kind {
-            let clean_k = k.trim();
-            if !clean_k.is_empty() {
-                let _ = engine.db().set_asset_kind(&asset_id, clean_k);
-            }
-        }
+        apply_synced_asset_kind(engine, &asset_id, req.asset_kind.as_deref());
         if !req.variant_tags.is_empty() {
             let _ = engine.db().update_variant_metadata(
                 &variant_id,

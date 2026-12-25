@@ -14,6 +14,9 @@ export interface AssemblyRecipeDraft {
   strictExactRestore: boolean;
   armatureMergePolicy: ArmatureMergePolicy;
   preservePhysicsHelpers: boolean;
+  pruneUnusedBones: boolean;
+  /** `null` = follow backend auto-default (true when pruning bones or hiding base objects). */
+  pruneOrphanPhysicsHelpers: boolean | null;
   hideBaseObjectsText: string;
   materialDrawOrderText: string;
   preserveModelInfoFromBase: boolean;
@@ -22,6 +25,7 @@ export interface AssemblyRecipeDraft {
   texturePolicy: PmxTexturePolicy;
   displayFramePolicy: PmxDisplayFramePolicy;
   extraAssetPathsText: string;
+  includeDocFiles: boolean;
   slots: Record<string, SlotAssemblyOverride>;
   /** Original recipe snapshot so CLI/MCP-only fields survive round-trips. */
   baseRecipe?: AssemblyRecipeV1 | null;
@@ -102,6 +106,8 @@ export function createDefaultRecipeDraft(baseSlot = 'body'): AssemblyRecipeDraft
     strictExactRestore: false,
     armatureMergePolicy: 'merge_incremental_bones',
     preservePhysicsHelpers: false,
+    pruneUnusedBones: false,
+    pruneOrphanPhysicsHelpers: null,
     hideBaseObjectsText: '',
     materialDrawOrderText: '',
     preserveModelInfoFromBase: true,
@@ -110,6 +116,7 @@ export function createDefaultRecipeDraft(baseSlot = 'body'): AssemblyRecipeDraft
     texturePolicy: 'rewrite_on_collision',
     displayFramePolicy: 'merge_by_name',
     extraAssetPathsText: '',
+    includeDocFiles: true,
     slots: {},
     baseRecipe: null,
   };
@@ -131,6 +138,11 @@ export function recipeToDraft(
     strictExactRestore: Boolean(cloned.strictExactRestore),
     armatureMergePolicy: cloned.blender?.armatureMergePolicy ?? 'merge_incremental_bones',
     preservePhysicsHelpers: Boolean(cloned.blender?.preservePhysicsHelpers),
+    pruneUnusedBones: Boolean(cloned.blender?.pruneUnusedBones),
+    pruneOrphanPhysicsHelpers:
+      cloned.blender?.pruneOrphanPhysicsHelpers != null
+        ? Boolean(cloned.blender.pruneOrphanPhysicsHelpers)
+        : null,
     hideBaseObjectsText: (cloned.blender?.hideBaseObjects ?? []).join('\n'),
     materialDrawOrderText: (cloned.pmx?.materialDrawOrder ?? []).join('\n'),
     preserveModelInfoFromBase: modelInfo ? modelInfo.preserveFromBase !== false : true,
@@ -139,6 +151,7 @@ export function recipeToDraft(
     texturePolicy: cloned.pmx?.texturePolicy ?? 'rewrite_on_collision',
     displayFramePolicy: cloned.pmx?.displayFramePolicy ?? 'merge_by_name',
     extraAssetPathsText: (cloned.pmx?.extraAssetPaths ?? []).join('\n'),
+    includeDocFiles: cloned.pmx?.includeDocFiles !== false,
     slots: cloned.slots ? cloneJsonValue(cloned.slots) : {},
     baseRecipe: cloned,
   };
@@ -219,29 +232,37 @@ export function draftToRecipe(
     delete nextModelInfo.commentJp;
   }
 
+  const nextBlender: NonNullable<AssemblyRecipeV1['blender']> = {
+    ...(base?.blender ?? {}),
+    armatureMergePolicy: draft.armatureMergePolicy,
+    hideBaseObjects,
+    boneRemapMap: base?.blender?.boneRemapMap ? { ...base.blender.boneRemapMap } : {},
+    preservePhysicsHelpers: draft.preservePhysicsHelpers,
+    pruneUnusedBones: draft.pruneUnusedBones,
+    verify: base?.blender?.verify
+      ? {
+          ...base.blender.verify,
+          poseTestBones: [...(base.blender.verify.poseTestBones ?? [])],
+        }
+      : {
+          checkDrivers: true,
+          checkShapeKeys: true,
+          poseTestBones: [],
+        },
+  };
+  if (draft.pruneOrphanPhysicsHelpers !== null) {
+    nextBlender.pruneOrphanPhysicsHelpers = draft.pruneOrphanPhysicsHelpers;
+  } else {
+    delete nextBlender.pruneOrphanPhysicsHelpers;
+  }
+
   const result: AssemblyRecipeV1 = {
     ...(base ?? {}),
     schemaVersion: base?.schemaVersion ?? 1,
     mode: draft.mode,
     baseSlot: draft.baseSlot.trim() || 'body',
     strictExactRestore: draft.strictExactRestore,
-    blender: {
-      ...(base?.blender ?? {}),
-      armatureMergePolicy: draft.armatureMergePolicy,
-      hideBaseObjects,
-      boneRemapMap: base?.blender?.boneRemapMap ? { ...base.blender.boneRemapMap } : {},
-      preservePhysicsHelpers: draft.preservePhysicsHelpers,
-      verify: base?.blender?.verify
-        ? {
-            ...base.blender.verify,
-            poseTestBones: [...(base.blender.verify.poseTestBones ?? [])],
-          }
-        : {
-            checkDrivers: true,
-            checkShapeKeys: true,
-            poseTestBones: [],
-          },
-    },
+    blender: nextBlender,
     pmx: {
       ...(base?.pmx ?? {}),
       materialDrawOrder,
@@ -249,6 +270,7 @@ export function draftToRecipe(
       texturePolicy: draft.texturePolicy,
       displayFramePolicy: draft.displayFramePolicy,
       extraAssetPaths,
+      includeDocFiles: draft.includeDocFiles,
     },
     slots: mergedSlots,
   };
@@ -267,6 +289,8 @@ export function isRecipeDraftCustomized(draft: AssemblyRecipeDraft): boolean {
   if (draft.strictExactRestore) return true;
   if (draft.armatureMergePolicy !== 'merge_incremental_bones') return true;
   if (draft.preservePhysicsHelpers) return true;
+  if (draft.pruneUnusedBones) return true;
+  if (draft.pruneOrphanPhysicsHelpers !== null) return true;
   if (draft.hideBaseObjectsText.trim().length > 0) return true;
   if (draft.materialDrawOrderText.trim().length > 0) return true;
   if (!draft.preserveModelInfoFromBase) return true;
@@ -274,5 +298,6 @@ export function isRecipeDraftCustomized(draft: AssemblyRecipeDraft): boolean {
   if (draft.texturePolicy !== 'rewrite_on_collision') return true;
   if (draft.displayFramePolicy !== 'merge_by_name') return true;
   if (draft.extraAssetPathsText.trim().length > 0) return true;
+  if (!draft.includeDocFiles) return true;
   return false;
 }

@@ -603,6 +603,8 @@ pub struct SyncReceiveVersionPayload {
     #[serde(default)]
     pub variant_tags: Vec<String>,
     #[serde(default)]
+    pub asset_kind: Option<String>,
+    #[serde(default)]
     pub thumbnail_path: Option<String>,
     pub version_id: String,
     pub parent_version_id: Option<String>,
@@ -2214,7 +2216,8 @@ pub fn default_part_slot_definitions() -> Vec<PartSlotDefinition> {
             role: PartSlotRole::Base,
             keywords: svec(&[
                 "body", "base", "skin", "nail", "hand", "arm", "leg", "foot", "素体", "身体",
-                "体", "肌", "爪", "指甲",
+                "体", "肌", "爪", "指甲", "乳头", "肩头", "指头", "脚趾", "趾甲", "骨头",
+                "锁骨", "躯干", "乳", "臀", "腰", "背", "腹", "局部结构", "体毛",
             ]),
             default_draw_order: 10,
             builtin: true,
@@ -2225,8 +2228,10 @@ pub fn default_part_slot_definitions() -> Vec<PartSlotDefinition> {
             role: PartSlotRole::Exclusive,
             keywords: svec(&[
                 "head", "face", "eye", "iris", "pupil", "eyelash", "lash", "brow", "mouth",
-                "tooth", "teeth", "tongue", "blush", "cheek", "原头", "头", "脸", "顔", "目",
-                "眼", "瞳", "睫", "眉", "口", "齿", "歯", "舌", "白目", "ハイライト",
+                "tooth", "teeth", "tongue", "blush", "cheek", "原头", "头部", "头模", "头皮",
+                "头顶", "素头", "裸头", "头骨", "脸", "顔", "目", "眼", "瞳", "睫", "眉",
+                "口", "齿", "歯", "舌", "白目", "ハイライト", "含泪", "泪", "潮红", "浅绯",
+                "红晕", "頬", "まつげ", "まゆ",
             ]),
             default_draw_order: 20,
             builtin: true,
@@ -2299,9 +2304,9 @@ pub fn default_part_slot_definitions() -> Vec<PartSlotDefinition> {
                 "clip", "hat", "cap", "crown", "tiara", "glasses", "glove", "collar", "choker",
                 "ear", "earring", "ring", "necklace", "bracelet", "badge", "buckle", "horn",
                 "wing", "tail", "belt", "cuff", "flower", "petal", "bell", "chain", "acc",
-                "眼罩", "蕾丝", "花边", "头饰", "发饰", "饰", "配饰", "飘带", "丝带",
-                "蝴蝶结", "手套", "颈", "项链", "耳环", "挂件", "吊坠", "腰带", "领", "扣",
-                "镶边",
+                "眼罩", "蕾丝", "花边", "头饰", "发饰", "饰", "飾", "配饰", "飘带", "丝带",
+                "蝴蝶结", "手套", "颈", "项链", "耳环", "挂件", "吊坠", "腰带", "腰封", "帯",
+                "领", "扣", "镶边",
             ]),
             default_draw_order: 70,
             builtin: true,
@@ -2551,6 +2556,10 @@ pub struct BlenderAssemblyRecipe {
     pub bone_remap_map: BTreeMap<String, String>,
     #[serde(default)]
     pub preserve_physics_helpers: bool,
+    #[serde(default)]
+    pub prune_unused_bones: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_orphan_physics_helpers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<BlenderVerifyRecipe>,
 }
@@ -2582,7 +2591,7 @@ impl Default for BlenderVerifyRecipe {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PmxAssemblyRecipe {
     #[serde(default)]
@@ -2595,6 +2604,86 @@ pub struct PmxAssemblyRecipe {
     pub display_frame_policy: PmxDisplayFramePolicy,
     #[serde(default)]
     pub extra_asset_paths: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub include_doc_files: bool,
+}
+
+impl Default for PmxAssemblyRecipe {
+    fn default() -> Self {
+        Self {
+            material_draw_order: Vec::new(),
+            model_info: None,
+            texture_policy: PmxTexturePolicy::default(),
+            display_frame_policy: PmxDisplayFramePolicy::default(),
+            extra_asset_paths: Vec::new(),
+            include_doc_files: true,
+        }
+    }
+}
+
+/// Returns `true` when `rel_path` is a sibling author documentation file (`.txt`/`.md`/`.pdf`)
+/// that should be preserved alongside model assets.
+/// Excludes files under `tex/`, `textures/`, or `vmd/`, and excludes `.json`/manifest files.
+pub fn is_author_doc_rel_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    for dir in &segments[..segments.len() - 1] {
+        let lower_dir = dir.to_ascii_lowercase();
+        if matches!(lower_dir.as_str(), "tex" | "textures" | "vmd") {
+            return false;
+        }
+    }
+    let filename = segments[segments.len() - 1];
+    let path = Path::new(filename);
+    let ext = match path.extension().and_then(|e| e.to_str()) {
+        Some(e) => e.to_ascii_lowercase(),
+        None => return false,
+    };
+    if !matches!(ext.as_str(), "txt" | "md" | "pdf") {
+        return false;
+    }
+    let stem = match path.file_stem().and_then(|s| s.to_str()) {
+        Some(s) => s,
+        None => return false,
+    };
+    let compact: String = stem
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-' | '.' | '·' | '—' | '–'))
+        .collect::<String>()
+        .to_lowercase();
+    if compact.is_empty() {
+        return false;
+    }
+    const DOC_KEYWORDS: &[&str] = &[
+        "readme",
+        "使用说明",
+        "使用须知",
+        "使用规则",
+        "说明",
+        "规则",
+        "利用規約",
+        "規約",
+        "license",
+        "licence",
+        "rules",
+        "rule",
+        "credit",
+        "借物表",
+        "配布",
+        "注意",
+        "terms",
+        "notice",
+        "作者",
+        "授权",
+    ];
+    DOC_KEYWORDS.iter().any(|kw| compact.contains(kw))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

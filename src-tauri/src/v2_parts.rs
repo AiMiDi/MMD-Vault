@@ -1,5 +1,7 @@
 use crate::api_types::{PartSlotRegistryResponse, UpdatePartSlotsRequest};
-use crate::python_bridge::{run_python_extract_blend_part, run_python_index_blend};
+use crate::python_bridge::{
+    parse_extract_physics_summary, run_python_extract_blend_part, run_python_index_blend,
+};
 use crate::service::ApiError;
 use chrono::Utc;
 use scanner_pmx::pmx::normalize_pmx_rel_path;
@@ -16,9 +18,9 @@ use std::path::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    default_part_slot_definitions, AppSettings, CommitEntrySource, DependencyRecord, FileRole,
-    PartOccurrenceRecord, PartSlotDefinition, PartWardrobeFilter, PartWardrobeItem,
-    SynthesizedCommitEntry, UpdatePartBindingInput, VaultEngine, VersionFile,
+    default_part_slot_definitions, is_author_doc_rel_path, AppSettings, CommitEntrySource,
+    DependencyRecord, FileRole, PartOccurrenceRecord, PartSlotDefinition, PartWardrobeFilter,
+    PartWardrobeItem, SynthesizedCommitEntry, UpdatePartBindingInput, VaultEngine, VersionFile,
 };
 
 fn build_pmx_slot_rules(defs: &[PartSlotDefinition]) -> Vec<SlotClassificationRule> {
@@ -85,13 +87,30 @@ pub struct SearchPartsQuery {
     pub include_excluded: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractPartRequest {
     pub part_name: Option<String>,
     pub branch_name: Option<String>,
     #[serde(default)]
     pub include_blend: bool,
+    #[serde(default = "default_true")]
+    pub include_doc_files: bool,
+}
+
+impl Default for ExtractPartRequest {
+    fn default() -> Self {
+        Self {
+            part_name: None,
+            branch_name: None,
+            include_blend: false,
+            include_doc_files: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +124,62 @@ pub struct ExtractPartResponse {
     pub file_count: u64,
     pub total_bytes: u64,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub preserved_doc_files: Vec<String>,
+}
+
+/// Selects sibling author documentation files (`.txt`/`.md`/`.pdf` matching
+/// `vault_core::is_author_doc_rel_path`) from a commit's file list.
+/// Files inside `model_parent` have that prefix stripped. Root-level docs are also
+/// included when `single_model_commit` is true so single-model commits keep top-level
+/// `Read me.txt` / `使用说明.txt`.
+pub(crate) fn select_commit_author_docs<'a>(
+    files: &'a [VersionFile],
+    model_parent: &str,
+    single_model_commit: bool,
+) -> Vec<(String, &'a VersionFile)> {
+    let parent_norm = normalize_pmx_rel_path(model_parent);
+    let parent_norm = if parent_norm == "." {
+        String::new()
+    } else {
+        parent_norm
+    };
+    let parent_prefix_ci = if parent_norm.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", parent_norm.to_ascii_lowercase())
+    };
+
+    let mut out: Vec<(String, &'a VersionFile)> = Vec::new();
+    let mut seen_ci: HashSet<String> = HashSet::new();
+    for vf in files {
+        if matches!(vf.role, FileRole::Pmx | FileRole::Blend | FileRole::Texture) {
+            continue;
+        }
+        let norm = normalize_pmx_rel_path(&vf.rel_path);
+        if !is_author_doc_rel_path(&norm) {
+            continue;
+        }
+        let norm_ci = norm.to_ascii_lowercase();
+        let target_rel = if parent_prefix_ci.is_empty() {
+            norm.clone()
+        } else if norm_ci.starts_with(&parent_prefix_ci) {
+            let orig_prefix_len = parent_norm.len() + 1;
+            match norm.get(orig_prefix_len..) {
+                Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+                _ => continue,
+            }
+        } else if single_model_commit && !norm.contains('/') {
+            norm.clone()
+        } else {
+            continue;
+        };
+        if seen_ci.insert(target_rel.to_ascii_lowercase()) {
+            out.push((target_rel, vf));
+        }
+    }
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    out
 }
 
 fn sanitize_file_stem(raw: &str) -> String {
@@ -471,6 +546,7 @@ pub fn extract_part_v2(
     let safe_stem = sanitize_file_stem(&part_name);
     let mut warnings = Vec::new();
     let mut entries: Vec<SynthesizedCommitEntry> = Vec::new();
+    let mut preserved_doc_files: Vec<String> = Vec::new();
 
     if part.source_format.eq_ignore_ascii_case("pmx") {
         let pmx_bytes = engine.read_blob(&source_vf.blake3_hash)?;
@@ -650,6 +726,36 @@ pub fn extract_part_v2(
             }
         }
 
+        // Bundle sibling author documentation files zero-copy (default enabled)
+        if req.include_doc_files {
+            let single_model = commit_files
+                .iter()
+                .filter(|f| f.role == FileRole::Pmx)
+                .count()
+                <= 1;
+            let existing_ci: HashSet<String> = entries
+                .iter()
+                .map(|e| normalize_pmx_rel_path(&e.rel_path).to_ascii_lowercase())
+                .collect();
+            for (target_rel, doc_vf) in
+                select_commit_author_docs(&commit_files, &pmx_parent, single_model)
+            {
+                let key_ci = target_rel.to_ascii_lowercase();
+                if existing_ci.contains(&key_ci) {
+                    continue;
+                }
+                entries.push(SynthesizedCommitEntry {
+                    rel_path: target_rel.clone(),
+                    role: FileRole::Other,
+                    source: CommitEntrySource::ExistingHash {
+                        blake3_hash: doc_vf.blake3_hash.clone(),
+                        raw_size: doc_vf.raw_size,
+                    },
+                });
+                preserved_doc_files.push(target_rel);
+            }
+        }
+
         let exact_manifest_bytes = serde_json::to_vec_pretty(&exact_manifest)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         entries.push(SynthesizedCommitEntry {
@@ -676,6 +782,7 @@ pub fn extract_part_v2(
             "sourceCharacter": part.character_name,
             "bundledTextures": bundled_textures,
             "unreferencedFiles": unreferenced_files,
+            "preservedDocFiles": preserved_doc_files,
             "extractionReport": extracted.report,
             "createdAt": Utc::now().to_rfc3339(),
         }))
@@ -729,6 +836,7 @@ pub fn extract_part_v2(
                 .unwrap_or("Blender 部件提取失败");
             return Err(ApiError::bad_request(err));
         }
+        let physics_summary = parse_extract_physics_summary(&py_res);
         let extracted_bytes =
             fs::read(&out_blend).map_err(|e| ApiError::internal(format!("Read extracted blend: {e}")))?;
         entries.push(SynthesizedCommitEntry {
@@ -738,6 +846,39 @@ pub fn extract_part_v2(
                 bytes: extracted_bytes,
             },
         });
+        if req.include_doc_files {
+            let blend_parent = Path::new(&source_vf.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty() && s != ".")
+                .unwrap_or_default();
+            let single_model = commit_files
+                .iter()
+                .filter(|f| f.role == FileRole::Blend)
+                .count()
+                <= 1;
+            let existing_ci: HashSet<String> = entries
+                .iter()
+                .map(|e| normalize_pmx_rel_path(&e.rel_path).to_ascii_lowercase())
+                .collect();
+            for (target_rel, doc_vf) in
+                select_commit_author_docs(&commit_files, &blend_parent, single_model)
+            {
+                let key_ci = target_rel.to_ascii_lowercase();
+                if existing_ci.contains(&key_ci) {
+                    continue;
+                }
+                entries.push(SynthesizedCommitEntry {
+                    rel_path: target_rel.clone(),
+                    role: FileRole::Other,
+                    source: CommitEntrySource::ExistingHash {
+                        blake3_hash: doc_vf.blake3_hash.clone(),
+                        raw_size: doc_vf.raw_size,
+                    },
+                });
+                preserved_doc_files.push(target_rel);
+            }
+        }
         let manifest_json = serde_json::to_vec_pretty(&json!({
             "schemaVersion": 1,
             "level": "L2",
@@ -747,6 +888,9 @@ pub fn extract_part_v2(
             "sourceAssetId": part.asset_id,
             "sourceCommitId": part.commit_id,
             "sourceFileId": source_vf.id,
+            "preservedDocFiles": preserved_doc_files,
+            "extractedPhysicsHelperCount": physics_summary.extracted_physics_helper_count,
+            "extractedPhysicsHelpers": physics_summary.extracted_physics_helpers,
             "blenderReport": py_res,
             "createdAt": Utc::now().to_rfc3339(),
         }))
@@ -822,6 +966,7 @@ pub fn extract_part_v2(
         file_count: commit_res.commit.file_count,
         total_bytes: commit_res.commit.total_raw_size,
         warnings,
+        preserved_doc_files,
     })
 }
 
@@ -833,4 +978,899 @@ fn json_str_array(val: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod assembly_gap_tests {
+    use super::*;
+    use crate::python_bridge::{parse_assemble_prune_summary, parse_extract_physics_summary};
+    use crate::v2_assemblies::{
+        build_assembly_v2, build_effective_blender_recipe, resolve_assembly_v2, save_assembly_v2,
+        AssemblySlotInput, BuildAssemblyRequest, ResolveAssemblyRequest, SaveAssemblyRequest,
+    };
+    use crate::v2_downloads::DownloadAndRestoreRegistry;
+    use crate::v2_jobs::JobCancelRegistry;
+    use std::io::Read;
+    use vault_core::{
+        ArmatureMergePolicy, AssemblyRecipeV1, BlenderAssemblyRecipe, PmxAssemblyRecipe,
+        SlotAssemblyOverride,
+    };
+    use zip::ZipArchive;
+
+    fn build_minimal_pmx(model_name: &str, mat_names: &[&str], tex_paths: &[&str]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PMX ");
+        buf.extend_from_slice(&2.0f32.to_le_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&[1, 0, 2, 1, 1, 1, 1, 1]);
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            b.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+
+        write_str(&mut buf, model_name);
+        write_str(&mut buf, model_name);
+        write_str(&mut buf, "comment");
+        write_str(&mut buf, "comment");
+
+        let vert_count = (mat_names.len() * 3) as i32;
+        buf.extend_from_slice(&vert_count.to_le_bytes());
+        for i in 0..vert_count {
+            let x = (i % 3) as f32;
+            let y = (i / 3) as f32;
+            buf.extend_from_slice(&x.to_le_bytes());
+            buf.extend_from_slice(&y.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.push(0); // BDEF1
+            buf.push(0); // bone 0
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+
+        buf.extend_from_slice(&vert_count.to_le_bytes());
+        for idx in 0..vert_count as u16 {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        buf.extend_from_slice(&(tex_paths.len() as i32).to_le_bytes());
+        for tp in tex_paths {
+            write_str(&mut buf, tp);
+        }
+
+        buf.extend_from_slice(&(mat_names.len() as i32).to_le_bytes());
+        for (mi, name) in mat_names.iter().enumerate() {
+            write_str(&mut buf, name);
+            write_str(&mut buf, name);
+            for _ in 0..4 {
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.5f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&5.0f32.to_le_bytes());
+            for _ in 0..3 {
+                buf.extend_from_slice(&0.2f32.to_le_bytes());
+            }
+            buf.push(0);
+            for _ in 0..4 {
+                buf.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            let tex_idx = if tex_paths.is_empty() {
+                255u8
+            } else {
+                (mi.min(tex_paths.len() - 1)) as u8
+            };
+            buf.push(tex_idx);
+            buf.push(255u8); // sphere
+            buf.push(0u8); // sphere mode
+            buf.push(1u8); // internal toon
+            buf.push(0u8); // toon index
+            write_str(&mut buf, "");
+            buf.extend_from_slice(&3i32.to_le_bytes());
+        }
+
+        // 1 bone
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        write_str(&mut buf, "全ての親");
+        write_str(&mut buf, "Root");
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        buf.push(255u8); // parent = -1
+        buf.extend_from_slice(&0i32.to_le_bytes()); // layer
+        buf.extend_from_slice(&0x001Eu16.to_le_bytes());
+        for _ in 0..3 {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+
+        // 0 morphs, 0 frames, 0 rigid bodies, 0 joints
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf
+    }
+
+    fn init_test_engine() -> (TempDir, VaultEngine, AppSettings) {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        fs::create_dir_all(&vault_root).unwrap();
+        let engine = VaultEngine::open(&vault_root).unwrap();
+        let settings = AppSettings {
+            vault_root: vault_root.to_string_lossy().to_string(),
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+        (tmp, engine, settings)
+    }
+
+    #[test]
+    fn pmx_extract_bundles_author_docs_and_respects_include_doc_files_false() {
+        let (_tmp, engine, settings) = init_test_engine();
+        let (asset_id, _) = engine
+            .db()
+            .upsert_standalone_asset("model", "Anchorage", "model://anchorage", "test", &[])
+            .unwrap();
+
+        let pmx_bytes =
+            build_minimal_pmx("Anchorage", &["体_Body", "髪_Hair"], &["tex/body.png", "tex/hair.png"]);
+        let readme_bytes = b"Base author readme rules\n".to_vec();
+        let rules_bytes = "原皮使用规则：禁止二改贩卖\n".as_bytes().to_vec();
+        let root_doc_bytes = "使用说明：请标注作者\n".as_bytes().to_vec();
+        let non_doc_bytes = b"scratch todo note\n".to_vec();
+        let tex_readme_bytes = b"should not be bundled as doc\n".to_vec();
+
+        let commit = engine
+            .create_commit_from_entries(
+                &asset_id,
+                "main",
+                &[],
+                None,
+                "initial",
+                false,
+                None,
+                vec![
+                    SynthesizedCommitEntry {
+                        rel_path: "model/anchor.pmx".to_string(),
+                        role: FileRole::Pmx,
+                        source: CommitEntrySource::RawBytes { bytes: pmx_bytes },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "model/tex/body.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"PNG_BODY".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "model/tex/hair.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"PNG_HAIR".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "model/Read me.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: readme_bytes.clone(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "model/原皮_使用规则.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: rules_bytes.clone(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "使用说明.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: root_doc_bytes.clone(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "model/random_notes.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: non_doc_bytes,
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "model/tex/readme.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: tex_readme_bytes,
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+
+        let indexed = index_parts_v2(
+            &engine,
+            &settings,
+            IndexPartsRequest {
+                commit_id: commit.commit.id.clone(),
+                file_id: None,
+                include_blend: false,
+            },
+        )
+        .unwrap();
+        let hair_part = indexed
+            .parts
+            .iter()
+            .find(|p| p.slot == "hair")
+            .expect("hair part indexed");
+
+        // 1. Default ExtractPartRequest keeps include_doc_files == true
+        let default_req = ExtractPartRequest::default();
+        assert!(default_req.include_doc_files);
+        let extracted = extract_part_v2(&engine, &settings, &hair_part.id, default_req).unwrap();
+
+        let mut docs = extracted.preserved_doc_files.clone();
+        docs.sort();
+        assert_eq!(
+            docs,
+            vec![
+                "Read me.txt".to_string(),
+                "使用说明.txt".to_string(),
+                "原皮_使用规则.txt".to_string(),
+            ]
+        );
+
+        let part_files = engine.db().list_version_files(&extracted.commit_id).unwrap();
+        let readme_vf = part_files
+            .iter()
+            .find(|f| f.rel_path == "Read me.txt")
+            .expect("Read me.txt in extracted commit");
+        assert_eq!(readme_vf.role, FileRole::Other);
+        assert_eq!(engine.read_blob(&readme_vf.blake3_hash).unwrap(), readme_bytes);
+
+        let rules_vf = part_files
+            .iter()
+            .find(|f| f.rel_path == "原皮_使用规则.txt")
+            .expect("原皮_使用规则.txt in extracted commit");
+        assert_eq!(engine.read_blob(&rules_vf.blake3_hash).unwrap(), rules_bytes);
+
+        let root_vf = part_files
+            .iter()
+            .find(|f| f.rel_path == "使用说明.txt")
+            .expect("使用说明.txt in extracted commit");
+        assert_eq!(engine.read_blob(&root_vf.blake3_hash).unwrap(), root_doc_bytes);
+
+        assert!(!part_files.iter().any(|f| f.rel_path.contains("random_notes")));
+        assert!(!part_files.iter().any(|f| f.rel_path.contains("tex/readme")));
+
+        let manifest_vf = part_files
+            .iter()
+            .find(|f| f.rel_path == "part_manifest.json")
+            .unwrap();
+        let manifest_val: Value =
+            serde_json::from_slice(&engine.read_blob(&manifest_vf.blake3_hash).unwrap()).unwrap();
+        assert_eq!(
+            manifest_val
+                .get("preservedDocFiles")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(3)
+        );
+
+        // 2. Explicit includeDocFiles: false skips all author docs
+        let body_part = indexed
+            .parts
+            .iter()
+            .find(|p| p.slot == "body")
+            .expect("body part indexed");
+        let skipped = extract_part_v2(
+            &engine,
+            &settings,
+            &body_part.id,
+            ExtractPartRequest {
+                part_name: Some("BodyNoDocs".to_string()),
+                branch_name: None,
+                include_blend: false,
+                include_doc_files: false,
+            },
+        )
+        .unwrap();
+        assert!(skipped.preserved_doc_files.is_empty());
+        let skipped_files = engine.db().list_version_files(&skipped.commit_id).unwrap();
+        assert!(
+            !skipped_files.iter().any(|f| is_author_doc_rel_path(&f.rel_path)),
+            "No author doc files should be bundled when includeDocFiles is false"
+        );
+    }
+
+    #[test]
+    fn build_l3_pmx_resolves_doc_collisions_and_respects_include_false() {
+        let (_tmp, engine, settings) = init_test_engine();
+        let registry = DownloadAndRestoreRegistry::default();
+        let cancel_reg = JobCancelRegistry::default();
+
+        let (base_aid, _) = engine
+            .db()
+            .upsert_standalone_asset("model", "BaseBody", "model://base", "test", &[])
+            .unwrap();
+        let (hair_aid, _) = engine
+            .db()
+            .upsert_standalone_asset("part", "HairPart", "part://hair", "test", &[])
+            .unwrap();
+
+        let shared_usage = "使用说明：通用版权声明\n".as_bytes().to_vec();
+        let base_readme = b"BASE readme rules v1\n".to_vec();
+        let hair_readme = b"HAIR slot different author rules v2\n".to_vec();
+
+        let base_commit = engine
+            .create_commit_from_entries(
+                &base_aid,
+                "main",
+                &[],
+                None,
+                "base",
+                false,
+                None,
+                vec![
+                    SynthesizedCommitEntry {
+                        rel_path: "base.pmx".to_string(),
+                        role: FileRole::Pmx,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: build_minimal_pmx("BaseBody", &["体"], &["tex/base.png"]),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "tex/base.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"BASE_PNG".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "使用说明.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: shared_usage.clone(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "Read me.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: base_readme.clone(),
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+
+        let hair_commit = engine
+            .create_commit_from_entries(
+                &hair_aid,
+                "main",
+                &[],
+                None,
+                "hair",
+                false,
+                None,
+                vec![
+                    SynthesizedCommitEntry {
+                        rel_path: "hair.pmx".to_string(),
+                        role: FileRole::Pmx,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: build_minimal_pmx("HairPart", &["髪"], &["tex/hair.png"]),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "tex/hair.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"HAIR_PNG".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "使用说明.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: shared_usage.clone(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "Read me.txt".to_string(),
+                        role: FileRole::Other,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: hair_readme.clone(),
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+
+        let slots = vec![
+            AssemblySlotInput {
+                slot: "body".to_string(),
+                asset_id: base_aid,
+                commit_id: base_commit.commit.id,
+                asset_name: Some("BaseBody".to_string()),
+                version_label: None,
+                character_name: None,
+                level: Some("L1".to_string()),
+                occurrence_id: None,
+                part_asset_id: None,
+                parameters: None,
+            },
+            AssemblySlotInput {
+                slot: "hair".to_string(),
+                asset_id: hair_aid,
+                commit_id: hair_commit.commit.id,
+                asset_name: Some("HairPart".to_string()),
+                version_label: None,
+                character_name: None,
+                level: Some("L2".to_string()),
+                occurrence_id: None,
+                part_asset_id: None,
+                parameters: None,
+            },
+        ];
+
+        // 1. Default includeDocFiles == true: deduplicates identical 使用说明.txt and preserves
+        // both base Read me.txt AND colliding slot Read me.txt at docs/hair_Read me.txt!
+        let resp = build_assembly_v2(
+            &engine,
+            &settings,
+            &registry,
+            &cancel_reg,
+            "desktop",
+            BuildAssemblyRequest {
+                outfit_commit_id: None,
+                resolve_request: Some(ResolveAssemblyRequest {
+                    name: "DocCollisionOutfit".to_string(),
+                    slots: slots.clone(),
+                    requested_outputs: vec!["pmx".to_string()],
+                    recipe: None,
+                }),
+                target_format: "pmx".to_string(),
+                run_test_motion_commit_id: None,
+                save_as_asset_name: Some("DocCollisionSaved".to_string()),
+                allow_texture_rewrite: Some(true),
+                recipe: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(resp.status, "succeeded", "errors: {:?}", resp.verification_report);
+        let mut docs = resp.preserved_doc_files.clone();
+        docs.sort();
+        assert_eq!(
+            docs,
+            vec![
+                "Read me.txt".to_string(),
+                "docs/hair_Read me.txt".to_string(),
+                "使用说明.txt".to_string(),
+            ]
+        );
+        assert_eq!(
+            resp.verification_report
+                .as_ref()
+                .unwrap()
+                .preserved_doc_files,
+            resp.preserved_doc_files
+        );
+
+        let saved_cid = resp.output_commit_id.as_deref().expect("saved commit id");
+        let saved_files = engine.db().list_version_files(saved_cid).unwrap();
+        let read_saved = |rel: &str| {
+            let vf = saved_files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel} in saved commit"));
+            assert_eq!(vf.role, FileRole::Other);
+            engine.read_blob(&vf.blake3_hash).unwrap()
+        };
+        assert_eq!(read_saved("使用说明.txt"), shared_usage);
+        assert_eq!(read_saved("Read me.txt"), base_readme);
+        assert_eq!(read_saved("docs/hair_Read me.txt"), hair_readme);
+
+        // Verify ZIP output also contains all three doc files with exact bytes
+        let dl_url = resp.download_url.as_deref().expect("download url");
+        let dl_id = dl_url
+            .trim_start_matches("/api/v2/downloads/")
+            .trim_end_matches("/content");
+        let artifact = registry.get_artifact(dl_id).expect("artifact present");
+        let zip_file = fs::File::open(&artifact.file_path).unwrap();
+        let mut archive = ZipArchive::new(zip_file).unwrap();
+        for (entry_name, expected) in [
+            ("使用说明.txt", shared_usage.as_slice()),
+            ("Read me.txt", base_readme.as_slice()),
+            ("docs/hair_Read me.txt", hair_readme.as_slice()),
+        ] {
+            let mut zf = archive.by_name(entry_name).expect("doc in L3 zip");
+            let mut actual = Vec::new();
+            zf.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+
+        // 2. recipe.pmx.includeDocFiles = false omits all author doc files
+        let recipe_no_docs = AssemblyRecipeV1 {
+            pmx: Some(PmxAssemblyRecipe {
+                include_doc_files: false,
+                ..PmxAssemblyRecipe::default()
+            }),
+            ..AssemblyRecipeV1::default()
+        };
+        let resp_no_docs = build_assembly_v2(
+            &engine,
+            &settings,
+            &registry,
+            &cancel_reg,
+            "desktop",
+            BuildAssemblyRequest {
+                outfit_commit_id: None,
+                resolve_request: Some(ResolveAssemblyRequest {
+                    name: "DocSkippedOutfit".to_string(),
+                    slots,
+                    requested_outputs: vec!["pmx".to_string()],
+                    recipe: Some(recipe_no_docs),
+                }),
+                target_format: "pmx".to_string(),
+                run_test_motion_commit_id: None,
+                save_as_asset_name: Some("DocSkippedSaved".to_string()),
+                allow_texture_rewrite: Some(true),
+                recipe: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp_no_docs.status, "succeeded");
+        assert!(resp_no_docs.preserved_doc_files.is_empty());
+        let saved_no_docs_files = engine
+            .db()
+            .list_version_files(resp_no_docs.output_commit_id.as_deref().unwrap())
+            .unwrap();
+        assert!(!saved_no_docs_files
+            .iter()
+            .any(|f| is_author_doc_rel_path(&f.rel_path)));
+    }
+
+    #[test]
+    fn python_bridge_parsers_and_effective_blender_recipe_preserve_gap1_fields() {
+        let ext = parse_extract_physics_summary(&json!({
+            "ok": true,
+            "extractedPhysicsHelperCount": 2,
+            "extractedPhysicsHelpers": ["rb_hair_01", "jt_hair_01"]
+        }));
+        assert_eq!(ext.extracted_physics_helper_count, 2);
+        assert_eq!(ext.extracted_physics_helpers, vec!["rb_hair_01", "jt_hair_01"]);
+
+        let prune = parse_assemble_prune_summary(&json!({
+            "ok": true,
+            "prunedBoneCount": 1,
+            "prunedBoneNames": ["skirt_old_01"],
+            "prunedPhysicsHelperCount": 2,
+            "prunedPhysicsHelperNames": ["rb_skirt_01", "jt_skirt_01"]
+        }));
+        assert_eq!(prune.pruned_bone_count, 1);
+        assert_eq!(prune.pruned_bone_names, vec!["skirt_old_01"]);
+        assert_eq!(prune.pruned_physics_helper_count, 2);
+        assert_eq!(
+            prune.pruned_physics_helper_names,
+            vec!["rb_skirt_01", "jt_skirt_01"]
+        );
+
+        let recipe = AssemblyRecipeV1 {
+            blender: Some(BlenderAssemblyRecipe {
+                armature_merge_policy: ArmatureMergePolicy::MergeIncrementalBones,
+                hide_base_objects: vec!["OldSkirt".to_string()],
+                preserve_physics_helpers: true,
+                prune_unused_bones: true,
+                prune_orphan_physics_helpers: Some(false),
+                ..BlenderAssemblyRecipe::default()
+            }),
+            ..AssemblyRecipeV1::default()
+        };
+        let overrides = vec![SlotAssemblyOverride {
+            hide_base_objects: vec!["OldTop".to_string()],
+            ..SlotAssemblyOverride::default()
+        }];
+        let (eff, hide, policy, preserve_physics) =
+            build_effective_blender_recipe(Some(&recipe), &overrides);
+        let bl = eff.blender.expect("blender recipe preserved");
+        assert_eq!(policy, "merge_incremental_bones");
+        assert!(preserve_physics);
+        assert_eq!(hide, vec!["OldSkirt".to_string(), "OldTop".to_string()]);
+        assert!(bl.prune_unused_bones);
+        assert_eq!(bl.prune_orphan_physics_helpers, Some(false));
+    }
+
+    #[test]
+    fn l1_multi_slice_resolve_dedups_bytes_and_conflicts_and_l3_pmx_slices_once() {
+        let (_tmp, engine, settings) = init_test_engine();
+        let registry = DownloadAndRestoreRegistry::default();
+        let cancel_reg = JobCancelRegistry::default();
+
+        let (base_aid, _) = engine
+            .db()
+            .upsert_standalone_asset("model", "BaseModel", "model://base_ms", "test", &[])
+            .unwrap();
+        let (src_aid, _) = engine
+            .db()
+            .upsert_standalone_asset("model", "MultiSliceSrc", "model://src_ms", "test", &[])
+            .unwrap();
+
+        let base_commit = engine
+            .create_commit_from_entries(
+                &base_aid,
+                "main",
+                &[],
+                None,
+                "base",
+                false,
+                None,
+                vec![
+                    SynthesizedCommitEntry {
+                        rel_path: "base.pmx".to_string(),
+                        role: FileRole::Pmx,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: build_minimal_pmx("BaseModel", &["体"], &["tex/base.png"]),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "tex/base.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"BASE_PNG_DATA".to_vec(),
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Source character has 3 materials: 0=体_Body (excluded!), 1=髪_Front, 2=髪_Back
+        let src_commit = engine
+            .create_commit_from_entries(
+                &src_aid,
+                "main",
+                &[],
+                None,
+                "source",
+                false,
+                None,
+                vec![
+                    SynthesizedCommitEntry {
+                        rel_path: "src.pmx".to_string(),
+                        role: FileRole::Pmx,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: build_minimal_pmx(
+                                "MultiSliceSrc",
+                                &["体_Body", "髪_Front", "髪_Back"],
+                                &["tex/body.png", "tex/hair_f.png", "tex/hair_b.png"],
+                            ),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "tex/body.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"BODY_SRC".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "tex/hair_f.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"HAIR_F".to_vec(),
+                        },
+                    },
+                    SynthesizedCommitEntry {
+                        rel_path: "tex/hair_b.png".to_string(),
+                        role: FileRole::Texture,
+                        source: CommitEntrySource::RawBytes {
+                            bytes: b"HAIR_B".to_vec(),
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+
+        let indexed = index_parts_v2(
+            &engine,
+            &settings,
+            IndexPartsRequest {
+                commit_id: src_commit.commit.id.clone(),
+                file_id: None,
+                include_blend: false,
+            },
+        )
+        .unwrap();
+        let hair_slices: Vec<&PartWardrobeItem> = indexed
+            .parts
+            .iter()
+            .filter(|p| p.slot == "hair")
+            .collect();
+        // If analyzer merged both 髪_* materials into 1 hair candidate, create 2 explicit occurrences
+        // referencing material indices [1] and [2] directly so we strictly verify multi-slice union.
+        let src_pmx_vf = engine
+            .db()
+            .list_version_files(&src_commit.commit.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == FileRole::Pmx)
+            .unwrap();
+        let (occ_f_id, occ_b_id) = if hair_slices.len() >= 2 {
+            (hair_slices[0].occurrence_id.clone(), hair_slices[1].occurrence_id.clone())
+        } else {
+            let now = Utc::now().to_rfc3339();
+            let make_occ = |name: &str, mat_idx: usize| {
+                let occ = PartOccurrenceRecord {
+                    id: Uuid::new_v4().to_string(),
+                    asset_id: src_aid.clone(),
+                    commit_id: src_commit.commit.id.clone(),
+                    file_id: src_pmx_vf.id.clone(),
+                    file_hash: src_pmx_vf.blake3_hash.clone(),
+                    source_format: "pmx".to_string(),
+                    name: name.to_string(),
+                    slot: "hair".to_string(),
+                    locator_json: json!({ "materialIndices": [mat_idx], "materialNames": [name] })
+                        .to_string(),
+                    fingerprint: vault_core::CasStore::hash_bytes(
+                        format!("fp:{name}:{mat_idx}").as_bytes(),
+                    ),
+                    vertex_count: 3,
+                    face_count: 1,
+                    materials: vec![name.to_string()],
+                    textures: vec![],
+                    bones: vec![],
+                    dependencies: vec![],
+                    confidence: 0.9,
+                    needs_review: false,
+                    warnings: vec![],
+                    created_at: now.clone(),
+                };
+                engine
+                    .db()
+                    .upsert_part_occurrence_preserving_bindings(&occ)
+                    .unwrap()
+                    .0
+                    .id
+            };
+            (make_occ("髪_Front", 1), make_occ("髪_Back", 2))
+        };
+
+        let multi_slice_slots = vec![
+            AssemblySlotInput {
+                slot: "body".to_string(),
+                asset_id: base_aid.clone(),
+                commit_id: base_commit.commit.id.clone(),
+                asset_name: Some("BaseModel".to_string()),
+                version_label: None,
+                character_name: None,
+                level: Some("L1".to_string()),
+                occurrence_id: None,
+                part_asset_id: None,
+                parameters: None,
+            },
+            AssemblySlotInput {
+                slot: "hair".to_string(),
+                asset_id: src_aid.clone(),
+                commit_id: src_commit.commit.id.clone(),
+                asset_name: Some("MultiSliceSrc".to_string()),
+                version_label: None,
+                character_name: None,
+                level: Some("L1".to_string()),
+                occurrence_id: Some(occ_f_id.clone()),
+                part_asset_id: None,
+                parameters: None,
+            },
+            AssemblySlotInput {
+                slot: "hair".to_string(),
+                asset_id: src_aid.clone(),
+                commit_id: src_commit.commit.id.clone(),
+                asset_name: Some("MultiSliceSrc".to_string()),
+                version_label: None,
+                character_name: None,
+                level: Some("L1".to_string()),
+                occurrence_id: Some(occ_b_id.clone()),
+                part_asset_id: None,
+                parameters: None,
+            },
+        ];
+
+        // 1. resolve_assembly_v2: NO false SLOT_CONFLICT and NO 2x total_bytes duplication
+        let resolved = resolve_assembly_v2(
+            &engine,
+            &settings,
+            ResolveAssemblyRequest {
+                name: "MultiSliceResolve".to_string(),
+                slots: multi_slice_slots.clone(),
+                requested_outputs: vec!["pmx".to_string()],
+                recipe: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !resolved
+                .compatibility
+                .issues
+                .iter()
+                .any(|i| i.code == "SLOT_CONFLICT"),
+            "Same (slot, asset_id, commit_id) L1 slices must NOT emit SLOT_CONFLICT: {:?}",
+            resolved.compatibility.issues
+        );
+        let expected_bytes: u64 = engine
+            .db()
+            .list_version_files(&base_commit.commit.id)
+            .unwrap()
+            .iter()
+            .map(|f| f.raw_size)
+            .sum::<u64>()
+            + engine
+                .db()
+                .list_version_files(&src_commit.commit.id)
+                .unwrap()
+                .iter()
+                .map(|f| f.raw_size)
+                .sum::<u64>();
+        assert_eq!(resolved.total_bytes, expected_bytes);
+        assert_eq!(resolved.slots[1].occurrence_id.as_deref(), Some(occ_f_id.as_str()));
+        assert_eq!(resolved.slots[2].occurrence_id.as_deref(), Some(occ_b_id.as_str()));
+
+        // 2. save_assembly_v2 persists occurrenceId in assembly_slots.parameters
+        let saved = save_assembly_v2(
+            &engine,
+            SaveAssemblyRequest {
+                kind: "outfit".to_string(),
+                name: "MultiSliceOutfit".to_string(),
+                message: None,
+                slots: multi_slice_slots,
+                tracks: vec![],
+                audio_commit_id: None,
+                audio_file_id: None,
+                recipe: None,
+            },
+        )
+        .unwrap();
+        let saved_slots = engine.db().list_assembly_slots(&saved.commit_id).unwrap();
+        assert_eq!(saved_slots.len(), 3);
+        assert_eq!(
+            saved_slots[1].parameters.get("occurrenceId").and_then(Value::as_str),
+            Some(occ_f_id.as_str())
+        );
+        assert_eq!(
+            saved_slots[2].parameters.get("occurrenceId").and_then(Value::as_str),
+            Some(occ_b_id.as_str())
+        );
+
+        // 3. build_assembly_v2 from saved outfitCommitId slices unioned material indices [1, 2] ONCE
+        // (1 base material + 2 sliced hair materials = 3 materials total, NOT 1 + 2*3 = 7 materials!)
+        let built = build_assembly_v2(
+            &engine,
+            &settings,
+            &registry,
+            &cancel_reg,
+            "desktop",
+            BuildAssemblyRequest {
+                outfit_commit_id: Some(saved.commit_id),
+                resolve_request: None,
+                target_format: "pmx".to_string(),
+                run_test_motion_commit_id: None,
+                save_as_asset_name: Some("MultiSliceBuilt".to_string()),
+                allow_texture_rewrite: Some(true),
+                recipe: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(built.status, "succeeded", "errors: {:?}", built.verification_report);
+        let vr = built.verification_report.expect("verification report");
+        assert_eq!(
+            vr.material_count,
+            Some(3),
+            "Expected 1 base + 2 sliced hair materials (no 体_Body leak, no 2x full copy)"
+        );
+    }
 }

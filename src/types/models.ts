@@ -1057,6 +1057,7 @@ export interface PartItem {
   tags: string[];
   warnings: string[];
   notes?: string | null;
+  thumbnailPath?: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1111,6 +1112,7 @@ export interface ExtractPartResponse {
   fileCount: number;
   totalBytes: number;
   warnings: string[];
+  preservedDocFiles?: string[];
 }
 
 // =============================================================================
@@ -1388,6 +1390,8 @@ export interface BlenderAssemblyRecipe {
   hideBaseObjects: string[];
   boneRemapMap: Record<string, string>;
   preservePhysicsHelpers: boolean;
+  pruneUnusedBones?: boolean;
+  pruneOrphanPhysicsHelpers?: boolean;
   verify?: BlenderVerifyRecipe | null;
 }
 
@@ -1405,6 +1409,7 @@ export interface PmxAssemblyRecipe {
   texturePolicy: PmxTexturePolicy;
   displayFramePolicy: PmxDisplayFramePolicy;
   extraAssetPaths: string[];
+  includeDocFiles?: boolean;
 }
 
 export interface SlotAssemblyOverride {
@@ -1647,8 +1652,10 @@ export interface BuildAssemblyResponse {
     sourceBlake3?: string | null;
     outputBlake3?: string | null;
     fallbackReason?: string | null;
+    preservedDocFiles?: string[];
     consistencyReport?: AssemblyConsistencyReport | null;
   } | null;
+  preservedDocFiles?: string[];
 }
 
 export interface CreateAdaptationRequest {
@@ -2157,6 +2164,7 @@ export interface BranchSyncResult {
   sourceBlake3?: string | null;
   outputBlake3?: string | null;
   fallbackReason?: string | null;
+  preservedDocFiles?: string[];
   consistencyReport?: AssemblyConsistencyReport | null;
 }
 
@@ -2197,6 +2205,8 @@ export interface SavedAssemblySlotSummary {
   assetId: string;
   assetName?: string | null;
   commitId: string;
+  occurrenceId?: string | null;
+  partAssetId?: string | null;
   versionLabel?: string | null;
   characterName?: string | null;
   level?: PartCapabilityLevel | null;

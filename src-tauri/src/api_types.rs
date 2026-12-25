@@ -253,6 +253,8 @@ pub struct VersionBundleResponse {
     pub variant: Variant,
     pub version: Version,
     pub files: Vec<VersionFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -920,6 +922,8 @@ pub struct SyncCompositionsRequest {
     #[serde(default)]
     pub dependencies: Vec<SyncDependencyItem>,
     #[serde(default)]
+    pub part_slots: Vec<vault_core::PartSlotDefinition>,
+    #[serde(default)]
     pub force_overwrite: bool,
 }
 
@@ -929,6 +933,8 @@ pub struct SyncCompositionsResponse {
     pub synced_compositions: u64,
     pub synced_assembly_slots: u64,
     pub synced_dependencies: u64,
+    #[serde(default)]
+    pub synced_part_slots: u64,
     pub skipped_items: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -940,4 +946,6 @@ pub struct SyncCompositionsBundleResponse {
     pub compositions: Vec<SyncBranchCompositionItem>,
     pub assembly_slots: Vec<SyncAssemblySlotItem>,
     pub dependencies: Vec<SyncDependencyItem>,
+    #[serde(default)]
+    pub part_slots: Vec<vault_core::PartSlotDefinition>,
 }

@@ -917,8 +917,12 @@ impl VaultEngine {
             ));
         }
 
-        // Idempotency check: if version already exists in this vault, return cleanly.
+        // Idempotency check: if version already exists in this vault, return cleanly (and self-heal asset_kind).
         if let Ok(existing_ver) = self.db.get_version(&payload.version_id) {
+            self.maybe_self_heal_sync_asset_kind(
+                &existing_ver.variant_id,
+                payload.asset_kind.as_deref(),
+            );
             return Ok(SyncReceiveVersionResult {
                 version_id: existing_ver.id,
                 variant_id: existing_ver.variant_id,
@@ -944,8 +948,12 @@ impl VaultEngine {
             ));
         }
 
-        // Idempotency check: if version already exists in this vault, return cleanly.
+        // Idempotency check: if version already exists in this vault, return cleanly (and self-heal asset_kind).
         if let Ok(existing_ver) = self.db.get_version(&payload.version_id) {
+            self.maybe_self_heal_sync_asset_kind(
+                &existing_ver.variant_id,
+                payload.asset_kind.as_deref(),
+            );
             return Ok(SyncReceiveVersionResult {
                 version_id: existing_ver.id,
                 variant_id: existing_ver.variant_id,
@@ -1008,6 +1016,19 @@ impl VaultEngine {
             Some(&role_counts),
             None,
         )?;
+
+        if let Some(clean_k) = normalize_sync_asset_kind(payload.asset_kind.as_deref()) {
+            if let Ok((asset_id, _)) = self.db.resolve_asset_ids(&var.id) {
+                let existing_is_model = self
+                    .db
+                    .get_asset_record(&asset_id)
+                    .map(|a| a.kind == "model")
+                    .unwrap_or(true);
+                if clean_k != "model" || existing_is_model {
+                    self.db.set_asset_kind(&asset_id, clean_k)?;
+                }
+            }
+        }
 
         // Preserve parent link only if parent version already exists in this vault (avoids FK error on out-of-order push).
         let parent_version_id = payload
@@ -1125,6 +1146,35 @@ impl VaultEngine {
                 Err(err)
             }
         }
+    }
+
+    fn maybe_self_heal_sync_asset_kind(&self, variant_id: &str, raw_kind: Option<&str>) {
+        if let Some(clean_k) = normalize_sync_asset_kind(raw_kind) {
+            if clean_k != "model" {
+                if let Ok((asset_id, _)) = self.db.resolve_asset_ids(variant_id) {
+                    if let Ok(existing_asset) = self.db.get_asset_record(&asset_id) {
+                        if existing_asset.kind == "model" {
+                            let _ = self.db.set_asset_kind(&asset_id, clean_k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_sync_asset_kind(raw: Option<&str>) -> Option<&'static str> {
+    let clean = raw?.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "model" => Some("model"),
+        "part" => Some("part"),
+        "assembly" => Some("assembly"),
+        "outfit" => Some("outfit"),
+        "scene" => Some("scene"),
+        "media" => Some("media"),
+        "reference" => Some("reference"),
+        "audio" => Some("audio"),
+        _ => None,
     }
 }
 
@@ -4752,6 +4802,8 @@ mod tests {
                 hide_base_objects: vec!["OldTop".to_string()],
                 bone_remap_map: bone_remap,
                 preserve_physics_helpers: true,
+                prune_unused_bones: false,
+                prune_orphan_physics_helpers: None,
                 verify: Some(BlenderVerifyRecipe {
                     check_drivers: true,
                     check_shape_keys: true,
@@ -4770,6 +4822,7 @@ mod tests {
                 texture_policy: PmxTexturePolicy::PreserveAliases,
                 display_frame_policy: PmxDisplayFramePolicy::MergeByName,
                 extra_asset_paths: vec!["hair_flow.png".to_string()],
+                include_doc_files: true,
             }),
             slots: slot_overrides,
             hooks: Some(AssemblyHooksRecipe {
@@ -5066,25 +5119,27 @@ mod tests {
                 files: vec![],
             })
             .unwrap();
+        let newer_ts = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let older_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
         let newer_in = SyncedBranchCompositionInput {
             last_synced_base_commit_id: Some(v2.id.clone()),
             last_synced_branch_commit_id: Some(v2.id.clone()),
             last_sync_status: "synced".to_string(),
             last_sync_message: "newer-ok".to_string(),
-            updated_at: Some("2026-12-25T10:00:00Z".to_string()),
+            updated_at: Some(newer_ts.clone()),
             force_overwrite: false,
             ..sync_in.clone()
         };
         let (c_new, _, _) = engine.upsert_synced_branch_composition(&newer_in).unwrap();
         assert_eq!(c_new.last_synced_branch_commit_id.as_deref(), Some(v2.id.as_str()));
-        assert_eq!(c_new.updated_at, "2026-12-25T10:00:00Z");
+        assert_eq!(c_new.updated_at, newer_ts);
 
         let older_in = SyncedBranchCompositionInput {
             last_synced_base_commit_id: Some(v1.id.clone()),
             last_synced_branch_commit_id: Some(v1.id.clone()),
             last_sync_status: "conflict".to_string(),
             last_sync_message: "older-msg".to_string(),
-            updated_at: Some("2026-12-25T09:00:00Z".to_string()),
+            updated_at: Some(older_ts),
             force_overwrite: false,
             ..sync_in.clone()
         };
@@ -5093,7 +5148,7 @@ mod tests {
         assert_eq!(c_kept.last_synced_branch_commit_id.as_deref(), Some(v2.id.as_str()));
         assert_eq!(c_kept.last_sync_status, "synced");
         assert_eq!(c_kept.last_sync_message, "newer-ok");
-        assert_eq!(c_kept.updated_at, "2026-12-25T10:00:00Z");
+        assert_eq!(c_kept.updated_at, newer_ts);
         assert!(w_older.iter().any(|w| w.contains("older than existing updatedAt")));
 
         let older_forced = SyncedBranchCompositionInput {
@@ -5153,5 +5208,485 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.slot, "ears_01");
+    }
+
+    #[test]
+    fn author_doc_rel_path_matches_real_docs_and_excludes_assets() {
+        for rel in [
+            "Read me.txt",
+            "使用说明.txt",
+            "原皮_使用规则.txt",
+            "原皮使用规则.txt",
+            "平滑发束说明.txt",
+            "正式版1_使用说明.txt",
+            "docs/LICENSE.md",
+            "nested/借物表.pdf",
+            "sub/利用規約.txt",
+            "CREDIT-LIST.MD",
+        ] {
+            assert!(
+                is_author_doc_rel_path(rel),
+                "Expected '{rel}' to be detected as author doc"
+            );
+        }
+
+        for rel in [
+            "tex/Read me.txt",
+            "textures/license.txt",
+            "vmd/readme.txt",
+            "model/tex/使用说明.txt",
+            "part_manifest.json",
+            "readme.json",
+            "notes.txt",
+            "model.pmx",
+            "texture.png",
+            "README",
+        ] {
+            assert!(
+                !is_author_doc_rel_path(rel),
+                "Expected '{rel}' NOT to be detected as author doc"
+            );
+        }
+    }
+
+    #[test]
+    fn refined_default_part_slot_definitions_and_recipe_defaults() {
+        let defs = default_part_slot_definitions();
+        assert_eq!(defs.len(), 11);
+        let validated = validate_part_slot_definitions(&defs).unwrap();
+        assert_eq!(validated.len(), 11);
+
+        let head = defs.iter().find(|d| d.key == "head").unwrap();
+        assert!(!head.keywords.contains(&"头".to_string()));
+        for kw in ["头部", "头模", "头皮", "头顶", "素头", "裸头", "头骨", "含泪", "泪", "潮红", "浅绯", "红晕", "頬", "まつげ", "まゆ"] {
+            assert!(head.keywords.contains(&kw.to_string()), "head missing '{kw}'");
+        }
+
+        let body = defs.iter().find(|d| d.key == "body").unwrap();
+        for kw in ["乳头", "肩头", "指头", "脚趾", "趾甲", "骨头", "锁骨", "躯干", "乳", "臀", "腰", "背", "腹", "局部结构", "体毛"] {
+            assert!(body.keywords.contains(&kw.to_string()), "body missing '{kw}'");
+        }
+
+        let acc = defs.iter().find(|d| d.key == "accessory").unwrap();
+        for kw in ["飾", "腰封", "帯"] {
+            assert!(acc.keywords.contains(&kw.to_string()), "accessory missing '{kw}'");
+        }
+
+        let pmx_recipe = PmxAssemblyRecipe::default();
+        assert!(pmx_recipe.include_doc_files);
+        let pmx_from_empty: PmxAssemblyRecipe = serde_json::from_str("{}").unwrap();
+        assert!(pmx_from_empty.include_doc_files);
+
+        let blend_recipe = BlenderAssemblyRecipe::default();
+        assert!(!blend_recipe.prune_unused_bones);
+        assert_eq!(blend_recipe.prune_orphan_physics_helpers, None);
+    }
+
+    #[test]
+    fn receive_synced_version_preserves_asset_kind_and_self_heals_on_replay() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let src_dir = tmp.path().join("src");
+        let file_path = write_test_file(&src_dir, "hair.pmx", b"pmx-part-data");
+        let blob = engine.cas().put_file(&file_path).unwrap();
+
+        let make_payload = |version_id: &str, name: &str, asset_kind: Option<&str>| {
+            SyncReceiveVersionPayload {
+                character_name: "_部件库".to_string(),
+                character_notes: String::new(),
+                skin_name: "独立部件".to_string(),
+                skin_description: String::new(),
+                variant_name: name.to_string(),
+                variant_work_dir: format!("part://test/{name}"),
+                variant_tags: vec!["L2".to_string(), "hair".to_string(), "pmx".to_string()],
+                asset_kind: asset_kind.map(str::to_string),
+                thumbnail_path: None,
+                version_id: version_id.to_string(),
+                parent_version_id: None,
+                branch_name: "main".to_string(),
+                version_label: "v1".to_string(),
+                message: "sync part".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                pmx_stats: None,
+                created_at: None,
+                files: vec![SyncVersionFilePayload {
+                    rel_path: "hair.pmx".to_string(),
+                    abs_source_path: String::new(),
+                    role: FileRole::Pmx,
+                    blake3_hash: blob.blake3_hash.clone(),
+                    raw_size: blob.raw_size,
+                    mtime: 0,
+                }],
+            }
+        };
+
+        // Case 1: initial sync directly sets asset_kind = "part"
+        let r1 = engine
+            .receive_synced_version(make_payload("ver-part-direct", "PartDirect", Some("part")))
+            .unwrap();
+        assert!(!r1.already_existed);
+        let a1 = engine.get_asset(&r1.variant_id).unwrap();
+        assert_eq!(a1.kind, "part");
+
+        // Case 2: replay with asset_kind = "model" must NOT downgrade "part" -> "model"
+        let r1_replay = engine
+            .receive_synced_version(make_payload("ver-part-direct", "PartDirect", Some("model")))
+            .unwrap();
+        assert!(r1_replay.already_existed);
+        assert_eq!(engine.get_asset(&r1.variant_id).unwrap().kind, "part");
+
+        // Case 3: initial sync without asset_kind lands as "model", replay with "part" self-heals!
+        let r2 = engine
+            .receive_synced_version(make_payload("ver-part-heal", "PartHeal", None))
+            .unwrap();
+        assert!(!r2.already_existed);
+        assert_eq!(engine.get_asset(&r2.variant_id).unwrap().kind, "model");
+
+        let r2_replay = engine
+            .receive_synced_version(make_payload("ver-part-heal", "PartHeal", Some("part")))
+            .unwrap();
+        assert!(r2_replay.already_existed);
+        assert_eq!(engine.get_asset(&r2.variant_id).unwrap().kind, "part");
+
+        // Case 4: non-replay new version with asset_kind = "model" must NOT downgrade existing "part" -> "model"
+        let r1_new_ver = engine
+            .receive_synced_version(make_payload("ver-part-direct-v2", "PartDirect", Some("model")))
+            .unwrap();
+        assert!(!r1_new_ver.already_existed);
+        assert_eq!(r1_new_ver.variant_id, r1.variant_id);
+        assert_eq!(engine.get_asset(&r1.variant_id).unwrap().kind, "part");
+
+        // Case 5: invalid asset_kind is ignored and does not overwrite existing kind
+        let r1_invalid = engine
+            .receive_synced_version(make_payload("ver-part-direct-v3", "PartDirect", Some("bogus_kind")))
+            .unwrap();
+        assert!(!r1_invalid.already_existed);
+        assert_eq!(engine.get_asset(&r1.variant_id).unwrap().kind, "part");
+    }
+
+    #[test]
+    fn list_parts_wardrobe_surfaces_standalone_l2_parts_before_l1() {
+        let tmp = TempDir::new().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let src_dir = tmp.path().join("src");
+
+        // Create a character model with an L1 occurrence
+        let ch = engine.db().upsert_character("Anchorage", Some(1), None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "原皮", None, None).unwrap();
+        let var = engine
+            .db()
+            .upsert_variant(&sk.id, "AC_Base", "work/ac", None, None, None, None, None)
+            .unwrap();
+        let base_pmx = write_test_file(&src_dir, "base.pmx", b"base-pmx");
+        let (base_ver, base_files) = engine
+            .create_version(CreateVersionInput {
+                variant_id: var.id.clone(),
+                parent_version_id: None,
+                branch_name: Some("main".to_string()),
+                version_label: Some("v1".to_string()),
+                message: "base".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![SnapshotFileInput {
+                    rel_path: "base.pmx".to_string(),
+                    abs_source_path: base_pmx.to_string_lossy().to_string(),
+                    role: FileRole::Pmx,
+                }],
+            })
+            .unwrap();
+        let occ = PartOccurrenceRecord {
+            id: "occ-l1-1".to_string(),
+            asset_id: var.id.clone(),
+            commit_id: base_ver.id.clone(),
+            file_id: base_files[0].id.clone(),
+            file_hash: base_files[0].blake3_hash.clone(),
+            source_format: "pmx".to_string(),
+            name: "AC_Skirt".to_string(),
+            slot: "bottom".to_string(),
+            locator_json: "{}".to_string(),
+            fingerprint: "fp-l1".to_string(),
+            vertex_count: 100,
+            face_count: 50,
+            materials: vec![],
+            textures: vec![],
+            bones: vec![],
+            dependencies: vec![],
+            confidence: 0.9,
+            needs_review: false,
+            warnings: vec![],
+            created_at: "2026-12-25T12:00:00Z".to_string(),
+        };
+        engine.db().upsert_part_occurrence_preserving_bindings(&occ).unwrap();
+
+        // Create a standalone L2 PMX part (tags provide slot + character)
+        let (l2_pmx_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "安克雷奇_睡衣上装",
+                "part://ac/top",
+                "part_extract",
+                &["L2".to_string(), "top".to_string(), "pmx".to_string(), "Anchorage".to_string()],
+            )
+            .unwrap();
+        let part_pmx = write_test_file(&src_dir, "top.pmx", b"part-pmx");
+        let (l2_pmx_ver, _) = engine
+            .create_version(CreateVersionInput {
+                variant_id: l2_pmx_id.clone(),
+                parent_version_id: None,
+                branch_name: Some("main".to_string()),
+                version_label: Some("v1".to_string()),
+                message: "l2 top".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![SnapshotFileInput {
+                    rel_path: "top.pmx".to_string(),
+                    abs_source_path: part_pmx.to_string_lossy().to_string(),
+                    role: FileRole::Pmx,
+                }],
+            })
+            .unwrap();
+
+        // Create a standalone L2 Blend part WITHOUT slot tag (relies on slot registry keyword fallback on name)
+        let (l2_blend_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "FoxHair_V2",
+                "part://fox/hair",
+                "part_extract",
+                &[],
+            )
+            .unwrap();
+        let part_blend = write_test_file(&src_dir, "hair.blend", b"part-blend");
+        let (l2_blend_ver, _) = engine
+            .create_version(CreateVersionInput {
+                variant_id: l2_blend_id.clone(),
+                parent_version_id: None,
+                branch_name: Some("main".to_string()),
+                version_label: Some("v1".to_string()),
+                message: "l2 hair".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![SnapshotFileInput {
+                    rel_path: "hair.blend".to_string(),
+                    abs_source_path: part_blend.to_string_lossy().to_string(),
+                    role: FileRole::Blend,
+                }],
+            })
+            .unwrap();
+
+        // Create a third standalone L2 part that IS bound via part_bindings (must NOT duplicate!)
+        let (bound_part_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "BoundSkirt",
+                "part://ac/skirt",
+                "part_extract",
+                &["L2".to_string(), "bottom".to_string(), "pmx".to_string()],
+            )
+            .unwrap();
+        engine
+            .db()
+            .update_part_binding(
+                &occ.id,
+                UpdatePartBindingInput {
+                    part_asset_id: Some(bound_part_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let all = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter::default())
+            .unwrap();
+        // Expect 3 items: 2 standalone L2 + 1 bound L2 (the original occ upgraded to L2)
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|i| i.level == "L2"));
+        assert!(all.iter().any(|i| i.part_asset_id.as_deref() == Some(l2_pmx_id.as_str())
+            && i.part_commit_id.as_deref() == Some(l2_pmx_ver.id.as_str())
+            && i.slot == "top"
+            && i.source_format == "pmx"
+            && i.character_name.as_deref() == Some("Anchorage")));
+        assert!(all.iter().any(|i| i.part_asset_id.as_deref() == Some(l2_blend_id.as_str())
+            && i.part_commit_id.as_deref() == Some(l2_blend_ver.id.as_str())
+            && i.slot == "hair"
+            && i.source_format == "blend"));
+        // Bound part appears only once
+        assert_eq!(
+            all.iter()
+                .filter(|i| i.part_asset_id.as_deref() == Some(bound_part_id.as_str()))
+                .count(),
+            1
+        );
+
+        // Add an unbound L1 occurrence with newer timestamp; L2 MUST still sort ahead of L1!
+        let occ_l1_new = PartOccurrenceRecord {
+            id: "occ-l1-newer".to_string(),
+            name: "NewShoes".to_string(),
+            slot: "shoes".to_string(),
+            fingerprint: "fp-l1-new".to_string(),
+            created_at: "2099-01-01T00:00:00Z".to_string(),
+            ..occ.clone()
+        };
+        engine
+            .db()
+            .upsert_part_occurrence_preserving_bindings(&occ_l1_new)
+            .unwrap();
+
+        let with_l1 = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter::default())
+            .unwrap();
+        assert_eq!(with_l1.len(), 4);
+        assert_eq!(with_l1.last().unwrap().level, "L1");
+        assert_eq!(with_l1.last().unwrap().id, "occ-l1-newer");
+        assert!(with_l1[..3].iter().all(|i| i.level == "L2"));
+
+        // Filters work across standalone L2 parts
+        let blend_only = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                format_filter: Some("blend"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(blend_only.len(), 1);
+        assert_eq!(blend_only[0].part_asset_id.as_deref(), Some(l2_blend_id.as_str()));
+
+        let char_filtered = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                character_filter: Some("anchorage"),
+                level_filter: Some("L2"),
+                slot_filter: Some("top"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(char_filtered.len(), 1);
+        assert_eq!(char_filtered[0].part_asset_id.as_deref(), Some(l2_pmx_id.as_str()));
+
+        let q_filtered = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                query: Some("foxhair"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q_filtered.len(), 1);
+        assert_eq!(q_filtered[0].slot, "hair");
+
+        let l1_only = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                level_filter: Some("L1"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(l1_only.len(), 1);
+        assert_eq!(l1_only[0].level, "L1");
+
+        // Limit & offset apply AFTER L2-before-L1 sort
+        let page = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                limit: Some(2),
+                offset: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].level, "L2");
+        assert_eq!(page[1].level, "L1");
+
+        // NON-BLOCKING-4:
+        // (a) 0-commit standalone part asset must be skipped (never emits commit_id: "")
+        let (_zero_commit_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "EmptyPartNoCommit",
+                "part://empty/0",
+                "part_extract",
+                &["L2".to_string(), "hair".to_string()],
+            )
+            .unwrap();
+        let after_empty = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                query: Some("emptypartnocommit"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_empty.is_empty(), "0-commit standalone part must be skipped");
+
+        // (b) `slot:<key>` prefix stripped for slot inference, and `adaptation`/`from:*`/`slot:*` excluded from character_name
+        let mut custom_slots = engine.db().get_part_slot_registry().unwrap();
+        custom_slots.push(PartSlotDefinition {
+            key: "eyemask".to_string(),
+            label: "眼罩".to_string(),
+            role: PartSlotRole::Multi,
+            keywords: vec!["eyemask".to_string(), "眼罩".to_string()],
+            default_draw_order: 72,
+            builtin: false,
+        });
+        engine.db().save_part_slot_registry(&custom_slots).unwrap();
+
+        let (prefixed_id, _) = engine
+            .db()
+            .upsert_standalone_asset(
+                "part",
+                "MysteryItem",
+                "part://adapt/eyemask",
+                "part_extract",
+                &[
+                    "adaptation".to_string(),
+                    "from:Anchorage".to_string(),
+                    "slot:eyemask".to_string(),
+                ],
+            )
+            .unwrap();
+        engine
+            .create_version(CreateVersionInput {
+                variant_id: prefixed_id.clone(),
+                parent_version_id: None,
+                branch_name: Some("main".to_string()),
+                version_label: Some("v1".to_string()),
+                message: "prefixed slot tag".to_string(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                files: vec![SnapshotFileInput {
+                    rel_path: "mask.pmx".to_string(),
+                    abs_source_path: part_pmx.to_string_lossy().to_string(),
+                    role: FileRole::Pmx,
+                }],
+            })
+            .unwrap();
+        let prefixed_items = engine
+            .db()
+            .list_parts_wardrobe_filtered(&PartWardrobeFilter {
+                asset_id: Some(&prefixed_id),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(prefixed_items.len(), 1);
+        assert_eq!(prefixed_items[0].slot, "eyemask");
+        assert_eq!(prefixed_items[0].character_name, None);
     }
 }

@@ -917,6 +917,7 @@ async fn execute_push_version_to_nas(
         variant_name: bundle.variant.name,
         variant_work_dir: bundle.variant.work_dir,
         variant_tags: bundle.variant.tags,
+        asset_kind: bundle.asset_kind.clone(),
         thumbnail_path: bundle.version.thumbnail_path.or(bundle.variant.thumbnail_path),
         version_id: bundle.version.id.clone(),
         parent_version_id: bundle.version.parent_version_id,
@@ -1170,6 +1171,7 @@ pub async fn pull_version_from_nas(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(bundle.variant.work_dir),
         variant_tags: bundle.variant.tags,
+        asset_kind: bundle.asset_kind.clone(),
         thumbnail_path: bundle.version.thumbnail_path.or(bundle.variant.thumbnail_path),
         version_id: bundle.version.id.clone(),
         parent_version_id: bundle.version.parent_version_id,
@@ -1497,6 +1499,17 @@ async fn sync_pull_blend_preview_glbs(
     }
 }
 
+fn part_slots_need_sync(slots: &[vault_core::PartSlotDefinition]) -> bool {
+    if slots.is_empty() {
+        return false;
+    }
+    if slots.iter().any(|s| !s.builtin) {
+        return true;
+    }
+    let defaults = vault_core::default_part_slot_definitions();
+    slots != defaults.as_slice()
+}
+
 async fn sync_push_compositions(
     state: &Arc<AppState>,
     client: &reqwest::Client,
@@ -1531,6 +1544,7 @@ async fn sync_push_compositions(
     if req_payload.compositions.is_empty()
         && req_payload.assembly_slots.is_empty()
         && req_payload.dependencies.is_empty()
+        && !part_slots_need_sync(&req_payload.part_slots)
     {
         return;
     }
@@ -1625,6 +1639,7 @@ async fn sync_pull_compositions(
     if bundle.compositions.is_empty()
         && bundle.assembly_slots.is_empty()
         && bundle.dependencies.is_empty()
+        && !part_slots_need_sync(&bundle.part_slots)
     {
         return;
     }
@@ -1633,6 +1648,7 @@ async fn sync_pull_compositions(
         compositions: bundle.compositions,
         assembly_slots: bundle.assembly_slots,
         dependencies: bundle.dependencies,
+        part_slots: bundle.part_slots,
         force_overwrite: false,
     };
 
@@ -1646,5 +1662,354 @@ async fn sync_pull_compositions(
             "Non-fatal: failed importing pulled compositions for {remote_asset_id}/{version_id}: {}",
             e.message
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_gap_tests {
+    use super::*;
+    use crate::api_types::{SyncCompositionsRequest, SyncPullRequest, SyncPushRequest};
+    use crate::http_server;
+    use crate::v2_workspace_service::{
+        check_sync_finalize_idempotent, handle_sync_finalize_core, SyncFinalizeRequest,
+    };
+    use tempfile::TempDir;
+    use vault_core::{PartSlotDefinition, PartSlotRole, VaultEngine};
+
+    async fn spawn_test_server(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<()>) {
+        let app = http_server::build_router(state, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn custom_slot(key: &str, label: &str, role: PartSlotRole, keywords: &[&str], order: i32) -> PartSlotDefinition {
+        PartSlotDefinition {
+            key: key.to_string(),
+            label: label.to_string(),
+            role,
+            keywords: keywords.iter().map(|s| (*s).to_string()).collect(),
+            default_draw_order: order,
+            builtin: false,
+        }
+    }
+
+    fn setup_part_instance(
+        root: &std::path::Path,
+        role: &str,
+        extra_slot: PartSlotDefinition,
+        extra_head_kw: Option<&str>,
+    ) -> (Arc<AppState>, Option<(String, String)>) {
+        let vault_dir = root.join("vault");
+        let ws_dir = root.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_dir), Some(&ws_dir), None, role)
+                .unwrap(),
+        );
+        let eng = VaultEngine::open(&vault_dir).unwrap();
+        let mut slots = eng.db().get_part_slot_registry().unwrap();
+        if let Some(kw) = extra_head_kw {
+            let head = slots.iter_mut().find(|s| s.key == "head").unwrap();
+            head.keywords.push(kw.to_string());
+        }
+        slots.push(extra_slot);
+        eng.db().save_part_slot_registry(&slots).unwrap();
+
+        let created = if role == "desktop" {
+            drop(eng);
+            let model_dir = ws_dir.join("CharP_Mask_Part");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(model_dir.join("mask.blend"), b"BLENDER-v402dummy-part-data").unwrap();
+            std::fs::write(model_dir.join("mask.txt"), b"eyemask part data").unwrap();
+            let _ = state
+                .scan_workspace(crate::api_types::ScanWorkspaceRequest {
+                    workspace_root: None,
+                })
+                .unwrap();
+            let tree = state.get_library_tree().unwrap();
+            let var_id = tree.characters[0].skins[0].variants[0].id.clone();
+            let ver = state
+                .create_version(
+                    &var_id,
+                    crate::api_types::CreateVersionHttpRequest {
+                        version_label: Some("v1".to_string()),
+                        branch_name: Some("main".to_string()),
+                        message: Some("initial part".to_string()),
+                        is_release: Some(false),
+                        parent_version_id: None,
+                        auto_propagate_dependents: None,
+                        auto_index_parts: Some(false),
+                        mark_shadow_synced: None,
+                        synced_source_commit_id: None,
+                        generate_glb_preview: Some(false),
+                    },
+                )
+                .unwrap();
+            let eng2 = VaultEngine::open(&vault_dir).unwrap();
+            let (asset_id, _) = eng2.db().resolve_asset_ids(&var_id).unwrap();
+            eng2.db().set_asset_kind(&asset_id, "part").unwrap();
+            eng2.db()
+                .update_variant_metadata(
+                    &var_id,
+                    vault_core::UpdateVariantInput {
+                        name: None,
+                        character_name: None,
+                        skin_name: None,
+                        work_dir: None,
+                        tags: Some(vec!["part".to_string(), "slot:eyemask".to_string()]),
+                    },
+                )
+                .unwrap();
+            Some((asset_id, ver.id))
+        } else {
+            None
+        };
+        (state, created)
+    }
+
+    #[test]
+    fn part_slots_need_sync_detects_defaults_and_changes() {
+        let defaults = vault_core::default_part_slot_definitions();
+        assert!(!part_slots_need_sync(&[]));
+        assert!(!part_slots_need_sync(&defaults));
+
+        let mut with_custom = defaults.clone();
+        with_custom.push(custom_slot("eyemask", "眼罩", PartSlotRole::Exclusive, &["eyemask"], 90));
+        assert!(part_slots_need_sync(&with_custom));
+
+        let mut with_kw = defaults;
+        with_kw.iter_mut().find(|s| s.key == "head").unwrap().keywords.push("visor".to_string());
+        assert!(part_slots_need_sync(&with_kw));
+    }
+
+    #[tokio::test]
+    async fn push_and_pull_preserve_part_kind_and_merge_custom_slots_without_compositions() {
+        let tmp = TempDir::new().unwrap();
+        let (a_state, a_ids) = setup_part_instance(
+            &tmp.path().join("inst_a"),
+            "desktop",
+            custom_slot("eyemask", "眼罩", PartSlotRole::Exclusive, &["eyemask", "眼罩"], 85),
+            Some("facemask"),
+        );
+        let (a_asset_id, a_ver_id) = a_ids.unwrap();
+
+        let (b_state, _) = setup_part_instance(
+            &tmp.path().join("inst_b"),
+            "nas",
+            custom_slot("wings", "翅膀", PartSlotRole::Multi, &["wings", "翅膀"], 120),
+            None,
+        );
+        let (b_url, b_srv) = spawn_test_server(Arc::clone(&b_state)).await;
+
+        // Verify get_version_bundle & build_v2_sync_bundle carry asset_kind="part" and variantTags
+        let bundle = a_state.get_version_bundle(&a_ver_id).unwrap();
+        assert_eq!(bundle.asset_kind.as_deref(), Some("part"));
+        let v2_bundle = a_state
+            .build_v2_sync_bundle(&a_ver_id, "main", None, Some("idem-part-1".to_string()))
+            .unwrap();
+        assert_eq!(v2_bundle.finalize_payload["assetKind"], "part");
+        assert_eq!(
+            v2_bundle.finalize_payload["variantTags"],
+            serde_json::json!(["part", "slot:eyemask"])
+        );
+
+        // Push A -> B (0 compositions! exercises v2 chunked push + sync_push_compositions)
+        let _push_res = push_version_to_nas(
+            Arc::clone(&a_state),
+            SyncPushRequest {
+                version_id: a_ver_id.clone(),
+                remote_url: Some(b_url.clone()),
+                api_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let b_eng = VaultEngine::open(&tmp.path().join("inst_b").join("vault")).unwrap();
+        let b_ver = b_eng.db().get_version(&a_ver_id).unwrap();
+        let (b_asset_id, _) = b_eng.db().resolve_asset_ids(&b_ver.variant_id).unwrap();
+        assert_eq!(b_eng.db().get_asset_record(&b_asset_id).unwrap().kind, "part");
+        let b_summary = b_eng.db().get_variant_summary(&b_ver.variant_id).unwrap();
+        assert!(b_summary.tags.contains(&"slot:eyemask".to_string()));
+
+        // Verify B merged eyemask + facemask while preserving wings
+        let b_slots = b_eng.db().get_part_slot_registry().unwrap();
+        assert!(b_slots.iter().any(|s| s.key == "eyemask" && !s.builtin));
+        assert!(b_slots.iter().any(|s| s.key == "wings" && !s.builtin));
+        assert!(b_slots
+            .iter()
+            .find(|s| s.key == "head")
+            .unwrap()
+            .keywords
+            .contains(&"facemask".to_string()));
+
+        // Idempotent replay of sync_compositions yields 0 synced_part_slots
+        let replay_comp_req = a_state
+            .build_sync_compositions_push_request(&a_asset_id, &a_ver_id)
+            .unwrap();
+        let replay_comp_resp = b_state
+            .import_synced_compositions(replay_comp_req)
+            .unwrap();
+        assert_eq!(replay_comp_resp.synced_part_slots, 0);
+
+        // force_overwrite replaces keywords instead of union-merging
+        let overwrite_resp = b_state
+            .import_synced_compositions(SyncCompositionsRequest {
+                part_slots: vec![custom_slot(
+                    "eyemask",
+                    "新眼罩",
+                    PartSlotRole::Exclusive,
+                    &["blindfold"],
+                    86,
+                )],
+                force_overwrite: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(overwrite_resp.synced_part_slots, 1);
+        let b_eyemask = b_eng
+            .db()
+            .get_part_slot_registry()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.key == "eyemask")
+            .unwrap();
+        assert_eq!(b_eyemask.label, "新眼罩");
+        assert_eq!(b_eyemask.keywords, vec!["blindfold".to_string()]);
+        assert_eq!(b_eyemask.default_draw_order, 86);
+
+        // Self-heal on idempotent replay: downgrade B's asset to "model", verify BOTH replay paths heal back to "part"
+        b_eng.db().set_asset_kind(&b_asset_id, "model").unwrap();
+        let fin_by_idem: SyncFinalizeRequest = serde_json::from_value(v2_bundle.finalize_payload.clone()).unwrap();
+        let replay1 = check_sync_finalize_idempotent(&b_eng, &fin_by_idem)
+            .unwrap()
+            .expect("should replay by idempotency key");
+        assert!(replay1.idempotent_replay);
+        assert_eq!(b_eng.db().get_asset_record(&b_asset_id).unwrap().kind, "part");
+
+        b_eng.db().set_asset_kind(&b_asset_id, "model").unwrap();
+        let mut fin_by_commit = fin_by_idem.clone();
+        fin_by_commit.idempotency_key = None;
+        let replay2 = check_sync_finalize_idempotent(&b_eng, &fin_by_commit)
+            .unwrap()
+            .expect("should replay by commit_id");
+        assert!(replay2.idempotent_replay);
+        assert_eq!(b_eng.db().get_asset_record(&b_asset_id).unwrap().kind, "part");
+
+        // NON-BLOCKING-2 regression: non-replay sync finalize must NOT downgrade "part" -> "model"
+        // or accept an invalid assetKind
+        let mut fin_downgrade: SyncFinalizeRequest =
+            serde_json::from_value(v2_bundle.finalize_payload.clone()).unwrap();
+        fin_downgrade.commit_id = "commit-nonreplay-model".to_string();
+        fin_downgrade.idempotency_key = Some("idem-nonreplay-model".to_string());
+        fin_downgrade.parent_commit_ids = vec![a_ver_id.clone()];
+        fin_downgrade.asset_kind = Some("model".to_string());
+        let res_downgrade = handle_sync_finalize_core(&b_eng, fin_downgrade).unwrap();
+        assert!(!res_downgrade.idempotent_replay);
+        assert_eq!(b_eng.db().get_asset_record(&b_asset_id).unwrap().kind, "part");
+
+        let mut fin_invalid: SyncFinalizeRequest =
+            serde_json::from_value(v2_bundle.finalize_payload.clone()).unwrap();
+        fin_invalid.commit_id = "commit-nonreplay-invalid".to_string();
+        fin_invalid.idempotency_key = Some("idem-nonreplay-invalid".to_string());
+        fin_invalid.parent_commit_ids = vec!["commit-nonreplay-model".to_string()];
+        fin_invalid.asset_kind = Some("bogus_kind".to_string());
+        let res_invalid = handle_sync_finalize_core(&b_eng, fin_invalid).unwrap();
+        assert!(!res_invalid.idempotent_replay);
+        assert_eq!(b_eng.db().get_asset_record(&b_asset_id).unwrap().kind, "part");
+
+        // NON-BLOCKING-3 regression: union overflow on near-limit `accessory` slot caps at
+        // MAX_PART_SLOT_KEYWORDS (64) with warning instead of rejecting entire sync batch
+        let mut b_slots_before = b_eng.db().get_part_slot_registry().unwrap();
+        let acc_mut = b_slots_before
+            .iter_mut()
+            .find(|s| s.key == "accessory")
+            .unwrap();
+        let base_acc_len = acc_mut.keywords.len();
+        assert!(base_acc_len < vault_core::MAX_PART_SLOT_KEYWORDS);
+        for i in 0..4 {
+            acc_mut.keywords.push(format!("local_acc_{i}"));
+        }
+        b_eng.db().save_part_slot_registry(&b_slots_before).unwrap();
+        let mut incoming_acc = vault_core::default_part_slot_definitions()
+            .into_iter()
+            .find(|s| s.key == "accessory")
+            .unwrap();
+        for i in 0..(vault_core::MAX_PART_SLOT_KEYWORDS - base_acc_len + 2) {
+            incoming_acc.keywords.push(format!("remote_acc_{i}"));
+        }
+        let overflow_resp = b_state
+            .import_synced_compositions(SyncCompositionsRequest {
+                part_slots: vec![
+                    incoming_acc,
+                    custom_slot("cape", "披风", PartSlotRole::Multi, &["cape", "披风"], 140),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(overflow_resp.synced_part_slots, 2);
+        assert!(
+            overflow_resp
+                .warnings
+                .iter()
+                .any(|w| w.contains("accessory") && w.contains("64")),
+            "expected cap warning, got {:?}",
+            overflow_resp.warnings
+        );
+        let b_slots_after = b_eng.db().get_part_slot_registry().unwrap();
+        assert!(b_slots_after.iter().any(|s| s.key == "cape" && !s.builtin));
+        let acc_after = b_slots_after
+            .iter()
+            .find(|s| s.key == "accessory")
+            .unwrap();
+        assert_eq!(acc_after.keywords.len(), vault_core::MAX_PART_SLOT_KEYWORDS);
+        drop(b_eng);
+
+        // Pull A -> C (fresh instance with custom slot `halo` and 0 compositions)
+        let (a_url, a_srv) = spawn_test_server(Arc::clone(&a_state)).await;
+        let c_root = tmp.path().join("inst_c");
+        let (c_state, _) = setup_part_instance(
+            &c_root,
+            "nas",
+            custom_slot("halo", "光环", PartSlotRole::Multi, &["halo"], 130),
+            None,
+        );
+        let _pull_res = pull_version_from_nas(
+            Arc::clone(&c_state),
+            SyncPullRequest {
+                remote_version_id: a_ver_id.clone(),
+                target_dir: None,
+                create_safety_backup: false,
+                remote_url: Some(a_url),
+                api_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let c_eng = VaultEngine::open(&c_root.join("vault")).unwrap();
+        let c_ver = c_eng.db().get_version(&a_ver_id).unwrap();
+        let (c_asset_id, _) = c_eng.db().resolve_asset_ids(&c_ver.variant_id).unwrap();
+        assert_eq!(c_eng.db().get_asset_record(&c_asset_id).unwrap().kind, "part");
+        let c_slots = c_eng.db().get_part_slot_registry().unwrap();
+        assert!(c_slots.iter().any(|s| s.key == "eyemask" && !s.builtin));
+        assert!(c_slots.iter().any(|s| s.key == "halo" && !s.builtin));
+        assert!(c_slots
+            .iter()
+            .find(|s| s.key == "head")
+            .unwrap()
+            .keywords
+            .contains(&"facemask".to_string()));
+
+        // Cleanly stop ephemeral servers
+        let _ = b_url;
+        b_srv.abort();
+        a_srv.abort();
     }
 }

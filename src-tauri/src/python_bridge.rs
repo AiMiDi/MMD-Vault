@@ -1,5 +1,5 @@
 use crate::defaults::discover_python_worker_dir;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -214,13 +214,113 @@ pub fn run_python_export_glb(
         .map_err(|e| format!("Failed to decode PythonGlbExportOutput: {e}"))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlendExtractPhysicsSummary {
+    #[serde(default)]
+    pub extracted_physics_helper_count: u64,
+    #[serde(default)]
+    pub extracted_physics_helpers: Vec<String>,
+}
+
+pub fn parse_extract_physics_summary(val: &Value) -> BlendExtractPhysicsSummary {
+    let helpers = val
+        .get("extractedPhysicsHelpers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let count = val
+        .get("extractedPhysicsHelperCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(helpers.len() as u64);
+    BlendExtractPhysicsSummary {
+        extracted_physics_helper_count: count,
+        extracted_physics_helpers: helpers,
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlendAssemblePruneSummary {
+    #[serde(default)]
+    pub pruned_bone_count: u64,
+    #[serde(default)]
+    pub pruned_bone_names: Vec<String>,
+    #[serde(default)]
+    pub pruned_physics_helper_count: u64,
+    #[serde(default)]
+    pub pruned_physics_helper_names: Vec<String>,
+}
+
+pub fn parse_assemble_prune_summary(val: &Value) -> BlendAssemblePruneSummary {
+    let pruned_bone_names = val
+        .get("prunedBoneNames")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let pruned_bone_count = val
+        .get("prunedBoneCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(pruned_bone_names.len() as u64);
+    let pruned_physics_helper_names = val
+        .get("prunedPhysicsHelperNames")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let pruned_physics_helper_count = val
+        .get("prunedPhysicsHelperCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(pruned_physics_helper_names.len() as u64);
+    BlendAssemblePruneSummary {
+        pruned_bone_count,
+        pruned_bone_names,
+        pruned_physics_helper_count,
+        pruned_physics_helper_names,
+    }
+}
+
 /// M4/M7: Pass-1 extract + Pass-2 independent Blender re-open verification for L2 `.blend` parts.
+/// Physics helpers are included by default; `--no-physics-helpers` is passed only when
+/// `include_physics_helpers` is explicitly `false`.
 pub fn run_python_extract_blend_part(
     python_exe: &str,
     blend_path: &Path,
     out_blend: &Path,
     objects: &[String],
     blender_exe: Option<&str>,
+) -> Result<Value, String> {
+    run_python_extract_blend_part_with_options(
+        python_exe,
+        blend_path,
+        out_blend,
+        objects,
+        blender_exe,
+        true,
+    )
+}
+
+pub fn run_python_extract_blend_part_with_options(
+    python_exe: &str,
+    blend_path: &Path,
+    out_blend: &Path,
+    objects: &[String],
+    blender_exe: Option<&str>,
+    include_physics_helpers: bool,
 ) -> Result<Value, String> {
     if let Some(parent) = out_blend.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -234,6 +334,9 @@ pub fn run_python_extract_blend_part(
         "--objects".to_string(),
         objects.join(","),
     ];
+    if !include_physics_helpers {
+        args.push("--no-physics-helpers".to_string());
+    }
     if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--blender-exe".to_string());
         args.push(b.to_string());
@@ -254,6 +357,8 @@ pub fn run_python_assemble_blend(
     hooks_dir: Option<&Path>,
     armature_merge_policy: Option<&str>,
     preserve_physics_helpers: bool,
+    prune_unused_bones: bool,
+    prune_orphan_physics_helpers: Option<bool>,
 ) -> Result<Value, String> {
     if let Some(parent) = out_blend.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -290,6 +395,14 @@ pub fn run_python_assemble_blend(
     }
     if preserve_physics_helpers {
         args.push("--preserve-physics-helpers".to_string());
+    }
+    if prune_unused_bones {
+        args.push("--prune-unused-bones".to_string());
+    }
+    match prune_orphan_physics_helpers {
+        Some(true) => args.push("--prune-orphan-physics".to_string()),
+        Some(false) => args.push("--no-prune-orphan-physics".to_string()),
+        None => {}
     }
     if let Some(b) = blender_exe.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--blender-exe".to_string());
