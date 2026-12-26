@@ -3,10 +3,13 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BranchGraph } from './BranchGraph';
 import { ModelGrid } from './ModelGrid';
+import { VersionInspector } from './VersionInspector';
 import type {
+  AssetGraphResponse,
   AssetRef,
   BranchCompositionSummary,
   GraphCommitNode,
+  VariantDetailResponse,
   VariantSummary,
 } from '../types/models';
 
@@ -373,5 +376,137 @@ describe('BranchGraph continuous DAG & ModelGrid double-click lightbox', () => {
     expect(screen.getByTestId('shadow-pill-c-pmx-shadow-1')).toHaveTextContent('PMX 影子');
     const svg = screen.getByTestId('branch-graph-svg');
     expect(svg.querySelectorAll('path[data-shadow-rail="true"]').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('toggles VersionInspector between side-panel and full-page expanded 2-column layout with BranchGraph', async () => {
+    const user = userEvent.setup();
+    const observeSpy = vi.fn();
+    const disconnectSpy = vi.fn();
+    const originalResizeObserver = globalThis.ResizeObserver;
+
+    class MockResizeObserver {
+      observe = observeSpy;
+      unobserve = vi.fn();
+      disconnect = disconnectSpy;
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      const detail: VariantDetailResponse = {
+        variant: {
+          ...SAMPLE_VARIANT_WITH_PREVIEWS,
+          versionCount: MULTI_BRANCH_COMMITS.length,
+        },
+        versions: MULTI_BRANCH_COMMITS.map((c) => ({
+          id: c.id,
+          variantId: SAMPLE_VARIANT_WITH_PREVIEWS.id,
+          parentVersionId: c.parents[0] ?? null,
+          branchName: c.branchName,
+          versionLabel: c.versionLabel,
+          message: c.message,
+          isRelease: c.isRelease,
+          sourceType: c.sourceType,
+          sourceRef: c.sourceRef,
+          thumbnailPath: c.thumbnailPath,
+          totalRawSize: c.totalRawSize,
+          totalStoredSize: c.totalStoredSize,
+          fileCount: c.fileCount,
+          pmxStats: c.pmxStats,
+          createdAt: c.createdAt,
+        })),
+        currentFiles: [],
+        workingFiles: [],
+        savePoints: [],
+      };
+
+      const graph: AssetGraphResponse = {
+        asset: {
+          id: 'asset-taiho',
+          kind: 'model',
+          name: SAMPLE_VARIANT_WITH_PREVIEWS.name,
+          legacyVariantId: SAMPLE_VARIANT_WITH_PREVIEWS.id,
+          origin: 'workspace_scan',
+          status: 'active',
+          workspaceId: null,
+          workDir: SAMPLE_VARIANT_WITH_PREVIEWS.workDir,
+          availability: 'archived',
+          createdAt: '2026-12-24T10:00:00Z',
+          updatedAt: '2026-12-24T12:00:00Z',
+        },
+        commits: MULTI_BRANCH_COMMITS,
+        refs: MULTI_BRANCH_REFS,
+        branchCompositions: [],
+        dependentBranches: [],
+      };
+
+      render(
+        <VersionInspector
+          onClose={vi.fn()}
+          variant={SAMPLE_VARIANT_WITH_PREVIEWS}
+          detail={detail}
+          graph={graph}
+          v2Enabled={true}
+          loading={false}
+          selectedVersionId="c-main-v1"
+          onSelectVersion={vi.fn()}
+          compareSelection={[]}
+          onToggleCompareSelection={vi.fn()}
+          onClearCompareSelection={vi.fn()}
+          onOpenCompare={vi.fn()}
+          onOpenRestore={vi.fn()}
+          onOpenCreateBranch={vi.fn()}
+          onOpenDownload={vi.fn()}
+          onOpenMerge={vi.fn()}
+          onToggleRelease={vi.fn()}
+          onImportSavePoints={vi.fn()}
+          importingSavePoints={false}
+          nasConfigured={false}
+          pushingToNas={false}
+          onPushToNas={vi.fn()}
+          onOpenSnapshot={vi.fn()}
+          onOpenFolder={vi.fn()}
+          onCopyPath={vi.fn()}
+        />,
+      );
+
+      const aside = screen.getByRole('complementary');
+      expect(aside).toHaveAttribute('data-expanded', 'false');
+      expect(screen.getByTestId('inspector-expand-toggle')).toHaveTextContent('放大到当前页');
+      expect(screen.queryByTestId('inspector-graph-column')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('inspector-details-column')).not.toBeInTheDocument();
+      expect(observeSpy).toHaveBeenCalled();
+
+      observeSpy.mockClear();
+
+      // Expand to full-page 2-column layout
+      await user.click(screen.getByTestId('inspector-expand-toggle'));
+
+      expect(aside).toHaveAttribute('data-expanded', 'true');
+      expect(screen.getByTestId('inspector-expand-toggle')).toHaveTextContent('还原侧栏');
+
+      const graphCol = screen.getByTestId('inspector-graph-column');
+      const detailsCol = screen.getByTestId('inspector-details-column');
+      expect(graphCol).toBeInTheDocument();
+      expect(detailsCol).toBeInTheDocument();
+
+      // BranchGraph lives inside left spacious column, preview & selected version live inside right column
+      expect(within(graphCol).getByTestId('branch-graph-svg')).toBeInTheDocument();
+      expect(within(graphCol).getByTestId('branch-graph-legend')).toBeInTheDocument();
+      expect(within(detailsCol).getByTestId('inspector-dual-preview')).toBeInTheDocument();
+      expect(within(detailsCol).getByTestId('inspector-selected-version-card')).toBeInTheDocument();
+
+      // ResizeObserver cleanly re-attaches when switching into expanded mode
+      expect(observeSpy).toHaveBeenCalled();
+
+      // Restore side-panel mode
+      await user.click(screen.getByTestId('inspector-expand-toggle'));
+      expect(aside).toHaveAttribute('data-expanded', 'false');
+      expect(screen.getByTestId('inspector-expand-toggle')).toHaveTextContent('放大到当前页');
+      expect(screen.queryByTestId('inspector-graph-column')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('inspector-details-column')).not.toBeInTheDocument();
+      expect(screen.getByTestId('branch-graph-svg')).toBeInTheDocument();
+    } finally {
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
   });
 });

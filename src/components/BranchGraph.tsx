@@ -34,6 +34,7 @@ interface BranchGraphProps {
   compareSelection: string[];
   v2Enabled: boolean;
   defaultShowShadows?: boolean;
+  spacious?: boolean;
   onSelectCommit: (commitId: string) => void;
   onToggleCompareSelection: (commitId: string) => void;
   onCreateBranchFromCommit: (commit: GraphCommitNode) => void;
@@ -421,6 +422,7 @@ export function BranchGraph({
   compareSelection,
   v2Enabled,
   defaultShowShadows = false,
+  spacious = false,
   onSelectCommit,
   onToggleCompareSelection,
   onCreateBranchFromCommit,
@@ -591,10 +593,20 @@ export function BranchGraph({
     selectedCommit!.id !== mainHeadId;
 
   // Compact lane pitch that adapts gracefully when many branches are open
-  const laneGap = layout.laneCount <= 4 ? 16 : layout.laneCount <= 6 ? 13 : 11;
-  const railPadLeft = 11;
-  const railPadRight = 10;
-  const railWidth = Math.max(26, railPadLeft + (layout.laneCount - 1) * laneGap + railPadRight);
+  const laneGap = spacious
+    ? layout.laneCount <= 5
+      ? 20
+      : layout.laneCount <= 8
+        ? 16
+        : 13
+    : layout.laneCount <= 4
+      ? 16
+      : layout.laneCount <= 6
+        ? 13
+        : 11;
+  const railPadLeft = spacious ? 14 : 11;
+  const railPadRight = spacious ? 14 : 10;
+  const railWidth = Math.max(spacious ? 34 : 26, railPadLeft + (layout.laneCount - 1) * laneGap + railPadRight);
   const laneToX = (lane: number) => railPadLeft + lane * laneGap;
 
   // Measure actual DOM row positions so the unified SVG aligns with cards to the exact pixel
@@ -614,12 +626,13 @@ export function BranchGraph({
         };
       });
 
+      const lastMetric = nextMetrics[nextMetrics.length - 1];
+      const rowsTotalHeight = lastMetric ? lastMetric.top + lastMetric.height : 0;
       const measuredTotal =
-        container.scrollHeight > 0
-          ? container.scrollHeight
-          : nextMetrics.length > 0
-            ? nextMetrics[nextMetrics.length - 1].top +
-              nextMetrics[nextMetrics.length - 1].height
+        rowsTotalHeight > 0
+          ? rowsTotalHeight
+          : container.scrollHeight > 0
+            ? container.scrollHeight
             : 0;
 
       setMetrics((prev) => {
@@ -646,7 +659,7 @@ export function BranchGraph({
       if (el) ro.observe(el);
     });
     return () => ro.disconnect();
-  }, [layout.rows, compareMode, selectedCommit?.id]);
+  }, [layout.rows, compareMode, selectedCommit?.id, spacious]);
 
   const getRowMetric = (idx: number): RowMetric =>
     metrics[idx] ?? {
@@ -810,7 +823,9 @@ export function BranchGraph({
                     boxShadow: `0 0 6px ${item.color}88`,
                   }}
                 />
-                <span className="truncate max-w-[100px]">{item.name}</span>
+                <span className={`truncate ${spacious ? 'max-w-[220px]' : 'max-w-[100px]'}`}>
+                  {item.name}
+                </span>
                 {comp && isShadow && (
                   <>
                     <span className="text-[9.5px] text-violet-300 font-sans">PMX 影子</span>
@@ -1103,7 +1118,9 @@ export function BranchGraph({
               {/* Interactive Commit Card */}
               <div
                 onClick={() => onSelectCommit(commit.id)}
-                className={`relative flex-1 min-w-0 rounded-xl p-2.5 border transition cursor-pointer overflow-hidden ${
+                className={`relative flex-1 min-w-0 rounded-xl border transition cursor-pointer overflow-hidden ${
+                  spacious ? 'p-3' : 'p-2.5'
+                } ${
                   isSelected
                     ? 'bg-[#1A2232] border-[#4F8CFF]/65 shadow-[0_4px_16px_rgba(0,0,0,0.34)]'
                     : isShadowRow
@@ -1242,7 +1259,9 @@ export function BranchGraph({
                             className="w-2.5 h-2.5 shrink-0"
                             style={{ color: bColor }}
                           />
-                          <span className="truncate max-w-[120px]">{ref.name}</span>
+                          <span className={`truncate ${spacious ? 'max-w-[260px]' : 'max-w-[120px]'}`}>
+                            {ref.name}
+                          </span>
                           {comp && comp.branchRole === 'export_shadow' ? (
                             <span
                               className="inline-flex items-center gap-1 pl-1 border-l border-white/15 text-[9.5px] text-violet-200"
@@ -1317,7 +1336,9 @@ export function BranchGraph({
                         ) : (
                           <Tag className="w-2.5 h-2.5 shrink-0" />
                         )}
-                        <span className="truncate max-w-[110px]">{ref.name}</span>
+                        <span className={`truncate ${spacious ? 'max-w-[220px]' : 'max-w-[110px]'}`}>
+                          {ref.name}
+                        </span>
                       </span>
                     ))}
 
@@ -1334,7 +1355,11 @@ export function BranchGraph({
                 )}
 
                 {/* Changelog Message */}
-                <p className="text-[11.5px] text-[#C6CFEA] mt-1 leading-snug line-clamp-2">
+                <p
+                  className={`text-[#C6CFEA] mt-1 leading-snug ${
+                    spacious ? 'text-[12px] line-clamp-none' : 'text-[11.5px] line-clamp-2'
+                  }`}
+                >
                   {commit.message || '（无版本备注）'}
                 </p>
 
@@ -1371,7 +1396,9 @@ export function BranchGraph({
                             className="w-1.5 h-1.5 rounded-full shrink-0"
                             style={{ backgroundColor: dotColor }}
                           />
-                          <span className="truncate max-w-[190px]">PMX 影子: {sh.label}</span>
+                          <span className={`truncate ${spacious ? 'max-w-[360px]' : 'max-w-[190px]'}`}>
+                            PMX 影子: {sh.label}
+                          </span>
                         </button>
                       );
                     })}

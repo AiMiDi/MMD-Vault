@@ -1794,22 +1794,7 @@ fn extract_pmx_part_inner(
         }
     }
 
-    while let Some(bi) = bone_queue.pop() {
-        let b = &doc.bones[bi];
-        enqueue_bone(b.parent_index, &mut needed_bones, &mut bone_queue);
-        if let Some(ti) = b.tail_bone_index {
-            enqueue_bone(ti, &mut needed_bones, &mut bone_queue);
-        }
-        if let Some(ii) = b.inherit_parent_index {
-            enqueue_bone(ii, &mut needed_bones, &mut bone_queue);
-        }
-        if let Some(ik) = &b.ik {
-            enqueue_bone(ik.target_index, &mut needed_bones, &mut bone_queue);
-            for link in &ik.links {
-                enqueue_bone(link.bone_index, &mut needed_bones, &mut bone_queue);
-            }
-        }
-    }
+    expand_bone_closure(doc, &mut needed_bones, &mut bone_queue);
 
     let mut old_to_new_bone: HashMap<i32, i32> = HashMap::new();
     let mut bone_old_indices: Vec<i32> = Vec::with_capacity(needed_bones.len());
@@ -2191,22 +2176,7 @@ fn extract_pmx_part_inner(
                 }
             }
         }
-        while let Some(bi) = g_queue.pop() {
-            let b = &doc.bones[bi];
-            enqueue_bone(b.parent_index, &mut globally_owned_bones, &mut g_queue);
-            if let Some(ti) = b.tail_bone_index {
-                enqueue_bone(ti, &mut globally_owned_bones, &mut g_queue);
-            }
-            if let Some(ii) = b.inherit_parent_index {
-                enqueue_bone(ii, &mut globally_owned_bones, &mut g_queue);
-            }
-            if let Some(ik) = &b.ik {
-                enqueue_bone(ik.target_index, &mut globally_owned_bones, &mut g_queue);
-                for link in &ik.links {
-                    enqueue_bone(link.bone_index, &mut globally_owned_bones, &mut g_queue);
-                }
-            }
-        }
+        expand_bone_closure(doc, &mut globally_owned_bones, &mut g_queue);
         let unassigned_bones: Vec<(usize, FullPmxBone)> = doc
             .bones
             .iter()
@@ -3518,14 +3488,6 @@ fn assemble_pmx_free_compose(
 
     let mut merged_frames: Vec<FullPmxDisplayFrame> = base_body.display_frames.clone();
     let mut merged_rbs: Vec<PmxRigidBody> = base_body.rigid_bodies.clone();
-    let mut static_rb_keys: HashMap<(String, i32), i32> = HashMap::new();
-    for (ri, rb) in merged_rbs.iter().enumerate() {
-        if rb.physics_mode == PmxPhysicsMode::FollowBone {
-            static_rb_keys
-                .entry((display_name(&rb.name_jp, &rb.name_en), rb.bone_index))
-                .or_insert(ri as i32);
-        }
-    }
     let mut merged_joints: Vec<PmxJoint> = base_body.joints.clone();
 
     let mut shared_bones_mapped = 0usize;
@@ -3650,11 +3612,13 @@ fn assemble_pmx_free_compose(
         // 2. Bone-name union & index remapping (two-pass so forward parent/tail/IK references resolve cleanly!)
         let mut addon_bone_map: Vec<i32> = vec![-1; a.bones.len()];
         let mut new_bone_pairs: Vec<(usize, usize)> = Vec::new(); // (addon_idx, merged_idx)
+        let mut matched_bone_pairs: Vec<(usize, usize)> = Vec::new(); // (addon_idx, existing_merged_idx)
         for (bi, b) in a.bones.iter().enumerate() {
             let name = display_name(&b.name_jp, &b.name_en);
             if !name.is_empty() {
                 if let Some(&existing_bi) = bone_name_to_idx.get(&name) {
                     addon_bone_map[bi] = existing_bi;
+                    matched_bone_pairs.push((bi, existing_bi as usize));
                     shared_bones_mapped += 1;
                     continue;
                 }
@@ -3703,6 +3667,68 @@ fn assemble_pmx_free_compose(
             }
         }
 
+        // If a matched base bone lacks IK or inherit/grant metadata that the addon bone carries,
+        // merge and remap it onto the assembled bone indices.
+        for &(addon_bi, existing_bi) in &matched_bone_pairs {
+            let addon_bone = &a.bones[addon_bi];
+            if merged_bones[existing_bi].ik.is_none() && (addon_bone.flags & 0x0020) != 0 {
+                if let Some(addon_ik) = &addon_bone.ik {
+                    let target_index = map_addon_bone(addon_ik.target_index);
+                    let links: Vec<PmxIkLink> = addon_ik
+                        .links
+                        .iter()
+                        .map(|link| PmxIkLink {
+                            bone_index: map_addon_bone(link.bone_index),
+                            has_limits: link.has_limits,
+                            limit_min: link.limit_min,
+                            limit_max: link.limit_max,
+                        })
+                        .collect();
+                    if target_index >= 0
+                        && !links.is_empty()
+                        && links.iter().all(|l| l.bone_index >= 0)
+                    {
+                        let existing = &mut merged_bones[existing_bi];
+                        existing.ik = Some(PmxBoneIk {
+                            target_index,
+                            loop_count: addon_ik.loop_count,
+                            limit_radian: addon_ik.limit_radian,
+                            links,
+                        });
+                        existing.flags |= 0x0020;
+                        if (addon_bone.flags & 0x1000) != 0 {
+                            existing.flags |= 0x1000;
+                        }
+                        if addon_bone.layer > existing.layer {
+                            existing.layer = addon_bone.layer;
+                        }
+                    }
+                }
+            }
+
+            let addon_inherit_flags = addon_bone.flags & (0x0100 | 0x0200);
+            if merged_bones[existing_bi].inherit_parent_index.is_none()
+                && (merged_bones[existing_bi].flags & (0x0100 | 0x0200)) == 0
+                && addon_inherit_flags != 0
+            {
+                if let Some(addon_ii) = addon_bone.inherit_parent_index {
+                    let mapped_ii = map_addon_bone(addon_ii);
+                    if mapped_ii >= 0 && mapped_ii != existing_bi as i32 {
+                        let existing = &mut merged_bones[existing_bi];
+                        existing.inherit_parent_index = Some(mapped_ii);
+                        existing.inherit_weight = addon_bone.inherit_weight;
+                        existing.flags |= addon_bone.flags & (0x0100 | 0x0200 | 0x0080);
+                        if (addon_bone.flags & 0x1000) != 0 {
+                            existing.flags |= 0x1000;
+                        }
+                        if addon_bone.layer > existing.layer {
+                            existing.layer = addon_bone.layer;
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Append vertices with remapped bone weights
         let vert_base = merged_vertices.len() as u32;
         for v in &a.vertices {
@@ -3743,40 +3769,60 @@ fn assemble_pmx_free_compose(
             merged_materials.push(cloned);
         }
 
-        // 5. Merge rigid bodies & joints (deduplicate identical static FollowBone colliders; keep all dynamic RBs!)
+        // 5. Merge rigid bodies & joints (deduplicate ALL modes — FollowBone, Dynamic, PhysicsPlusBone —
+        //    and deduplicate shared joints against already-assembled entries while remapping indices!)
+        let pre_addon_rb_len = merged_rbs.len();
+        let mut claimed_existing_rbs: HashSet<usize> = HashSet::new();
         let mut addon_rb_map: Vec<i32> = vec![-1; a.rigid_bodies.len()];
         for (ri, rb) in a.rigid_bodies.iter().enumerate() {
             let mapped_bone = map_addon_bone(rb.bone_index);
-            if rb.physics_mode == PmxPhysicsMode::FollowBone {
-                let key = (display_name(&rb.name_jp, &rb.name_en), mapped_bone);
-                if let Some(&existing_ri) = static_rb_keys.get(&key) {
-                    addon_rb_map[ri] = existing_ri;
-                    continue;
-                }
-                let new_ri = merged_rbs.len() as i32;
-                static_rb_keys.insert(key, new_ri);
-                let mut cloned = rb.clone();
-                cloned.bone_index = mapped_bone;
-                merged_rbs.push(cloned);
-                addon_rb_map[ri] = new_ri;
-            } else {
-                let new_ri = merged_rbs.len() as i32;
-                let mut cloned = rb.clone();
-                cloned.bone_index = mapped_bone;
-                merged_rbs.push(cloned);
-                addon_rb_map[ri] = new_ri;
+            if let Some(existing_ri) = find_matching_rigid_body(
+                &merged_rbs[..pre_addon_rb_len],
+                rb,
+                mapped_bone,
+                &claimed_existing_rbs,
+            ) {
+                claimed_existing_rbs.insert(existing_ri);
+                addon_rb_map[ri] = existing_ri as i32;
+                continue;
             }
+            let new_ri = merged_rbs.len() as i32;
+            let mut cloned = rb.clone();
+            cloned.bone_index = mapped_bone;
+            merged_rbs.push(cloned);
+            addon_rb_map[ri] = new_ri;
         }
 
-        for j in &a.joints {
+        let pre_addon_joint_len = merged_joints.len();
+        let mut claimed_existing_joints: HashSet<usize> = HashSet::new();
+        for (ji, j) in a.joints.iter().enumerate() {
             let na = remap_vec_idx(&addon_rb_map, j.rigid_body_a);
             let nb = remap_vec_idx(&addon_rb_map, j.rigid_body_b);
-            if na >= 0 && nb >= 0 {
-                let mut cloned = j.clone();
-                cloned.rigid_body_a = na;
-                cloned.rigid_body_b = nb;
-                merged_joints.push(cloned);
+            if na < 0 || nb < 0 {
+                warnings.push(format!(
+                    "Addon '{}' joint #{} ('{}') skipped: invalid/unset rigid body endpoint (raw=({}, {}), remapped=({na}, {nb}))",
+                    addon.label,
+                    ji,
+                    display_name(&j.name_jp, &j.name_en),
+                    j.rigid_body_a,
+                    j.rigid_body_b
+                ));
+                continue;
             }
+            if let Some(existing_ji) = find_matching_joint(
+                &merged_joints[..pre_addon_joint_len],
+                j,
+                na,
+                nb,
+                &claimed_existing_joints,
+            ) {
+                claimed_existing_joints.insert(existing_ji);
+                continue;
+            }
+            let mut cloned = j.clone();
+            cloned.rigid_body_a = na;
+            cloned.rigid_body_b = nb;
+            merged_joints.push(cloned);
         }
 
         // 6. Merge morphs (combine matching Vertex/UV/Material morphs by name+type so sliders drive body+cloth together)
@@ -4089,6 +4135,16 @@ fn assemble_pmx_free_compose(
         None => base_body.model_info.clone(),
     };
 
+    // Enforce valid MMD intra-tier bone evaluation order `(after_physics, layer, bone_index)`
+    // across parent, inherit/grant, IK target/links, chained IK, and IK -> grant (D-bone) edges.
+    sort_bones_topologically_within_tiers(
+        &mut merged_bones,
+        &mut merged_vertices,
+        &mut merged_rbs,
+        &mut merged_morphs,
+        &mut merged_frames,
+    );
+
     let merged_doc = FullPmxDocument {
         header: PmxHeader {
             version,
@@ -4196,12 +4252,457 @@ fn assemble_pmx_free_compose(
     })
 }
 
+fn expand_bone_closure(
+    doc: &FullPmxDocument,
+    needed_bones: &mut BTreeSet<usize>,
+    bone_queue: &mut Vec<usize>,
+) {
+    let enqueue_bone = |bi: i32, set: &mut BTreeSet<usize>, q: &mut Vec<usize>| {
+        if bi >= 0 && (bi as usize) < doc.bones.len() && set.insert(bi as usize) {
+            q.push(bi as usize);
+        }
+    };
+
+    let ik_bones: Vec<usize> = doc
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| (b.flags & 0x0020) != 0 && b.ik.is_some())
+        .map(|(bi, _)| bi)
+        .collect();
+
+    loop {
+        while let Some(bi) = bone_queue.pop() {
+            let b = &doc.bones[bi];
+            enqueue_bone(b.parent_index, needed_bones, bone_queue);
+            if let Some(ti) = b.tail_bone_index {
+                enqueue_bone(ti, needed_bones, bone_queue);
+            }
+            if let Some(ii) = b.inherit_parent_index {
+                enqueue_bone(ii, needed_bones, bone_queue);
+            }
+            if let Some(ik) = &b.ik {
+                enqueue_bone(ik.target_index, needed_bones, bone_queue);
+                for link in &ik.links {
+                    enqueue_bone(link.bone_index, needed_bones, bone_queue);
+                }
+            }
+        }
+
+        // Reverse IK pull: keep any IK controller bone whose target or link touches a kept bone
+        // (e.g. Foot IK controllers `左足ＩＫ`/`右足ＩＫ`/`左つま先ＩＫ`/`右つま先ＩＫ` driving leg bones).
+        let mut added_ik = false;
+        for &ik_bi in &ik_bones {
+            if needed_bones.contains(&ik_bi) {
+                continue;
+            }
+            if let Some(ik) = &doc.bones[ik_bi].ik {
+                let touches_target =
+                    ik.target_index >= 0 && needed_bones.contains(&(ik.target_index as usize));
+                let touches_link = ik
+                    .links
+                    .iter()
+                    .any(|l| l.bone_index >= 0 && needed_bones.contains(&(l.bone_index as usize)));
+                if touches_target || touches_link {
+                    enqueue_bone(ik_bi as i32, needed_bones, bone_queue);
+                    added_ik = true;
+                }
+            }
+        }
+
+        if !added_ik {
+            break;
+        }
+    }
+}
+
+fn vec3_approx_eq(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    (a[0] - b[0]).abs() <= eps && (a[1] - b[1]).abs() <= eps && (a[2] - b[2]).abs() <= eps
+}
+
+fn sort_bones_topologically_within_tiers(
+    bones: &mut Vec<FullPmxBone>,
+    vertices: &mut [FullPmxVertex],
+    rigid_bodies: &mut [PmxRigidBody],
+    morphs: &mut [FullPmxMorph],
+    display_frames: &mut [FullPmxDisplayFrame],
+) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = bones.len();
+    if n <= 1 {
+        return;
+    }
+
+    let tier_of = |bi: usize, bones: &[FullPmxBone]| -> (bool, i32) {
+        ((bones[bi].flags & 0x1000) != 0, bones[bi].layer)
+    };
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    let mut in_deg = vec![0usize; n];
+    let mut add_edge = |u: usize, v: usize, bones: &[FullPmxBone]| {
+        if u == v || u >= n || v >= n {
+            return;
+        }
+        if tier_of(u, bones) == tier_of(v, bones) && edge_set.insert((u, v)) {
+            adj[u].push(v);
+            in_deg[v] += 1;
+        }
+    };
+
+    let mut ik_solved_by: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut ik_target_by: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut ik_own_solved: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+
+    for bi in 0..n {
+        let b = &bones[bi];
+        if (b.flags & 0x0020) != 0 {
+            if let Some(ik) = &b.ik {
+                if ik.target_index >= 0 && (ik.target_index as usize) < n {
+                    let t = ik.target_index as usize;
+                    ik_own_solved[bi].insert(t);
+                    ik_solved_by.entry(t).or_default().push(bi);
+                    ik_target_by.entry(t).or_default().push(bi);
+                }
+                for link in &ik.links {
+                    if link.bone_index >= 0 && (link.bone_index as usize) < n {
+                        let l = link.bone_index as usize;
+                        ik_own_solved[bi].insert(l);
+                        ik_solved_by.entry(l).or_default().push(bi);
+                    }
+                }
+            }
+        }
+    }
+
+    for bi in 0..n {
+        let b = &bones[bi];
+        // 1. parent -> child
+        if b.parent_index >= 0 {
+            add_edge(b.parent_index as usize, bi, bones);
+        }
+        // 2. inherit_parent -> inheriting bone
+        if (b.flags & (0x0100 | 0x0200)) != 0 {
+            if let Some(ii) = b.inherit_parent_index {
+                if ii >= 0 {
+                    add_edge(ii as usize, bi, bones);
+                }
+            }
+        }
+        // 3. IK target/links -> IK bone, and chained IK (`ik_a -> ik_b`)
+        if (b.flags & 0x0020) != 0 {
+            if let Some(ik) = &b.ik {
+                if ik.target_index >= 0 {
+                    add_edge(ik.target_index as usize, bi, bones);
+                }
+                for link in &ik.links {
+                    if link.bone_index >= 0 {
+                        add_edge(link.bone_index as usize, bi, bones);
+                    }
+                }
+                for link in &ik.links {
+                    if link.bone_index >= 0 {
+                        let l = link.bone_index as usize;
+                        if let Some(ik_as) = ik_target_by.get(&l) {
+                            for &ik_a in ik_as {
+                                if ik_a != bi && !ik_own_solved[bi].contains(&ik_a) {
+                                    let reciprocal = ik.target_index >= 0
+                                        && ik_own_solved[ik_a]
+                                            .contains(&(ik.target_index as usize));
+                                    if !reciprocal {
+                                        add_edge(ik_a, bi, bones);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Secondary IK parented under a bone solved by `ik_bi`
+            if b.parent_index >= 0 {
+                if let Some(ik_list) = ik_solved_by.get(&(b.parent_index as usize)) {
+                    for &ik_bi in ik_list {
+                        if ik_bi != bi && !ik_own_solved[ik_bi].contains(&bi) {
+                            add_edge(ik_bi, bi, bones);
+                        }
+                    }
+                }
+            }
+        }
+        // 4. IK-solving(x) -> grant_inheriting(x) (e.g. `足ＩＫ -> 足D` at `layer = 1`)
+        if (b.flags & (0x0100 | 0x0200)) != 0 {
+            if let Some(ii) = b.inherit_parent_index {
+                if ii >= 0 {
+                    if let Some(ik_list) = ik_solved_by.get(&(ii as usize)) {
+                        for &ik_bi in ik_list {
+                            if ik_bi != bi && !ik_own_solved[ik_bi].contains(&bi) {
+                                add_edge(ik_bi, bi, bones);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stable Kahn's topological sort keyed by original bone index so already-valid orders stay identical.
+    let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(n);
+    for (bi, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(bi));
+        }
+    }
+
+    let mut emitted = vec![false; n];
+    let mut new_order: Vec<usize> = Vec::with_capacity(n);
+    while new_order.len() < n {
+        let next = if let Some(Reverse(bi)) = heap.pop() {
+            bi
+        } else {
+            match (0..n).find(|&i| !emitted[i]) {
+                Some(i) => i,
+                None => break,
+            }
+        };
+        if emitted[next] {
+            continue;
+        }
+        emitted[next] = true;
+        new_order.push(next);
+        for &v in &adj[next] {
+            if !emitted[v] {
+                in_deg[v] = in_deg[v].saturating_sub(1);
+                if in_deg[v] == 0 {
+                    heap.push(Reverse(v));
+                }
+            }
+        }
+    }
+
+    if new_order
+        .iter()
+        .enumerate()
+        .all(|(new_i, &old_i)| new_i == old_i)
+    {
+        return;
+    }
+
+    let mut old_to_new: Vec<i32> = vec![-1; n];
+    for (new_i, &old_i) in new_order.iter().enumerate() {
+        old_to_new[old_i] = new_i as i32;
+    }
+    let remap = |old: i32| -> i32 {
+        if old < 0 {
+            -1
+        } else {
+            old_to_new.get(old as usize).copied().unwrap_or(-1)
+        }
+    };
+
+    let old_bones = std::mem::take(bones);
+    *bones = new_order
+        .iter()
+        .map(|&old_i| {
+            let mut b = old_bones[old_i].clone();
+            b.parent_index = remap(b.parent_index);
+            if let Some(ti) = b.tail_bone_index {
+                b.tail_bone_index = Some(remap(ti));
+            }
+            if let Some(ii) = b.inherit_parent_index {
+                b.inherit_parent_index = Some(remap(ii));
+            }
+            if let Some(ik) = &mut b.ik {
+                ik.target_index = remap(ik.target_index);
+                for link in &mut ik.links {
+                    link.bone_index = remap(link.bone_index);
+                }
+            }
+            b
+        })
+        .collect();
+
+    for v in vertices.iter_mut() {
+        let slots = weight_slot_count(v.weight.weight_type);
+        for s in 0..slots {
+            if v.weight.bones[s] >= 0 {
+                v.weight.bones[s] = remap(v.weight.bones[s]);
+            }
+        }
+    }
+
+    for rb in rigid_bodies.iter_mut() {
+        if rb.bone_index >= 0 {
+            rb.bone_index = remap(rb.bone_index);
+        }
+    }
+
+    for mo in morphs.iter_mut() {
+        if let FullPmxMorphOffsets::Bone(ref mut list) = mo.offsets {
+            for o in list.iter_mut() {
+                if o.bone_index >= 0 {
+                    o.bone_index = remap(o.bone_index);
+                }
+            }
+        }
+    }
+
+    for df in display_frames.iter_mut() {
+        for el in &mut df.elements {
+            if !el.is_morph && el.index >= 0 {
+                el.index = remap(el.index);
+            }
+        }
+    }
+}
+
+fn find_matching_rigid_body(
+    existing_rbs: &[PmxRigidBody],
+    candidate: &PmxRigidBody,
+    mapped_bone: i32,
+    claimed: &HashSet<usize>,
+) -> Option<usize> {
+    const STRICT_EPS: f32 = 1e-4;
+    const DRIFT_EPS: f32 = 1e-2;
+    let cand_name = display_name(&candidate.name_jp, &candidate.name_en);
+
+    // Priority 1: strict 1-to-1 geometric match on `(bone, mode, shape, pos/size/rot <= 1e-4)`
+    // with compatible physics identity (`group`, `collision_mask`, and non-conflicting names).
+    let mut unnamed_fallback: Option<usize> = None;
+    for (ri, ex) in existing_rbs.iter().enumerate() {
+        if claimed.contains(&ri) {
+            continue;
+        }
+        if ex.bone_index != mapped_bone
+            || ex.physics_mode != candidate.physics_mode
+            || ex.shape != candidate.shape
+            || ex.group != candidate.group
+            || ex.collision_mask != candidate.collision_mask
+        {
+            continue;
+        }
+        if vec3_approx_eq(ex.position, candidate.position, STRICT_EPS)
+            && vec3_approx_eq(ex.size, candidate.size, STRICT_EPS)
+            && vec3_approx_eq(ex.rotation, candidate.rotation, STRICT_EPS)
+        {
+            let ex_name = display_name(&ex.name_jp, &ex.name_en);
+            if ex_name == cand_name {
+                return Some(ri);
+            }
+            if (cand_name.is_empty() || ex_name.is_empty()) && unnamed_fallback.is_none() {
+                unnamed_fallback = Some(ri);
+            }
+        }
+    }
+    if let Some(ri) = unnamed_fallback {
+        return Some(ri);
+    }
+
+    // Priority 2: bounded float-drift named match (`<= 1e-2` on position & size) with matching
+    // `(bone, mode, shape, group, collision_mask, non-empty name)` — never matches distinct
+    // colliders/RBs at different positions or sizes by name alone.
+    if mapped_bone >= 0 && !cand_name.is_empty() {
+        for (ri, ex) in existing_rbs.iter().enumerate() {
+            if claimed.contains(&ri) {
+                continue;
+            }
+            if ex.bone_index == mapped_bone
+                && ex.physics_mode == candidate.physics_mode
+                && ex.shape == candidate.shape
+                && ex.group == candidate.group
+                && ex.collision_mask == candidate.collision_mask
+                && display_name(&ex.name_jp, &ex.name_en) == cand_name
+                && vec3_approx_eq(ex.position, candidate.position, DRIFT_EPS)
+                && vec3_approx_eq(ex.size, candidate.size, DRIFT_EPS)
+            {
+                return Some(ri);
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_joint(
+    existing_joints: &[PmxJoint],
+    candidate: &PmxJoint,
+    na: i32,
+    nb: i32,
+    claimed: &HashSet<usize>,
+) -> Option<usize> {
+    const STRICT_EPS: f32 = 1e-4;
+    const DRIFT_EPS: f32 = 1e-2;
+    let cand_name = display_name(&candidate.name_jp, &candidate.name_en);
+
+    let params_match = |ex: &PmxJoint, cand: &PmxJoint| -> bool {
+        ex.joint_type == cand.joint_type
+            && vec3_approx_eq(ex.limit_move_min, cand.limit_move_min, STRICT_EPS)
+            && vec3_approx_eq(ex.limit_move_max, cand.limit_move_max, STRICT_EPS)
+            && vec3_approx_eq(ex.limit_rot_min, cand.limit_rot_min, STRICT_EPS)
+            && vec3_approx_eq(ex.limit_rot_max, cand.limit_rot_max, STRICT_EPS)
+            && vec3_approx_eq(ex.spring_move, cand.spring_move, STRICT_EPS)
+            && vec3_approx_eq(ex.spring_rot, cand.spring_rot, STRICT_EPS)
+    };
+
+    // Priority 1: strict 1-to-1 match on `(na, nb, pos <= 1e-4, joint_type, limits/springs)`
+    // with non-conflicting names (preserves co-located `(BH0_0, guideBH0_0)` guide-joint pairs!).
+    let mut unnamed_fallback: Option<usize> = None;
+    for (ji, ex) in existing_joints.iter().enumerate() {
+        if claimed.contains(&ji) {
+            continue;
+        }
+        if ex.rigid_body_a != na || ex.rigid_body_b != nb || !params_match(ex, candidate) {
+            continue;
+        }
+        if vec3_approx_eq(ex.position, candidate.position, STRICT_EPS) {
+            let ex_name = display_name(&ex.name_jp, &ex.name_en);
+            if ex_name == cand_name {
+                return Some(ji);
+            }
+            if (cand_name.is_empty() || ex_name.is_empty()) && unnamed_fallback.is_none() {
+                unnamed_fallback = Some(ji);
+            }
+        }
+    }
+    if let Some(ji) = unnamed_fallback {
+        return Some(ji);
+    }
+
+    // Priority 2: bounded float-drift named match (`pos <= 1e-2`) with identical RB pair & joint params.
+    if !cand_name.is_empty() {
+        for (ji, ex) in existing_joints.iter().enumerate() {
+            if claimed.contains(&ji) {
+                continue;
+            }
+            if ex.rigid_body_a == na
+                && ex.rigid_body_b == nb
+                && params_match(ex, candidate)
+                && display_name(&ex.name_jp, &ex.name_en) == cand_name
+                && vec3_approx_eq(ex.position, candidate.position, DRIFT_EPS)
+            {
+                return Some(ji);
+            }
+        }
+    }
+    None
+}
+
 fn merge_morph_offsets(target: &mut FullPmxMorphOffsets, incoming: FullPmxMorphOffsets) {
     match (target, incoming) {
         (FullPmxMorphOffsets::Vertex(a), FullPmxMorphOffsets::Vertex(b)) => a.extend(b),
         (FullPmxMorphOffsets::Uv(a), FullPmxMorphOffsets::Uv(b)) => a.extend(b),
         (FullPmxMorphOffsets::Material(a), FullPmxMorphOffsets::Material(b)) => a.extend(b),
-        (FullPmxMorphOffsets::Impulse(a), FullPmxMorphOffsets::Impulse(b)) => a.extend(b),
+        (FullPmxMorphOffsets::Impulse(a), FullPmxMorphOffsets::Impulse(b)) => {
+            let mut existing: HashSet<(i32, u8)> = a
+                .iter()
+                .map(|o| (o.rigid_body_index, o.is_local))
+                .collect();
+            for o in b {
+                if existing.insert((o.rigid_body_index, o.is_local)) {
+                    a.push(o);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -5350,5 +5851,1377 @@ mod tests {
         assert_eq!(restored.pmx_blake3, orig_blake3);
         assert!(restored.verification.exact_restore_verified);
         assert_eq!(restored.pmx_bytes.len(), orig_bytes.len());
+    }
+
+    #[test]
+    fn free_compose_preserves_foot_ik_grant_bones_and_deduplicates_dynamic_rbs_and_joints() {
+        let make_vert = |pos: [f32; 3], b0: i32, b1: i32| FullPmxVertex {
+            position: pos,
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            additional_vec4s: Vec::new(),
+            weight: if b1 >= 0 {
+                PmxWeight {
+                    weight_type: PmxWeightType::Bdef2,
+                    bones: [b0, b1, -1, -1],
+                    weights: [0.5, 0.5, 0.0, 0.0],
+                    sdef_c: None,
+                    sdef_r0: None,
+                    sdef_r1: None,
+                }
+            } else {
+                PmxWeight {
+                    weight_type: PmxWeightType::Bdef1,
+                    bones: [b0, -1, -1, -1],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                    sdef_c: None,
+                    sdef_r0: None,
+                    sdef_r1: None,
+                }
+            },
+            edge_scale: 1.0,
+        };
+        let make_bone = |name: &str, parent: i32| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0, 0.0, 0.0],
+            parent_index: parent,
+            layer: 0,
+            flags: 0x001E,
+            tail_bone_index: None,
+            tail_offset: Some([0.0, 1.0, 0.0]),
+            inherit_parent_index: None,
+            inherit_weight: None,
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: None,
+        };
+        let make_ik_bone = |name: &str, parent: i32, target: i32, links: Vec<i32>| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0, 0.0, 0.0],
+            parent_index: parent,
+            layer: 1,
+            flags: 0x003E,
+            tail_bone_index: None,
+            tail_offset: Some([0.0, -0.5, 0.0]),
+            inherit_parent_index: None,
+            inherit_weight: None,
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: Some(PmxBoneIk {
+                target_index: target,
+                loop_count: 40,
+                limit_radian: 2.0,
+                links: links
+                    .into_iter()
+                    .map(|bi| PmxIkLink {
+                        bone_index: bi,
+                        has_limits: 0,
+                        limit_min: None,
+                        limit_max: None,
+                    })
+                    .collect(),
+            }),
+        };
+        let make_grant_bone = |name: &str, parent: i32, grant_parent: i32, weight: f32| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0, 0.0, 0.0],
+            parent_index: parent,
+            layer: 0,
+            flags: 0x011E, // inherit rotation
+            tail_bone_index: None,
+            tail_offset: Some([0.0, 0.5, 0.0]),
+            inherit_parent_index: Some(grant_parent),
+            inherit_weight: Some(weight),
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: None,
+        };
+        let make_mat = |name: &str, face_idx_count: i32| PmxMaterial {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            specular: [0.1, 0.1, 0.1],
+            specular_strength: 5.0,
+            ambient: [0.5, 0.5, 0.5],
+            draw_flags: 0x0F,
+            edge_color: [0.0, 0.0, 0.0, 1.0],
+            edge_scale: 1.0,
+            texture_index: 0,
+            sphere_texture_index: -1,
+            sphere_mode: 0,
+            toon_is_internal: true,
+            toon_index: 0,
+            memo: String::new(),
+            face_index_count: face_idx_count,
+            face_count: face_idx_count / 3,
+        };
+        let make_rb = |name: &str,
+                       bone_idx: i32,
+                       mode: PmxPhysicsMode,
+                       shape: PmxRigidBodyShape,
+                       pos: [f32; 3]| PmxRigidBody {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            bone_index: bone_idx,
+            group: 1,
+            collision_mask: 0xFFFF,
+            shape,
+            size: [0.3, 0.3, 0.3],
+            position: pos,
+            rotation: [0.0, 0.0, 0.0],
+            mass: 1.0,
+            linear_damping: 0.5,
+            angular_damping: 0.5,
+            restitution: 0.0,
+            friction: 0.5,
+            physics_mode: mode,
+        };
+        let make_joint = |name: &str, ra: i32, rb: i32, pos: [f32; 3]| PmxJoint {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            joint_type: 0,
+            rigid_body_a: ra,
+            rigid_body_b: rb,
+            position: pos,
+            rotation: [0.0; 3],
+            limit_move_min: [0.0; 3],
+            limit_move_max: [0.0; 3],
+            limit_rot_min: [-0.2; 3],
+            limit_rot_max: [0.2; 3],
+            spring_move: [0.0; 3],
+            spring_rot: [10.0; 3],
+        };
+
+        // Bone indices:
+        //  0: 全ての親
+        //  1: センター (parent 0)
+        //  2: 下半身 (parent 1)
+        //  3: 上半身 (parent 1)
+        //  4: 首 (parent 3)
+        //  5: 頭 (parent 4)
+        //  6: 左足 (parent 2)
+        //  7: 左ひざ (parent 6)
+        //  8: 左足首 (parent 7)
+        //  9: 左つま先 (parent 8)
+        // 10: 右足 (parent 2)
+        // 11: 右ひざ (parent 10)
+        // 12: 右足首 (parent 11)
+        // 13: 右つま先 (parent 12)
+        // 14: 左足IK親 (parent 0)
+        // 15: 左足ＩＫ (parent 14, target 8, links [7, 6])
+        // 16: 左つま先ＩＫ (parent 15, target 9, links [8])
+        // 17: 右足IK親 (parent 0)
+        // 18: 右足ＩＫ (parent 17, target 12, links [11, 10])
+        // 19: 右つま先ＩＫ (parent 18, target 13, links [12])
+        // 20: 腰キャンセル (parent 2, inherit from 2)
+        // 21: 左胸 (parent 3) - dynamic mode=1
+        // 22: 右胸 (parent 3) - dynamic mode=2 (PhysicsPlusBone)
+        // 23: 左臀物理 (parent 2) - dynamic mode=1
+        // 24: 右臀物理 (parent 2) - dynamic mode=1
+        // 25: 髪物理1 (parent 5) - dynamic mode=1 (hair only)
+        // 26: 服物理1 (parent 3) - dynamic mode=1 (shirt only)
+        let bones = vec![
+            make_bone("全ての親", -1),
+            make_bone("センター", 0),
+            make_bone("下半身", 1),
+            make_bone("上半身", 1),
+            make_bone("首", 3),
+            make_bone("頭", 4),
+            make_bone("左足", 2),
+            make_bone("左ひざ", 6),
+            make_bone("左足首", 7),
+            make_bone("左つま先", 8),
+            make_bone("右足", 2),
+            make_bone("右ひざ", 10),
+            make_bone("右足首", 11),
+            make_bone("右つま先", 12),
+            make_bone("左足IK親", 0),
+            make_ik_bone("左足ＩＫ", 14, 8, vec![7, 6]),
+            make_ik_bone("左つま先ＩＫ", 15, 9, vec![8]),
+            make_bone("右足IK親", 0),
+            make_ik_bone("右足ＩＫ", 17, 12, vec![11, 10]),
+            make_ik_bone("右つま先ＩＫ", 18, 13, vec![12]),
+            make_grant_bone("腰キャンセル", 2, 2, -1.0),
+            make_bone("左胸", 3),
+            make_bone("右胸", 3),
+            make_bone("左臀物理", 2),
+            make_bone("右臀物理", 2),
+            make_bone("髪物理1", 5),
+            make_bone("服物理1", 3),
+        ];
+
+        // 6 parts (3 verts / 1 tri per material, total 18 verts):
+        // Part 0 (body): weighted to leg bones (6..13), grant (20), and shared chest/hip physics (21..24)
+        // Part 1 (head): weighted to 頭 (5)
+        // Part 2 (hair): weighted to 頭 (5) + 髪物理1 (25)
+        // Part 3 (shirt): weighted to 上半身 (3) + 服物理1 (26) + 左胸 (21)
+        // Part 4 (swim): weighted to shared chest/hip physics (21, 22, 23, 24) + 左足 (6) / 右足 (10)
+        // Part 5 (shoes): weighted to 左足首 (8) / 左つま先 (9) / 右足首 (12) / 右つま先 (13)
+        let vertices = vec![
+            // 0..6: body (2 tris)
+            make_vert([0.0, 0.0, 0.0], 6, 7),
+            make_vert([1.0, 0.0, 0.0], 8, 9),
+            make_vert([0.0, 1.0, 0.0], 10, 11),
+            make_vert([0.2, 0.0, 0.0], 12, 13),
+            make_vert([1.2, 0.0, 0.0], 20, 21),
+            make_vert([0.2, 1.0, 0.0], 22, 23),
+            make_vert([0.4, 0.0, 0.0], 24, 3),
+            make_vert([1.4, 0.0, 0.0], 24, 2),
+            make_vert([0.4, 1.0, 0.0], 21, 22),
+            // 9..12: head
+            make_vert([2.0, 0.0, 0.0], 5, -1),
+            make_vert([3.0, 0.0, 0.0], 5, -1),
+            make_vert([2.0, 1.0, 0.0], 5, -1),
+            // 12..15: hair
+            make_vert([4.0, 0.0, 0.0], 5, 25),
+            make_vert([5.0, 0.0, 0.0], 25, -1),
+            make_vert([4.0, 1.0, 0.0], 25, -1),
+            // 15..18: shirt
+            make_vert([6.0, 0.0, 0.0], 3, 26),
+            make_vert([7.0, 0.0, 0.0], 26, 21),
+            make_vert([6.0, 1.0, 0.0], 26, -1),
+            // 18..24: swim (2 tris sharing all 4 chest/hip dynamic bones + thighs!)
+            make_vert([8.0, 0.0, 0.0], 21, 22),
+            make_vert([9.0, 0.0, 0.0], 23, 24),
+            make_vert([8.0, 1.0, 0.0], 6, 10),
+            // 21..24: shoes
+            make_vert([10.0, 0.0, 0.0], 8, 9),
+            make_vert([11.0, 0.0, 0.0], 12, 13),
+            make_vert([10.0, 1.0, 0.0], 8, 12),
+        ];
+        let indices: Vec<u32> = (0..24).collect();
+        let materials = vec![
+            make_mat("BodyMat", 9),
+            make_mat("HeadMat", 3),
+            make_mat("HairMat", 3),
+            make_mat("ShirtMat", 3),
+            make_mat("SwimMat", 3),
+            make_mat("ShoesMat", 3),
+        ];
+
+        // RigidBodies:
+        // 0: 上半身 collider A (mode 0, pos [0, 10, 0])
+        // 1: 上半身 collider B (SAME name "上半身", mode 0, DIFFERENT pos [0, 12, 0] -> must NOT over-dedup!)
+        // 2: 下半身 collider (mode 0)
+        // 3: 頭 collider (mode 0)
+        // 4: 左胸 dynamic (mode 1) - shared by body, shirt, swim!
+        // 5: 右胸 dynamic (mode 2 PhysicsPlusBone) - shared by body, swim!
+        // 6: 左臀物理 dynamic (mode 1) - shared by body, swim!
+        // 7: 右臀物理 dynamic (mode 1) - shared by body, swim!
+        // 8: 髪物理1 dynamic (mode 1) - hair only
+        // 9: 服物理1 dynamic (mode 1) - shirt only
+        let rigid_bodies = vec![
+            make_rb("上半身", 3, PmxPhysicsMode::FollowBone, PmxRigidBodyShape::Capsule, [0.0, 10.0, 0.0]),
+            make_rb("上半身", 3, PmxPhysicsMode::FollowBone, PmxRigidBodyShape::Capsule, [0.0, 12.0, 0.0]),
+            make_rb("下半身", 2, PmxPhysicsMode::FollowBone, PmxRigidBodyShape::Sphere, [0.0, 8.0, 0.0]),
+            make_rb("頭", 5, PmxPhysicsMode::FollowBone, PmxRigidBodyShape::Sphere, [0.0, 15.0, 0.0]),
+            make_rb("左胸", 21, PmxPhysicsMode::Dynamic, PmxRigidBodyShape::Sphere, [0.8, 11.5, -0.7]),
+            make_rb("右胸", 22, PmxPhysicsMode::PhysicsPlusBone, PmxRigidBodyShape::Sphere, [-0.8, 11.5, -0.7]),
+            make_rb("左臀物理", 23, PmxPhysicsMode::Dynamic, PmxRigidBodyShape::Sphere, [0.7, 7.5, 0.8]),
+            make_rb("右臀物理", 24, PmxPhysicsMode::Dynamic, PmxRigidBodyShape::Sphere, [-0.7, 7.5, 0.8]),
+            make_rb("髪物理1", 25, PmxPhysicsMode::Dynamic, PmxRigidBodyShape::Capsule, [0.0, 14.0, 1.0]),
+            make_rb("服物理1", 26, PmxPhysicsMode::Dynamic, PmxRigidBodyShape::Box, [0.0, 9.5, 0.5]),
+        ];
+
+        let joints = vec![
+            make_joint("左胸J", 0, 4, [0.8, 11.5, -0.5]),
+            make_joint("右胸J", 0, 5, [-0.8, 11.5, -0.5]),
+            make_joint("左臀J", 2, 6, [0.7, 7.5, 0.6]),
+            make_joint("右臀J", 2, 7, [-0.7, 7.5, 0.6]),
+            make_joint("髪J", 3, 8, [0.0, 14.5, 0.8]),
+            make_joint("服J", 0, 9, [0.0, 10.0, 0.4]),
+        ];
+
+        let src_doc = FullPmxDocument {
+            header: PmxHeader {
+                version: 2.0,
+                encoding: PmxEncoding::Utf8,
+                additional_vec4_count: 0,
+                vertex_index_size: 2,
+                texture_index_size: 1,
+                material_index_size: 1,
+                bone_index_size: 2,
+                morph_index_size: 1,
+                rigid_body_index_size: 1,
+            },
+            extra_globals: Vec::new(),
+            model_info: PmxModelInfo {
+                name_jp: "SixPartIkPhysicsTest".to_string(),
+                name_en: "SixPartIkPhysicsTest".to_string(),
+                comment_jp: String::new(),
+                comment_en: String::new(),
+            },
+            vertices,
+            indices,
+            textures: vec!["tex/body.png".to_string()],
+            materials,
+            bones,
+            morphs: Vec::new(),
+            display_frames: Vec::new(),
+            rigid_bodies,
+            joints,
+            soft_body_count: 0,
+            has_soft_body_section: false,
+            trailing_bytes_len: 0,
+        };
+
+        let src_bytes = write_full_pmx_bytes(&src_doc).unwrap();
+        let src_blake3 = blake3::hash(&src_bytes).to_hex().to_string();
+        let ctx = PmxExactRestoreSourceContext {
+            source_commit_id: "ik_phys_commit".to_string(),
+            source_file_id: "ik_phys_file".to_string(),
+            source_rel_path: "six_part.pmx".to_string(),
+            source_pmx_blake3: src_blake3.clone(),
+            unreferenced_files: Vec::new(),
+        };
+
+        let names = ["body", "head", "hair", "shirt", "swim", "shoes"];
+        let mut extracted_parts = Vec::new();
+        for (mi, name) in names.iter().enumerate() {
+            extracted_parts.push(
+                extract_pmx_part_from_bytes_with_manifest(&src_bytes, &[mi], name, &ctx).unwrap(),
+            );
+        }
+
+        // Verify exact_restore still matches source BLAKE3 byte-for-byte!
+        let exact_inputs: Vec<PmxExactRestorePartInput> = extracted_parts
+            .iter()
+            .zip(names.iter())
+            .map(|((res, mf), name)| PmxExactRestorePartInput {
+                label: (*name).to_string(),
+                part_pmx_bytes: res.pmx_bytes.clone(),
+                manifest: mf.clone(),
+            })
+            .collect();
+        let exact_res = assemble_pmx_parts_exact_restore(&exact_inputs, "ExactOut").unwrap();
+        assert_eq!(exact_res.pmx_blake3, src_blake3);
+        assert!(exact_res.verification.exact_restore_verified);
+
+        // Verify free_compose!
+        let base_doc = parse_full_pmx_bytes(&extracted_parts[0].0.pmx_bytes).unwrap();
+        let addons: Vec<PmxAssemblyInput> = extracted_parts[1..]
+            .iter()
+            .zip(names[1..].iter())
+            .map(|((res, _), name)| PmxAssemblyInput {
+                label: (*name).to_string(),
+                doc: parse_full_pmx_bytes(&res.pmx_bytes).unwrap(),
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some((*name).to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            })
+            .collect();
+
+        let free_res = assemble_pmx_parts_with_options(
+            &base_doc,
+            &HashMap::new(),
+            &addons,
+            "FreeOut",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(free_res.verification.ok);
+        let free_doc = parse_full_pmx_bytes(&free_res.pmx_bytes).unwrap();
+
+        // 1. ALL 4 Foot IK bones must exist with exact targets & links pointing to the leg bones!
+        let find_bone = |n: &str| {
+            free_doc
+                .bones
+                .iter()
+                .find(|b| b.name_jp == n)
+                .unwrap_or_else(|| panic!("Missing bone '{n}' in free_compose output"))
+        };
+        for (ik_name, expected_target, expected_links) in [
+            ("左足ＩＫ", "左足首", vec!["左ひざ", "左足"]),
+            ("左つま先ＩＫ", "左つま先", vec!["左足首"]),
+            ("右足ＩＫ", "右足首", vec!["右ひざ", "右足"]),
+            ("右つま先ＩＫ", "右つま先", vec!["右足首"]),
+        ] {
+            let b = find_bone(ik_name);
+            assert_ne!(b.flags & 0x0020, 0, "{ik_name} must retain IK flag 0x0020");
+            let ik = b.ik.as_ref().expect("IK payload must exist");
+            assert_eq!(
+                free_doc.bones[ik.target_index as usize].name_jp, expected_target,
+                "{ik_name} target mismatch"
+            );
+            let link_names: Vec<&str> = ik
+                .links
+                .iter()
+                .map(|l| free_doc.bones[l.bone_index as usize].name_jp.as_str())
+                .collect();
+            assert_eq!(link_names, expected_links, "{ik_name} links mismatch");
+        }
+        // Grant bone must remain intact with valid inherit_parent_index
+        let grant_b = find_bone("腰キャンセル");
+        assert_ne!(grant_b.flags & 0x0100, 0);
+        let grant_parent = grant_b.inherit_parent_index.unwrap();
+        assert_eq!(free_doc.bones[grant_parent as usize].name_jp, "下半身");
+
+        // 2. ZERO duplicated rigid bodies (exact count = 10, including both distinct 上半身 colliders!)
+        assert_eq!(
+            free_doc.rigid_bodies.len(),
+            src_doc.rigid_bodies.len(),
+            "free_compose must have zero duplicated kinematic or dynamic rigid bodies"
+        );
+        let dyn_count = free_doc
+            .rigid_bodies
+            .iter()
+            .filter(|rb| rb.physics_mode != PmxPhysicsMode::FollowBone)
+            .count();
+        assert_eq!(dyn_count, 6);
+
+        // 3. ZERO duplicated joints (exact count = 6, all pointing to valid deduplicated RBs!)
+        assert_eq!(
+            free_doc.joints.len(),
+            src_doc.joints.len(),
+            "free_compose must have zero duplicated joints"
+        );
+
+        // 4. Bonus: if base has a stripped IK bone (ik=None) and addon carries it WITH ik,
+        //    free_compose must restore & remap the IK payload onto the merged bone!
+        let mut stripped_base = base_doc.clone();
+        for b in &mut stripped_base.bones {
+            if b.name_jp == "左足ＩＫ" {
+                b.flags &= !0x0020;
+                b.ik = None;
+            }
+        }
+        let merged_ik_restore = assemble_pmx_parts_with_options(
+            &stripped_base,
+            &HashMap::new(),
+            &addons,
+            "RestoredIkFromAddon",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let restored_ik_doc = parse_full_pmx_bytes(&merged_ik_restore.pmx_bytes).unwrap();
+        let restored_left_ik = restored_ik_doc
+            .bones
+            .iter()
+            .find(|b| b.name_jp == "左足ＩＫ")
+            .unwrap();
+        assert_ne!(restored_left_ik.flags & 0x0020, 0);
+        let ik = restored_left_ik.ik.as_ref().unwrap();
+        assert_eq!(restored_ik_doc.bones[ik.target_index as usize].name_jp, "左足首");
+        let link_names: Vec<&str> = ik
+            .links
+            .iter()
+            .map(|l| restored_ik_doc.bones[l.bone_index as usize].name_jp.as_str())
+            .collect();
+        assert_eq!(link_names, vec!["左ひざ", "左足"]);
+
+        // 5. Bonus: base = head (NO leg/IK bones at all!) + addons including body/swim/shoes ->
+        //    free_compose must add all 4 Foot IK bones with valid remapped targets & links
+        //    AND still produce zero duplicate dynamic rigid bodies or joints!
+        let head_base = parse_full_pmx_bytes(&extracted_parts[1].0.pmx_bytes).unwrap();
+        assert!(
+            head_base.bones.iter().all(|b| b.ik.is_none()),
+            "head part should not carry Foot IK bones on its own"
+        );
+        let head_addons: Vec<PmxAssemblyInput> = [0usize, 2, 3, 4, 5]
+            .iter()
+            .map(|&idx| PmxAssemblyInput {
+                label: names[idx].to_string(),
+                doc: parse_full_pmx_bytes(&extracted_parts[idx].0.pmx_bytes).unwrap(),
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some(names[idx].to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            })
+            .collect();
+        let head_free = assemble_pmx_parts_with_options(
+            &head_base,
+            &HashMap::new(),
+            &head_addons,
+            "HeadBaseFreeOut",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(head_free.verification.ok);
+        let head_free_doc = parse_full_pmx_bytes(&head_free.pmx_bytes).unwrap();
+        assert_eq!(
+            head_free_doc.bones.iter().filter(|b| b.ik.is_some()).count(),
+            4
+        );
+        assert_eq!(head_free_doc.rigid_bodies.len(), src_doc.rigid_bodies.len());
+        assert_eq!(head_free_doc.joints.len(), src_doc.joints.len());
+    }
+
+    #[test]
+    fn real_workspace_6_slot_split_preserves_ik_and_deduplicates_physics() {
+        let candidates = [
+            r"F:\blender\Working\大凤_海滨的白日美梦\R03_Physics_P02\PMX\Beach_P02.pmx",
+            r"F:\blender\retopo_work\body_1216\安克雷奇_原头素体_胸部绑定1.3\PMX\Anchorage_Body_v1_3.pmx",
+            r"F:\blender\安克雷奇_正式版1\01_PMX\01_Body\Anchorage_Body_v1.pmx",
+        ];
+        let Some(pmx_path) = candidates.iter().map(Path::new).find(|p| p.is_file()) else {
+            return;
+        };
+
+        let orig_bytes = fs::read(pmx_path).unwrap();
+        let orig_blake3 = blake3::hash(&orig_bytes).to_hex().to_string();
+        let src_doc = parse_full_pmx_bytes(&orig_bytes).unwrap();
+        if src_doc.materials.len() < 6 {
+            return;
+        }
+
+        // Partition materials by real semantic slot rules (falling back to 6 buckets if needed)
+        // so body/head/hair/shirt/swim/accessory match real-world extraction boundaries.
+        let analyzed = crate::pmx_parts::analyze_pmx_parts_with_rules(
+            &src_doc,
+            &crate::pmx_parts::default_pmx_slot_rules(),
+        );
+        let mut slot_groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut seen_mats: HashSet<usize> = HashSet::new();
+        for cand in analyzed {
+            let mut mats: Vec<usize> = cand
+                .material_indices
+                .into_iter()
+                .filter(|&mi| mi < src_doc.materials.len() && seen_mats.insert(mi))
+                .collect();
+            mats.sort_unstable();
+            if !mats.is_empty() {
+                slot_groups.push((cand.slot_key, mats));
+            }
+        }
+        let remaining: Vec<usize> = (0..src_doc.materials.len())
+            .filter(|mi| !seen_mats.contains(mi))
+            .collect();
+        if !remaining.is_empty() {
+            slot_groups.push(("other".to_string(), remaining));
+        }
+        if slot_groups.len() < 2 {
+            slot_groups.clear();
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 6];
+            for mi in 0..src_doc.materials.len() {
+                buckets[mi % 6].push(mi);
+            }
+            for (idx, mats) in buckets.into_iter().enumerate() {
+                if !mats.is_empty() {
+                    slot_groups.push((format!("slot_{idx}"), mats));
+                }
+            }
+        }
+        // Put `body` slot first as base if present
+        if let Some(body_pos) = slot_groups
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case("body"))
+        {
+            let body_entry = slot_groups.remove(body_pos);
+            slot_groups.insert(0, body_entry);
+        }
+
+        let ctx = PmxExactRestoreSourceContext {
+            source_commit_id: "real_6part_commit".to_string(),
+            source_file_id: "real_6part_file".to_string(),
+            source_rel_path: pmx_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.pmx")
+                .to_string(),
+            source_pmx_blake3: orig_blake3.clone(),
+            unreferenced_files: Vec::new(),
+        };
+
+        let mut parts = Vec::with_capacity(slot_groups.len());
+        for (idx, (slot_key, mats)) in slot_groups.iter().enumerate() {
+            let label = format!("{slot_key}_{idx}");
+            parts.push((
+                label.clone(),
+                slot_key.clone(),
+                extract_pmx_part_from_bytes_with_manifest(&orig_bytes, mats, &label, &ctx).unwrap(),
+            ));
+        }
+
+        // 1. ExactRestore MUST still produce 100% byte-for-byte identical BLAKE3!
+        let exact_inputs: Vec<PmxExactRestorePartInput> = parts
+            .iter()
+            .map(|(label, _, (res, mf))| PmxExactRestorePartInput {
+                label: label.clone(),
+                part_pmx_bytes: res.pmx_bytes.clone(),
+                manifest: mf.clone(),
+            })
+            .collect();
+        let exact = assemble_pmx_parts_exact_restore(&exact_inputs, "RealExact").unwrap();
+        assert_eq!(exact.pmx_blake3, orig_blake3);
+        assert!(exact.verification.exact_restore_verified);
+
+        // 2. FreeCompose MUST preserve ALL source IK chains & have ZERO duplicated RBs or joints!
+        let base_doc = parse_full_pmx_bytes(&parts[0].2 .0.pmx_bytes).unwrap();
+        let addons: Vec<PmxAssemblyInput> = parts[1..]
+            .iter()
+            .map(|(label, slot_key, (res, _))| PmxAssemblyInput {
+                label: label.clone(),
+                doc: parse_full_pmx_bytes(&res.pmx_bytes).unwrap(),
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some(slot_key.clone()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            })
+            .collect();
+
+        let free = assemble_pmx_parts_with_options(
+            &base_doc,
+            &HashMap::new(),
+            &addons,
+            "RealFree",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(free.verification.ok);
+        assert!(free.verification.integrity.valid);
+        assert_eq!(free.verification.new_orphan_vertices, 0);
+
+        let free_doc = parse_full_pmx_bytes(&free.pmx_bytes).unwrap();
+
+        // Compare IK chains against source
+        let src_iks: Vec<&FullPmxBone> = src_doc
+            .bones
+            .iter()
+            .filter(|b| (b.flags & 0x0020) != 0 && b.ik.is_some())
+            .collect();
+        let free_iks: Vec<&FullPmxBone> = free_doc
+            .bones
+            .iter()
+            .filter(|b| (b.flags & 0x0020) != 0 && b.ik.is_some())
+            .collect();
+        assert_eq!(
+            free_iks.len(),
+            src_iks.len(),
+            "FreeCompose lost IK bones! source={}, free={}",
+            src_iks.len(),
+            free_iks.len()
+        );
+        for src_ik_bone in &src_iks {
+            let name = display_name(&src_ik_bone.name_jp, &src_ik_bone.name_en);
+            let free_ik_bone = free_doc
+                .bones
+                .iter()
+                .find(|b| display_name(&b.name_jp, &b.name_en) == name)
+                .unwrap_or_else(|| panic!("Missing IK bone '{name}' in FreeCompose"));
+            let s_ik = src_ik_bone.ik.as_ref().unwrap();
+            let f_ik = free_ik_bone.ik.as_ref().unwrap();
+            let s_target = display_name(
+                &src_doc.bones[s_ik.target_index as usize].name_jp,
+                &src_doc.bones[s_ik.target_index as usize].name_en,
+            );
+            let f_target = display_name(
+                &free_doc.bones[f_ik.target_index as usize].name_jp,
+                &free_doc.bones[f_ik.target_index as usize].name_en,
+            );
+            assert_eq!(f_target, s_target, "IK target mismatch for '{name}'");
+            let s_links: Vec<String> = s_ik
+                .links
+                .iter()
+                .map(|l| {
+                    display_name(
+                        &src_doc.bones[l.bone_index as usize].name_jp,
+                        &src_doc.bones[l.bone_index as usize].name_en,
+                    )
+                })
+                .collect();
+            let f_links: Vec<String> = f_ik
+                .links
+                .iter()
+                .map(|l| {
+                    display_name(
+                        &free_doc.bones[l.bone_index as usize].name_jp,
+                        &free_doc.bones[l.bone_index as usize].name_en,
+                    )
+                })
+                .collect();
+            assert_eq!(f_links, s_links, "IK links mismatch for '{name}'");
+        }
+
+        // Verify ZERO duplicated rigid bodies (no RB signature exceeds source multiplicity!)
+        let rb_sig = |doc: &FullPmxDocument, rb: &PmxRigidBody| {
+            let bname = if rb.bone_index >= 0 {
+                display_name(
+                    &doc.bones[rb.bone_index as usize].name_jp,
+                    &doc.bones[rb.bone_index as usize].name_en,
+                )
+            } else {
+                String::new()
+            };
+            (
+                display_name(&rb.name_jp, &rb.name_en),
+                bname,
+                physics_mode_to_u8(rb.physics_mode),
+                rb_shape_to_u8(rb.shape),
+            )
+        };
+        let mut src_rb_counts: HashMap<(String, String, u8, u8), usize> = HashMap::new();
+        for rb in &src_doc.rigid_bodies {
+            *src_rb_counts.entry(rb_sig(&src_doc, rb)).or_insert(0) += 1;
+        }
+        let mut free_rb_counts: HashMap<(String, String, u8, u8), usize> = HashMap::new();
+        for rb in &free_doc.rigid_bodies {
+            *free_rb_counts.entry(rb_sig(&free_doc, rb)).or_insert(0) += 1;
+        }
+        for (sig, cnt) in &free_rb_counts {
+            let src_cnt = src_rb_counts.get(sig).copied().unwrap_or(0);
+            assert!(
+                *cnt <= src_cnt,
+                "Duplicated rigid body {:?} in FreeCompose: free={cnt} > source={src_cnt}",
+                sig
+            );
+        }
+
+        // Verify ZERO duplicated joints (no joint signature exceeds source multiplicity!)
+        let joint_sig = |doc: &FullPmxDocument, j: &PmxJoint| {
+            let rb_a = if j.rigid_body_a >= 0 {
+                display_name(
+                    &doc.rigid_bodies[j.rigid_body_a as usize].name_jp,
+                    &doc.rigid_bodies[j.rigid_body_a as usize].name_en,
+                )
+            } else {
+                String::new()
+            };
+            let rb_b = if j.rigid_body_b >= 0 {
+                display_name(
+                    &doc.rigid_bodies[j.rigid_body_b as usize].name_jp,
+                    &doc.rigid_bodies[j.rigid_body_b as usize].name_en,
+                )
+            } else {
+                String::new()
+            };
+            (display_name(&j.name_jp, &j.name_en), rb_a, rb_b)
+        };
+        let mut src_joint_counts: HashMap<(String, String, String), usize> = HashMap::new();
+        for j in &src_doc.joints {
+            *src_joint_counts.entry(joint_sig(&src_doc, j)).or_insert(0) += 1;
+        }
+        let mut free_joint_counts: HashMap<(String, String, String), usize> = HashMap::new();
+        for j in &free_doc.joints {
+            *free_joint_counts.entry(joint_sig(&free_doc, j)).or_insert(0) += 1;
+        }
+        for (sig, cnt) in &free_joint_counts {
+            let src_cnt = src_joint_counts.get(sig).copied().unwrap_or(0);
+            assert!(
+                *cnt <= src_cnt,
+                "Duplicated joint {:?} in FreeCompose: free={cnt} > source={src_cnt}",
+                sig
+            );
+        }
+    }
+
+    fn make_minimal_doc(
+        bones: Vec<FullPmxBone>,
+        vert_bones: &[i32],
+        rigid_bodies: Vec<PmxRigidBody>,
+        joints: Vec<PmxJoint>,
+        morphs: Vec<FullPmxMorph>,
+        display_frames: Vec<FullPmxDisplayFrame>,
+    ) -> FullPmxDocument {
+        assert!(vert_bones.len() >= 3 && vert_bones.len() % 3 == 0);
+        let vertices: Vec<FullPmxVertex> = vert_bones
+            .iter()
+            .enumerate()
+            .map(|(i, &bi)| FullPmxVertex {
+                position: [i as f32, (i % 3) as f32, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                additional_vec4s: Vec::new(),
+                weight: PmxWeight {
+                    weight_type: PmxWeightType::Bdef1,
+                    bones: [bi, -1, -1, -1],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                    sdef_c: None,
+                    sdef_r0: None,
+                    sdef_r1: None,
+                },
+                edge_scale: 1.0,
+            })
+            .collect();
+        let indices: Vec<u32> = (0..vertices.len() as u32).collect();
+        let face_idx_count = indices.len() as i32;
+        FullPmxDocument {
+            header: PmxHeader {
+                version: 2.0,
+                encoding: PmxEncoding::Utf8,
+                additional_vec4_count: 0,
+                vertex_index_size: 2,
+                texture_index_size: 1,
+                material_index_size: 1,
+                bone_index_size: 2,
+                morph_index_size: 1,
+                rigid_body_index_size: 1,
+            },
+            extra_globals: Vec::new(),
+            model_info: PmxModelInfo {
+                name_jp: "TestDoc".to_string(),
+                name_en: "TestDoc".to_string(),
+                comment_jp: String::new(),
+                comment_en: String::new(),
+            },
+            vertices,
+            indices,
+            textures: vec!["tex/t.png".to_string()],
+            materials: vec![PmxMaterial {
+                name_jp: "Mat".to_string(),
+                name_en: "Mat".to_string(),
+                diffuse: [1.0; 4],
+                specular: [0.1; 3],
+                specular_strength: 5.0,
+                ambient: [0.5; 3],
+                draw_flags: 0x0F,
+                edge_color: [0.0, 0.0, 0.0, 1.0],
+                edge_scale: 1.0,
+                texture_index: 0,
+                sphere_texture_index: -1,
+                sphere_mode: 0,
+                toon_is_internal: true,
+                toon_index: 0,
+                memo: String::new(),
+                face_index_count: face_idx_count,
+                face_count: face_idx_count / 3,
+            }],
+            bones,
+            morphs,
+            display_frames,
+            rigid_bodies,
+            joints,
+            soft_body_count: 0,
+            has_soft_body_section: false,
+            trailing_bytes_len: 0,
+        }
+    }
+
+    #[test]
+    fn free_compose_topologically_sorts_d_bones_and_ik_within_tier() {
+        let mk_bone = |name: &str, parent: i32, layer: i32, flags: u16| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0; 3],
+            parent_index: parent,
+            layer,
+            flags,
+            tail_bone_index: None,
+            tail_offset: Some([0.0, 1.0, 0.0]),
+            inherit_parent_index: None,
+            inherit_weight: None,
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: None,
+        };
+
+        // Case 1: D-bone rig at layer=1!
+        // Base has 足..つま先 (layer=0) and 足D..足首D (layer=1) + placeholder 補助 (layer=0, no grant),
+        // WITHOUT 足ＩＫ / つま先ＩＫ. Addon imports 足ＩＫ & つま先ＩＫ at layer=1 AND upgrades 補助
+        // with inherit_parent = 足D (layer=1) + after_physics=false, PLUS an all-layer-0 stripped IK.
+        let mut base_bones = vec![
+            mk_bone("全ての親", -1, 0, 0x001E),   // 0
+            mk_bone("下半身", 0, 0, 0x001E),      // 1
+            mk_bone("左足", 1, 0, 0x001E),        // 2
+            mk_bone("左ひざ", 2, 0, 0x001E),      // 3
+            mk_bone("左足首", 3, 0, 0x001E),      // 4
+            mk_bone("左つま先", 4, 0, 0x001E),    // 5
+            mk_bone("左足D", 1, 1, 0x011E),       // 6 (layer=1, inherits 左足)
+            mk_bone("左ひざD", 6, 1, 0x011E),     // 7 (layer=1, inherits 左ひざ)
+            mk_bone("左足首D", 7, 1, 0x011E),     // 8 (layer=1, inherits 左足首)
+            mk_bone("補助", 1, 0, 0x001E),        // 9 (will be grant-upgraded to layer=1)
+            mk_bone("旧式IK", 0, 0, 0x001E),      // 10 (early-index layer=0 stripped IK placeholder)
+        ];
+        base_bones[6].inherit_parent_index = Some(2);
+        base_bones[6].inherit_weight = Some(1.0);
+        base_bones[7].inherit_parent_index = Some(3);
+        base_bones[7].inherit_weight = Some(1.0);
+        base_bones[8].inherit_parent_index = Some(4);
+        base_bones[8].inherit_weight = Some(1.0);
+
+        let base_rb = PmxRigidBody {
+            name_jp: "左足D_RB".to_string(),
+            name_en: "左足D_RB".to_string(),
+            bone_index: 6, // 左足D
+            group: 1,
+            collision_mask: 0xFFFF,
+            shape: PmxRigidBodyShape::Sphere,
+            size: [0.2; 3],
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            mass: 1.0,
+            linear_damping: 0.5,
+            angular_damping: 0.5,
+            restitution: 0.0,
+            friction: 0.5,
+            physics_mode: PmxPhysicsMode::FollowBone,
+        };
+        let base_bone_morph = FullPmxMorph {
+            name_jp: "LegShift".to_string(),
+            name_en: "LegShift".to_string(),
+            panel: 4,
+            morph_type: PmxMorphType::Bone,
+            offsets: FullPmxMorphOffsets::Bone(vec![BoneMorphOffset {
+                bone_index: 8, // 左足首D
+                translation: [0.0, 0.1, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }]),
+        };
+        let base_frame = FullPmxDisplayFrame {
+            name_jp: "脚".to_string(),
+            name_en: "Legs".to_string(),
+            special_flag: 0,
+            elements: vec![DisplayFrameElement {
+                is_morph: false,
+                index: 6, // 左足D
+            }],
+        };
+
+        let base_doc = make_minimal_doc(
+            base_bones,
+            &[6, 7, 8],
+            vec![base_rb],
+            Vec::new(),
+            vec![base_bone_morph],
+            vec![base_frame],
+        );
+
+        let mut addon_bones = vec![
+            mk_bone("全ての親", -1, 0, 0x001E),   // 0
+            mk_bone("左足", 0, 0, 0x001E),        // 1
+            mk_bone("左ひざ", 1, 0, 0x001E),      // 2
+            mk_bone("左足首", 2, 0, 0x001E),      // 3
+            mk_bone("左つま先", 3, 0, 0x001E),    // 4
+            mk_bone("左足IK親", 0, 0, 0x001E),    // 5
+            mk_bone("左足ＩＫ", 5, 1, 0x003E),    // 6 (layer=1!)
+            mk_bone("左つま先ＩＫ", 6, 1, 0x003E), // 7 (layer=1!)
+            mk_bone("左足D", 0, 1, 0x011E),       // 8
+            mk_bone("補助", 0, 1, 0x111E),        // 9 (grant upgrade: inherit 左足D + layer=1 + after_physics 0x1000!)
+            mk_bone("旧式足", 0, 0, 0x001E),      // 10 (layer=0 new link)
+            mk_bone("旧式足首", 10, 0, 0x001E),   // 11 (layer=0 new target)
+            mk_bone("旧式IK", 0, 0, 0x003E),      // 12 (layer=0 IK solving 10/11!)
+        ];
+        addon_bones[6].ik = Some(PmxBoneIk {
+            target_index: 3, // 左足首
+            loop_count: 40,
+            limit_radian: 2.0,
+            links: vec![
+                PmxIkLink { bone_index: 2, has_limits: 0, limit_min: None, limit_max: None },
+                PmxIkLink { bone_index: 1, has_limits: 0, limit_min: None, limit_max: None },
+            ],
+        });
+        addon_bones[7].ik = Some(PmxBoneIk {
+            target_index: 4, // 左つま先
+            loop_count: 3,
+            limit_radian: 4.0,
+            links: vec![PmxIkLink { bone_index: 3, has_limits: 0, limit_min: None, limit_max: None }],
+        });
+        addon_bones[9].inherit_parent_index = Some(8); // 左足D
+        addon_bones[9].inherit_weight = Some(0.5);
+        addon_bones[12].ik = Some(PmxBoneIk {
+            target_index: 11, // 旧式足首
+            loop_count: 20,
+            limit_radian: 1.0,
+            links: vec![PmxIkLink { bone_index: 10, has_limits: 0, limit_min: None, limit_max: None }],
+        });
+
+        let addon_doc = make_minimal_doc(addon_bones, &[1, 10, 11], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+        let res = assemble_pmx_parts_with_options(
+            &base_doc,
+            &HashMap::new(),
+            &[PmxAssemblyInput {
+                label: "ik_addon".to_string(),
+                doc: addon_doc,
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some("body".to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            }],
+            "TopoSorted",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.verification.ok);
+        let out = parse_full_pmx_bytes(&res.pmx_bytes).unwrap();
+
+        let idx_of = |name: &str| {
+            out.bones
+                .iter()
+                .position(|b| b.name_jp == name)
+                .unwrap_or_else(|| panic!("Missing bone {name}"))
+        };
+
+        // 1. D-bone layer=1 ordering: 足ＩＫ MUST evaluate before 足D/ひざD/足首D, and つま先ＩＫ before 足首D!
+        assert!(
+            idx_of("左足ＩＫ") < idx_of("左足D"),
+            "左足ＩＫ ({}) must precede 左足D ({}) in layer=1!",
+            idx_of("左足ＩＫ"),
+            idx_of("左足D")
+        );
+        assert!(idx_of("左足ＩＫ") < idx_of("左つま先ＩＫ"));
+        assert!(idx_of("左つま先ＩＫ") < idx_of("左足首D"));
+        assert!(idx_of("左足D") < idx_of("左ひざD"));
+        assert!(idx_of("左ひざD") < idx_of("左足首D"));
+
+        // 2. All-layer=0 stripped IK upgraded from addon: target & links MUST precede 旧式IK!
+        assert!(idx_of("旧式足") < idx_of("旧式足首"));
+        assert!(
+            idx_of("旧式足首") < idx_of("旧式IK"),
+            "旧式足首 ({}) must precede 旧式IK ({}) at layer=0!",
+            idx_of("旧式足首"),
+            idx_of("旧式IK")
+        );
+
+        // 3. Grant upgrade propagated `layer=1`, `0x1000` after-physics flag, and valid `inherit_parent_index`!
+        let helper = &out.bones[idx_of("補助")];
+        assert_eq!(helper.layer, 1);
+        assert_ne!(helper.flags & 0x1000, 0);
+        assert_eq!(helper.inherit_parent_index, Some(idx_of("左足D") as i32));
+
+        // 4. All secondary bone index tables remapped cleanly after bone reordering!
+        assert_eq!(out.vertices[0].weight.bones[0], idx_of("左足D") as i32);
+        assert_eq!(out.vertices[1].weight.bones[0], idx_of("左ひざD") as i32);
+        assert_eq!(out.vertices[2].weight.bones[0], idx_of("左足首D") as i32);
+        assert_eq!(out.rigid_bodies[0].bone_index, idx_of("左足D") as i32);
+        match &out.morphs[0].offsets {
+            FullPmxMorphOffsets::Bone(list) => {
+                assert_eq!(list[0].bone_index, idx_of("左足首D") as i32);
+            }
+            _ => panic!("expected bone morph"),
+        }
+        assert_eq!(out.display_frames[0].elements[0].index, idx_of("左足D") as i32);
+    }
+
+    #[test]
+    fn free_compose_preserves_distinct_same_named_colliders_and_colocated_guide_joints_and_dual_rbs() {
+        let mk_bone = |name: &str, parent: i32| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0; 3],
+            parent_index: parent,
+            layer: 0,
+            flags: 0x001E,
+            tail_bone_index: None,
+            tail_offset: Some([0.0, 1.0, 0.0]),
+            inherit_parent_index: None,
+            inherit_weight: None,
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: None,
+        };
+        let mk_rb = |name: &str,
+                     bone: i32,
+                     group: u8,
+                     mask: u16,
+                     mode: PmxPhysicsMode,
+                     pos: [f32; 3]| PmxRigidBody {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            bone_index: bone,
+            group,
+            collision_mask: mask,
+            shape: PmxRigidBodyShape::Capsule,
+            size: [0.4, 0.8, 0.4],
+            position: pos,
+            rotation: [0.0; 3],
+            mass: 1.0,
+            linear_damping: 0.5,
+            angular_damping: 0.5,
+            restitution: 0.0,
+            friction: 0.5,
+            physics_mode: mode,
+        };
+        let mk_joint = |name: &str, ra: i32, rb: i32, pos: [f32; 3], spring: [f32; 3]| PmxJoint {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            joint_type: 0,
+            rigid_body_a: ra,
+            rigid_body_b: rb,
+            position: pos,
+            rotation: [0.0; 3],
+            limit_move_min: [0.0; 3],
+            limit_move_max: [0.0; 3],
+            limit_rot_min: [-0.2; 3],
+            limit_rot_max: [0.2; 3],
+            spring_move: [0.0; 3],
+            spring_rot: spring,
+        };
+
+        let bones = vec![
+            mk_bone("全ての親", -1), // 0
+            mk_bone("上半身", 0),    // 1
+            mk_bone("頭", 1),        // 2
+            mk_bone("BH0_0", 2),     // 3
+            mk_bone("左胸", 1),      // 4
+        ];
+
+        // Base has:
+        // - RB 0: "上半身" collider at [0, 12, 0]
+        // - RB 1: "頭" collider at [0, 15, 0]
+        // - RB 2: "BH0_0" hair dynamic RB at [0, 14, 1]
+        // - RB 3: "左胸" chest dynamic RB (group=1, mask=0xFFFD) at [0.8, 11.5, -0.7]
+        // - Joint 0: "BH0_0" between (頭, BH0_0) at [0, 14, 1]
+        let base_doc = make_minimal_doc(
+            bones.clone(),
+            &[1, 2, 4],
+            vec![
+                mk_rb("上半身", 1, 1, 0xFFFF, PmxPhysicsMode::FollowBone, [0.0, 12.0, 0.0]),
+                mk_rb("頭", 2, 1, 0xFFFF, PmxPhysicsMode::FollowBone, [0.0, 15.0, 0.0]),
+                mk_rb("BH0_0", 3, 2, 0xFFFF, PmxPhysicsMode::Dynamic, [0.0, 14.0, 1.0]),
+                mk_rb("左胸", 4, 1, 0xFFFD, PmxPhysicsMode::Dynamic, [0.8, 11.5, -0.7]),
+            ],
+            vec![mk_joint("BH0_0", 1, 2, [0.0, 14.0, 1.0], [10.0; 3])],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // Addon brings:
+        // - RB 0: "上半身" collider at DIFFERENT pos [0, 9.5, -0.8] (must NOT be swallowed onto [0, 12, 0]!)
+        // - RB 1: "頭" exact dup -> deduplicated
+        // - RB 2: "BH0_0" exact dup -> deduplicated
+        // - RB 3: "左胸" exact dup (group=1, mask=0xFFFD) -> deduplicated
+        // - RB 4: "左胸_内芯" co-located dual RB (group=2, mask=0xFFFE) -> MUST be preserved!
+        // - RB 5: "左胸" co-located SAME-NAME dual RB with DIFFERENT group/mask (group=2, mask=0xFFFE) -> MUST be preserved!
+        // - Joint 0: "BH0_0" exact dup -> deduplicated
+        // - Joint 1: "guideBH0_0" co-located at SAME [0, 14, 1] on SAME (頭, BH0_0) -> MUST be preserved!
+        // - Joint 2: "CoatAnchor" anchored to addon's NEW "上半身" collider (RB 0) & "左胸_内芯" (RB 4)
+        // - Joint 3: "OrphanWorldJoint" with -1 endpoint -> skipped WITH warning!
+        let addon_doc = make_minimal_doc(
+            bones,
+            &[1, 3, 4],
+            vec![
+                mk_rb("上半身", 1, 1, 0xFFFF, PmxPhysicsMode::FollowBone, [0.0, 9.5, -0.8]),
+                mk_rb("頭", 2, 1, 0xFFFF, PmxPhysicsMode::FollowBone, [0.0, 15.0, 0.0]),
+                mk_rb("BH0_0", 3, 2, 0xFFFF, PmxPhysicsMode::Dynamic, [0.0, 14.0, 1.0]),
+                mk_rb("左胸", 4, 1, 0xFFFD, PmxPhysicsMode::Dynamic, [0.8, 11.5, -0.7]),
+                mk_rb("左胸_内芯", 4, 2, 0xFFFE, PmxPhysicsMode::Dynamic, [0.8, 11.5, -0.7]),
+                mk_rb("左胸", 4, 2, 0xFFFE, PmxPhysicsMode::Dynamic, [0.8, 11.5, -0.7]),
+            ],
+            vec![
+                mk_joint("BH0_0", 1, 2, [0.0, 14.0, 1.0], [10.0; 3]),
+                mk_joint("guideBH0_0", 1, 2, [0.0, 14.0, 1.0], [50.0; 3]),
+                mk_joint("CoatAnchor", 0, 4, [0.0, 9.5, -0.8], [5.0; 3]),
+                mk_joint("OrphanWorldJoint", -1, 2, [0.0, 14.0, 1.0], [1.0; 3]),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let res = assemble_pmx_parts_with_options(
+            &base_doc,
+            &HashMap::new(),
+            &[PmxAssemblyInput {
+                label: "coat_hair".to_string(),
+                doc: addon_doc,
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some("outfit".to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            }],
+            "DistinctCollidersAndGuides",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.verification.ok);
+        let out = parse_full_pmx_bytes(&res.pmx_bytes).unwrap();
+
+        // 1. Both distinct "上半身" colliders preserved (4 base + 3 new = 7 total RBs)!
+        let torso_rbs: Vec<&PmxRigidBody> = out
+            .rigid_bodies
+            .iter()
+            .filter(|r| r.name_jp == "上半身")
+            .collect();
+        assert_eq!(torso_rbs.len(), 2, "Distinct same-named 上半身 colliders must both survive!");
+        assert!(vec3_approx_eq(torso_rbs[0].position, [0.0, 12.0, 0.0], 1e-4));
+        assert!(vec3_approx_eq(torso_rbs[1].position, [0.0, 9.5, -0.8], 1e-4));
+
+        // 2. Dual-RB chest rig preserved (1 original group=1 + "左胸_内芯" + "左胸" group=2 = 3 chest RBs)!
+        let chest_rbs: Vec<&PmxRigidBody> = out
+            .rigid_bodies
+            .iter()
+            .filter(|r| r.name_jp == "左胸" || r.name_jp == "左胸_内芯")
+            .collect();
+        assert_eq!(chest_rbs.len(), 3, "Co-located dual chest RBs must not collapse!");
+        assert_eq!(out.rigid_bodies.len(), 7);
+
+        // 3. Co-located `(BH0_0, guideBH0_0)` guide-joint pair preserved + CoatAnchor anchored to NEW collider!
+        assert_eq!(out.joints.len(), 3, "Expected BH0_0 + guideBH0_0 + CoatAnchor");
+        assert!(out.joints.iter().any(|j| j.name_jp == "BH0_0"));
+        assert!(out.joints.iter().any(|j| j.name_jp == "guideBH0_0"));
+        let coat_j = out.joints.iter().find(|j| j.name_jp == "CoatAnchor").unwrap();
+        assert!(vec3_approx_eq(
+            out.rigid_bodies[coat_j.rigid_body_a as usize].position,
+            [0.0, 9.5, -0.8],
+            1e-4
+        ));
+
+        // 4. Invalid `-1` addon joint emitted a clear warning!
+        assert!(
+            res.verification
+                .warnings
+                .iter()
+                .any(|w| w.contains("OrphanWorldJoint")),
+            "Expected warning for skipped -1 joint, got {:?}",
+            res.verification.warnings
+        );
+    }
+
+    #[test]
+    fn free_compose_deduplicates_impulse_morph_offsets_on_shared_rigid_body() {
+        let mk_bone = |name: &str, parent: i32| FullPmxBone {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            position: [0.0; 3],
+            parent_index: parent,
+            layer: 0,
+            flags: 0x001E,
+            tail_bone_index: None,
+            tail_offset: Some([0.0, 1.0, 0.0]),
+            inherit_parent_index: None,
+            inherit_weight: None,
+            fixed_axis: None,
+            local_x: None,
+            local_z: None,
+            external_parent_key: None,
+            ik: None,
+        };
+        let mk_rb = |name: &str, bone: i32, pos: [f32; 3]| PmxRigidBody {
+            name_jp: name.to_string(),
+            name_en: name.to_string(),
+            bone_index: bone,
+            group: 1,
+            collision_mask: 0xFFFF,
+            shape: PmxRigidBodyShape::Sphere,
+            size: [0.3; 3],
+            position: pos,
+            rotation: [0.0; 3],
+            mass: 1.0,
+            linear_damping: 0.5,
+            angular_damping: 0.5,
+            restitution: 0.0,
+            friction: 0.5,
+            physics_mode: PmxPhysicsMode::Dynamic,
+        };
+        let bones = vec![
+            mk_bone("全ての親", -1),
+            mk_bone("左胸", 0),
+            mk_bone("服物理", 0),
+        ];
+
+        let base_doc = make_minimal_doc(
+            bones.clone(),
+            &[1, 1, 1],
+            vec![mk_rb("左胸", 1, [0.8, 11.5, -0.7])],
+            Vec::new(),
+            vec![FullPmxMorph {
+                name_jp: "WindBurst".to_string(),
+                name_en: "WindBurst".to_string(),
+                panel: 4,
+                morph_type: PmxMorphType::Impulse,
+                offsets: FullPmxMorphOffsets::Impulse(vec![ImpulseMorphOffset {
+                    rigid_body_index: 0,
+                    is_local: 0,
+                    velocity: [0.0, 0.0, 5.0],
+                    torque: [0.0; 3],
+                }]),
+            }],
+            Vec::new(),
+        );
+
+        let addon_doc = make_minimal_doc(
+            bones,
+            &[1, 2, 2],
+            vec![
+                mk_rb("左胸", 1, [0.8, 11.5, -0.7]),   // shared -> deduplicates to RB 0
+                mk_rb("服物理", 2, [0.0, 9.5, 0.5]),   // new -> RB 1
+            ],
+            Vec::new(),
+            vec![FullPmxMorph {
+                name_jp: "WindBurst".to_string(),
+                name_en: "WindBurst".to_string(),
+                panel: 4,
+                morph_type: PmxMorphType::Impulse,
+                offsets: FullPmxMorphOffsets::Impulse(vec![
+                    ImpulseMorphOffset {
+                        rigid_body_index: 0, // duplicate (0, is_local=0) -> dedup!
+                        is_local: 0,
+                        velocity: [0.0, 0.0, 5.0],
+                        torque: [0.0; 3],
+                    },
+                    ImpulseMorphOffset {
+                        rigid_body_index: 0, // distinct is_local=1 -> keep!
+                        is_local: 1,
+                        velocity: [1.0, 0.0, 0.0],
+                        torque: [0.0; 3],
+                    },
+                    ImpulseMorphOffset {
+                        rigid_body_index: 1, // distinct RB -> keep!
+                        is_local: 0,
+                        velocity: [0.0, 0.0, 3.0],
+                        torque: [0.0; 3],
+                    },
+                ]),
+            }],
+            Vec::new(),
+        );
+
+        let res = assemble_pmx_parts_with_options(
+            &base_doc,
+            &HashMap::new(),
+            &[PmxAssemblyInput {
+                label: "shirt".to_string(),
+                doc: addon_doc,
+                texture_hashes: HashMap::new(),
+                strip_base_materials: Vec::new(),
+                slot_key: Some("shirt".to_string()),
+                part_pmx_blake3: None,
+                exact_restore_manifest: None,
+            }],
+            "ImpulseDedup",
+            &PmxAssemblyOptions {
+                mode: PmxAssemblyMode::FreeCompose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.verification.ok);
+        let out = parse_full_pmx_bytes(&res.pmx_bytes).unwrap();
+        assert_eq!(out.rigid_bodies.len(), 2);
+        match &out.morphs[0].offsets {
+            FullPmxMorphOffsets::Impulse(list) => {
+                assert_eq!(list.len(), 3, "Duplicate (rb=0, is_local=0) impulse offset must be deduplicated!");
+                assert_eq!((list[0].rigid_body_index, list[0].is_local), (0, 0));
+                assert_eq!((list[1].rigid_body_index, list[1].is_local), (0, 1));
+                assert_eq!((list[2].rigid_body_index, list[2].is_local), (1, 0));
+            }
+            _ => panic!("expected impulse morph"),
+        }
     }
 }

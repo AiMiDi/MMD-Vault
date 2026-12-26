@@ -392,6 +392,7 @@ export function App() {
   const [sortKey, setSortKey] = useState<SortKey>('gallery');
   const [coverChoices, setCoverChoices] = useState(loadCoverChoices);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const detailRequest = useRef(0);
   const [cardSize, setCardSize] = useState<CardSizeKey>('medium');
 
@@ -929,12 +930,14 @@ export function App() {
   const handleLibraryScopeChange = useCallback(
     (nextScope: LibraryScopeKey) => {
       if (nextScope === 'references') {
+        setInspectorExpanded(false);
         setActiveView('references');
         return;
       }
       setLibraryScope(nextScope);
       setNavSelection({ type: 'all' });
       setInspectorOpen(false);
+      setInspectorExpanded(false);
     },
     [],
   );
@@ -1062,6 +1065,7 @@ export function App() {
     if (!visibleVariants.some(v => v.id === selectedVariantId)) {
       setSelectedVariantId(visibleVariants[0]?.id ?? null);
       setInspectorOpen(false);
+      setInspectorExpanded(false);
     }
   }, [activeView, visibleVariants, selectedVariantId]);
 
@@ -3066,6 +3070,8 @@ export function App() {
       setVariantDetail(null);
       setAssetGraph(null);
       setSelectedVariantId(null);
+      setInspectorOpen(false);
+      setInspectorExpanded(false);
       setNavSelection({ type: 'all' });
       await loadLibraryAndSettings(false);
     },
@@ -4487,6 +4493,7 @@ export function App() {
           if (view === 'media' && activeView === 'library' && inspectorOpen && selectedVariant?.fileCounts.vmd) {
             setSelectedMediaAssetId(activeAssetId || selectedVariant.id);
           }
+          setInspectorExpanded(false);
           setActiveView(view);
         }}
         workspacePendingCount={workspacePendingCount}
@@ -4511,7 +4518,7 @@ export function App() {
       />
 
       {/* 2+3+4. Main Studio Workspace (资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
-      <main className="flex-1 min-h-0 flex overflow-hidden">
+      <main className="relative flex-1 min-h-0 flex overflow-hidden">
         {activeView === 'references' ? (
           <ReferenceGalleryView
             key={dataSource}
@@ -4728,7 +4735,12 @@ export function App() {
             />
 
             {inspectorOpen && selectedVariant && <VersionInspector
-              onClose={() => setInspectorOpen(false)}
+              isExpanded={inspectorExpanded}
+              onToggleExpand={() => setInspectorExpanded((prev) => !prev)}
+              onClose={() => {
+                setInspectorOpen(false);
+                setInspectorExpanded(false);
+              }}
               coverChoice={coverChoices[selectedVariant.id]}
               onChooseCover={(choice) => {
                 const next = { ...coverChoices };
