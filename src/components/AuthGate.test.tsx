@@ -158,4 +158,33 @@ describe('AuthGate & AccountSecurityModal', () => {
     fireEvent.click(screen.getByTestId('auth-logout-btn'));
     await waitFor(() => expect(onLogout).toHaveBeenCalledTimes(1));
   });
+
+  it('renders desktop NAS escape-hatch actions and CF_ACCESS_REQUIRED guidance on AuthGate', () => {
+    const onOpenSettings = vi.fn();
+    const onSwitchToLocal = vi.fn();
+
+    render(
+      <AuthGate
+        status={baseStatus}
+        desktopNasMode
+        cfAccessBlocked
+        remoteUrl="https://nas.example.com"
+        onOpenSettings={onOpenSettings}
+        onSwitchToLocal={onSwitchToLocal}
+        onSetup={vi.fn()}
+        onLogin={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('auth-cf-access-alert')).toHaveTextContent('CF_ACCESS_REQUIRED');
+    expect(screen.getByTestId('auth-desktop-escape-hatch')).toHaveTextContent(
+      'https://nas.example.com',
+    );
+
+    fireEvent.click(screen.getByTestId('auth-open-settings-btn'));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('auth-switch-local-btn'));
+    expect(onSwitchToLocal).toHaveBeenCalledTimes(1);
+  });
 });

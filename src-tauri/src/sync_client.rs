@@ -88,10 +88,11 @@ impl RemoteAuthHeaders {
         cf_secret_override: Option<&str>,
     ) -> Result<Self, ApiError> {
         let settings = state.get_settings()?;
-        let (_, _, mirror_cf_id, mirror_cf_secret) =
+        let (_, mirror_token, mirror_cf_id, mirror_cf_secret) =
             crate::v2_mirror::load_mirror_remote_auth(state);
         let api_token = clean_opt(api_token_override)
-            .or_else(|| clean_opt(Some(&settings.remote_api_token)));
+            .or_else(|| clean_opt(Some(&settings.remote_api_token)))
+            .or(mirror_token);
         let cf_access_client_id = clean_opt(cf_id_override)
             .or_else(|| {
                 settings
@@ -188,6 +189,82 @@ fn apply_auth(req: reqwest::RequestBuilder, auth: &RemoteAuthHeaders) -> reqwest
     apply_remote_auth(req, auth)
 }
 
+/// Truncates arbitrary bytes to a safe byte boundary before UTF-8 lossy decoding,
+/// avoiding decoding multi-megabyte binary payloads just to inspect a short preview.
+pub(crate) fn preview_utf8(bytes: &[u8], max_bytes: usize) -> String {
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+/// Returns true when a URL belongs to Cloudflare Access login/intercept infrastructure.
+pub(crate) fn is_cf_access_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("cloudflareaccess.com")
+        || lower.contains("/cdn-cgi/access/login")
+        || lower.contains("/cdn-cgi/access/")
+}
+
+/// Detects when an upstream HTTP response was intercepted by Cloudflare Access
+/// (redirected to `*.cloudflareaccess.com` / `/cdn-cgi/access/login`, or returned
+/// an HTML login page where a JSON API response was expected).
+pub fn detect_cloudflare_access_block(
+    status: u16,
+    content_type: &str,
+    final_url: &str,
+    body_preview: &str,
+) -> Option<String> {
+    let ct = content_type.to_ascii_lowercase();
+    let body = body_preview.to_ascii_lowercase();
+    let trimmed_body = body.trim_start();
+
+    let url_is_cf_access = is_cf_access_url(final_url);
+
+    let looks_like_html = ct.contains("text/html")
+        || ct.contains("application/xhtml+xml")
+        || trimmed_body.starts_with("<!doctype html")
+        || trimmed_body.starts_with("<html");
+
+    let body_has_cf_marker = body.contains("cloudflareaccess.com")
+        || body.contains("cdn-cgi/access")
+        || body.contains("cloudflare access")
+        || body.contains("cf-access-");
+
+    let cf_specific_login = looks_like_html
+        && (body.contains("one-time pin")
+            || body.contains("zero trust")
+            || body.contains("access login")
+            || body.contains("sign in to access"));
+
+    if url_is_cf_access || (looks_like_html && body_has_cf_marker) || cf_specific_login {
+        return Some(format!(
+            "检测到远端请求被 Cloudflare Access 登录页拦截 (HTTP {status})。请在连接/镜像设置中配置 Service Token 的 CF-Access-Client-Id 与 CF-Access-Client-Secret，或在 Cloudflare Zero Trust 控制台为 /api/* 与 /mcp 路径配置 Bypass / Service Auth 策略。"
+        ));
+    }
+
+    let generic_html_login = looks_like_html
+        && matches!(status, 200 | 302 | 303 | 401 | 403)
+        && body.contains("<form")
+        && (body.contains("sign in")
+            || body.contains("login")
+            || body.contains("type=\"password\"")
+            || body.contains("email address"));
+
+    if generic_html_login {
+        return Some(format!(
+            "检测到远端接口返回了 HTML 登录页面 (HTTP {status}) 而非 API 响应。若前方部署了 Cloudflare Access，请配置 CF-Access-Client-Id 与 CF-Access-Client-Secret 或为 /api/* 与 /mcp 配置 Bypass；若为其他反向代理鉴权，请检查代理规则。"
+        ));
+    }
+    None
+}
+
+fn response_content_type(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
 /// Tests connectivity and optional API token auth against a remote NAS vault-server.
 pub async fn test_nas_connection(
     state: Arc<AppState>,
@@ -229,14 +306,34 @@ pub async fn test_nas_connection(
             });
         }
     };
-    if !health_resp.status().is_success() {
+    let health_status = health_resp.status().as_u16();
+    let health_ct = response_content_type(&health_resp);
+    let health_url = health_resp.url().to_string();
+    if !health_resp.status().is_success()
+        || health_ct.to_ascii_lowercase().contains("text/html")
+        || is_cf_access_url(&health_url)
+    {
+        let preview = health_resp
+            .bytes()
+            .await
+            .map(|b| preview_utf8(&b, 4096))
+            .unwrap_or_default();
+        if let Some(cf_msg) =
+            detect_cloudflare_access_block(health_status, &health_ct, &health_url, &preview)
+        {
+            return Ok(SyncTestResponse {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                remote_stats: None,
+                error: Some(cf_msg),
+            });
+        }
         return Ok(SyncTestResponse {
             ok: false,
             latency_ms: started.elapsed().as_millis() as u64,
             remote_stats: None,
             error: Some(format!(
-                "NAS 健康检查失败 (HTTP {})",
-                health_resp.status().as_u16()
+                "NAS 健康检查失败 (HTTP {health_status})"
             )),
         });
     }
@@ -261,13 +358,33 @@ pub async fn test_nas_connection(
     };
 
     let latency_ms = started.elapsed().as_millis() as u64;
+    let lib_status = lib_resp.status().as_u16();
+    let lib_ct = response_content_type(&lib_resp);
+    let lib_url = lib_resp.url().to_string();
 
-    if !lib_resp.status().is_success() {
-        let code = lib_resp.status().as_u16();
-        let detail = if code == 401 {
+    if !lib_resp.status().is_success()
+        || lib_ct.to_ascii_lowercase().contains("text/html")
+        || is_cf_access_url(&lib_url)
+    {
+        let preview = lib_resp
+            .bytes()
+            .await
+            .map(|b| preview_utf8(&b, 4096))
+            .unwrap_or_default();
+        if let Some(cf_msg) =
+            detect_cloudflare_access_block(lib_status, &lib_ct, &lib_url, &preview)
+        {
+            return Ok(SyncTestResponse {
+                ok: false,
+                latency_ms,
+                remote_stats: None,
+                error: Some(cf_msg),
+            });
+        }
+        let detail = if lib_status == 401 {
             "API 令牌验证失败 (HTTP 401)，请检查访问令牌。".to_string()
         } else {
-            format!("NAS 接口返回错误 (HTTP {code})")
+            format!("NAS 接口返回错误 (HTTP {lib_status})")
         };
         return Ok(SyncTestResponse {
             ok: false,
@@ -442,6 +559,7 @@ async fn upload_items_concurrently(
     job_id: Option<String>,
     telemetry: &mut PushTelemetry,
     placeholder_ctx: Option<&mut PlaceholderProgressCtx>,
+    transfer_task_id: Option<&str>,
 ) -> Result<(u64, u64, bool), ApiError> {
     if items.is_empty() {
         return Ok((0, 0, false));
@@ -594,6 +712,27 @@ async fn upload_items_concurrently(
                 telemetry.current_item = label;
                 let elapsed = upload_started.elapsed().as_secs_f64().max(0.001);
                 telemetry.speed_bytes_per_sec = (telemetry.uploaded_bytes as f64 / elapsed) as u64;
+                if let Some(tid) = transfer_task_id {
+                    state.transfers.record_task_upload_bytes(tid, bytes_done);
+                    let item_prog = if telemetry.total_items > 0 {
+                        (telemetry.uploaded_items as f64 / telemetry.total_items as f64).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    state.transfers.update_task(
+                        tid,
+                        Some("uploading"),
+                        Some(&format!(
+                            "上传中 {}/{} 项 · {}",
+                            telemetry.uploaded_items, telemetry.total_items, telemetry.current_item
+                        )),
+                        Some(0.08 + 0.84 * item_prog),
+                        None,
+                        None,
+                        Some(telemetry.uploaded_items),
+                        Some(Some(telemetry.total_items)),
+                    );
+                }
 
                 let frac = if telemetry.total_items > 0 {
                     telemetry.uploaded_items as f64 / telemetry.total_items as f64
@@ -677,6 +816,45 @@ async fn execute_push_version_to_nas(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))??;
 
+    let tid = format!("nas-push-{}", uuid::Uuid::new_v4());
+    let title = format!("推送版本 {} → NAS", bundle.version.version_label);
+    state.transfers.start_task(
+        &tid,
+        "nas_push",
+        title,
+        "upload",
+        None,
+        Some(bundle.files.len() as u64),
+        job_id.clone(),
+        job_id.is_some(),
+    );
+    let res = execute_push_version_to_nas_inner(state.clone(), bundle, base_url, auth, job_id, &tid).await;
+    match &res {
+        Ok(r) => state.transfers.finish_task(
+            &tid,
+            "succeeded",
+            format!("已推送 {} 项（跳过 {} 项）", r.uploaded_blobs, r.skipped_blobs),
+        ),
+        Err(e) => {
+            let st = if e.message.contains("取消") || e.message == "CANCELLED" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            state.transfers.finish_task(&tid, st, &e.message);
+        }
+    }
+    res
+}
+
+async fn execute_push_version_to_nas_inner(
+    state: Arc<AppState>,
+    bundle: VersionBundleResponse,
+    base_url: String,
+    auth: RemoteAuthHeaders,
+    job_id: Option<String>,
+    transfer_task_id: &str,
+) -> Result<SyncPushResponse, ApiError> {
     let client = build_http_client()?;
     let supports_chunked_write =
         probe_remote_supports_chunked_write(&client, &base_url, &auth).await;
@@ -969,6 +1147,7 @@ async fn execute_push_version_to_nas(
             job_id.clone(),
             &mut telemetry,
             placeholder_ctx.as_mut(),
+            Some(transfer_task_id),
         )
         .await?;
 
@@ -1177,6 +1356,7 @@ async fn execute_push_version_to_nas(
         job_id.clone(),
         &mut telemetry,
         None,
+        Some(transfer_task_id),
     )
     .await?;
 
@@ -1417,37 +1597,107 @@ pub async fn pull_version_from_nas(
 
     let skipped_blobs = local_check.existing.len() as u64;
     let mut downloaded_blobs: u64 = 0;
+    let pull_tid = format!("nas-pull-{}", uuid::Uuid::new_v4());
+    let total_missing = local_check.missing.len() as u64;
+    struct PullTaskGuard {
+        transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
+        id: String,
+        active: bool,
+    }
+    impl Drop for PullTaskGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.transfers.finish_task(&self.id, "failed", "从 NAS 拉取中断或失败");
+            }
+        }
+    }
+    state.transfers.start_task(
+        &pull_tid,
+        "nas_pull",
+        format!("从 NAS 拉取版本 {}", bundle.version.version_label),
+        "download",
+        None,
+        Some(total_missing),
+        None,
+        false,
+    );
+    let mut pull_guard = PullTaskGuard {
+        transfers: Arc::clone(&state.transfers),
+        id: pull_tid.clone(),
+        active: true,
+    };
 
     // Step 3: Download ONLY missing blobs and verify BLAKE3 integrity locally
     for missing_hash in local_check.missing {
-        let blob_resp = apply_auth(
+        let blob_resp = match apply_auth(
             client.get(format!("{base_url}/api/blobs/{missing_hash}")),
             &auth,
         )
         .send()
         .await
-        .map_err(|e| ApiError::internal(format!("Failed downloading blob {missing_hash}: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Failed downloading blob {missing_hash}: {e}");
+                state.transfers.finish_task(&pull_tid, "failed", &msg);
+                pull_guard.active = false;
+                return Err(ApiError::internal(msg));
+            }
+        };
 
         if !blob_resp.status().is_success() {
             let code = blob_resp.status().as_u16();
-            return Err(ApiError::internal(format!(
-                "NAS GET /api/blobs/{missing_hash} failed (HTTP {code})"
-            )));
+            let msg = format!("NAS GET /api/blobs/{missing_hash} failed (HTTP {code})");
+            state.transfers.finish_task(&pull_tid, "failed", &msg);
+            pull_guard.active = false;
+            return Err(ApiError::internal(msg));
         }
 
-        let bytes = blob_resp
-            .bytes()
-            .await
-            .map_err(|e| ApiError::internal(format!("Failed reading blob {missing_hash}: {e}")))?;
+        let bytes = match blob_resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("Failed reading blob {missing_hash}: {e}");
+                state.transfers.finish_task(&pull_tid, "failed", &msg);
+                pull_guard.active = false;
+                return Err(ApiError::internal(msg));
+            }
+        };
+        state.transfers.record_task_download_bytes(&pull_tid, bytes.len() as u64);
 
         let st_put = Arc::clone(&state);
         let h_put = missing_hash.clone();
-        tokio::task::spawn_blocking(move || st_put.put_verified_blob(&h_put, &bytes))
+        if let Err(e) = tokio::task::spawn_blocking(move || st_put.put_verified_blob(&h_put, &bytes))
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))??;
+            .map_err(|e| ApiError::internal(e.to_string()))
+            .and_then(|r| r)
+        {
+            state.transfers.finish_task(&pull_tid, "failed", &e.message);
+            pull_guard.active = false;
+            return Err(e);
+        }
 
         downloaded_blobs += 1;
+        state.transfers.update_task(
+            &pull_tid,
+            Some("downloading"),
+            Some(&format!("下载对象 {downloaded_blobs}/{total_missing}")),
+            Some(if total_missing > 0 {
+                downloaded_blobs as f64 / total_missing as f64
+            } else {
+                1.0
+            }),
+            None,
+            None,
+            Some(downloaded_blobs),
+            Some(Some(total_missing)),
+        );
     }
+    pull_guard.active = false;
+    state.transfers.finish_task(
+        &pull_tid,
+        "succeeded",
+        format!("已拉取 {downloaded_blobs} 个对象（跳过 {skipped_blobs} 个）"),
+    );
 
     // Step 4: Record synced version idempotently in local SQLite DB
     let blend_hashes: Vec<String> = bundle
@@ -2060,6 +2310,50 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
     let mut downloaded_chunks: u64 = 0;
     let mut downloaded_blobs: u64 = 0;
     let mut downloaded_bytes: u64 = 0;
+    let hydrate_total_items = (missing_chunks.len() + missing_blobs.len()) as u64;
+    let hydrate_total_bytes: u64 = missing_chunks
+        .iter()
+        .map(|h| chunk_sizes.get(h).copied().unwrap_or(0))
+        .sum::<u64>()
+        + missing_blobs
+            .iter()
+            .map(|h| blob_sizes.get(h).copied().unwrap_or(0))
+            .sum::<u64>();
+    let hydrate_tid = format!("hydrate-{cid}-{}", uuid::Uuid::new_v4());
+    struct HydrateTaskGuard {
+        transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
+        id: String,
+        active: bool,
+    }
+    impl Drop for HydrateTaskGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.transfers.finish_task(&self.id, "failed", "按需拉取中断或失败");
+            }
+        }
+    }
+    let mut hydrate_guard = HydrateTaskGuard {
+        transfers: Arc::clone(&state.transfers),
+        id: hydrate_tid.clone(),
+        active: false,
+    };
+    if hydrate_total_items > 0 {
+        state.transfers.start_task(
+            &hydrate_tid,
+            "mirror_hydrate",
+            format!("按需拉取提交 {}", &cid[..cid.len().min(8)]),
+            "download",
+            if hydrate_total_bytes > 0 {
+                Some(hydrate_total_bytes)
+            } else {
+                None
+            },
+            Some(hydrate_total_items),
+            None,
+            false,
+        );
+        hydrate_guard.active = true;
+    }
 
     if !missing_chunks.is_empty() {
         let mut js: JoinSet<Result<u64, ApiError>> = JoinSet::new();
@@ -2073,6 +2367,7 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
             let task_auth = auth_owned.clone();
             let st_put = Arc::clone(state);
             let raw_hint = chunk_sizes.get(&ch).copied().unwrap_or(0);
+            let hydrate_tid_c = hydrate_tid.clone();
             js.spawn(async move {
                 let _permit = permit;
                 let resp = apply_auth(
@@ -2092,6 +2387,7 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
                     .bytes()
                     .await
                     .map_err(|e| ApiError::internal(format!("Read chunk {ch} failed: {e}")))?;
+                st_put.transfers.record_task_download_bytes(&hydrate_tid_c, bytes.len() as u64);
                 let sz = if raw_hint > 0 { raw_hint } else { bytes.len() as u64 };
                 let ch_clone = ch.clone();
                 tokio::task::spawn_blocking(move || {
@@ -2130,6 +2426,7 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
             let st_put = Arc::clone(state);
             let raw_hint = blob_sizes.get(&bh).copied().unwrap_or(0);
             let stg_dir = staging_dir.clone();
+            let hydrate_tid_b = hydrate_tid.clone();
             js.spawn(async move {
                 let _permit = permit;
                 let mut resp = apply_auth(
@@ -2183,7 +2480,9 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
                 loop {
                     match resp.chunk().await {
                         Ok(Some(chunk)) => {
-                            downloaded_len = downloaded_len.saturating_add(chunk.len() as u64);
+                            let clen = chunk.len() as u64;
+                            downloaded_len = downloaded_len.saturating_add(clen);
+                            st_put.transfers.record_task_download_bytes(&hydrate_tid_b, clen);
                             if !chunk.is_empty() && tx.send(chunk).await.is_err() {
                                 break;
                             }
@@ -2268,6 +2567,15 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    if hydrate_guard.active {
+        hydrate_guard.active = false;
+        state.transfers.finish_task(
+            &hydrate_tid,
+            "succeeded",
+            format!("已拉取 {downloaded_chunks} 块 / {downloaded_blobs} 文件"),
+        );
+    }
 
     Ok(HydrateCommitResult {
         commit_id: promoted.id,

@@ -9,7 +9,13 @@ import {
   isImageSkillFile,
   normalizeMirrorUploadMode,
 } from '../api/collabApi';
-import { ApiHttpError } from '../api/vaultApi';
+import {
+  ApiHttpError,
+  getLocalDesktopApiBaseUrl,
+  setActiveDataSource,
+  setRemoteSourceConfig,
+  vaultApi,
+} from '../api/vaultApi';
 import type {
   EdgeMirrorConfig,
   EdgeMirrorStatus,
@@ -47,6 +53,8 @@ vi.mock('../api/collabApi', async () => {
       evictMirrorCache: vi.fn(),
       getClientReleases: vi.fn(),
       runNasSpeedtest: vi.fn(),
+      detectLocalSoftwarePaths: vi.fn(),
+      getLiveTransferStatus: vi.fn(),
       listMcpTools: vi.fn(),
     },
   };
@@ -686,5 +694,282 @@ describe('SkillsCollabView', () => {
 
     await user.click(screen.getByTestId('speedtest-apply-recommended-btn'));
     expect(screen.getByTestId('speedtest-apply-recommended-btn')).toHaveTextContent('已使用推荐模式');
+  });
+
+  it('pins desktop Tauri mirror API calls to 127.0.0.1:17420 even when dataSource === nas and routes non-mirror calls via remote-proxy', async () => {
+    const actualCollab = await vi.importActual<typeof import('../api/collabApi')>('../api/collabApi');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v2/mirror/config')) {
+        return new Response(JSON.stringify(SAMPLE_MIRROR_CONFIG), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v2/mirror/status')) {
+        return new Response(JSON.stringify(SAMPLE_MIRROR_STATUS), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ placeholders: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    window.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue({}) };
+    setRemoteSourceConfig('https://remote-nas.example.com', 'tok-123', 'cf-id', 'cf-sec');
+    setActiveDataSource('nas');
+
+    try {
+      expect(getLocalDesktopApiBaseUrl()).toBe('http://127.0.0.1:17420');
+      await actualCollab.collabApi.getMirrorConfig();
+      await actualCollab.collabApi.getMirrorStatus();
+      await actualCollab.collabApi.listPlaceholders();
+
+      const urls = fetchSpy.mock.calls.map((c) => String(c[0]));
+      expect(urls[0]).toBe('http://127.0.0.1:17420/api/v2/mirror/config');
+      expect(urls[1]).toBe('http://127.0.0.1:17420/api/v2/mirror/status');
+      expect(urls[2]).toBe('http://127.0.0.1:17420/api/v2/remote-proxy/api/v2/sync/placeholders');
+      expect(actualCollab.getCollabBaseOrigin()).toBe('https://remote-nas.example.com');
+    } finally {
+      setActiveDataSource('local');
+      delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+  });
+
+  it('displays local mapped storage card, saves via updateLocalSettingsDirect, hides download button in Tauri, and reports materializedSkills', async () => {
+    const user = userEvent.setup();
+    const onNotify = vi.fn();
+    const updateLocalSpy = vi
+      .spyOn(vaultApi, 'updateLocalSettingsDirect')
+      .mockResolvedValue({
+        workspaceRoot: 'E:\\NewWork',
+        vaultRoot: 'E:\\NewVault',
+        blenderPath: '',
+        pmxEditorPath: '',
+        mdPath: '',
+        pythonPath: '',
+        autoSafetyBackup: true,
+        autoGenerateThumbnails: true,
+        remoteVaultUrl: 'https://nas.example.com',
+        remoteApiToken: '',
+        autoPushToNas: false,
+        extra: {},
+      });
+
+    window.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue({}) };
+    setRemoteSourceConfig('https://nas.example.com', 'tok-123');
+    setActiveDataSource('nas');
+
+    mockedApi.getMirrorStatus.mockResolvedValue({
+      ...SAMPLE_MIRROR_STATUS,
+      runtimeMode: 'desktop',
+      vaultRoot: 'D:\\MMD-Cache\\.vault',
+      workspaceRoot: 'D:\\MMD-Work',
+      skillTargetDirs: ['D:\\MMD-Work\\.agents\\skills', 'D:\\MMD-Work\\.codex\\skills'],
+    });
+    mockedApi.triggerMirrorSync.mockResolvedValueOnce({
+      pulledCommits: 1,
+      pushedCommits: 0,
+      pulledSkills: 2,
+      pushedSkills: 0,
+      materializedSkills: 2,
+      materializedDirs: ['D:\\MMD-Work\\.agents\\skills'],
+    });
+
+    try {
+      render(
+        <SkillsCollabView
+          initialTab="mirror"
+          onNotify={onNotify}
+          onOpenClientDownload={() => undefined}
+        />,
+      );
+
+      expect(await screen.findByTestId('mirror-local-scope-pill')).toBeInTheDocument();
+      expect(screen.queryByTestId('mirror-client-download-btn')).not.toBeInTheDocument();
+      expect(screen.getByTestId('mirror-vault-root-input')).toHaveValue('D:\\MMD-Cache\\.vault');
+      expect(screen.getByTestId('mirror-workspace-root-input')).toHaveValue('D:\\MMD-Work');
+      expect(screen.getByText('D:\\MMD-Work\\.agents\\skills')).toBeInTheDocument();
+      expect(screen.getByText('D:\\MMD-Work\\.codex\\skills')).toBeInTheDocument();
+
+      await user.clear(screen.getByTestId('mirror-vault-root-input'));
+      await user.type(screen.getByTestId('mirror-vault-root-input'), 'E:\\NewVault');
+      await user.clear(screen.getByTestId('mirror-workspace-root-input'));
+      await user.type(screen.getByTestId('mirror-workspace-root-input'), 'E:\\NewWork');
+      await user.click(screen.getByTestId('mirror-save-local-paths-btn'));
+
+      await waitFor(() => {
+        expect(updateLocalSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            vaultRoot: 'E:\\NewVault',
+            workspaceRoot: 'E:\\NewWork',
+          }),
+        );
+      });
+
+      await user.click(screen.getByRole('button', { name: '立即双向同步' }));
+      await waitFor(() => {
+        expect(onNotify).toHaveBeenCalledWith(
+          'success',
+          '双向同步已完成',
+          expect.stringContaining('已落盘 2 个技能到本机 AI 目录'),
+        );
+      });
+    } finally {
+      setActiveDataSource('local');
+      delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+  });
+
+  it('shows Docker guidance banner and read-only storage paths when runtimeMode === docker, and surfaces CF_ACCESS_REQUIRED cleanly', async () => {
+    mockedApi.getMirrorStatus.mockResolvedValue({
+      ...SAMPLE_MIRROR_STATUS,
+      runtimeMode: 'docker',
+      vaultRoot: '/data/vault',
+      workspaceRoot: '/data/models',
+    });
+    mockedApi.listPlaceholders.mockRejectedValueOnce(
+      new ApiHttpError(
+        '被 Cloudflare Access 拦截，请填写 CF-Access-Client-Id / CF-Access-Client-Secret',
+        401,
+        'CF_ACCESS_REQUIRED',
+      ),
+    );
+
+    render(<SkillsCollabView initialTab="mirror" onOpenClientDownload={() => undefined} />);
+
+    expect(await screen.findByTestId('mirror-docker-banner')).toHaveTextContent(
+      '当前页面是 NAS 主服务端（Docker）',
+    );
+    expect(screen.getByTestId('mirror-vault-root-input')).toHaveAttribute('readonly');
+    expect(screen.getByTestId('mirror-workspace-root-input')).toHaveAttribute('readonly');
+    expect(screen.queryByTestId('mirror-save-local-paths-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mirror-client-download-btn')).toBeInTheDocument();
+
+    const errBanner = await screen.findByTestId('mirror-error-banner');
+    expect(errBanner).toHaveTextContent('CF_ACCESS_REQUIRED');
+    expect(errBanner).toHaveTextContent('CF-Access-Client-Id');
+  });
+
+  it('displays localEnv status badges, auto-detects missing software paths without overwriting existing ones, saves full local config, and displays live mirror progress banner', async () => {
+    const user = userEvent.setup();
+    const updateLocalSpy = vi
+      .spyOn(vaultApi, 'updateLocalSettingsDirect')
+      .mockResolvedValue({
+        workspaceRoot: 'D:\\MMD-Work',
+        vaultRoot: 'D:\\MMD-Cache\\.vault',
+        blenderPath: 'C:\\Blender\\blender.exe',
+        pmxEditorPath: 'D:\\Tools\\PmxEditor_x64.exe',
+        mdPath: 'C:\\MD\\MarvelousDesigner.exe',
+        pythonPath: 'C:\\Python311\\python.exe',
+        autoSafetyBackup: false,
+        autoGenerateThumbnails: true,
+        remoteVaultUrl: '',
+        remoteApiToken: '',
+        autoPushToNas: false,
+        extra: {},
+      });
+
+    window.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue({}) };
+    mockedApi.getMirrorStatus.mockResolvedValue({
+      ...SAMPLE_MIRROR_STATUS,
+      runtimeMode: 'desktop',
+      vaultRoot: 'D:\\MMD-Cache\\.vault',
+      workspaceRoot: 'D:\\MMD-Work',
+      localEnv: {
+        vaultRoot: 'D:\\MMD-Cache\\.vault',
+        vaultRootExists: true,
+        workspaceRoot: 'D:\\MMD-Work',
+        workspaceRootExists: false,
+        blenderPath: 'C:\\Blender\\blender.exe',
+        blenderExists: true,
+        pmxEditorPath: '',
+        pmxEditorExists: false,
+        mdPath: '',
+        mdExists: false,
+        pythonPath: '',
+        pythonExists: false,
+        autoSafetyBackup: true,
+        autoGenerateThumbnails: true,
+      },
+    });
+    mockedApi.detectLocalSoftwarePaths.mockResolvedValueOnce({
+      blenderPath: 'C:\\OtherBlender\\blender.exe',
+      pmxEditorPath: 'D:\\Tools\\PmxEditor_x64.exe',
+      mdPath: 'C:\\MD\\MarvelousDesigner.exe',
+      pythonPath: 'C:\\Python311\\python.exe',
+    });
+
+    try {
+      render(
+        <SkillsCollabView
+          initialTab="mirror"
+          liveTransfers={{
+            uploadBytesPerSec: 0,
+            downloadBytesPerSec: 2 * 1024 * 1024,
+            activeCount: 1,
+            serverTime: '2026-12-29T07:45:00Z',
+            tasks: [
+              {
+                id: 'sync-1',
+                kind: 'mirror_sync',
+                title: '边缘镜像双向同步',
+                direction: 'sync',
+                status: 'running',
+                stage: 'pulling',
+                message: '正在同步技能',
+                progress: 0.6,
+                transferredBytes: 1024,
+                totalBytes: 2048,
+                uploadBytesPerSec: 0,
+                downloadBytesPerSec: 2 * 1024 * 1024,
+                etaSeconds: 2,
+                completedItems: 6,
+                totalItems: 10,
+                startedAt: '2026-12-29T07:44:55Z',
+                updatedAt: '2026-12-29T07:45:00Z',
+                cancellable: false,
+                jobId: null,
+              },
+            ],
+          }}
+        />,
+      );
+
+      expect(await screen.findByTestId('mirror-live-progress-banner')).toHaveTextContent('60%');
+      expect(screen.getByTestId('mirror-blender-path-input')).toHaveValue('C:\\Blender\\blender.exe');
+      expect(screen.getByText('将自动创建')).toBeInTheDocument();
+
+      await user.click(screen.getByTestId('mirror-detect-software-btn'));
+      await waitFor(() => {
+        expect(mockedApi.detectLocalSoftwarePaths).toHaveBeenCalledTimes(1);
+      });
+      // Existing Blender path must NOT be overwritten
+      expect(screen.getByTestId('mirror-blender-path-input')).toHaveValue('C:\\Blender\\blender.exe');
+      expect(screen.getByTestId('mirror-pmx-path-input')).toHaveValue('D:\\Tools\\PmxEditor_x64.exe');
+      expect(screen.getByTestId('mirror-md-path-input')).toHaveValue('C:\\MD\\MarvelousDesigner.exe');
+      expect(screen.getByTestId('mirror-python-path-input')).toHaveValue('C:\\Python311\\python.exe');
+
+      await user.click(screen.getByTestId('mirror-auto-safety-backup-toggle'));
+      await user.click(screen.getByTestId('mirror-save-local-paths-btn'));
+
+      await waitFor(() => {
+        expect(updateLocalSpy).toHaveBeenCalledWith({
+          vaultRoot: 'D:\\MMD-Cache\\.vault',
+          workspaceRoot: 'D:\\MMD-Work',
+          blenderPath: 'C:\\Blender\\blender.exe',
+          pmxEditorPath: 'D:\\Tools\\PmxEditor_x64.exe',
+          mdPath: 'C:\\MD\\MarvelousDesigner.exe',
+          pythonPath: 'C:\\Python311\\python.exe',
+          autoSafetyBackup: false,
+          autoGenerateThumbnails: true,
+        });
+      });
+    } finally {
+      delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
   });
 });

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { collabApi, runBrowserDirectSpeedtest } from '../../api/collabApi';
+import { isTauriRuntime } from '../../api/vaultApi';
 import type { MirrorUploadMode, NasSpeedtestResult } from '../../types/collab';
 import type {
   AppSettings,
@@ -70,7 +72,19 @@ interface SettingsModalProps {
     remoteApiToken: string;
     cfAccessClientId: string;
     cfAccessClientSecret: string;
+    vaultRoot?: string;
+    workspaceRoot?: string;
   }) => Promise<void>;
+  onSaveRemoteAndReconnect?: (remote: {
+    remoteVaultUrl: string;
+    remoteApiToken: string;
+    cfAccessClientId: string;
+    cfAccessClientSecret: string;
+    vaultRoot?: string;
+    workspaceRoot?: string;
+  }) => Promise<void>;
+  onOpenDesktopUpdate?: () => void;
+  desktopUpdateAvailable?: boolean;
 }
 
 export function SettingsModal({
@@ -96,6 +110,9 @@ export function SettingsModal({
   allowRemoteSaveWhenNasMode = false,
   localRemoteConfigOverride,
   onSaveRemoteDirect,
+  onSaveRemoteAndReconnect,
+  onOpenDesktopUpdate,
+  desktopUpdateAvailable = false,
 }: SettingsModalProps) {
   const [form, setForm] = useState<AppSettings>(settings);
   const [showToken, setShowToken] = useState(false);
@@ -108,6 +125,12 @@ export function SettingsModal({
   const [speedtesting, setSpeedtesting] = useState(false);
   const [speedtestResult, setSpeedtestResult] = useState<NasSpeedtestResult | null>(null);
   const [savingRemoteDirect, setSavingRemoteDirect] = useState(false);
+  const [savingAndReconnecting, setSavingAndReconnecting] = useState(false);
+  const prevOpenRef = useRef(false);
+  const userEditedRef = useRef(false);
+  const remoteEditedRef = useRef(false);
+  const workspaceRootDirtyRef = useRef(false);
+  const vaultRootDirtyRef = useRef(false);
 
   const cfClientId = form.extra?.cfAccessClientId ?? '';
   const cfClientSecret = form.extra?.cfAccessClientSecret ?? '';
@@ -115,45 +138,70 @@ export function SettingsModal({
   const preferredUploadMode =
     (form.extra?.preferredUploadMode as MirrorUploadMode | undefined) ?? undefined;
 
+  const isDesktopNasMode = isNasServer && allowRemoteSaveWhenNasMode;
   const showRemoteNasSection = !isNasServer || allowRemoteSaveWhenNasMode;
+  const nasRemoteUnreachable =
+    isDesktopNasMode &&
+    (offlineMode || !settingsLoaded || Boolean(loadError));
+  const localPathsEditable =
+    !isDesktopNasMode && !offlineMode && settingsLoaded && !loadingSettings;
 
-  const saveBlocked =
-    saving || offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError);
+  const saveBlocked = nasRemoteUnreachable
+    ? saving || savingRemoteDirect || savingAndReconnecting || !onSaveRemoteDirect
+    : saving || offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError);
+
+  const buildInitialFormState = (): AppSettings => {
+    const useOverride =
+      allowRemoteSaveWhenNasMode &&
+      Boolean(localRemoteConfigOverride) &&
+      (isNasServer || !(settings.remoteVaultUrl ?? '').trim());
+    const nextExtra = {
+      ...(settings.extra ?? {}),
+      ...(useOverride
+        ? {
+            cfAccessClientId: localRemoteConfigOverride?.cfAccessClientId ?? '',
+            cfAccessClientSecret: localRemoteConfigOverride?.cfAccessClientSecret ?? '',
+          }
+        : {}),
+    };
+    return {
+      ...settings,
+      ...(useOverride
+        ? {
+            remoteVaultUrl: localRemoteConfigOverride?.url ?? '',
+            remoteApiToken: localRemoteConfigOverride?.token ?? '',
+          }
+        : {}),
+      extra: nextExtra,
+    };
+  };
 
   useEffect(() => {
-    if (open) {
-      const useOverride =
-        allowRemoteSaveWhenNasMode &&
-        Boolean(localRemoteConfigOverride) &&
-        (isNasServer || !(settings.remoteVaultUrl ?? '').trim());
-      const nextExtra = {
-        ...(settings.extra ?? {}),
-        ...(useOverride
-          ? {
-              cfAccessClientId: localRemoteConfigOverride?.cfAccessClientId ?? '',
-              cfAccessClientSecret: localRemoteConfigOverride?.cfAccessClientSecret ?? '',
-            }
-          : {}),
-      };
-      setForm({
-        ...settings,
-        ...(useOverride
-          ? {
-              remoteVaultUrl: localRemoteConfigOverride?.url ?? '',
-              remoteApiToken: localRemoteConfigOverride?.token ?? '',
-            }
-          : {}),
-        extra: nextExtra,
-      });
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open) return;
+
+    if (justOpened) {
+      userEditedRef.current = false;
+      remoteEditedRef.current = false;
+      workspaceRootDirtyRef.current = false;
+      vaultRootDirtyRef.current = false;
       setShowToken(false);
       setImportInput('');
       setImportFeedback(null);
       setSpeedtestResult(null);
-      const idVal = nextExtra.cfAccessClientId ?? '';
-      const secVal = nextExtra.cfAccessClientSecret ?? '';
-      setCfExpanded(Boolean(idVal.trim() || secVal.trim()));
     }
-  }, [open, settings, allowRemoteSaveWhenNasMode, isNasServer, localRemoteConfigOverride]);
+
+    if (justOpened || !userEditedRef.current) {
+      const nextForm = buildInitialFormState();
+      setForm(nextForm);
+      if (justOpened) {
+        const idVal = nextForm.extra?.cfAccessClientId ?? '';
+        const secVal = nextForm.extra?.cfAccessClientSecret ?? '';
+        setCfExpanded(Boolean(idVal.trim() || secVal.trim()));
+      }
+    }
+  }, [open, settings, settingsLoaded, allowRemoteSaveWhenNasMode, isNasServer, localRemoteConfigOverride]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleImportConnectCode = () => {
     const parsed = parseRemoteConnectInput(importInput);
@@ -162,6 +210,8 @@ export function SettingsModal({
       return;
     }
     const { url, token, cfAccessClientId, cfAccessClientSecret } = parsed.profile;
+    userEditedRef.current = true;
+    remoteEditedRef.current = true;
     setForm((prev) => ({
       ...prev,
       remoteVaultUrl: url,
@@ -197,15 +247,19 @@ export function SettingsModal({
         ...(cfClientSecret.trim() ? { cfAccessClientSecret: cfClientSecret.trim() } : {}),
       };
       let res: NasSpeedtestResult;
-      try {
+      if (isTauriRuntime()) {
         res = await collabApi.runNasSpeedtest(payload);
-      } catch {
-        res = await runBrowserDirectSpeedtest({
-          baseUrl: remoteUrl,
-          token: form.remoteApiToken?.trim() || undefined,
-          cfAccessClientId: cfClientId.trim() || undefined,
-          cfAccessClientSecret: cfClientSecret.trim() || undefined,
-        });
+      } else {
+        try {
+          res = await collabApi.runNasSpeedtest(payload);
+        } catch {
+          res = await runBrowserDirectSpeedtest({
+            baseUrl: remoteUrl,
+            token: form.remoteApiToken?.trim() || undefined,
+            cfAccessClientId: cfClientId.trim() || undefined,
+            cfAccessClientSecret: cfClientSecret.trim() || undefined,
+          });
+        }
       }
       setSpeedtestResult(res);
     } catch (err) {
@@ -227,6 +281,7 @@ export function SettingsModal({
   };
 
   const handleApplyUploadMode = async (mode: MirrorUploadMode) => {
+    userEditedRef.current = true;
     setForm((prev) => ({
       ...prev,
       extra: {
@@ -239,24 +294,66 @@ export function SettingsModal({
     }
   };
 
+  const buildRemoteDirectPayload = () => ({
+    remoteVaultUrl: (form.remoteVaultUrl ?? '').trim(),
+    remoteApiToken: (form.remoteApiToken ?? '').trim(),
+    cfAccessClientId: cfClientId.trim(),
+    cfAccessClientSecret: cfClientSecret.trim(),
+    ...(!isDesktopNasMode && vaultRootDirtyRef.current
+      ? { vaultRoot: form.vaultRoot.trim() }
+      : {}),
+    ...(!isDesktopNasMode && workspaceRootDirtyRef.current
+      ? { workspaceRoot: form.workspaceRoot.trim() }
+      : {}),
+  });
+
   const handleSaveRemoteDirectClick = async () => {
     if (!onSaveRemoteDirect || savingRemoteDirect) return;
     setSavingRemoteDirect(true);
     try {
-      await onSaveRemoteDirect({
-        remoteVaultUrl: (form.remoteVaultUrl ?? '').trim(),
-        remoteApiToken: (form.remoteApiToken ?? '').trim(),
-        cfAccessClientId: cfClientId.trim(),
-        cfAccessClientSecret: cfClientSecret.trim(),
-      });
+      await onSaveRemoteDirect(buildRemoteDirectPayload());
+      remoteEditedRef.current = false;
     } finally {
       setSavingRemoteDirect(false);
+    }
+  };
+
+  const handleSaveRemoteAndReconnectClick = async () => {
+    const handler = onSaveRemoteAndReconnect ?? onSaveRemoteDirect;
+    if (!handler || savingAndReconnecting) return;
+    setSavingAndReconnecting(true);
+    try {
+      await handler(buildRemoteDirectPayload());
+      remoteEditedRef.current = false;
+    } finally {
+      setSavingAndReconnecting(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saveBlocked) return;
+    if (nasRemoteUnreachable && onSaveRemoteDirect) {
+      await handleSaveRemoteDirectClick();
+      return;
+    }
+    if (isDesktopNasMode) {
+      if (remoteEditedRef.current && onSaveRemoteDirect) {
+        await onSaveRemoteDirect(buildRemoteDirectPayload());
+        remoteEditedRef.current = false;
+      }
+      const cleanExtra = { ...(form.extra ?? {}) };
+      delete cleanExtra.cfAccessClientId;
+      delete cleanExtra.cfAccessClientSecret;
+      const sanitized: AppSettings = {
+        ...form,
+        remoteVaultUrl: '',
+        remoteApiToken: '',
+        extra: cleanExtra,
+      };
+      await onSave(sanitized);
+      return;
+    }
     await onSave(form);
   };
 
@@ -316,7 +413,16 @@ export function SettingsModal({
               )}
               <div className="space-y-0.5 leading-snug">
                 {loadingSettings ? (
-                  <span>正在从服务端拉取最新仓库设置，拉取完成前已暂时锁定保存…</span>
+                  <span>正在从服务端拉取最新仓库设置，拉取完成前已暂时锁定远端保存…</span>
+                ) : nasRemoteUnreachable ? (
+                  <>
+                    <div className="font-semibold text-amber-200">
+                      NAS 远端服务暂未连通（或鉴权未通过），仍可直接修改并保存本机远端连接配置
+                    </div>
+                    <div className="text-[11.5px] text-amber-100/85">
+                      点击「保存设置」或「保存并重新连接 NAS」将配置保存到本机桌面端，不会覆盖远端 NAS 数据。
+                    </div>
+                  </>
                 ) : offlineMode ? (
                   <>
                     <div className="font-semibold text-amber-200">
@@ -449,10 +555,15 @@ export function SettingsModal({
             <input
               type="text"
               value={form.workspaceRoot}
-              disabled={offlineMode || !settingsLoaded || loadingSettings}
-              onChange={(e) => setForm({ ...form, workspaceRoot: e.target.value })}
+              readOnly={isDesktopNasMode}
+              disabled={!isDesktopNasMode && !localPathsEditable}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                workspaceRootDirtyRef.current = true;
+                setForm({ ...form, workspaceRoot: e.target.value });
+              }}
               placeholder={isNasServer ? '/data/models' : 'F:\\blender'}
-              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 focus:outline-none focus:border-[#4F8CFF]"
+              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
             />
           </div>
 
@@ -463,16 +574,30 @@ export function SettingsModal({
             <input
               type="text"
               value={form.vaultRoot}
-              disabled={offlineMode || !settingsLoaded || loadingSettings}
-              onChange={(e) => setForm({ ...form, vaultRoot: e.target.value })}
+              readOnly={isDesktopNasMode}
+              disabled={!isDesktopNasMode && !localPathsEditable}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                vaultRootDirtyRef.current = true;
+                setForm({ ...form, vaultRoot: e.target.value });
+              }}
               placeholder={isNasServer ? '/data/vault' : 'F:\\blender\\.model-vault'}
-              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 focus:outline-none focus:border-[#4F8CFF]"
+              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
             />
-            <p className="text-[11px] text-[#7D879B]">
-              支持本地高速磁盘或 NAS 共享目录（例如{' '}
-              <code className="font-mono-num text-[#9EB7E5]">\\NAS\3DAssets\model-vault</code> 或{' '}
-              <code className="font-mono-num text-[#9EB7E5]">Z:\model-vault</code>），仓库目录可整体迁移。
-            </p>
+            {isDesktopNasMode ? (
+              <p
+                data-testid="settings-nas-paths-readonly-note"
+                className="text-[11px] text-[#9AB3E0]"
+              >
+                当前正在浏览 NAS 远端库，此处显示的是 NAS 容器路径（只读，避免误写入本机配置）。如需修改本机镜像缓存或工作区目录，请前往「技能与协作 → 多地镜像与定时同步 → 本机镜像映射目录」。
+              </p>
+            ) : (
+              <p className="text-[11px] text-[#7D879B]">
+                支持本地高速磁盘或 NAS 共享目录（例如{' '}
+                <code className="font-mono-num text-[#9EB7E5]">\\NAS\3DAssets\model-vault</code> 或{' '}
+                <code className="font-mono-num text-[#9EB7E5]">Z:\model-vault</code>），仓库目录可整体迁移。
+              </p>
+            )}
           </div>
         </div>
 
@@ -608,8 +733,12 @@ export function SettingsModal({
                   <input
                     type="text"
                     value={form.remoteVaultUrl ?? ''}
-                    disabled={(offlineMode && !allowRemoteSaveWhenNasMode) || (!settingsLoaded && !allowRemoteSaveWhenNasMode) || loadingSettings}
-                    onChange={(e) => setForm({ ...form, remoteVaultUrl: e.target.value })}
+                    disabled={!allowRemoteSaveWhenNasMode && (offlineMode || !settingsLoaded || loadingSettings)}
+                    onChange={(e) => {
+                      userEditedRef.current = true;
+                      remoteEditedRef.current = true;
+                      setForm({ ...form, remoteVaultUrl: e.target.value });
+                    }}
                     placeholder="http://192.168.1.100:17420"
                     className="w-full h-9 px-3 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white disabled:opacity-50 placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
                   />
@@ -623,8 +752,12 @@ export function SettingsModal({
                     <input
                       type={showToken ? 'text' : 'password'}
                       value={form.remoteApiToken ?? ''}
-                      disabled={(offlineMode && !allowRemoteSaveWhenNasMode) || (!settingsLoaded && !allowRemoteSaveWhenNasMode) || loadingSettings}
-                      onChange={(e) => setForm({ ...form, remoteApiToken: e.target.value })}
+                      disabled={!allowRemoteSaveWhenNasMode && (offlineMode || !settingsLoaded || loadingSettings)}
+                      onChange={(e) => {
+                        userEditedRef.current = true;
+                        remoteEditedRef.current = true;
+                        setForm({ ...form, remoteApiToken: e.target.value });
+                      }}
                       placeholder="对应 NAS 的 MODEL_VAULT_API_TOKEN"
                       className="w-full h-9 pl-3 pr-9 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white disabled:opacity-50 placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
                     />
@@ -668,12 +801,14 @@ export function SettingsModal({
                         <input
                           type="text"
                           value={cfClientId}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            userEditedRef.current = true;
+                            remoteEditedRef.current = true;
                             setForm((prev) => ({
                               ...prev,
                               extra: { ...(prev.extra ?? {}), cfAccessClientId: e.target.value },
-                            }))
-                          }
+                            }));
+                          }}
                           placeholder="xxxxx.access"
                           data-testid="settings-cf-id-input"
                           className="w-full h-8.5 px-2.5 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[11.5px] text-white"
@@ -686,12 +821,14 @@ export function SettingsModal({
                         <input
                           type="password"
                           value={cfClientSecret}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            userEditedRef.current = true;
+                            remoteEditedRef.current = true;
                             setForm((prev) => ({
                               ...prev,
                               extra: { ...(prev.extra ?? {}), cfAccessClientSecret: e.target.value },
-                            }))
-                          }
+                            }));
+                          }}
                           placeholder="Service Token Secret"
                           data-testid="settings-cf-secret-input"
                           className="w-full h-8.5 px-2.5 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[11.5px] text-white"
@@ -709,16 +846,30 @@ export function SettingsModal({
               </div>
 
               {onSaveRemoteDirect && allowRemoteSaveWhenNasMode && (
-                <div className="flex justify-end">
+                <div className="flex flex-wrap justify-end gap-2">
                   <button
                     type="button"
-                    disabled={savingRemoteDirect}
+                    disabled={savingRemoteDirect || savingAndReconnecting}
                     onClick={() => void handleSaveRemoteDirectClick()}
                     data-testid="settings-save-remote-direct-btn"
-                    className="h-7.5 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-[11.5px] font-medium text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-7.5 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-45 border border-emerald-400/45 text-[11.5px] font-medium text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     {savingRemoteDirect && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                     <span>仅保存远端 NAS 连接配置到本机</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingRemoteDirect || savingAndReconnecting || !(form.remoteVaultUrl ?? '').trim()}
+                    onClick={() => void handleSaveRemoteAndReconnectClick()}
+                    data-testid="settings-save-and-reconnect-btn"
+                    className="h-7.5 px-3 rounded-lg bg-[#24437A] hover:bg-[#2E5496] disabled:opacity-45 border border-[#4572BF] text-[11.5px] font-medium text-[#E0ECFF] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {savingAndReconnecting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>保存并重新连接 NAS</span>
                   </button>
                 </div>
               )}
@@ -736,7 +887,10 @@ export function SettingsModal({
                   type="checkbox"
                   checked={Boolean(form.autoPushToNas)}
                   disabled={offlineMode || !settingsLoaded || loadingSettings}
-                  onChange={(e) => setForm({ ...form, autoPushToNas: e.target.checked })}
+                  onChange={(e) => {
+                    userEditedRef.current = true;
+                    setForm({ ...form, autoPushToNas: e.target.checked });
+                  }}
                   className="w-4 h-4 accent-[#4F8CFF] cursor-pointer"
                 />
               </label>
@@ -790,6 +944,42 @@ export function SettingsModal({
           )}
         </div>
 
+        {/* Desktop Client In-Place Self-Upgrade Card */}
+        {isTauriRuntime() && onOpenDesktopUpdate && (
+          <div
+            data-testid="settings-desktop-update-card"
+            className="rounded-xl bg-[#0F131A] border border-[#253147] p-3.5 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
+                <ArrowUpCircle className="w-4 h-4 text-emerald-300" />
+              </div>
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-[12.5px] font-semibold text-[#EFF3FA] flex items-center gap-2">
+                  <span>桌面客户端原地升级</span>
+                  {desktopUpdateAvailable && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[10px] font-medium text-emerald-200">
+                      有新版本
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[#8E99AD]">
+                  自动从 NAS 缓存或 GitHub Releases 校验 SHA-256 并平滑替换重启
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="settings-open-desktop-update-btn"
+              onClick={onOpenDesktopUpdate}
+              className="h-8 px-3 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-400/45 text-[12px] font-medium text-emerald-100 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <ArrowUpCircle className="w-3.5 h-3.5" />
+              <span>{desktopUpdateAvailable ? '立即查看并升级' : '检查客户端更新'}</span>
+            </button>
+          </div>
+        )}
+
         {/* External Software Paths */}
         <div className="space-y-3 pt-1">
           <div className="text-[12px] font-semibold uppercase tracking-wider text-[#7A859A]">
@@ -804,7 +994,10 @@ export function SettingsModal({
               <input
                 type="text"
                 value={form.blenderPath}
-                onChange={(e) => setForm({ ...form, blenderPath: e.target.value })}
+                onChange={(e) => {
+                  userEditedRef.current = true;
+                  setForm({ ...form, blenderPath: e.target.value });
+                }}
                 placeholder="C:\Program Files\Blender Foundation\Blender 4.3\blender.exe"
                 className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
               />
@@ -817,7 +1010,10 @@ export function SettingsModal({
               <input
                 type="text"
                 value={form.pmxEditorPath}
-                onChange={(e) => setForm({ ...form, pmxEditorPath: e.target.value })}
+                onChange={(e) => {
+                  userEditedRef.current = true;
+                  setForm({ ...form, pmxEditorPath: e.target.value });
+                }}
                 placeholder="F:\blender\PmxEditor\PmxEditor_x64.exe"
                 className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
               />
@@ -830,7 +1026,10 @@ export function SettingsModal({
               <input
                 type="text"
                 value={form.mdPath}
-                onChange={(e) => setForm({ ...form, mdPath: e.target.value })}
+                onChange={(e) => {
+                  userEditedRef.current = true;
+                  setForm({ ...form, mdPath: e.target.value });
+                }}
                 placeholder="C:\Program Files\Marvelous Designer\MarvelousDesigner.exe"
                 className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
               />
@@ -849,7 +1048,10 @@ export function SettingsModal({
             <input
               type="checkbox"
               checked={form.autoSafetyBackup}
-              onChange={(e) => setForm({ ...form, autoSafetyBackup: e.target.checked })}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                setForm({ ...form, autoSafetyBackup: e.target.checked });
+              }}
               className="w-4 h-4 accent-emerald-400 cursor-pointer"
             />
           </label>

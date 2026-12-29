@@ -180,7 +180,13 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             Method::OPTIONS,
         ])
         .allow_headers(Any)
-        .expose_headers([axum::http::HeaderName::from_static("mcp-session-id")]);
+        .expose_headers([
+            axum::http::HeaderName::from_static("mcp-session-id"),
+            header::ETAG,
+            axum::http::HeaderName::from_static("x-skill-revision-no"),
+            header::CONTENT_DISPOSITION,
+            header::CONTENT_LENGTH,
+        ]);
 
     // Blob / chunk / thumbnail upload routes allow arbitrarily large payloads
     let blob_routes = Router::new()
@@ -202,6 +208,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             get(handle_v2_get_preview_glb).put(handle_v2_put_preview_glb),
         )
         .merge(crate::v2_nettest::nettest_upload_routes())
+        .merge(crate::v2_mirror::remote_proxy_routes())
         .layer(DefaultBodyLimit::disable());
 
     let api = Router::new()
@@ -417,6 +424,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/v2/jobs", get(handle_v2_list_jobs))
         .route("/api/v2/jobs/:id", get(handle_v2_get_job))
         .route("/api/v2/jobs/:id/cancel", post(handle_v2_cancel_job))
+        .route("/api/v2/transfers/live", get(handle_v2_live_transfers))
         // Custom Library Groups / Categories & Asset Types (#108)
         .route(
             "/api/v2/categories",
@@ -469,6 +477,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .merge(crate::v2_mirror::mirror_routes())
         .merge(crate::v2_releases::release_routes())
         .merge(crate::v2_nettest::nettest_routes())
+        .merge(crate::desktop_updater::desktop_update_routes())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             vault_auth_middleware,
@@ -550,6 +559,13 @@ async fn maybe_auto_hydrate_remote_stub(
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.health()).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_live_transfers(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking(move || Ok(state.live_transfer_status())).await?;
     Ok(Json(res))
 }
 
@@ -762,7 +778,10 @@ async fn handle_blob_raw(
             }
         }
     };
-    let body = body_from_blocking_reader(reader);
+    let body = body_from_blocking_reader(crate::transfer_telemetry::CountingDownloadReader::new(
+        reader,
+        Arc::clone(&state.transfers),
+    ));
     Ok((
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
@@ -847,8 +866,11 @@ async fn handle_put_blob(
     while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
         match next {
             Ok(chunk) => {
-                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
-                    break;
+                if !chunk.is_empty() {
+                    state.transfers.record_upload_bytes(chunk.len() as u64);
+                    if tx.send(chunk).await.is_err() {
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -1152,7 +1174,10 @@ async fn handle_v2_commit_file_content(
                     .map_err(ApiError::from)
             })
             .await?;
-            let body = body_from_blocking_reader(reader);
+            let body = body_from_blocking_reader(crate::transfer_telemetry::CountingDownloadReader::new(
+        reader,
+        Arc::clone(&state.transfers),
+    ));
             let content_range = format!("bytes {start}-{end_inclusive}/{total_len}");
             Ok((
                 StatusCode::PARTIAL_CONTENT,
@@ -1194,7 +1219,10 @@ async fn handle_v2_commit_file_content(
                 handle.open_stream_reader().map_err(ApiError::from)
             })
             .await?;
-            let body = body_from_blocking_reader(reader);
+            let body = body_from_blocking_reader(crate::transfer_telemetry::CountingDownloadReader::new(
+        reader,
+        Arc::clone(&state.transfers),
+    ));
             Ok((
                 StatusCode::OK,
                 [
@@ -1269,7 +1297,8 @@ async fn handle_v2_download_content(
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
 
-    let art = run_blocking(move || state.get_download_artifact_v2(&download_id)).await?;
+    let st_art = Arc::clone(&state);
+    let art = run_blocking(move || st_art.get_download_artifact_v2(&download_id)).await?;
     let total_len = art.total_bytes;
     let etag = format!("\"{}\"", art.blake3_hash);
     let disposition = build_content_disposition(&art.file_name);
@@ -1299,7 +1328,10 @@ async fn handle_v2_download_content(
                 Ok(file.take(part_len))
             })
             .await?;
-            let body = body_from_blocking_reader(reader);
+            let body = body_from_blocking_reader(crate::transfer_telemetry::CountingDownloadReader::new(
+        reader,
+        Arc::clone(&state.transfers),
+    ));
             let content_range = format!("bytes {start}-{end_inclusive}/{total_len}");
             Ok((
                 StatusCode::PARTIAL_CONTENT,
@@ -1410,6 +1442,7 @@ async fn handle_v2_put_chunk(
 ) -> Result<impl IntoResponse, ApiError> {
     let try_compress = !query.raw;
     let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
+    state.transfers.record_upload_bytes(body.len() as u64);
     let res = run_blocking(move || {
         state.put_verified_chunk_v2_with_codec(
             &hash,
@@ -1428,8 +1461,12 @@ async fn handle_v2_get_chunk(
     AxumPath(hash): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let etag = format!("\"{}\"", hash.trim().to_ascii_lowercase());
-    let reader = run_blocking(move || state.open_chunk_stream_reader_v2(&hash)).await?;
-    let body = body_from_blocking_reader(reader);
+    let st_chunk = Arc::clone(&state);
+    let reader = run_blocking(move || st_chunk.open_chunk_stream_reader_v2(&hash)).await?;
+    let body = body_from_blocking_reader(crate::transfer_telemetry::CountingDownloadReader::new(
+        reader,
+        Arc::clone(&state.transfers),
+    ));
     Ok((
         [
             (

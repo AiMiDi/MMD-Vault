@@ -1,4 +1,5 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsModal } from './SettingsModal';
 import { collabApi, runBrowserDirectSpeedtest } from '../../api/collabApi';
@@ -127,5 +128,297 @@ describe('SettingsModal remote NAS escape hatch & speedtest regressions', () => 
 
     expect(res.ok).toBe(false);
     expect(res.error).toContain('401');
+  });
+
+  it('strips local-only remote NAS and CF Access fields on main NAS save when isNasServer && allowRemoteSaveWhenNasMode', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={{ ...NAS_SETTINGS, extra: { preferredUploadMode: 'direct' } }}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        isNasServer
+        allowRemoteSaveWhenNasMode
+        localRemoteConfigOverride={{
+          url: 'https://nas.example.com',
+          token: 'tok-local-123',
+          cfAccessClientId: 'cf-id.access',
+          cfAccessClientSecret: 'cf-secret',
+        }}
+        onSave={onSave}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+        onSaveRemoteDirect={async () => undefined}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+    const payload = onSave.mock.calls[0][0] as AppSettings;
+    expect(payload.remoteVaultUrl).toBe('');
+    expect(payload.remoteApiToken).toBe('');
+    expect(payload.extra?.cfAccessClientId).toBeUndefined();
+    expect(payload.extra?.cfAccessClientSecret).toBeUndefined();
+    expect(payload.extra?.preferredUploadMode).toBe('direct');
+  });
+
+  it('keeps inputs editable and saves/reconnects locally when desktop NAS mode is offline, without resetting edits on re-render', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onSaveRemoteDirect = vi.fn().mockResolvedValue(undefined);
+    const onSaveRemoteAndReconnect = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={NAS_SETTINGS}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        offlineMode
+        settingsLoaded={false}
+        isNasServer
+        allowRemoteSaveWhenNasMode
+        localRemoteConfigOverride={{
+          url: 'https://old-nas.example.com',
+          token: 'old-tok',
+          cfAccessClientId: 'old-id',
+          cfAccessClientSecret: 'old-sec',
+        }}
+        onSave={onSave}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+        onSaveRemoteDirect={onSaveRemoteDirect}
+        onSaveRemoteAndReconnect={onSaveRemoteAndReconnect}
+      />,
+    );
+
+    const urlInput = screen.getByDisplayValue('https://old-nas.example.com');
+    expect(urlInput).toBeEnabled();
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://fixed-nas.example.com');
+
+    // Simulate parent re-render with new localRemoteConfigOverride object ref
+    rerender(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={{ ...NAS_SETTINGS }}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        offlineMode
+        settingsLoaded={false}
+        isNasServer
+        allowRemoteSaveWhenNasMode
+        localRemoteConfigOverride={{
+          url: 'https://old-nas.example.com',
+          token: 'old-tok',
+          cfAccessClientId: 'old-id',
+          cfAccessClientSecret: 'old-sec',
+        }}
+        onSave={onSave}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+        onSaveRemoteDirect={onSaveRemoteDirect}
+        onSaveRemoteAndReconnect={onSaveRemoteAndReconnect}
+      />,
+    );
+
+    // User's edit must survive re-render
+    expect(urlInput).toHaveValue('https://fixed-nas.example.com');
+
+    // Primary save button falls back to local onSaveRemoteDirect (never blocked/failing against offline NAS)
+    expect(screen.getByTestId('settings-offline-warning')).toHaveTextContent(
+      '仍可直接修改并保存本机远端连接配置',
+    );
+    expect(screen.getByDisplayValue('/data/vault')).toHaveAttribute('readonly');
+    expect(screen.getByDisplayValue('/data/models')).toHaveAttribute('readonly');
+    expect(screen.getByTestId('settings-nas-paths-readonly-note')).toBeInTheDocument();
+
+    const saveBtn = screen.getByRole('button', { name: '保存设置' });
+    expect(saveBtn).toBeEnabled();
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(onSaveRemoteDirect).toHaveBeenCalledWith({
+        remoteVaultUrl: 'https://fixed-nas.example.com',
+        remoteApiToken: 'old-tok',
+        cfAccessClientId: 'old-id',
+        cfAccessClientSecret: 'old-sec',
+      });
+    });
+    expect(onSave).not.toHaveBeenCalled();
+
+    // "保存并重新连接 NAS" button invokes onSaveRemoteAndReconnect
+    await user.click(screen.getByTestId('settings-save-and-reconnect-btn'));
+    await waitFor(() => {
+      expect(onSaveRemoteAndReconnect).toHaveBeenCalledWith({
+        remoteVaultUrl: 'https://fixed-nas.example.com',
+        remoteApiToken: 'old-tok',
+        cfAccessClientId: 'old-id',
+        cfAccessClientSecret: 'old-sec',
+      });
+    });
+  });
+
+  it('hydrates async settings updates while unedited, then preserves edits once user types', async () => {
+    const user = userEvent.setup();
+    const initial: AppSettings = {
+      ...NAS_SETTINGS,
+      workspaceRoot: 'D:\\OldWork',
+      vaultRoot: 'D:\\OldVault',
+      blenderPath: 'C:\\Old\\blender.exe',
+    };
+    const refreshed: AppSettings = {
+      ...initial,
+      workspaceRoot: 'E:\\FreshWork',
+      vaultRoot: 'E:\\FreshVault',
+      blenderPath: 'C:\\Fresh\\blender.exe',
+    };
+    const laterPropUpdate: AppSettings = {
+      ...refreshed,
+      blenderPath: 'C:\\StaleOverwrite\\blender.exe',
+    };
+
+    const { rerender } = render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={initial}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        settingsLoaded={false}
+        loadingSettings
+        onSave={async () => undefined}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByDisplayValue('D:\\OldVault')).toBeInTheDocument();
+
+    // Async getSettings() resolves while modal is open and user has NOT edited anything
+    rerender(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={refreshed}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        settingsLoaded
+        loadingSettings={false}
+        onSave={async () => undefined}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByDisplayValue('E:\\FreshVault')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('E:\\FreshWork')).toBeInTheDocument();
+
+    // Now user edits blenderPath; subsequent parent re-renders must NOT clobber it
+    const blenderInput = screen.getByDisplayValue('C:\\Fresh\\blender.exe');
+    await user.clear(blenderInput);
+    await user.type(blenderInput, 'D:\\User\\blender.exe');
+
+    rerender(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={laterPropUpdate}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        settingsLoaded
+        loadingSettings={false}
+        onSave={async () => undefined}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+      />,
+    );
+
+    expect(blenderInput).toHaveValue('D:\\User\\blender.exe');
+  });
+
+  it('persists edited remote connection fields locally when clicking main Save in online desktop NAS mode without leaking them to NAS', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onSaveRemoteDirect = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={NAS_SETTINGS}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        settingsLoaded
+        isNasServer
+        allowRemoteSaveWhenNasMode
+        localRemoteConfigOverride={{
+          url: 'https://nas.example.com',
+          token: 'tok-old',
+          cfAccessClientId: 'cf-old',
+          cfAccessClientSecret: 'sec-old',
+        }}
+        onSave={onSave}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+        onSaveRemoteDirect={onSaveRemoteDirect}
+      />,
+    );
+
+    const urlInput = screen.getByDisplayValue('https://nas.example.com');
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://nas-v2.example.com');
+
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() => {
+      expect(onSaveRemoteDirect).toHaveBeenCalledWith({
+        remoteVaultUrl: 'https://nas-v2.example.com',
+        remoteApiToken: 'tok-old',
+        cfAccessClientId: 'cf-old',
+        cfAccessClientSecret: 'sec-old',
+      });
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+
+    const nasPayload = onSave.mock.calls[0][0] as AppSettings;
+    expect(nasPayload.remoteVaultUrl).toBe('');
+    expect(nasPayload.remoteApiToken).toBe('');
+    expect(nasPayload.extra?.cfAccessClientId).toBeUndefined();
+    expect(nasPayload.extra?.cfAccessClientSecret).toBeUndefined();
   });
 });

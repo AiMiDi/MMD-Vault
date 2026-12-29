@@ -217,6 +217,9 @@ pub struct HealthResponse {
     pub auth_required: bool,
     pub vault_root: String,
     pub workspace_root: String,
+    pub build_commit: String,
+    pub build_commit_full: String,
+    pub build_time: String,
 }
 
 // -----------------------------------------------------------------------------

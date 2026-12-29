@@ -1,23 +1,34 @@
 use crate::service::{ApiError, AppState};
 use crate::sync_client::{
-    apply_remote_auth, hydrate_single_commit_from_remote_with_auth, push_version_to_nas,
-    RemoteAuthHeaders,
+    apply_remote_auth, detect_cloudflare_access_block,
+    hydrate_single_commit_from_remote_with_auth, is_cf_access_url, preview_utf8,
+    push_version_to_nas, RemoteAuthHeaders,
 };
 use crate::api_types::SyncPushRequest;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::routing::{delete, get, post};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Component, Path as FsPath, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use uuid::Uuid;
 use vault_core::{
-    CatalogDeltaSummary, CommitSyncState, CreatePlaceholderCommitInput, EdgeMirrorConfig,
-    EdgeMirrorMode, EdgeMirrorState, MirrorLogEntry, PendingCommitFileRecord, PlaceholderFileInput,
-    PlaceholderProgressUpdate, RemoteStubCommitInput, SkillFileInput, UpsertSkillRevisionInput,
+    is_valid_skill_slug, CasStore, CatalogDeltaSummary, CommitSyncState,
+    CreatePlaceholderCommitInput, EdgeMirrorConfig, EdgeMirrorMode, EdgeMirrorState,
+    MirrorLogEntry, PendingCommitFileRecord, PlaceholderFileInput, PlaceholderProgressUpdate,
+    RemoteStubCommitInput, SkillFileInput, UpsertSkillRevisionInput,
 };
 
 const EDGE_MIRROR_PREFS_KEY: &str = "edge_mirror_prefs";
@@ -222,6 +233,59 @@ fn validate_mirror_remote_url(raw: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+fn current_server_port() -> u16 {
+    std::env::var("MODEL_VAULT_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(crate::http_server::DEFAULT_API_PORT)
+}
+
+fn is_self_sync_url(url: &str, self_port: u16) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((ipv6, tail)) => {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|ps| ps.parse::<u16>().ok())
+                    .unwrap_or(default_port);
+                (ipv6.to_ascii_lowercase(), p)
+            }
+            None => return false,
+        }
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        if let Ok(p) = ps.parse::<u16>() {
+            (h.to_ascii_lowercase(), p)
+        } else {
+            (authority.to_ascii_lowercase(), default_port)
+        }
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0");
+    is_loopback && port == self_port
+}
+
+fn check_docker_self_sync_guard(state: &AppState, remote_url: &str, enabled: bool) -> Result<(), ApiError> {
+    if state.runtime_mode() == "docker" && enabled && is_self_sync_url(remote_url, current_server_port()) {
+        return Err(ApiError::bad_request_code(
+            "SELF_SYNC_BLOCKED",
+            "检测到服务端自身回环同步地址：远端 NAS 容器不能将 mirror remoteUrl 指向自身的 localhost/127.0.0.1 端口。",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_effective_pinned_targets(
@@ -535,6 +599,470 @@ pub struct MirrorEvictResponse {
 // Axum Router
 // -----------------------------------------------------------------------------
 
+/// Desktop-only streaming local reverse proxy eliminating browser CORS failures when
+/// the desktop WebView accesses a remote NAS vault-server (including Cloudflare Access headers).
+/// Mounted inside `blob_routes` (`DefaultBodyLimit::disable()`).
+pub fn remote_proxy_routes() -> Router<Arc<AppState>> {
+    Router::new().route("/api/v2/remote-proxy/*path", any(handle_remote_proxy))
+}
+
+struct ReqwestChunkStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Stream for ReqwestChunkStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+const MAX_PROXY_REQUEST_BODY_BYTES: usize = 512 * 1024 * 1024;
+
+/// Shared reqwest client for desktop remote-proxy with redirects DISABLED so custom
+/// auth headers (`X-Vault-Token`, `CF-Access-*`) can NEVER leak cross-origin on 3xx.
+fn remote_proxy_client() -> Result<&'static reqwest::Client, ApiError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(c) => Ok(c),
+        Err(msg) => Err(ApiError::internal(format!("Proxy HTTP client error: {msg}"))),
+    }
+}
+
+fn url_origin_key(url: &str) -> Option<(String, String, u16)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_l = scheme.to_ascii_lowercase();
+    if scheme_l != "http" && scheme_l != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let default_port = if scheme_l == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|ps| ps.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (ipv6.to_ascii_lowercase(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        if let Ok(p) = ps.parse::<u16>() {
+            (h.to_ascii_lowercase(), p)
+        } else {
+            (authority.to_ascii_lowercase(), default_port)
+        }
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme_l, host, port))
+}
+
+fn decode_percent_once_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Validates the RAW undecoded path suffix extracted directly from `uri.path()`.
+/// Rejects single- and multi-pass encoded traversal (`%2e`, `%252e`, `%2f`, `%5c`, `%00`),
+/// double-slashes, recursion into `api/v2/remote-proxy`, and any prefix outside `api/*`
+/// or `mcp`/`mcp/*`.
+fn validate_proxy_path_from_uri(uri_path: &str) -> Result<String, ApiError> {
+    let raw = uri_path
+        .strip_prefix("/api/v2/remote-proxy/")
+        .ok_or_else(|| {
+            ApiError::bad_request_code(
+                "INVALID_PROXY_PATH",
+                format!("非法的远端代理路径: '{uri_path}'"),
+            )
+        })?;
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains("//")
+        || raw.contains("://")
+        || raw.contains('\\')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return Err(ApiError::bad_request_code(
+            "INVALID_PROXY_PATH",
+            format!("非法的远端代理路径: '{raw}'"),
+        ));
+    }
+
+    let mut cur = raw.to_string();
+    for pass in 0..8 {
+        let lower = cur.to_ascii_lowercase();
+        if lower.contains("%2e")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+            || lower.contains("%00")
+        {
+            return Err(ApiError::bad_request_code(
+                "INVALID_PROXY_PATH",
+                "远端代理路径禁止包含编码的路径穿越/分隔符 (%2e/%2f/%5c/%00)",
+            ));
+        }
+        if cur.contains('\\')
+            || cur.contains("//")
+            || cur.contains("://")
+            || cur.chars().any(|c| c.is_control())
+            || cur.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            return Err(ApiError::bad_request_code(
+                "INVALID_PROXY_PATH",
+                "远端代理路径禁止包含路径穿越片段 (. / ..) 或非法字符",
+            ));
+        }
+        if lower == "api/v2/remote-proxy" || lower.starts_with("api/v2/remote-proxy/") {
+            return Err(ApiError::bad_request_code(
+                "INVALID_PROXY_PATH",
+                "远端代理禁止递归调用自身 (/api/v2/remote-proxy)",
+            ));
+        }
+        let next = decode_percent_once_lossy(&cur);
+        if next == cur {
+            break;
+        }
+        if pass == 7 {
+            return Err(ApiError::bad_request_code(
+                "INVALID_PROXY_PATH",
+                "远端代理路径包含过多嵌套百分号编码",
+            ));
+        }
+        cur = next;
+    }
+
+    if !(raw == "mcp" || raw.starts_with("mcp/") || raw.starts_with("api/")) {
+        return Err(ApiError::bad_request_code(
+            "INVALID_PROXY_PATH",
+            format!("远端代理仅允许转发 api/* 与 mcp* 路径，拒绝: '{raw}'"),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn is_skill_file_proxy_path(clean_path: &str) -> bool {
+    clean_path.starts_with("api/v2/skills/")
+        && (clean_path.contains("/file") || clean_path.contains("/files/"))
+}
+
+fn should_skip_proxy_req_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str().to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "accept-encoding"
+            | "x-vault-token"
+            | "authorization"
+            | "cf-access-client-id"
+            | "cf-access-client-secret"
+            | "cookie"
+            | "origin"
+            | "referer"
+    )
+}
+
+fn should_skip_proxy_resp_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str().to_ascii_lowercase().as_str(),
+        "connection"
+            | "transfer-encoding"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "access-control-allow-origin"
+            | "access-control-allow-methods"
+            | "access-control-allow-headers"
+            | "access-control-expose-headers"
+            | "access-control-allow-credentials"
+    )
+}
+
+async fn handle_remote_proxy(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    if state.runtime_mode() != "desktop" {
+        return Err(ApiError::forbidden(
+            "远端代理接口仅在桌面端 (desktop) 本地服务中可用，服务端已禁用该路由以防止开放代理风险。",
+        ));
+    }
+
+    if method == Method::OPTIONS {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    // Validate RAW undecoded URI path before forwarding verbatim
+    let clean_path = validate_proxy_path_from_uri(uri.path())?;
+
+    let incoming_token = headers
+        .get("x-vault-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let incoming_cf_id = headers
+        .get("cf-access-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let incoming_cf_secret = headers
+        .get("cf-access-client-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with("****"));
+
+    let st_cfg = Arc::clone(&state);
+    let (base_url, auth) = run_blocking(move || {
+        let settings = st_cfg.get_settings()?;
+        let (mirror_url, _, _, _) = load_mirror_remote_auth(&st_cfg);
+        let raw_url = {
+            let s_url = settings.remote_vault_url.trim();
+            if !s_url.is_empty() {
+                s_url.to_string()
+            } else {
+                mirror_url
+            }
+        };
+        let validated = validate_mirror_remote_url(&raw_url)?;
+        if validated.is_empty() {
+            return Err(ApiError::bad_request_code(
+                "REMOTE_URL_NOT_CONFIGURED",
+                "未配置远端 NAS 服务地址 (remoteVaultUrl)，请先在设置或镜像配置中填写。",
+            ));
+        }
+        let auth = RemoteAuthHeaders::from_state_with_overrides(
+            &st_cfg,
+            incoming_token.as_deref(),
+            incoming_cf_id.as_deref(),
+            incoming_cf_secret.as_deref(),
+        )?;
+        Ok((validated, auth))
+    })
+    .await?;
+
+    let target_url = match uri.query() {
+        Some(q) if !q.is_empty() => {
+            if q.chars().any(|c| c.is_control()) {
+                return Err(ApiError::bad_request_code(
+                    "INVALID_PROXY_PATH",
+                    "远端代理查询参数包含非法控制字符",
+                ));
+            }
+            format!("{base_url}/{clean_path}?{q}")
+        }
+        _ => format!("{base_url}/{clean_path}"),
+    };
+
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .map_err(|_| ApiError::bad_request(format!("Unsupported HTTP method: {method}")))?;
+
+    let client = remote_proxy_client()?;
+
+    let mut req_builder = client
+        .request(req_method, &target_url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    for (name, val) in &headers {
+        if should_skip_proxy_req_header(name) {
+            continue;
+        }
+        if let Ok(req_name) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
+            if let Ok(req_val) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
+                req_builder = req_builder.header(req_name, req_val);
+            }
+        }
+    }
+    req_builder = apply_remote_auth(req_builder, &auth);
+
+    if !matches!(method, Method::GET | Method::HEAD) {
+        let req_bytes = axum::body::to_bytes(body, MAX_PROXY_REQUEST_BODY_BYTES)
+            .await
+            .map_err(|e| ApiError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: format!("读取代理请求体失败或超过上限: {e}"),
+                error_code: Some("PAYLOAD_TOO_LARGE"),
+                extra: None,
+            })?;
+        if !req_bytes.is_empty() {
+            state.transfers.record_upload_bytes(req_bytes.len() as u64);
+            // Zero-copy pass of Bytes into reqwest::Body
+            req_builder = req_builder.body(req_bytes);
+        }
+    }
+
+    let mut upstream_resp = req_builder.send().await.map_err(|e| {
+        if e.is_timeout() {
+            ApiError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: format!("远端 NAS 请求超时 ({target_url}): {e}"),
+                error_code: Some("UPSTREAM_TIMEOUT"),
+                extra: None,
+            }
+        } else {
+            ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!("无法连接远端 NAS ({target_url}): {e}"),
+                error_code: Some("UPSTREAM_UNAVAILABLE"),
+                extra: None,
+            }
+        }
+    })?;
+
+    let status = upstream_resp.status();
+    let status_u16 = status.as_u16();
+    let final_url = upstream_resp.url().to_string();
+
+    // Never follow redirects blindly: inspect Location for Cloudflare Access or cross-origin SSRF
+    if status.is_redirection() {
+        let location = upstream_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if is_cf_access_url(&location) || is_cf_access_url(&final_url) {
+            return Err(ApiError::cf_access_required(format!(
+                "检测到远端请求被 Cloudflare Access 重定向拦截 (HTTP {status_u16})。请在连接/镜像设置中配置 Service Token 的 CF-Access-Client-Id 与 CF-Access-Client-Secret，或在 Cloudflare Zero Trust 控制台为 /api/* 与 /mcp 路径配置 Bypass / Service Auth 策略。"
+            )));
+        }
+        if !location.is_empty() && !location.starts_with('/') {
+            let base_origin = url_origin_key(&base_url);
+            let loc_origin = url_origin_key(&location);
+            if loc_origin.is_some() && loc_origin != base_origin {
+                return Err(ApiError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!(
+                        "远端服务返回跨源重定向 (HTTP {status_u16})，代理已拒绝转发以避免凭证泄露。"
+                    ),
+                    error_code: Some("UPSTREAM_CROSS_ORIGIN_REDIRECT"),
+                    extra: None,
+                });
+            }
+        }
+    }
+
+    let resp_ct = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let mut resp_headers = HeaderMap::new();
+    for (name, val) in upstream_resp.headers() {
+        let ax_name = match HeaderName::from_bytes(name.as_str().as_bytes()) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if should_skip_proxy_resp_header(&ax_name) {
+            continue;
+        }
+        if let Ok(ax_val) = HeaderValue::from_bytes(val.as_bytes()) {
+            resp_headers.append(ax_name, ax_val);
+        }
+    }
+
+    let is_html = resp_ct.to_ascii_lowercase().contains("text/html");
+    let final_is_cf_url = is_cf_access_url(&final_url);
+    if final_is_cf_url || (is_html && !is_skill_file_proxy_path(&clean_path)) {
+        let bytes = upstream_resp
+            .bytes()
+            .await
+            .map_err(|e| ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!("读取远端响应失败: {e}"),
+                error_code: Some("UPSTREAM_UNAVAILABLE"),
+                extra: None,
+            })?;
+        let preview = preview_utf8(&bytes, 4096);
+        if let Some(cf_msg) =
+            detect_cloudflare_access_block(status_u16, &resp_ct, &final_url, &preview)
+        {
+            return Err(ApiError::cf_access_required(cf_msg));
+        }
+        let mut resp = Response::new(Body::from(bytes));
+        *resp.status_mut() =
+            StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+        *resp.headers_mut() = resp_headers;
+        return Ok(resp);
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let transfers_dl = Arc::clone(&state.transfers);
+    tokio::spawn(async move {
+        loop {
+            match upstream_resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    transfers_dl.record_download_bytes(chunk.len() as u64);
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(ReqwestChunkStream { rx }));
+    *resp.status_mut() = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+    *resp.headers_mut() = resp_headers;
+    Ok(resp)
+}
+
 pub fn mirror_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -568,6 +1096,10 @@ pub fn mirror_routes() -> Router<Arc<AppState>> {
             post(handle_hydrate_commit),
         )
         .route("/api/v2/mirror/evict", post(handle_evict_cache))
+        .route(
+            "/api/v2/mirror/detect-local-env",
+            post(handle_detect_local_env),
+        )
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, ApiError>
@@ -775,6 +1307,7 @@ async fn handle_put_mirror_config(
             prefs.pinned_targets = pt;
         }
 
+        check_docker_self_sync_guard(&state, &cfg.remote_url, cfg.enabled)?;
         let saved = engine.save_edge_mirror_config(&cfg)?;
         save_mirror_prefs(&engine, &prefs);
         Ok(serialize_masked_config(&saved, &prefs, settings_extra.as_ref()))
@@ -783,12 +1316,246 @@ async fn handle_put_mirror_config(
     Ok(Json(res))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeLocalEnvInfo {
+    pub vault_root: String,
+    pub vault_root_exists: bool,
+    pub workspace_root: String,
+    pub workspace_root_exists: bool,
+    pub blender_path: String,
+    pub blender_exists: bool,
+    pub pmx_editor_path: String,
+    pub pmx_editor_exists: bool,
+    pub md_path: String,
+    pub md_exists: bool,
+    pub python_path: String,
+    pub python_exists: bool,
+    pub auto_safety_backup: bool,
+    pub auto_generate_thumbnails: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedSoftwarePaths {
+    pub blender_path: Option<String>,
+    pub pmx_editor_path: Option<String>,
+    pub md_path: Option<String>,
+    pub python_path: Option<String>,
+}
+
+fn path_exists_nonempty(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && FsPath::new(t).exists()
+}
+
+fn build_local_env_info(settings: &vault_core::AppSettings) -> EdgeLocalEnvInfo {
+    EdgeLocalEnvInfo {
+        vault_root: settings.vault_root.clone(),
+        vault_root_exists: path_exists_nonempty(&settings.vault_root),
+        workspace_root: settings.workspace_root.clone(),
+        workspace_root_exists: path_exists_nonempty(&settings.workspace_root),
+        blender_path: settings.blender_path.clone(),
+        blender_exists: path_exists_nonempty(&settings.blender_path),
+        pmx_editor_path: settings.pmx_editor_path.clone(),
+        pmx_editor_exists: path_exists_nonempty(&settings.pmx_editor_path),
+        md_path: settings.md_path.clone(),
+        md_exists: path_exists_nonempty(&settings.md_path),
+        python_path: settings.python_path.clone(),
+        python_exists: path_exists_nonempty(&settings.python_path),
+        auto_safety_backup: settings.auto_safety_backup,
+        auto_generate_thumbnails: settings.auto_generate_thumbnails,
+    }
+}
+
+fn find_in_path(names: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_file_in_child_dirs(base: &FsPath, exe_names: &[&str], dir_prefix: &str) -> Option<String> {
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if !ft.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with(dir_prefix) {
+                Some(e.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Prefer higher version strings (e.g. Blender 5.3 over 4.2)
+    dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for d in dirs {
+        for exe in exe_names {
+            let cand = d.join(exe);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Fast bounded software auto-detection (checks existing settings, `PATH`, and common
+/// Windows install roots without walking whole drives).
+pub fn detect_local_software_paths_with_state(state: &AppState) -> DetectedSoftwarePaths {
+    let settings = state.get_settings().ok();
+
+    let existing_ok = |opt: Option<&str>| -> Option<String> {
+        let s = opt?.trim();
+        if !s.is_empty() && FsPath::new(s).is_file() {
+            Some(s.to_string())
+        } else {
+            None
+        }
+    };
+
+    let blender_path = existing_ok(settings.as_ref().map(|s| s.blender_path.as_str()))
+        .or_else(|| {
+            if cfg!(windows) {
+                let mut found = None;
+                for root in [
+                    r"C:\Program Files\Blender Foundation",
+                    r"D:\Program Files\Blender Foundation",
+                    r"E:\Program Files\Blender Foundation",
+                ] {
+                    found = find_file_in_child_dirs(FsPath::new(root), &["blender.exe"], "blender");
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            } else {
+                ["/usr/bin/blender", "/usr/local/bin/blender"]
+                    .into_iter()
+                    .find(|p| FsPath::new(p).is_file())
+                    .map(ToOwned::to_owned)
+            }
+        })
+        .or_else(|| {
+            if cfg!(windows) {
+                find_in_path(&["blender.exe"])
+            } else {
+                find_in_path(&["blender"])
+            }
+        });
+
+    let pmx_editor_path = existing_ok(settings.as_ref().map(|s| s.pmx_editor_path.as_str()))
+        .or_else(|| {
+            if cfg!(windows) {
+                [
+                    r"C:\Program Files\PmxEditor\PmxEditor_x64.exe",
+                    r"D:\Program Files\PmxEditor\PmxEditor_x64.exe",
+                    r"E:\Program Files\PmxEditor\PmxEditor_x64.exe",
+                    r"E:\PmxEditor\PmxEditor_x64.exe",
+                    r"C:\PmxEditor\PmxEditor_x64.exe",
+                ]
+                .into_iter()
+                .find(|p| FsPath::new(p).is_file())
+                .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        });
+
+    let md_path = existing_ok(settings.as_ref().map(|s| s.md_path.as_str()))
+        .or_else(|| {
+            if cfg!(windows) {
+                let mut found = None;
+                for root in [
+                    r"C:\Program Files",
+                    r"D:\Program Files",
+                    r"E:\Program Files",
+                ] {
+                    found = find_file_in_child_dirs(
+                        FsPath::new(root),
+                        &[
+                            "MarvelousDesigner_Personal.exe",
+                            "MarvelousDesigner_Enterprise.exe",
+                            "MarvelousDesigner.exe",
+                        ],
+                        "marvelous designer",
+                    );
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            }
+        });
+
+    let python_path = existing_ok(settings.as_ref().map(|s| s.python_path.as_str()))
+        .or_else(|| {
+            if cfg!(windows) {
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    let base = PathBuf::from(local).join("Programs").join("Python");
+                    if let Some(p) = find_file_in_child_dirs(&base, &["python.exe"], "python") {
+                        return Some(p);
+                    }
+                }
+                if let Ok(profile) = std::env::var("USERPROFILE") {
+                    for sub in ["miniconda3", "anaconda3"] {
+                        let cand = PathBuf::from(&profile).join(sub).join("python.exe");
+                        if cand.is_file() {
+                            return Some(cand.to_string_lossy().to_string());
+                        }
+                    }
+                }
+                find_in_path(&["python.exe", "python3.exe"])
+            } else {
+                ["/usr/bin/python3", "/usr/local/bin/python3"]
+                    .into_iter()
+                    .find(|p| FsPath::new(p).is_file())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| find_in_path(&["python3", "python"]))
+            }
+        });
+
+    DetectedSoftwarePaths {
+        blender_path,
+        pmx_editor_path,
+        md_path,
+        python_path,
+    }
+}
+
+async fn handle_detect_local_env(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<DetectedSoftwarePaths>, ApiError> {
+    if state.runtime_mode() == "docker" {
+        return Err(ApiError::forbidden(
+            "服务端 (Docker) 模式不支持探测本地桌面软件路径",
+        ));
+    }
+    let res = run_blocking(move || Ok(detect_local_software_paths_with_state(&state))).await?;
+    Ok(Json(res))
+}
+
 pub async fn get_mirror_status_json(
     state: &Arc<AppState>,
 ) -> Result<serde_json::Value, ApiError> {
     let running = state.mirror_runtime.is_running();
     let st = Arc::clone(state);
+    let runtime_mode = state.runtime_mode().to_string();
     run_blocking(move || {
+        let settings = st.get_settings()?;
         let engine = st.lock_engine()?;
         let cfg = engine.get_edge_mirror_config()?;
         let mut ms = engine.get_edge_mirror_state()?;
@@ -805,6 +1572,11 @@ pub async fn get_mirror_status_json(
             .map(|s| s.compressed_payload_bytes)
             .unwrap_or(0);
         let prefs = load_mirror_prefs(&engine);
+        let skill_target_dirs: Vec<String> =
+            resolve_skill_target_dirs(&settings.workspace_root, &prefs.skill_sync_targets)
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
         let pinned_count = (cfg.pinned_asset_ids.len()
             + cfg.pinned_branches.len()
             + prefs.pinned_characters.len()) as u64;
@@ -827,6 +1599,8 @@ pub async fn get_mirror_status_json(
             None
         };
 
+        let local_env = build_local_env_info(&settings);
+
         Ok(serde_json::json!({
             "nodeId": cfg.node_id,
             "nodeName": cfg.node_name,
@@ -834,6 +1608,11 @@ pub async fn get_mirror_status_json(
             "enabled": cfg.enabled,
             "running": running,
             "remoteUrl": cfg.remote_url,
+            "vaultRoot": settings.vault_root,
+            "workspaceRoot": settings.workspace_root,
+            "runtimeMode": runtime_mode,
+            "skillTargetDirs": skill_target_dirs,
+            "localEnv": local_env,
             "syncIntervalMins": cfg.sync_interval_mins,
             "lastSyncAt": ms.last_sync_at,
             "lastSyncOk": ms.last_sync_ok,
@@ -902,13 +1681,49 @@ pub async fn trigger_mirror_sync_json(
     };
 
     state.mirror_runtime.running.store(true, Ordering::Relaxed);
+    let sync_tid = format!("mirror-sync-{}", Uuid::new_v4());
+    let dir_label = direction.clone().unwrap_or_else(|| "both".to_string());
+    state.transfers.start_task(
+        &sync_tid,
+        "mirror_sync",
+        format!("多地镜像同步 ({dir_label})"),
+        "sync",
+        None,
+        None,
+        None,
+        false,
+    );
+    state.transfers.update_task(
+        &sync_tid,
+        Some("syncing"),
+        Some("正在执行元数据与技能同步..."),
+        Some(-1.0),
+        None,
+        None,
+        None,
+        None,
+    );
     let run_res = execute_mirror_sync_inner(
         Arc::clone(state),
-        direction.unwrap_or_else(|| "both".to_string()),
+        dir_label,
         include_skills,
         hydrate_pinned.unwrap_or(true),
     )
     .await;
+    match &run_res {
+        Ok(val) => {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("镜像同步完成");
+            state.transfers.finish_task(&sync_tid, "succeeded", msg);
+        }
+        Err(err) => {
+            state
+                .transfers
+                .finish_task(&sync_tid, "failed", &err.message);
+        }
+    }
     state.mirror_runtime.running.store(false, Ordering::Relaxed);
 
     let status = get_mirror_status_json(state).await?;
@@ -955,14 +1770,20 @@ async fn execute_mirror_sync_inner(
     let do_pull = dir == "both" || dir == "pull";
 
     let st_cfg = Arc::clone(&state);
-    let (cfg, prev_state, prefs, settings_extra) = run_blocking(move || {
-        let extra = st_cfg.get_settings().ok().map(|s| s.extra);
+    let (cfg, prev_state, prefs, settings_extra, workspace_root) = run_blocking(move || {
+        let settings = st_cfg.get_settings().ok();
+        let extra = settings.as_ref().map(|s| s.extra.clone());
+        let ws = settings
+            .as_ref()
+            .map(|s| s.workspace_root.clone())
+            .unwrap_or_default();
         let engine = st_cfg.lock_engine()?;
         Ok((
             engine.get_edge_mirror_config()?,
             engine.get_edge_mirror_state()?,
             load_mirror_prefs(&engine),
             extra,
+            ws,
         ))
     })
     .await?;
@@ -974,6 +1795,7 @@ async fn execute_mirror_sync_inner(
             "尚未配置远端主节点地址 (remoteUrl)，请先在镜像设置中填写。",
         ));
     }
+    check_docker_self_sync_guard(&state, &remote_url, true)?;
     let remote_key = normalize_remote_key(&remote_url);
     let include_skills = include_skills_opt.unwrap_or(cfg.sync_skills);
     let client = build_mirror_http_client()?;
@@ -983,6 +1805,8 @@ async fn execute_mirror_sync_inner(
     let mut hydrated_commits: u64 = 0;
     let mut pushed_skills: u64 = 0;
     let mut pulled_skills: u64 = 0;
+    let mut materialized_skills: u64 = 0;
+    let mut materialized_dirs: Vec<String> = Vec::new();
     let mut logs: Vec<(String, String)> = Vec::new();
     let mut new_delta_cursor = prev_state.last_catalog_delta_at.clone();
     let mut skill_baselines: HashMap<String, SyncedSkillBaseline> = prefs
@@ -1112,11 +1936,28 @@ async fn execute_mirror_sync_inner(
         .await
         .map_err(|e| ApiError::internal(format!("拉取远端 catalog-delta 失败: {e}")))?;
 
-        if !delta_resp.status().is_success() {
-            let code = delta_resp.status().as_u16();
-            let text = delta_resp.text().await.unwrap_or_default();
+        let delta_status = delta_resp.status();
+        let delta_code = delta_status.as_u16();
+        let delta_ct = delta_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let delta_url = delta_resp.url().to_string();
+        if !delta_status.is_success()
+            || delta_ct.to_ascii_lowercase().contains("text/html")
+            || is_cf_access_url(&delta_url)
+        {
+            let raw_bytes = delta_resp.bytes().await.unwrap_or_default();
+            let preview = preview_utf8(&raw_bytes, 4096);
+            if let Some(cf_msg) =
+                detect_cloudflare_access_block(delta_code, &delta_ct, &delta_url, &preview)
+            {
+                return Err(ApiError::cf_access_required(cf_msg));
+            }
             return Err(ApiError::internal(format!(
-                "GET /api/v2/sync/catalog-delta failed (HTTP {code}): {text}"
+                "GET /api/v2/sync/catalog-delta failed (HTTP {delta_code}): {preview}"
             )));
         }
 
@@ -1466,6 +2307,23 @@ async fn execute_mirror_sync_inner(
                     baselines_changed = true;
                 }
             }
+            if state.runtime_mode() == "desktop" {
+                let target_dirs =
+                    resolve_skill_target_dirs(&workspace_root, &prefs.skill_sync_targets);
+                if !target_dirs.is_empty() {
+                    let st_mat = Arc::clone(&state);
+                    if let Ok((mat_cnt, mat_dirs, mat_logs)) = run_blocking(move || {
+                        let engine = st_mat.lock_engine()?;
+                        Ok(materialize_skills_to_dirs(&engine, &target_dirs))
+                    })
+                    .await
+                    {
+                        materialized_skills = mat_cnt;
+                        materialized_dirs = mat_dirs;
+                        logs.extend(mat_logs);
+                    }
+                }
+            }
         }
 
         // Hydrate pinned commits if requested (never attempts to hydrate incomplete remote placeholders)
@@ -1518,9 +2376,16 @@ async fn execute_mirror_sync_inner(
         }
     }
 
-    let summary_msg = format!(
-        "同步完成 (direction={dir}): 推送 {pushed_commits} 提交 / {pushed_skills} 技能，拉取 {pulled_commits} 提交 / {pulled_skills} 技能，自动 Hydrate {hydrated_commits} 项"
-    );
+    let summary_msg = if !materialized_dirs.is_empty() {
+        format!(
+            "同步完成 (direction={dir}): 推送 {pushed_commits} 提交 / {pushed_skills} 技能，拉取 {pulled_commits} 提交 / {pulled_skills} 技能，自动 Hydrate {hydrated_commits} 项，落盘 {materialized_skills} 技能到 {} 个本地目录",
+            materialized_dirs.len()
+        )
+    } else {
+        format!(
+            "同步完成 (direction={dir}): 推送 {pushed_commits} 提交 / {pushed_skills} 技能，拉取 {pulled_commits} 提交 / {pulled_skills} 技能，自动 Hydrate {hydrated_commits} 项"
+        )
+    };
 
     let st_save = Arc::clone(&state);
     let summary_for_log = summary_msg.clone();
@@ -1561,6 +2426,8 @@ async fn execute_mirror_sync_inner(
         "hydratedCommits": hydrated_commits,
         "pushedSkills": pushed_skills,
         "pulledSkills": pulled_skills,
+        "materializedSkills": materialized_skills,
+        "materializedDirs": materialized_dirs,
         "message": summary_msg,
     }))
 }
@@ -1588,20 +2455,40 @@ async fn fetch_remote_skill_manifest(
     .send()
     .await
     {
-        Ok(r) if r.status().is_success() => r
-            .json::<vault_core::SkillManifestResponse>()
-            .await
-            .ok()
-            .map(|m| m.skills),
         Ok(r) => {
-            let code = r.status().as_u16();
-            if !matches!(code, 404 | 405 | 501) {
-                logs.push((
-                    "warn".to_string(),
-                    format!("获取远端技能清单返回 HTTP {code}"),
-                ));
+            let status = r.status();
+            let code = status.as_u16();
+            let ct = r
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let final_url = r.url().to_string();
+            let is_html = ct.to_ascii_lowercase().contains("text/html");
+            if status.is_success() && !is_html && !is_cf_access_url(&final_url) {
+                r.json::<vault_core::SkillManifestResponse>()
+                    .await
+                    .ok()
+                    .map(|m| m.skills)
+            } else {
+                let preview = r
+                    .bytes()
+                    .await
+                    .map(|b| preview_utf8(&b, 4096))
+                    .unwrap_or_default();
+                if let Some(cf_msg) =
+                    detect_cloudflare_access_block(code, &ct, &final_url, &preview)
+                {
+                    logs.push(("warn".to_string(), cf_msg));
+                } else if !matches!(code, 404 | 405 | 501) {
+                    logs.push((
+                        "warn".to_string(),
+                        format!("获取远端技能清单返回 HTTP {code}"),
+                    ));
+                }
+                None
             }
-            None
         }
         Err(e) => {
             logs.push(("warn".to_string(), format!("获取远端技能清单失败: {e}")));
@@ -2259,6 +3146,427 @@ async fn handle_evict_cache(
     })
     .await?;
     Ok(Json(res))
+}
+
+// -----------------------------------------------------------------------------
+// Local Skill Materialization (Desktop AI Tool Directories)
+// -----------------------------------------------------------------------------
+
+pub(crate) fn resolve_skill_target_dirs(
+    workspace_root: &str,
+    raw_targets: &[serde_json::Value],
+) -> Vec<PathBuf> {
+    let ws = workspace_root.trim();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for entry in raw_targets {
+        let (target_id, enabled, custom_path) = if let Some(s) = entry.as_str() {
+            (Some(s.trim().to_ascii_lowercase()), true, None)
+        } else if let Some(obj) = entry.as_object() {
+            let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let tid = obj
+                .get("id")
+                .or_else(|| obj.get("tool"))
+                .or_else(|| obj.get("target"))
+                .or_else(|| obj.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            let cpath = obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            (tid, enabled, cpath)
+        } else {
+            continue;
+        };
+
+        if !enabled {
+            continue;
+        }
+
+        let resolved: Option<PathBuf> = if let Some(cp) = custom_path {
+            let p = PathBuf::from(&cp);
+            if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                None
+            } else if p.is_absolute() {
+                Some(p)
+            } else if !ws.is_empty() {
+                Some(FsPath::new(ws).join(p))
+            } else {
+                None
+            }
+        } else if !ws.is_empty() {
+            match target_id.as_deref() {
+                Some("antigravity" | "agents" | ".agents") => {
+                    Some(FsPath::new(ws).join(".agents").join("skills"))
+                }
+                Some("claude" | "claude-code" | ".claude") => {
+                    Some(FsPath::new(ws).join(".claude").join("skills"))
+                }
+                Some("codex" | ".codex") => Some(FsPath::new(ws).join(".codex").join("skills")),
+                Some("cursor" | ".cursor") => Some(FsPath::new(ws).join(".cursor").join("skills")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(dir) = resolved {
+            let key = dir.to_string_lossy().to_string();
+            let dedup_key = if cfg!(windows) {
+                key.to_ascii_lowercase()
+            } else {
+                key.clone()
+            };
+            if seen.insert(dedup_key) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+fn is_symlink_or_reparse(path: &FsPath) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_safe_dir_no_symlink(dir: &FsPath) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        // Only check normal directory entries & existing ancestors (skip bare root/prefix checks)
+        let is_normal = matches!(comp, Component::Normal(_));
+        if !is_normal {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("拒绝写入符号链接/联接目录: '{}'", cur.display()));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(format!("拒绝写入符号链接/联接目录: '{}'", cur.display()));
+                    }
+                }
+                if !meta.is_dir() {
+                    return Err(format!("目标路径不是目录: '{}'", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)
+                    .map_err(|ce| format!("创建目录失败 '{}': {ce}", cur.display()))?;
+                if is_symlink_or_reparse(&cur).unwrap_or(false) {
+                    return Err(format!("拒绝写入符号链接/联接目录: '{}'", cur.display()));
+                }
+            }
+            Err(e) => {
+                return Err(format!("检查目录失败 '{}': {e}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_stale_skill_files(
+    dir: &FsPath,
+    skill_root: &FsPath,
+    expected_rel: &HashSet<String>,
+    removed_files: &mut u64,
+    logs: &mut Vec<(String, String)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+        }
+        if meta.is_dir() {
+            prune_stale_skill_files(&path, skill_root, expected_rel, removed_files, logs);
+            // Remove empty stale subdirectories (never remove the skill_root itself)
+            if path != skill_root {
+                if std::fs::read_dir(&path)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(&path);
+                }
+            }
+        } else if meta.is_file() {
+            // Never prune transient atomic temp files belonging to concurrent writes
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with(".mv-skill-tmp-"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(skill_root) else {
+                continue;
+            };
+            let rel_norm = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let key = if cfg!(windows) {
+                rel_norm.to_ascii_lowercase()
+            } else {
+                rel_norm
+            };
+            if !expected_rel.contains(&key) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => *removed_files += 1,
+                    Err(e) => logs.push((
+                        "warn".to_string(),
+                        format!("清理过期技能文件失败 '{}': {e}", path.display()),
+                    )),
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_skill_rel_components(rel_path: &str) -> Result<Vec<String>, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains(':') {
+        return Err(format!("非法技能文件相对路径: '{rel_path}'"));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("技能文件路径包含非法片段: '{rel_path}'"));
+        }
+        parts.push(seg.to_string());
+    }
+    if parts.is_empty() {
+        return Err(format!("空技能文件相对路径: '{rel_path}'"));
+    }
+    Ok(parts)
+}
+
+fn write_skill_file_atomic(dest: &FsPath, bytes: &[u8], expected_hash: &str) -> Result<bool, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("拒绝覆盖符号链接文件: '{}'", dest.display()));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(format!("拒绝覆盖重解析点文件: '{}'", dest.display()));
+            }
+        }
+        if meta.is_file() && meta.len() == bytes.len() as u64 {
+            if let Ok((disk_hash, _)) = CasStore::hash_file(dest) {
+                if disk_hash.eq_ignore_ascii_case(expected_hash) {
+                    return Ok(false); // unchanged
+                }
+            }
+        }
+    }
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("无效目标路径: '{}'", dest.display()))?;
+    let tmp_path = parent.join(format!(".mv-skill-tmp-{}", Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("写入临时文件失败 '{}': {e}", tmp_path.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("原子替换文件失败 '{}': {e}", dest.display()));
+    }
+    Ok(true)
+}
+
+pub(crate) fn materialize_skills_to_dirs(
+    engine: &vault_core::VaultEngine,
+    target_dirs: &[PathBuf],
+) -> (u64, Vec<String>, Vec<(String, String)>) {
+    let mut logs: Vec<(String, String)> = Vec::new();
+    let skills = match engine.get_skills_manifest(None) {
+        Ok(m) => m.skills,
+        Err(e) => {
+            logs.push(("warn".to_string(), format!("读取本地技能清单失败: {e}")));
+            return (0, Vec::new(), logs);
+        }
+    };
+    if skills.is_empty() || target_dirs.is_empty() {
+        return (0, Vec::new(), logs);
+    }
+
+    let mut valid_targets: Vec<PathBuf> = Vec::new();
+    for td in target_dirs {
+        if let Err(err) = ensure_safe_dir_no_symlink(td) {
+            logs.push(("warn".to_string(), err));
+            continue;
+        }
+        valid_targets.push(td.clone());
+    }
+    if valid_targets.is_empty() {
+        return (0, Vec::new(), logs);
+    }
+
+    let mut materialized_skill_count: u64 = 0;
+    let mut written_files: u64 = 0;
+    let mut skipped_files: u64 = 0;
+    let mut pruned_files: u64 = 0;
+
+    for skill in &skills {
+        if !is_valid_skill_slug(&skill.slug)
+            || skill.slug.contains(['/', '\\'])
+            || skill.slug == "."
+            || skill.slug == ".."
+        {
+            logs.push((
+                "warn".to_string(),
+                format!("跳过非法技能标识 slug='{}'", skill.slug),
+            ));
+            continue;
+        }
+
+        // Read this skill's files once and write across all enabled targets
+        let mut loaded_files: Vec<(Vec<String>, Vec<u8>, String)> = Vec::with_capacity(skill.files.len());
+        for f in &skill.files {
+            let parts = match sanitize_skill_rel_components(&f.rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    logs.push(("warn".to_string(), format!("技能 {} {}", skill.slug, e)));
+                    continue;
+                }
+            };
+            let bytes = match engine.read_skill_file_bytes(&skill.slug, &f.rel_path) {
+                Ok((_, b)) => b,
+                Err(e) => {
+                    logs.push((
+                        "warn".to_string(),
+                        format!("读取技能 {} 文件 {} 失败: {e}", skill.slug, f.rel_path),
+                    ));
+                    continue;
+                }
+            };
+            let hash = if f.blake3_hash.trim().is_empty() {
+                CasStore::hash_bytes(&bytes)
+            } else {
+                f.blake3_hash.trim().to_ascii_lowercase()
+            };
+            loaded_files.push((parts, bytes, hash));
+        }
+
+        if loaded_files.is_empty() {
+            continue;
+        }
+
+        let mut skill_ok = false;
+        let expected_rel: HashSet<String> = loaded_files
+            .iter()
+            .map(|(parts, _, _)| {
+                let joined = parts.join("/");
+                if cfg!(windows) {
+                    joined.to_ascii_lowercase()
+                } else {
+                    joined
+                }
+            })
+            .collect();
+        for td in &valid_targets {
+            let skill_dir = td.join(&skill.slug);
+            if let Err(err) = ensure_safe_dir_no_symlink(&skill_dir) {
+                logs.push(("warn".to_string(), err));
+                continue;
+            }
+            for (parts, bytes, hash) in &loaded_files {
+                let mut cur = skill_dir.clone();
+                let mut dir_ok = true;
+                for dir_seg in &parts[..parts.len() - 1] {
+                    cur.push(dir_seg);
+                    if let Err(err) = ensure_safe_dir_no_symlink(&cur) {
+                        logs.push(("warn".to_string(), err));
+                        dir_ok = false;
+                        break;
+                    }
+                }
+                if !dir_ok {
+                    continue;
+                }
+                let dest = cur.join(&parts[parts.len() - 1]);
+                match write_skill_file_atomic(&dest, bytes, hash) {
+                    Ok(true) => {
+                        written_files += 1;
+                        skill_ok = true;
+                    }
+                    Ok(false) => {
+                        skipped_files += 1;
+                        skill_ok = true;
+                    }
+                    Err(err) => {
+                        logs.push(("warn".to_string(), err));
+                    }
+                }
+            }
+            prune_stale_skill_files(&skill_dir, &skill_dir, &expected_rel, &mut pruned_files, &mut logs);
+        }
+        if skill_ok {
+            materialized_skill_count += 1;
+        }
+    }
+
+    let mat_dirs: Vec<String> = valid_targets
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    logs.push((
+        "info".to_string(),
+        format!(
+            "技能落盘完成: {materialized_skill_count} 个技能 -> {} 个目录 (写入 {written_files} 文件，跳过未变更 {skipped_files} 文件，清理过期 {pruned_files} 文件)",
+            mat_dirs.len()
+        ),
+    ));
+    (materialized_skill_count, mat_dirs, logs)
 }
 
 // -----------------------------------------------------------------------------

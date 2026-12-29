@@ -1,5 +1,148 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 use vault_core::AppSettings;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapPaths {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<String>,
+}
+
+fn bootstrap_disabled() -> bool {
+    cfg!(test)
+        || env_first_non_empty(&["MODEL_VAULT_DISABLE_BOOTSTRAP"])
+            .map(|raw| matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+}
+
+/// Returns the per-user persistent bootstrap configuration file path used by the desktop app
+/// to remember user-selected local `vaultRoot` / `workspaceRoot` across restarts.
+pub fn bootstrap_config_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_first_non_empty(&["LOCALAPPDATA"])
+            .map(|local| PathBuf::from(local).join("MMD-Vault-Manager").join("bootstrap.json"))
+            .or_else(|| {
+                env_first_non_empty(&["USERPROFILE"]).map(|profile| {
+                    PathBuf::from(profile)
+                        .join("AppData")
+                        .join("Local")
+                        .join("MMD-Vault-Manager")
+                        .join("bootstrap.json")
+                })
+            })
+    } else if let Some(xdg) = env_first_non_empty(&["XDG_CONFIG_HOME"]) {
+        Some(PathBuf::from(xdg).join("mmd-vault-manager").join("bootstrap.json"))
+    } else {
+        env_first_non_empty(&["HOME"]).map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("mmd-vault-manager")
+                .join("bootstrap.json")
+        })
+    }
+}
+
+pub(crate) fn load_bootstrap_paths_from(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: BootstrapPaths = serde_json::from_str(&raw).ok()?;
+    let vault_root = parsed
+        .vault_root
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let workspace_root = parsed
+        .workspace_root
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if vault_root.is_none() && workspace_root.is_none() {
+        return None;
+    }
+    Some((vault_root, workspace_root))
+}
+
+pub(crate) fn save_bootstrap_paths_to(path: &Path, vault_root: &str, workspace_root: &str) -> Result<(), String> {
+    let vr = vault_root.trim();
+    let wr = workspace_root.trim();
+    if vr.is_empty() && wr.is_empty() {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid bootstrap config path: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create bootstrap dir '{}': {e}", parent.display()))?;
+    let payload = BootstrapPaths {
+        vault_root: if vr.is_empty() { None } else { Some(vr.to_string()) },
+        workspace_root: if wr.is_empty() { None } else { Some(wr.to_string()) },
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize bootstrap paths: {e}"))?;
+    let tmp_path = parent.join(format!(".bootstrap.json.tmp-{}", Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing bootstrap temp file: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed renaming bootstrap config '{}': {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Reads persisted `(vault_root, workspace_root)` from `bootstrap.json` unless disabled.
+pub fn load_bootstrap_paths() -> Option<(Option<String>, Option<String>)> {
+    if bootstrap_disabled() {
+        return None;
+    }
+    let path = bootstrap_config_path()?;
+    load_bootstrap_paths_from(&path)
+}
+
+/// Atomically persists desktop `(vault_root, workspace_root)` to `bootstrap.json` (non-fatal).
+pub fn save_bootstrap_paths(vault_root: &str, workspace_root: &str) {
+    if bootstrap_disabled() {
+        return;
+    }
+    let Some(path) = bootstrap_config_path() else {
+        tracing::warn!("Could not resolve bootstrap config path; skipping persistence");
+        return;
+    };
+    if let Err(err) = save_bootstrap_paths_to(&path, vault_root, workspace_root) {
+        tracing::warn!("Failed to persist desktop bootstrap paths: {err}");
+    }
+}
+
+fn default_windows_vault_root() -> Option<String> {
+    env_first_non_empty(&["LOCALAPPDATA"])
+        .map(|local| PathBuf::from(local).join("MMD-Vault-Manager").join(".vault"))
+        .or_else(|| {
+            env_first_non_empty(&["USERPROFILE"]).map(|profile| {
+                PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("MMD-Vault-Manager")
+                    .join(".vault")
+            })
+        })
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn default_windows_workspace_root() -> Option<String> {
+    env_first_non_empty(&["USERPROFILE"])
+        .map(|profile| PathBuf::from(profile).join("Documents").join("MMD-Vault"))
+        .map(|p| p.to_string_lossy().to_string())
+}
 
 /// Reads the first non-empty environment variable from `names`.
 pub fn env_first_non_empty(names: &[&str]) -> Option<String> {
@@ -20,14 +163,30 @@ pub fn discover_default_settings(
     vault_root_override: Option<&Path>,
     workspace_root_override: Option<&Path>,
 ) -> AppSettings {
+    let allow_bootstrap =
+        !Path::new("/.dockerenv").exists() && !(cfg!(unix) && Path::new("/data").is_dir());
+    let (boot_vault, boot_workspace) =
+        if allow_bootstrap && (vault_root_override.is_none() || workspace_root_override.is_none()) {
+            load_bootstrap_paths().unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+
     let workspace_root = workspace_root_override
         .map(|p| p.to_string_lossy().to_string())
         .or_else(|| env_first_non_empty(&["MODEL_VAULT_WORKSPACE_ROOT", "MODEL_VAULT_WORKSPACE"]))
+        .or(boot_workspace)
         .unwrap_or_else(|| {
             if cfg!(windows) && Path::new(r"F:\blender").is_dir() {
                 r"F:\blender".to_string()
             } else if Path::new("/data/models").is_dir() {
                 "/data/models".to_string()
+            } else if cfg!(windows) {
+                default_windows_workspace_root().unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| ".".to_string())
+                })
             } else {
                 std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
@@ -38,11 +197,20 @@ pub fn discover_default_settings(
     let vault_root = vault_root_override
         .map(|p| p.to_string_lossy().to_string())
         .or_else(|| env_first_non_empty(&["MODEL_VAULT_VAULT_ROOT", "MODEL_VAULT_ROOT"]))
+        .or(boot_vault)
         .unwrap_or_else(|| {
             if cfg!(windows) && Path::new(r"F:\blender\model-manager").is_dir() {
                 r"F:\blender\model-manager\.vault".to_string()
             } else if Path::new("/data").is_dir() {
                 "/data/vault".to_string()
+            } else if cfg!(windows) {
+                default_windows_vault_root().unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("MMD-Vault-Manager")
+                        .join(".vault")
+                        .to_string_lossy()
+                        .to_string()
+                })
             } else {
                 std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))

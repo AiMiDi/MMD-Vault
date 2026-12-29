@@ -1265,3 +1265,57 @@ pub async fn restore_reference_version_v2(
     })
     .await
 }
+
+#[tauri::command]
+pub async fn check_desktop_update(
+    state: State<'_, Arc<AppState>>,
+    prefer_source: Option<String>,
+) -> Result<crate::desktop_updater::DesktopUpdateCheckResult, String> {
+    let s = Arc::clone(state.inner());
+    crate::desktop_updater::check_desktop_update(s, prefer_source)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn get_desktop_update_status(
+) -> Result<crate::desktop_updater::DesktopUpdateProgress, String> {
+    Ok(crate::desktop_updater::get_desktop_update_status())
+}
+
+#[tauri::command]
+pub async fn start_desktop_self_update(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    request: Option<crate::desktop_updater::DesktopUpdateStartRequest>,
+) -> Result<crate::desktop_updater::DesktopUpdateProgress, String> {
+    let s = Arc::clone(state.inner());
+    let req = request.unwrap_or_default();
+    crate::desktop_updater::start_desktop_self_update_with_exit(
+        s,
+        req,
+        Box::new(move || {
+            app.exit(0);
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_live_transfer_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::transfer_telemetry::LiveTransferStatus, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || Ok(s.live_transfer_status())).await
+}
+
+#[tauri::command]
+pub async fn detect_local_software_paths(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::v2_mirror::DetectedSoftwarePaths, String> {
+    if state.inner().runtime_mode() == "docker" {
+        return Err("服务端 (Docker) 模式不支持探测本地桌面软件路径".to_string());
+    }
+    let s = Arc::clone(state.inner());
+    run_cmd(move || Ok(crate::v2_mirror::detect_local_software_paths_with_state(&s))).await
+}

@@ -299,6 +299,30 @@ export interface MirrorLogEntry {
   message: string;
 }
 
+export interface EdgeLocalEnvInfo {
+  vaultRoot: string;
+  vaultRootExists: boolean;
+  workspaceRoot: string;
+  workspaceRootExists: boolean;
+  blenderPath: string;
+  blenderExists: boolean;
+  pmxEditorPath: string;
+  pmxEditorExists: boolean;
+  mdPath: string;
+  mdExists: boolean;
+  pythonPath: string;
+  pythonExists: boolean;
+  autoSafetyBackup: boolean;
+  autoGenerateThumbnails: boolean;
+}
+
+export interface DetectedSoftwarePaths {
+  blenderPath?: string | null;
+  pmxEditorPath?: string | null;
+  mdPath?: string | null;
+  pythonPath?: string | null;
+}
+
 export interface EdgeMirrorStatus {
   nodeId: string;
   nodeName: string;
@@ -317,6 +341,11 @@ export interface EdgeMirrorStatus {
   cacheBytes: number;
   maxCacheBytes: number;
   pinnedCount: number;
+  vaultRoot?: string;
+  workspaceRoot?: string;
+  runtimeMode?: string;
+  skillTargetDirs?: string[];
+  localEnv?: EdgeLocalEnvInfo;
   skillSyncSummary: MirrorSkillSyncSummary;
   recentLog: MirrorLogEntry[];
 }
@@ -335,6 +364,8 @@ export interface MirrorSyncResult {
   hydratedCommits?: number;
   pulledSkills?: number;
   pushedSkills?: number;
+  materializedSkills?: number;
+  materializedDirs?: string[];
   message?: string;
   status?: EdgeMirrorStatus;
 }
@@ -447,4 +478,114 @@ export interface NasSpeedtestResult {
   recommendedUploadMode: MirrorUploadMode;
   note?: string | null;
   error?: string | null;
+}
+
+// =============================================================================
+// Windows Desktop Client In-Place Self-Upgrade
+// =============================================================================
+
+export type DesktopUpdateSourcePreference = 'auto' | 'nas' | 'github';
+
+export type DesktopUpdateInstallMode =
+  | 'installed_nsis'
+  | 'portable'
+  | 'installed_system'
+  | 'dev';
+
+export type DesktopUpdateStage =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'installing'
+  | 'restarting'
+  | 'error';
+
+export interface DesktopUpdateAssetInfo {
+  name: string;
+  kind: string;
+  sizeBytes: number;
+  downloadUrl: string;
+  sha256?: string | null;
+  source: 'nas' | 'github' | string;
+}
+
+export interface DesktopUpdateCheckResult {
+  currentVersion: string;
+  currentCommit: string;
+  currentCommitFull: string;
+  currentBuildTime: string;
+  installMode: DesktopUpdateInstallMode | string;
+  exePath: string;
+  canSelfUpdate: boolean;
+  cannotUpdateReason?: string | null;
+  updateAvailable: boolean;
+  latestVersion?: string | null;
+  latestTag?: string | null;
+  latestCommit?: string | null;
+  latestCommitFull?: string | null;
+  publishedAt?: string | null;
+  releaseNotes?: string | null;
+  releasePageUrl: string;
+  selectedAsset?: DesktopUpdateAssetInfo | null;
+  checksumVerifiedSource?: string | null;
+  sourceUsed: 'nas' | 'github' | 'none' | string;
+  checkedAt: string;
+  error?: string | null;
+}
+
+export interface DesktopUpdateProgress {
+  stage: DesktopUpdateStage;
+  message: string;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  targetAssetName?: string | null;
+  targetCommit?: string | null;
+  error?: string | null;
+  updatedAt: string;
+}
+
+export interface DesktopUpdateStartRequest {
+  preferSource?: DesktopUpdateSourcePreference;
+  allowSameVersionReinstall?: boolean;
+}
+
+// =============================================================================
+// Live Upload/Download Speed & Task Progress Hub
+// =============================================================================
+
+export type TransferDirection = 'upload' | 'download' | 'sync' | 'task';
+
+export type TransferTaskStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface TransferTaskItem {
+  id: string;
+  kind: string;
+  title: string;
+  direction: TransferDirection;
+  status: TransferTaskStatus;
+  stage: string;
+  message: string;
+  progress: number;
+  transferredBytes: number;
+  totalBytes?: number | null;
+  uploadBytesPerSec: number;
+  downloadBytesPerSec: number;
+  etaSeconds?: number | null;
+  completedItems?: number | null;
+  totalItems?: number | null;
+  startedAt: string;
+  updatedAt: string;
+  cancellable: boolean;
+  jobId?: string | null;
+}
+
+export interface LiveTransferStatus {
+  uploadBytesPerSec: number;
+  downloadBytesPerSec: number;
+  activeCount: number;
+  tasks: TransferTaskItem[];
+  serverTime: string;
 }

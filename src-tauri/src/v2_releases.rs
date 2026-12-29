@@ -139,6 +139,10 @@ fn has_safe_release_extension(file_name: &str) -> bool {
     SAFE_RELEASE_EXTENSIONS.contains(&lower.as_str())
 }
 
+fn is_allowed_release_file(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case("release-meta.json") || has_safe_release_extension(file_name)
+}
+
 fn validate_release_filename(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     if name.is_empty()
@@ -151,7 +155,7 @@ fn validate_release_filename(raw: &str) -> Result<String, ApiError> {
     {
         return Err(ApiError::bad_request("非法的客户端安装包文件名"));
     }
-    if !has_safe_release_extension(name) {
+    if !is_allowed_release_file(name) {
         return Err(ApiError::bad_request("不支持的客户端安装包文件类型"));
     }
     Ok(name.to_string())
@@ -159,6 +163,9 @@ fn validate_release_filename(raw: &str) -> Result<String, ApiError> {
 
 fn classify_release_platform(file_name: &str) -> &'static str {
     let lower = file_name.to_ascii_lowercase();
+    if lower == "release-meta.json" {
+        return "metadata";
+    }
     let ext = Path::new(&lower)
         .extension()
         .and_then(|e| e.to_str())
@@ -180,6 +187,9 @@ fn classify_release_platform(file_name: &str) -> &'static str {
 
 fn classify_release_kind(file_name: &str) -> &'static str {
     let lower = file_name.to_ascii_lowercase();
+    if lower == "release-meta.json" {
+        return "metadata";
+    }
     let ext = Path::new(&lower)
         .extension()
         .and_then(|e| e.to_str())
@@ -247,7 +257,7 @@ fn scan_local_releases(dir: &Path) -> Vec<LocalReleaseFileDto> {
         let Ok(file_name_os) = entry.file_name().into_string() else {
             continue;
         };
-        if file_name_os.starts_with('.') || !has_safe_release_extension(&file_name_os) {
+        if file_name_os.starts_with('.') || !is_allowed_release_file(&file_name_os) {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
@@ -547,7 +557,7 @@ async fn handle_download_local_release(
         let canon_name_ok = canon_file
             .file_name()
             .and_then(|n| n.to_str())
-            .map(has_safe_release_extension)
+            .map(is_allowed_release_file)
             .unwrap_or(false);
         if !canon_file.starts_with(&canon_dir)
             || canon_file.parent() != Some(canon_dir.as_path())
@@ -566,13 +576,15 @@ async fn handle_download_local_release(
     let body = body_from_disk_file(canon_file)
         .map_err(|e| ApiError::internal(format!("打开客户端安装包失败: {e}")))?;
 
+    let content_type = if safe_name.eq_ignore_ascii_case("release-meta.json") {
+        HeaderValue::from_static("application/json; charset=utf-8")
+    } else {
+        HeaderValue::from_static("application/octet-stream")
+    };
     let disposition = build_content_disposition(&safe_name);
     Ok((
         [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            ),
+            (header::CONTENT_TYPE, content_type),
             (
                 header::CONTENT_LENGTH,
                 HeaderValue::from_str(&file_len.to_string())
@@ -602,6 +614,9 @@ mod unit_tests {
         assert!(validate_release_filename("MMD-Vault-Manager_0.1.0_x64-setup.exe").is_ok());
         assert!(validate_release_filename("SHA256SUMS.txt").is_ok());
         assert!(validate_release_filename("portable.zip").is_ok());
+        assert!(validate_release_filename("release-meta.json").is_ok());
+        assert_eq!(classify_release_kind("release-meta.json"), "metadata");
+        assert_eq!(classify_release_platform("release-meta.json"), "metadata");
 
         for bad in [
             "",
@@ -614,6 +629,8 @@ mod unit_tests {
             "evil.exe\0.txt",
             "malware.bat",
             "script.sh",
+            "other.json",
+            "config.json",
             "..",
             ".",
         ] {

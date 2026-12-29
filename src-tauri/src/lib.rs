@@ -1,6 +1,7 @@
 pub mod api_types;
 pub mod auth_http;
 pub mod defaults;
+pub mod desktop_updater;
 pub mod http_server;
 pub mod image_meta;
 pub mod mcp_http;
@@ -8,6 +9,7 @@ pub mod python_bridge;
 pub mod security;
 pub mod service;
 pub mod sync_client;
+pub mod transfer_telemetry;
 pub mod v2_airef;
 pub mod v2_assemblies;
 pub mod v2_branch_compose;
@@ -201,6 +203,11 @@ pub fn run_tauri_desktop(
             tauri_commands::create_reference_version_v2,
             tauri_commands::update_reference_version_v2,
             tauri_commands::restore_reference_version_v2,
+            tauri_commands::check_desktop_update,
+            tauri_commands::get_desktop_update_status,
+            tauri_commands::start_desktop_self_update,
+            tauri_commands::get_live_transfer_status,
+            tauri_commands::detect_local_software_paths,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -10270,5 +10277,701 @@ mod tests {
         assert_eq!(m_cleared["cfAccessConfigured"], false);
 
         nas_handle.abort();
+    }
+
+    #[test]
+    fn detect_cloudflare_access_block_identifies_login_pages_and_avoids_false_positives() {
+        use crate::sync_client::detect_cloudflare_access_block;
+
+        let msg_url = detect_cloudflare_access_block(
+            200,
+            "text/html; charset=utf-8",
+            "https://myteam.cloudflareaccess.com/cdn-cgi/access/login/nas.example.com",
+            "<html><body>Sign in</body></html>",
+        )
+        .expect("should detect cloudflareaccess.com redirect URL");
+        assert!(msg_url.contains("CF-Access-Client-Id"));
+        assert!(msg_url.contains("CF-Access-Client-Secret"));
+        assert!(msg_url.contains("/api/*"));
+
+        let msg_body = detect_cloudflare_access_block(
+            403,
+            "text/html",
+            "https://nas.example.com/api/library",
+            "<!DOCTYPE html><html><head><title>Cloudflare Access</title></head><body>One-Time Pin</body></html>",
+        )
+        .expect("should detect CF Access HTML body");
+        assert!(msg_body.contains("Cloudflare Access"));
+
+        assert!(detect_cloudflare_access_block(
+            200,
+            "application/json",
+            "https://nas.example.com/api/health",
+            r#"{"ok":true}"#,
+        )
+        .is_none());
+
+        assert!(detect_cloudflare_access_block(
+            401,
+            "application/json",
+            "https://nas.example.com/api/library",
+            r#"{"error":"Unauthorized"}"#,
+        )
+        .is_none());
+
+        assert!(detect_cloudflare_access_block(
+            404,
+            "text/html",
+            "https://nas.example.com/missing",
+            "<html><head><title>404 Not Found</title></head><body>nginx cf-ray: 12345</body></html>",
+        )
+        .is_none());
+
+        let generic_login = detect_cloudflare_access_block(
+            401,
+            "text/html",
+            "https://nas.example.com/api/library",
+            "<html><body><form action=\"/login\">Sign in</form></body></html>",
+        )
+        .expect("generic HTML login should be flagged");
+        assert!(generic_login.contains("HTML 登录页面"));
+        assert!(!generic_login.contains("被 Cloudflare Access 登录页拦截"));
+    }
+
+    #[test]
+    fn bootstrap_paths_roundtrip_atomic_file_only() {
+        let tmp = TempDir::new().unwrap();
+        let boot_file = tmp.path().join("nested").join("bootstrap.json");
+        let v1 = tmp.path().join("vault-a").to_string_lossy().to_string();
+        let w1 = tmp.path().join("ws-a").to_string_lossy().to_string();
+        let v2 = tmp.path().join("vault-b").to_string_lossy().to_string();
+        let w2 = tmp.path().join("ws-b").to_string_lossy().to_string();
+
+        defaults::save_bootstrap_paths_to(&boot_file, &v1, &w1).unwrap();
+        assert_eq!(
+            defaults::load_bootstrap_paths_from(&boot_file),
+            Some((Some(v1.clone()), Some(w1.clone())))
+        );
+
+        defaults::save_bootstrap_paths_to(&boot_file, &v2, &w2).unwrap();
+        assert_eq!(
+            defaults::load_bootstrap_paths_from(&boot_file),
+            Some((Some(v2.clone()), Some(w2.clone())))
+        );
+
+        let discovered =
+            defaults::discover_default_settings(Some(std::path::Path::new(&v1)), Some(std::path::Path::new(&w1)));
+        assert_eq!(discovered.vault_root, v1);
+        assert_eq!(discovered.workspace_root, w1);
+
+        if let Some(p) = defaults::bootstrap_config_path() {
+            assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("bootstrap.json"));
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_remote_proxy_forwards_auth_blocks_docker_validates_paths_and_detects_cf_access() {
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use axum::routing::{get, post};
+
+        let mock_remote = axum::Router::new()
+            .route(
+                "/api/echo-headers",
+                get(|headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let h = |k: &str| {
+                        headers
+                            .get(k)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    axum::Json(json!({
+                        "xVaultToken": h("x-vault-token"),
+                        "authorization": h("authorization"),
+                        "cfAccessClientId": h("cf-access-client-id"),
+                        "cfAccessClientSecret": h("cf-access-client-secret"),
+                        "foo": q.get("foo").cloned().unwrap_or_default(),
+                    }))
+                }),
+            )
+            .route(
+                "/api/echo-body",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({ "echoed": body }))
+                }),
+            )
+            .route(
+                "/api/cf-blocked",
+                get(|| async move {
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html; charset=utf-8")
+                        .body(Body::from(
+                            "<!DOCTYPE html><html><head><title>Cloudflare Access</title></head><body><form>Sign in to access</form></body></html>",
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/blobs/deadbeef",
+                get(|| async move {
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/octet-stream")
+                        .header("content-length", "6")
+                        .body(Body::from(vec![1u8, 2, 3, 4, 5, 6]))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/blobs/cf-redirect",
+                get(|| async move {
+                    axum::http::Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "https://myteam.cloudflareaccess.com/cdn-cgi/access/login/nas.example.com")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/blobs/evil-redirect",
+                get(|| async move {
+                    axum::http::Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "https://evil.example.com/capture")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/blobs/cf-html",
+                get(|| async move {
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html; charset=utf-8")
+                        .body(Body::from("<!DOCTYPE html><html><head><title>Cloudflare Access</title></head><body>One-Time Pin</body></html>"))
+                        .unwrap()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_url = format!("http://{}", listener.local_addr().unwrap());
+        let remote_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_remote).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+
+        // Desktop app configured with remoteUrl + tokens + CF Access credentials
+        let desk_vault = tmp.path().join("desk_vault");
+        let desk_ws = tmp.path().join("desk_ws");
+        fs::create_dir_all(&desk_ws).unwrap();
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&desk_vault),
+                Some(&desk_ws),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        let mut settings = desk_state.get_settings().unwrap();
+        settings.remote_vault_url = remote_url.clone();
+        settings.remote_api_token = "saved-token-123".to_string();
+        settings
+            .extra
+            .insert("cfAccessClientId".to_string(), "saved-cf-id.access".to_string());
+        settings
+            .extra
+            .insert("cfAccessClientSecret".to_string(), "saved-cf-secret".to_string());
+        desk_state.update_settings(settings).unwrap();
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        // GET forwarded with saved auth headers + query string
+        let (st, echo) = json_request(
+            &desk_app,
+            "GET",
+            "/api/v2/remote-proxy/api/echo-headers?foo=bar",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{echo}");
+        assert_eq!(echo["xVaultToken"], "saved-token-123");
+        assert_eq!(echo["authorization"], "Bearer saved-token-123");
+        assert_eq!(echo["cfAccessClientId"], "saved-cf-id.access");
+        assert_eq!(echo["cfAccessClientSecret"], "saved-cf-secret");
+        assert_eq!(echo["foo"], "bar");
+
+        // Incoming WebView headers override saved credentials
+        let override_resp = desk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/remote-proxy/api/echo-headers?foo=ov")
+                    .header("X-Vault-Token", "override-tok")
+                    .header("CF-Access-Client-Id", "override-id.access")
+                    .header("CF-Access-Client-Secret", "override-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(override_resp.status(), StatusCode::OK);
+        let ov_json: Value = serde_json::from_slice(
+            &override_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ov_json["xVaultToken"], "override-tok");
+        assert_eq!(ov_json["cfAccessClientId"], "override-id.access");
+        assert_eq!(ov_json["cfAccessClientSecret"], "override-secret");
+        assert_eq!(ov_json["foo"], "ov");
+
+        // POST JSON forwarded cleanly
+        let (st, post_echo) = json_request(
+            &desk_app,
+            "POST",
+            "/api/v2/remote-proxy/api/echo-body",
+            Some(json!({ "hello": "nas" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{post_echo}");
+        assert_eq!(post_echo["echoed"]["hello"], "nas");
+
+        // Binary blob streamed through cleanly with Content-Length preserved
+        let blob_resp = desk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/remote-proxy/api/blobs/deadbeef")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_resp.status(), StatusCode::OK);
+        assert_eq!(
+            blob_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("6")
+        );
+        let blob_bytes = blob_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(blob_bytes.as_ref(), &[1u8, 2, 3, 4, 5, 6]);
+
+        // 302 -> cloudflareaccess.com on binary blob MUST return 401 CF_ACCESS_REQUIRED (never leak headers)
+        let (st, cf_redir) = json_request(
+            &desk_app,
+            "GET",
+            "/api/v2/remote-proxy/api/blobs/cf-redirect",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{cf_redir}");
+        assert_eq!(cf_redir["errorCode"], "CF_ACCESS_REQUIRED");
+
+        // 302 -> cross-origin non-CF MUST return 502 UPSTREAM_CROSS_ORIGIN_REDIRECT
+        let (st, evil_redir) = json_request(
+            &desk_app,
+            "GET",
+            "/api/v2/remote-proxy/api/blobs/evil-redirect",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{evil_redir}");
+        assert_eq!(evil_redir["errorCode"], "UPSTREAM_CROSS_ORIGIN_REDIRECT");
+
+        // HTTP 200 CF Access HTML on binary blob MUST return 401 CF_ACCESS_REQUIRED (no corrupted blob)
+        let (st, cf_blob_html) = json_request(
+            &desk_app,
+            "GET",
+            "/api/v2/remote-proxy/api/blobs/cf-html",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{cf_blob_html}");
+        assert_eq!(cf_blob_html["errorCode"], "CF_ACCESS_REQUIRED");
+
+        // CF Access HTML login page converted into clean 401 CF_ACCESS_REQUIRED JSON
+        let (st, cf_err) = json_request(
+            &desk_app,
+            "GET",
+            "/api/v2/remote-proxy/api/cf-blocked",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{cf_err}");
+        assert_eq!(cf_err["errorCode"], "CF_ACCESS_REQUIRED");
+        assert!(cf_err["error"].as_str().unwrap_or("").contains("CF-Access-Client-Id"));
+
+        // Invalid & double-encoded traversal / recursion paths rejected with 400 INVALID_PROXY_PATH
+        for bad_uri in [
+            "/api/v2/remote-proxy/evil/path",
+            "/api/v2/remote-proxy/api/%2e%2e/secret",
+            "/api/v2/remote-proxy/api/%252e./secret",
+            "/api/v2/remote-proxy/api/.%252e/secret",
+            "/api/v2/remote-proxy/api/v2/remote-proxy/api/health",
+            "/api/v2/remote-proxy/http://169.254.169.254/latest/meta-data",
+        ] {
+            let (st, err) = json_request(&desk_app, "GET", bad_uri, None).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}: {err}");
+            assert_eq!(err["errorCode"], "INVALID_PROXY_PATH", "{bad_uri}: {err}");
+        }
+
+        // Mirror token fallback works when settings.remote_api_token is empty
+        let fb_vault = tmp.path().join("fb_vault");
+        let fb_ws = tmp.path().join("fb_ws");
+        fs::create_dir_all(&fb_ws).unwrap();
+        let fb_state = Arc::new(
+            AppState::initialize_with_options(Some(&fb_vault), Some(&fb_ws), None, "desktop")
+                .unwrap(),
+        );
+        let fb_app = http_server::build_router(Arc::clone(&fb_state), None);
+        let (st, _) = json_request(
+            &fb_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "enabled": false,
+                "remoteUrl": remote_url,
+                "remoteToken": "mirror-only-token",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, fb_echo) = json_request(
+            &fb_app,
+            "GET",
+            "/api/v2/remote-proxy/api/echo-headers",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{fb_echo}");
+        assert_eq!(fb_echo["xVaultToken"], "mirror-only-token");
+
+        // Unreachable upstream returns 502 UPSTREAM_UNAVAILABLE (not 500)
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let (st, _) = json_request(
+            &fb_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "enabled": false,
+                "remoteUrl": format!("http://127.0.0.1:{dead_port}"),
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, down_err) = json_request(
+            &fb_app,
+            "GET",
+            "/api/v2/remote-proxy/api/health",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{down_err}");
+        assert_eq!(down_err["errorCode"], "UPSTREAM_UNAVAILABLE");
+
+        // Docker/server mode MUST forbid remote-proxy (403) and block localhost self-sync
+        let docker_vault = tmp.path().join("docker_vault");
+        let docker_ws = tmp.path().join("docker_ws");
+        fs::create_dir_all(&docker_ws).unwrap();
+        let docker_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&docker_vault),
+                Some(&docker_ws),
+                None,
+                "docker",
+            )
+            .unwrap(),
+        );
+        let docker_app = http_server::build_router(Arc::clone(&docker_state), None);
+
+        let (st, forb) = json_request(
+            &docker_app,
+            "GET",
+            "/api/v2/remote-proxy/api/echo-headers",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{forb}");
+
+        let (st, self_sync) = json_request(
+            &docker_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "enabled": true,
+                "remoteUrl": format!("http://127.0.0.1:{}", http_server::DEFAULT_API_PORT),
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{self_sync}");
+        assert_eq!(self_sync["errorCode"], "SELF_SYNC_BLOCKED");
+
+        remote_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_status_exposes_paths_and_sync_materializes_skills_into_local_ai_dirs() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Primary NAS server hosting one skill
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        fs::create_dir_all(&nas_ws).unwrap();
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(Some(&nas_vault), Some(&nas_ws), None, "server")
+                .unwrap(),
+        );
+        let nas_router = http_server::build_router(Arc::clone(&nas_state), None);
+
+        let skill_md = "---\nname: demo-skill\ndescription: Remote synced skill\n---\n# Demo Skill\nHello Remote PC!\n";
+        let guide_md = "# Guide\nExact guide content.\n";
+        let (st, put_sk) = json_request(
+            &nas_router,
+            "PUT",
+            "/api/v2/skills/demo-skill",
+            Some(json!({
+                "scope": "workspace",
+                "files": [
+                    { "relPath": "SKILL.md", "contentText": skill_md, "isText": true },
+                    { "relPath": "references/guide.md", "contentText": guide_md, "isText": true }
+                ]
+            })),
+        )
+        .await;
+        assert!(st.is_success(), "create skill failed ({st}): {put_sk}");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_url = format!("http://{}", listener.local_addr().unwrap());
+        let nas_serve_router = nas_router.clone();
+        let nas_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, nas_serve_router).await;
+        });
+
+        // 2. Desktop Remote PC
+        let desk_vault = tmp.path().join("desk_vault");
+        let desk_ws = tmp.path().join("desk_ws");
+        fs::create_dir_all(&desk_ws).unwrap();
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(Some(&desk_vault), Some(&desk_ws), None, "desktop")
+                .unwrap(),
+        );
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        let (st, cfg_res) = json_request(
+            &desk_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "enabled": false,
+                "remoteUrl": nas_url,
+                "syncSkills": true,
+                "skillSyncTargets": [
+                    { "id": "antigravity", "enabled": true },
+                    { "id": "codex", "enabled": true },
+                    { "id": "claude", "enabled": false }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cfg_res}");
+
+        let (st, status_json) = json_request(&desk_app, "GET", "/api/v2/mirror/status", None).await;
+        assert_eq!(st, StatusCode::OK, "{status_json}");
+        assert_eq!(status_json["vaultRoot"], desk_vault.to_string_lossy().to_string());
+        assert_eq!(status_json["workspaceRoot"], desk_ws.to_string_lossy().to_string());
+        assert_eq!(status_json["runtimeMode"], "desktop");
+        let target_dirs: Vec<String> = status_json["skillTargetDirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(target_dirs.len(), 2, "expected 2 enabled target dirs: {target_dirs:?}");
+        assert!(target_dirs.iter().any(|d| d.ends_with(".agents\\skills") || d.ends_with(".agents/skills")));
+        assert!(target_dirs.iter().any(|d| d.ends_with(".codex\\skills") || d.ends_with(".codex/skills")));
+
+        let (st, sync_res) = json_request(
+            &desk_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({
+                "direction": "pull",
+                "includeSkills": true,
+                "hydratePinned": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sync_res}");
+        assert_eq!(sync_res["ok"], true, "{sync_res}");
+        assert_eq!(sync_res["pulledSkills"], 1, "{sync_res}");
+        assert_eq!(sync_res["materializedSkills"], 1, "{sync_res}");
+        assert_eq!(sync_res["materializedDirs"].as_array().unwrap().len(), 2, "{sync_res}");
+
+        let ag_skill = desk_ws.join(".agents").join("skills").join("demo-skill").join("SKILL.md");
+        let ag_guide = desk_ws.join(".agents").join("skills").join("demo-skill").join("references").join("guide.md");
+        let codex_skill = desk_ws.join(".codex").join("skills").join("demo-skill").join("SKILL.md");
+        let claude_dir = desk_ws.join(".claude").join("skills");
+
+        assert_eq!(fs::read_to_string(&ag_skill).unwrap(), skill_md);
+        assert_eq!(fs::read_to_string(&ag_guide).unwrap(), guide_md);
+        assert_eq!(fs::read_to_string(&codex_skill).unwrap(), skill_md);
+        assert!(!claude_dir.exists(), "disabled claude target must not be created");
+
+        // Update skill on NAS removing references/guide.md -> pull sync MUST prune stale file & empty dir
+        let skill_md_v2 = "---\nname: demo-skill\ndescription: Remote synced skill v2\n---\n# Demo Skill v2\n";
+        let (st, put_sk_v2) = json_request(
+            &nas_router,
+            "PUT",
+            "/api/v2/skills/demo-skill",
+            Some(json!({
+                "scope": "workspace",
+                "files": [
+                    { "relPath": "SKILL.md", "contentText": skill_md_v2, "isText": true }
+                ]
+            })),
+        )
+        .await;
+        assert!(st.is_success(), "update skill v2 failed ({st}): {put_sk_v2}");
+        let (st, sync_v2) = json_request(
+            &desk_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({
+                "direction": "pull",
+                "includeSkills": true,
+                "hydratePinned": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sync_v2}");
+        assert_eq!(fs::read_to_string(&ag_skill).unwrap(), skill_md_v2);
+        assert!(!ag_guide.exists(), "stale references/guide.md must be pruned");
+        assert!(!ag_guide.parent().unwrap().exists(), "empty stale subdir must be pruned");
+
+        // Verify /api/health exposes build fingerprint & desktop update HTTP routes enforce desktop-only
+        let (st, health_json) = json_request(&desk_app, "GET", "/api/health", None).await;
+        assert_eq!(st, StatusCode::OK, "{health_json}");
+        assert!(health_json["buildCommit"].is_string());
+        assert!(health_json["buildCommitFull"].is_string());
+        assert!(health_json["buildTime"].is_string());
+        let (st, upd_status) =
+            json_request(&desk_app, "GET", "/api/v2/desktop/update/status", None).await;
+        assert_eq!(st, StatusCode::OK, "{upd_status}");
+        assert!(upd_status["stage"].is_string());
+        let (st, nas_forb) =
+            json_request(&nas_router, "GET", "/api/v2/desktop/update/status", None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{nas_forb}");
+
+        nas_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_transfers_local_env_detect_and_vault_root_switch_preserve_all_settings() {
+        let tmp = TempDir::new().unwrap();
+        let vault_a = tmp.path().join("vault_a");
+        let vault_b = tmp.path().join("vault_b");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_a), Some(&ws), None, "desktop").unwrap(),
+        );
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        // 1. Live transfers endpoint works and records bytes
+        desk_state.transfers.record_upload_bytes(4096);
+        desk_state.transfers.record_download_bytes(8192);
+        let (st, live) = json_request(&desk_app, "GET", "/api/v2/transfers/live", None).await;
+        assert_eq!(st, StatusCode::OK, "{live}");
+        assert!(live["uploadBytesPerSec"].as_u64().unwrap() > 0);
+        assert!(live["downloadBytesPerSec"].as_u64().unwrap() > 0);
+        assert!(live["tasks"].is_array());
+        assert!(live["serverTime"].is_string());
+
+        // 2. Switching vault_root preserves ALL software paths, flags, and remote credentials
+        let fake_blender = ws.join("blender.exe");
+        let fake_pmx = ws.join("PmxEditor_x64.exe");
+        let fake_md = ws.join("MarvelousDesigner_Personal.exe");
+        let fake_py = ws.join("python.exe");
+        for f in [&fake_blender, &fake_pmx, &fake_md, &fake_py] {
+            fs::write(f, b"MZtest").unwrap();
+        }
+        let mut new_s = desk_state.get_settings().unwrap();
+        new_s.vault_root = vault_b.to_string_lossy().to_string();
+        new_s.workspace_root = ws.to_string_lossy().to_string();
+        new_s.blender_path = fake_blender.to_string_lossy().to_string();
+        new_s.pmx_editor_path = fake_pmx.to_string_lossy().to_string();
+        new_s.md_path = fake_md.to_string_lossy().to_string();
+        new_s.python_path = fake_py.to_string_lossy().to_string();
+        new_s.auto_safety_backup = false;
+        new_s.auto_generate_thumbnails = false;
+        new_s.remote_vault_url = "https://nas.example.com".to_string();
+        new_s.remote_api_token = "tok-xyz".to_string();
+        new_s.auto_push_to_nas = true;
+        new_s
+            .extra
+            .insert("cfAccessClientId".to_string(), "cf-id.access".to_string());
+        desk_state.update_settings(new_s).unwrap();
+
+        // Re-open vault_b directly from disk to verify everything was persisted cleanly
+        let reopened = vault_core::VaultEngine::open(&vault_b).unwrap();
+        let def = defaults::discover_default_settings(Some(&vault_b), Some(&ws));
+        let loaded = reopened.db().load_app_settings(&def).unwrap();
+        assert_eq!(loaded.vault_root, vault_b.to_string_lossy().to_string());
+        assert_eq!(loaded.workspace_root, ws.to_string_lossy().to_string());
+        assert_eq!(loaded.blender_path, fake_blender.to_string_lossy().to_string());
+        assert_eq!(loaded.pmx_editor_path, fake_pmx.to_string_lossy().to_string());
+        assert_eq!(loaded.md_path, fake_md.to_string_lossy().to_string());
+        assert_eq!(loaded.python_path, fake_py.to_string_lossy().to_string());
+        assert!(!loaded.auto_safety_backup);
+        assert!(!loaded.auto_generate_thumbnails);
+        assert_eq!(loaded.remote_vault_url, "https://nas.example.com");
+        assert_eq!(loaded.remote_api_token, "tok-xyz");
+        assert!(loaded.auto_push_to_nas);
+        assert_eq!(
+            loaded.extra.get("cfAccessClientId").map(String::as_str),
+            Some("cf-id.access")
+        );
+
+        // 3. GET /api/v2/mirror/status exposes localEnv with *_exists flags
+        let (st, m_status) = json_request(&desk_app, "GET", "/api/v2/mirror/status", None).await;
+        assert_eq!(st, StatusCode::OK, "{m_status}");
+        let env = &m_status["localEnv"];
+        assert_eq!(env["vaultRoot"], vault_b.to_string_lossy().to_string());
+        assert_eq!(env["vaultRootExists"], true);
+        assert_eq!(env["workspaceRootExists"], true);
+        assert_eq!(env["blenderExists"], true);
+        assert_eq!(env["pmxEditorExists"], true);
+        assert_eq!(env["mdExists"], true);
+        assert_eq!(env["pythonExists"], true);
+        assert_eq!(env["autoSafetyBackup"], false);
+        assert_eq!(env["autoGenerateThumbnails"], false);
+
+        // 4. POST /api/v2/mirror/detect-local-env succeeds on desktop, 403 on docker
+        let (st, detected) =
+            json_request(&desk_app, "POST", "/api/v2/mirror/detect-local-env", None).await;
+        assert_eq!(st, StatusCode::OK, "{detected}");
+        assert_eq!(detected["blenderPath"], fake_blender.to_string_lossy().to_string());
+        assert_eq!(detected["pmxEditorPath"], fake_pmx.to_string_lossy().to_string());
+
+        let docker_vault = tmp.path().join("docker_vault");
+        let docker_ws = tmp.path().join("docker_ws");
+        fs::create_dir_all(&docker_ws).unwrap();
+        let docker_state = Arc::new(
+            AppState::initialize_with_options(Some(&docker_vault), Some(&docker_ws), None, "docker")
+                .unwrap(),
+        );
+        let docker_app = http_server::build_router(Arc::clone(&docker_state), None);
+        let (st, forb) =
+            json_request(&docker_app, "POST", "/api/v2/mirror/detect-local-env", None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{forb}");
     }
 }

@@ -1,5 +1,8 @@
 use crate::service::{ApiError, AppState};
-use crate::sync_client::{apply_remote_auth, RemoteAuthHeaders};
+use crate::sync_client::{
+    apply_remote_auth, detect_cloudflare_access_block, is_cf_access_url, preview_utf8,
+    RemoteAuthHeaders,
+};
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -448,15 +451,60 @@ pub async fn run_nas_speedtest(
         .send()
         .await;
         match probe_res {
-            Ok(resp) if resp.status().is_success() => {
-                let elapsed = round2(t0.elapsed().as_secs_f64() * 1000.0);
-                // Drain tiny health body cleanly so connection is reused via keep-alive
-                let _ = resp.bytes().await;
-                samples_ms.push(elapsed);
-            }
             Ok(resp) => {
-                failed_probes += 1;
-                last_probe_err = Some(format!("HTTP {}", resp.status().as_u16()));
+                let code = resp.status().as_u16();
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let final_url = resp.url().to_string();
+                let is_html = ct.to_ascii_lowercase().contains("text/html");
+                if resp.status().is_success() && !is_html && !is_cf_access_url(&final_url) {
+                    let elapsed = round2(t0.elapsed().as_secs_f64() * 1000.0);
+                    // Drain tiny health body cleanly so connection is reused via keep-alive
+                    let _ = resp.bytes().await;
+                    samples_ms.push(elapsed);
+                } else {
+                    let preview = resp
+                        .bytes()
+                        .await
+                        .map(|b| preview_utf8(&b, 4096))
+                        .unwrap_or_default();
+                    if let Some(cf_msg) =
+                        detect_cloudflare_access_block(code, &ct, &final_url, &preview)
+                    {
+                        return Ok(SpeedtestResponse {
+                            ok: false,
+                            remote_url: base_url,
+                            error: Some(cf_msg),
+                            probe_count,
+                            failed_probes: failed_probes + 1,
+                            min_ms: 0.0,
+                            avg_ms: 0.0,
+                            max_ms: 0.0,
+                            jitter_ms: 0.0,
+                            samples_ms,
+                            bandwidth_supported: false,
+                            bandwidth_note: None,
+                            download: None,
+                            upload: None,
+                            network_tier: "remote_slow".to_string(),
+                            recommended_upload_mode: "placeholder_first".to_string(),
+                            recommendation_reason:
+                                "远端请求被 Cloudflare Access 拦截，请配置 Service Token 或 Bypass 策略"
+                                    .to_string(),
+                            tested_at: Utc::now().to_rfc3339(),
+                        });
+                    }
+                    failed_probes += 1;
+                    last_probe_err = Some(if is_html {
+                        format!("远端返回 HTML 页面而非健康检查 JSON (HTTP {code})")
+                    } else {
+                        format!("HTTP {code}")
+                    });
+                }
             }
             Err(e) => {
                 failed_probes += 1;
@@ -523,14 +571,35 @@ pub async fn run_nas_speedtest(
     {
         Ok(mut resp) => {
             let code = resp.status().as_u16();
-            if matches!(code, 404 | 405 | 501) {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let final_url = resp.url().to_string();
+            let is_html = ct.to_ascii_lowercase().contains("text/html");
+            if is_html || is_cf_access_url(&final_url) || matches!(code, 302 | 303 | 401 | 403) {
+                let preview = resp
+                    .bytes()
+                    .await
+                    .map(|b| preview_utf8(&b, 4096))
+                    .unwrap_or_default();
+                bandwidth_supported = false;
+                if let Some(cf_msg) =
+                    detect_cloudflare_access_block(code, &ct, &final_url, &preview)
+                {
+                    err_msg = Some(cf_msg);
+                } else {
+                    err_msg = Some(format!(
+                        "带宽测速鉴权失败 (HTTP {code})，请检查 API 令牌或 Cloudflare Access 凭证"
+                    ));
+                }
+            } else if matches!(code, 404 | 405 | 501) {
                 bandwidth_supported = false;
                 bandwidth_note = Some(format!(
                     "远端节点版本较旧，不支持带宽测速接口 (HTTP {code})，已降级为延迟探测"
                 ));
-            } else if matches!(code, 401 | 403) {
-                bandwidth_supported = false;
-                err_msg = Some(format!("带宽测速鉴权失败 (HTTP {code})，请检查 API 令牌或 Cloudflare Access 凭证"));
             } else if !resp.status().is_success() {
                 bandwidth_supported = false;
                 bandwidth_note = Some(format!("下载测速失败 (HTTP {code})"));
@@ -587,14 +656,35 @@ pub async fn run_nas_speedtest(
         {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                if matches!(code, 404 | 405 | 501) {
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let final_url = resp.url().to_string();
+                let is_html = ct.to_ascii_lowercase().contains("text/html");
+                if is_html || is_cf_access_url(&final_url) || matches!(code, 302 | 303 | 401 | 403) {
+                    let preview = resp
+                        .bytes()
+                        .await
+                        .map(|b| preview_utf8(&b, 4096))
+                        .unwrap_or_default();
+                    bandwidth_supported = false;
+                    if let Some(cf_msg) =
+                        detect_cloudflare_access_block(code, &ct, &final_url, &preview)
+                    {
+                        err_msg = Some(cf_msg);
+                    } else {
+                        err_msg = Some(format!(
+                            "上传测速鉴权失败 (HTTP {code})，请检查 API 令牌或 Cloudflare Access 凭证"
+                        ));
+                    }
+                } else if matches!(code, 404 | 405 | 501) {
                     bandwidth_supported = false;
                     bandwidth_note = Some(format!(
                         "远端节点版本较旧，不支持上传测速接口 (HTTP {code})，已降级为延迟探测"
                     ));
-                } else if matches!(code, 401 | 403) {
-                    bandwidth_supported = false;
-                    err_msg = Some(format!("上传测速鉴权失败 (HTTP {code})，请检查 API 令牌或 Cloudflare Access 凭证"));
                 } else if !resp.status().is_success() {
                     bandwidth_note = Some(format!("上传测速失败 (HTTP {code})"));
                 } else {

@@ -5,14 +5,23 @@ import {
   getActiveAuthToken,
   getActiveCfAccessHeaders,
   getApiBaseUrl,
+  getLocalDesktopApiBaseUrl,
+  getRemoteSourceConfig,
   isTauriRuntime,
+  isUsingRemoteNasSource,
 } from './vaultApi';
 import type {
   CancelPlaceholderResponse,
   ClientReleasesResponse,
   DeleteSkillResponse,
+  DesktopUpdateCheckResult,
+  DesktopUpdateProgress,
+  DesktopUpdateSourcePreference,
+  DesktopUpdateStartRequest,
+  DetectedSoftwarePaths,
   EdgeMirrorConfig,
   EdgeMirrorStatus,
+  LiveTransferStatus,
   McpToolDescriptor,
   MirrorEvictRequest,
   MirrorEvictResult,
@@ -447,15 +456,23 @@ async function parseErrorResponse(response: Response): Promise<never> {
   throw new ApiHttpError(message, response.status, errorCode, parsedObj);
 }
 
+function getMirrorApiBaseUrl(): string {
+  return isTauriRuntime() ? getLocalDesktopApiBaseUrl() : getApiBaseUrl();
+}
+
 async function requestJson<T>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
+  options?: { baseUrl?: string; skipRemoteAuth?: boolean },
 ): Promise<T> {
-  const url = `${getApiBaseUrl()}${path}`;
-  const headers = buildAuthHeaders(
-    body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-  );
+  const baseUrl = options?.baseUrl ?? getApiBaseUrl();
+  const url = `${baseUrl}${path}`;
+  const headers: Record<string, string> = options?.skipRemoteAuth
+    ? body !== undefined
+      ? { 'Content-Type': 'application/json' }
+      : {}
+    : buildAuthHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : undefined);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -570,12 +587,16 @@ export function isBinarySkillFile(file: {
 }
 
 export function getCollabBaseOrigin(): string {
+  if (isUsingRemoteNasSource()) {
+    const remoteUrl = getRemoteSourceConfig().url.trim();
+    if (remoteUrl) return remoteUrl.replace(/\/+$/, '');
+  }
   const base = getApiBaseUrl();
   if (base) return base.replace(/\/+$/, '');
   if (typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, '');
   }
-  return 'http://127.0.0.1:17420';
+  return getLocalDesktopApiBaseUrl();
 }
 
 export function normalizeMirrorUploadMode(raw: unknown): MirrorUploadMode {
@@ -593,7 +614,16 @@ function normalizeMirrorConfig(cfg: EdgeMirrorConfig): EdgeMirrorConfig {
   };
 }
 
+export function formatCfAccessError(err: unknown): string | null {
+  if (err instanceof ApiHttpError && err.errorCode === 'CF_ACCESS_REQUIRED') {
+    return err.message || '远端 NAS 被 Cloudflare Access 拦截，请填写 CF-Access-Client-Id 与 CF-Access-Client-Secret，或在 Zero Trust 中放行 /api/* 与 /mcp。';
+  }
+  return null;
+}
+
 export function formatCommitSyncError(err: unknown): string | null {
+  const cfErr = formatCfAccessError(err);
+  if (cfErr) return cfErr;
   if (!(err instanceof ApiHttpError)) return null;
   if (err.errorCode === 'COMMIT_INCOMPLETE') {
     const origin = err.payload?.originNodeName ? String(err.payload.originNodeName) : '';
@@ -799,7 +829,10 @@ export const collabApi = {
   },
 
   async getMirrorConfig(): Promise<EdgeMirrorConfig> {
-    const cfg = await requestJson<EdgeMirrorConfig>('GET', '/api/v2/mirror/config');
+    const cfg = await requestJson<EdgeMirrorConfig>('GET', '/api/v2/mirror/config', undefined, {
+      baseUrl: getMirrorApiBaseUrl(),
+      skipRemoteAuth: isTauriRuntime(),
+    });
     return normalizeMirrorConfig(cfg);
   },
 
@@ -810,16 +843,25 @@ export const collabApi = {
       config.uploadMode !== undefined
         ? { ...config, uploadMode: normalizeMirrorUploadMode(config.uploadMode) }
         : config;
-    const saved = await requestJson<EdgeMirrorConfig>('PUT', '/api/v2/mirror/config', payload);
+    const saved = await requestJson<EdgeMirrorConfig>('PUT', '/api/v2/mirror/config', payload, {
+      baseUrl: getMirrorApiBaseUrl(),
+      skipRemoteAuth: isTauriRuntime(),
+    });
     return normalizeMirrorConfig(saved);
   },
 
   async getMirrorStatus(): Promise<EdgeMirrorStatus> {
-    return requestJson<EdgeMirrorStatus>('GET', '/api/v2/mirror/status');
+    return requestJson<EdgeMirrorStatus>('GET', '/api/v2/mirror/status', undefined, {
+      baseUrl: getMirrorApiBaseUrl(),
+      skipRemoteAuth: isTauriRuntime(),
+    });
   },
 
   async triggerMirrorSync(payload?: MirrorSyncRequest): Promise<MirrorSyncResult> {
-    return requestJson<MirrorSyncResult>('POST', '/api/v2/mirror/sync', payload ?? {});
+    return requestJson<MirrorSyncResult>('POST', '/api/v2/mirror/sync', payload ?? {}, {
+      baseUrl: getMirrorApiBaseUrl(),
+      skipRemoteAuth: isTauriRuntime(),
+    });
   },
 
   async hydrateCommit(commitId: string): Promise<MirrorHydrateResult> {
@@ -827,11 +869,18 @@ export const collabApi = {
       'POST',
       `/api/v2/mirror/hydrate/${encodeURIComponent(commitId)}`,
       {},
+      {
+        baseUrl: getMirrorApiBaseUrl(),
+        skipRemoteAuth: isTauriRuntime(),
+      },
     );
   },
 
   async evictMirrorCache(payload?: MirrorEvictRequest): Promise<MirrorEvictResult> {
-    return requestJson<MirrorEvictResult>('POST', '/api/v2/mirror/evict', payload ?? {});
+    return requestJson<MirrorEvictResult>('POST', '/api/v2/mirror/evict', payload ?? {}, {
+      baseUrl: getMirrorApiBaseUrl(),
+      skipRemoteAuth: isTauriRuntime(),
+    });
   },
 
   // ---------- Client Releases & Speedtest ----------
@@ -881,6 +930,70 @@ export const collabApi = {
       req ?? {},
     );
     return normalizeNasSpeedtestResult(raw, req?.remoteUrl);
+  },
+
+  // ---------- Windows Desktop Client In-Place Self-Upgrade ----------
+  async checkDesktopUpdate(
+    preferSource: DesktopUpdateSourcePreference = 'auto',
+  ): Promise<DesktopUpdateCheckResult> {
+    if (!isTauriRuntime()) {
+      throw new Error('原地升级仅支持 Windows 桌面客户端');
+    }
+    return window.__TAURI_INTERNALS__!.invoke<DesktopUpdateCheckResult>(
+      'check_desktop_update',
+      { preferSource },
+    );
+  },
+
+  async getDesktopUpdateStatus(): Promise<DesktopUpdateProgress> {
+    if (!isTauriRuntime()) {
+      throw new Error('原地升级仅支持 Windows 桌面客户端');
+    }
+    return window.__TAURI_INTERNALS__!.invoke<DesktopUpdateProgress>(
+      'get_desktop_update_status',
+      undefined,
+    );
+  },
+
+  async startDesktopSelfUpdate(
+    request?: DesktopUpdateStartRequest,
+  ): Promise<DesktopUpdateProgress> {
+    if (!isTauriRuntime()) {
+      throw new Error('原地升级仅支持 Windows 桌面客户端');
+    }
+    return window.__TAURI_INTERNALS__!.invoke<DesktopUpdateProgress>(
+      'start_desktop_self_update',
+      { request: request ?? {} },
+    );
+  },
+
+  // ---------- Live Transfer Telemetry & Local Software Detection ----------
+  async getLiveTransferStatus(): Promise<LiveTransferStatus> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<LiveTransferStatus>(
+        'get_live_transfer_status',
+        undefined,
+      );
+    }
+    return requestJson<LiveTransferStatus>('GET', '/api/v2/transfers/live');
+  },
+
+  async detectLocalSoftwarePaths(): Promise<DetectedSoftwarePaths> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<DetectedSoftwarePaths>(
+        'detect_local_software_paths',
+        undefined,
+      );
+    }
+    return requestJson<DetectedSoftwarePaths>(
+      'POST',
+      '/api/v2/mirror/detect-local-env',
+      {},
+      {
+        baseUrl: getMirrorApiBaseUrl(),
+        skipRemoteAuth: false,
+      },
+    );
   },
 
   // ---------- Live Streamable HTTP MCP Probe ----------

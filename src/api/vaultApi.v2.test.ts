@@ -341,17 +341,22 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(invokeMock).toHaveBeenCalledWith('get_library_tree', undefined);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Switch to NAS mode: all API calls & media/blob URLs route to remote NAS with token
-    setRemoteSourceConfig('http://nas.example.local:17420/', 'secret-tok');
+    // Switch to NAS mode: all API calls & media/blob URLs route through local desktop proxy
+    setRemoteSourceConfig(
+      'http://nas.example.local:17420/',
+      'secret-tok',
+      'cf-id.access',
+      'cf-secret-1',
+    );
     setActiveDataSource('nas');
     expect(getActiveDataSource()).toBe('nas');
     expect(isUsingRemoteNasSource()).toBe(true);
-    expect(getApiBaseUrl()).toBe('http://nas.example.local:17420');
+    expect(getApiBaseUrl()).toBe('http://127.0.0.1:17420/api/v2/remote-proxy');
     expect(buildRawFileUrl('/api/blobs/abc123')).toBe(
-      'http://nas.example.local:17420/api/blobs/abc123?token=secret-tok',
+      'http://127.0.0.1:17420/api/v2/remote-proxy/api/blobs/abc123?token=secret-tok',
     );
     expect(buildCommitFileDownloadUrl('c-1', 'f-wav')).toBe(
-      'http://nas.example.local:17420/api/v2/commits/c-1/files/f-wav/content?token=secret-tok',
+      'http://127.0.0.1:17420/api/v2/remote-proxy/api/v2/commits/c-1/files/f-wav/content?token=secret-tok',
     );
 
     fetchMock.mockResolvedValueOnce(
@@ -374,9 +379,27 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(nasLib.stats.totalVariants).toBe(223);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [reqUrl, reqInit] = fetchMock.mock.calls[0];
-    expect(reqUrl).toBe('http://nas.example.local:17420/api/library');
+    expect(reqUrl).toBe('http://127.0.0.1:17420/api/v2/remote-proxy/api/library');
     const headers = reqInit?.headers as Record<string, string>;
     expect(headers['X-Vault-Token']).toBe('secret-tok');
+    expect(headers['CF-Access-Client-Id']).toBe('cf-id.access');
+    expect(headers['CF-Access-Client-Secret']).toBe('cf-secret-1');
+
+    // testNasConnection still invokes Tauri IPC directly in desktop NAS mode (no hairpin/stale proxy)
+    invokeMock.mockResolvedValueOnce({ ok: true, latencyMs: 7, remoteStats: null, error: null });
+    const testRes = await vaultApi.testNasConnection(
+      'http://nas-new.example.local:17420',
+      'new-tok',
+      'new-cf-id',
+      'new-cf-sec',
+    );
+    expect(testRes.ok).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('test_nas_connection', {
+      remoteUrl: 'http://nas-new.example.local:17420',
+      apiToken: 'new-tok',
+      cfAccessClientId: 'new-cf-id',
+      cfAccessClientSecret: 'new-cf-sec',
+    });
 
     // Local settings helper still reads local PC settings directly via Tauri invoke
     const localCfg = await vaultApi.getLocalSettingsDirect();
@@ -384,10 +407,11 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     expect(localCfg?.remoteVaultUrl).toBe('http://nas.example.local:17420');
 
     // Switch back to local mode: Tauri invoke resumes
+    const invokeCallsBeforeLocal = invokeMock.mock.calls.length;
     setActiveDataSource('local');
     expect(isUsingRemoteNasSource()).toBe(false);
     await vaultApi.getLibrary();
-    expect(invokeMock).toHaveBeenCalledTimes(3);
+    expect(invokeMock).toHaveBeenCalledTimes(invokeCallsBeforeLocal + 1);
   });
 
   it('calls /api/v2/references CRUD & raw image upload endpoints cleanly (#203)', async () => {

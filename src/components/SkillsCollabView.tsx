@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import {
   collabApi,
+  formatCfAccessError,
   getCollabBaseOrigin,
   isBinarySkillFile,
   isImageSkillFile,
@@ -40,11 +41,18 @@ import {
 } from '../api/collabApi';
 import { ModelPreviewLightbox } from './ModelPreviewLightbox';
 import { NasSpeedtestResultCard } from './NasSpeedtestResultCard';
-import { ApiHttpError, getActiveAuthToken } from '../api/vaultApi';
+import {
+  ApiHttpError,
+  getActiveAuthToken,
+  getActiveDataSource,
+  isTauriRuntime,
+  vaultApi,
+} from '../api/vaultApi';
 import type {
   EdgeMirrorConfig,
   EdgeMirrorMode,
   EdgeMirrorStatus,
+  LiveTransferStatus,
   McpToolDescriptor,
   MirrorEvictResult,
   MirrorPinTarget,
@@ -70,6 +78,7 @@ export interface SkillsCollabViewProps {
   initialTab?: CollabSubTab;
   onNotify?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
   onOpenClientDownload?: () => void;
+  liveTransfers?: LiveTransferStatus | null;
 }
 
 const DEFAULT_CLI_TARGETS: Array<{ key: SkillCliTarget; label: string; dir: string }> = [
@@ -106,6 +115,8 @@ const FROZEN_MCP_TOOLS: McpToolDescriptor[] = [
 ];
 
 function errMessage(err: unknown): string {
+  const cfMsg = formatCfAccessError(err);
+  if (cfMsg) return cfMsg;
   if (err instanceof ApiHttpError) return err.message;
   if (err instanceof Error) return err.message;
   return '操作失败，请稍后重试';
@@ -273,6 +284,7 @@ export function SkillsCollabView({
   initialTab = 'skills',
   onNotify,
   onOpenClientDownload,
+  liveTransfers = null,
 }: SkillsCollabViewProps) {
   const [subTab, setSubTab] = useState<CollabSubTab>(initialTab);
 
@@ -347,11 +359,25 @@ export function SkillsCollabView({
   const [placeholders, setPlaceholders] = useState<PlaceholderCommitSummary[]>([]);
   const [mirrorLoading, setMirrorLoading] = useState(false);
   const [mirrorError, setMirrorError] = useState<string | null>(null);
+  const [mirrorErrorIsCfAccess, setMirrorErrorIsCfAccess] = useState(false);
   const [savingMirror, setSavingMirror] = useState(false);
   const [syncingMirror, setSyncingMirror] = useState(false);
   const [evictingMirror, setEvictingMirror] = useState(false);
   const [lastEvictResult, setLastEvictResult] = useState<MirrorEvictResult | null>(null);
   const [cancelingCommitId, setCancelingCommitId] = useState<string | null>(null);
+  const [localVaultRootInput, setLocalVaultRootInput] = useState('');
+  const [localWorkspaceRootInput, setLocalWorkspaceRootInput] = useState('');
+  const [localBlenderPathInput, setLocalBlenderPathInput] = useState('');
+  const [localPmxPathInput, setLocalPmxPathInput] = useState('');
+  const [localMdPathInput, setLocalMdPathInput] = useState('');
+  const [localPythonPathInput, setLocalPythonPathInput] = useState('');
+  const [localAutoSafetyBackup, setLocalAutoSafetyBackup] = useState(true);
+  const [localAutoGenerateThumbnails, setLocalAutoGenerateThumbnails] = useState(true);
+  const [detectingSoftware, setDetectingSoftware] = useState(false);
+  const [savingLocalPaths, setSavingLocalPaths] = useState(false);
+  const [localPathsDirty, setLocalPathsDirty] = useState(false);
+  const localPathsDirtyRef = useRef(false);
+  const mirrorConfigDirtyRef = useRef(false);
   const [tokenInput, setTokenInput] = useState('');
   const [clearToken, setClearToken] = useState(false);
   const [cfClientIdInput, setCfClientIdInput] = useState('');
@@ -909,24 +935,207 @@ export function SkillsCollabView({
     setClearCfSecret(false);
   };
 
-  const loadMirrorTab = useCallback(async () => {
+  const loadMirrorTab = useCallback(async (opts?: { forceResetForms?: boolean }) => {
     setMirrorLoading(true);
     setMirrorError(null);
+    setMirrorErrorIsCfAccess(false);
     try {
-      const [cfg, status, ph] = await Promise.all([
+      const [cfgRes, statusRes, phRes] = await Promise.allSettled([
         collabApi.getMirrorConfig(),
         collabApi.getMirrorStatus(),
         collabApi.listPlaceholders(),
       ]);
-      applyConfigToForm(cfg);
-      setMirrorStatus(status);
-      setPlaceholders(ph);
+
+      const errors: string[] = [];
+      let hasCfError = false;
+      const recordErr = (reason: unknown) => {
+        if (formatCfAccessError(reason)) hasCfError = true;
+        errors.push(errMessage(reason));
+      };
+
+      if (cfgRes.status === 'fulfilled') {
+        if (opts?.forceResetForms || !mirrorConfigDirtyRef.current) {
+          applyConfigToForm(cfgRes.value);
+          mirrorConfigDirtyRef.current = false;
+        }
+      } else {
+        recordErr(cfgRes.reason);
+      }
+
+      let resolvedVaultRoot = '';
+      let resolvedWorkspaceRoot = '';
+      let envFromStatus = null;
+      if (statusRes.status === 'fulfilled') {
+        setMirrorStatus(statusRes.value);
+        envFromStatus = statusRes.value.localEnv ?? null;
+        resolvedVaultRoot = (envFromStatus?.vaultRoot ?? statusRes.value.vaultRoot ?? '').trim();
+        resolvedWorkspaceRoot = (
+          envFromStatus?.workspaceRoot ??
+          statusRes.value.workspaceRoot ??
+          ''
+        ).trim();
+      } else {
+        recordErr(statusRes.reason);
+      }
+
+      const fallbackSettings =
+        !envFromStatus || !resolvedVaultRoot || !resolvedWorkspaceRoot
+          ? isTauriRuntime()
+            ? await vaultApi.getLocalSettingsDirect().catch(() => null)
+            : await vaultApi.getSettings().catch(() => null)
+          : null;
+
+      if (fallbackSettings) {
+        if (!resolvedVaultRoot) resolvedVaultRoot = (fallbackSettings.vaultRoot ?? '').trim();
+        if (!resolvedWorkspaceRoot) {
+          resolvedWorkspaceRoot = (fallbackSettings.workspaceRoot ?? '').trim();
+        }
+      }
+
+      if (opts?.forceResetForms || !localPathsDirtyRef.current) {
+        setLocalVaultRootInput(resolvedVaultRoot);
+        setLocalWorkspaceRootInput(resolvedWorkspaceRoot);
+        setLocalBlenderPathInput(
+          (envFromStatus?.blenderPath ?? fallbackSettings?.blenderPath ?? '').trim(),
+        );
+        setLocalPmxPathInput(
+          (envFromStatus?.pmxEditorPath ?? fallbackSettings?.pmxEditorPath ?? '').trim(),
+        );
+        setLocalMdPathInput((envFromStatus?.mdPath ?? fallbackSettings?.mdPath ?? '').trim());
+        setLocalPythonPathInput(
+          (envFromStatus?.pythonPath ?? fallbackSettings?.pythonPath ?? '').trim(),
+        );
+        setLocalAutoSafetyBackup(
+          envFromStatus ? envFromStatus.autoSafetyBackup : fallbackSettings?.autoSafetyBackup !== false,
+        );
+        setLocalAutoGenerateThumbnails(
+          envFromStatus
+            ? envFromStatus.autoGenerateThumbnails
+            : fallbackSettings?.autoGenerateThumbnails !== false,
+        );
+        localPathsDirtyRef.current = false;
+        setLocalPathsDirty(false);
+      }
+
+      if (phRes.status === 'fulfilled') {
+        setPlaceholders(phRes.value);
+      } else {
+        recordErr(phRes.reason);
+      }
+
+      if (errors.length > 0) {
+        setMirrorError(Array.from(new Set(errors)).join('；'));
+        setMirrorErrorIsCfAccess(hasCfError);
+      }
     } catch (err) {
       setMirrorError(errMessage(err));
+      setMirrorErrorIsCfAccess(Boolean(formatCfAccessError(err)));
     } finally {
       setMirrorLoading(false);
     }
   }, []);
+
+  const handleDetectSoftware = async () => {
+    if (detectingSoftware) return;
+    setDetectingSoftware(true);
+    try {
+      const detected = await collabApi.detectLocalSoftwarePaths();
+      const filled: string[] = [];
+      let changed = false;
+
+      if (detected.blenderPath && !localBlenderPathInput.trim()) {
+        setLocalBlenderPathInput(detected.blenderPath);
+        filled.push('Blender');
+        changed = true;
+      }
+      if (detected.pmxEditorPath && !localPmxPathInput.trim()) {
+        setLocalPmxPathInput(detected.pmxEditorPath);
+        filled.push('PmxEditor');
+        changed = true;
+      }
+      if (detected.mdPath && !localMdPathInput.trim()) {
+        setLocalMdPathInput(detected.mdPath);
+        filled.push('Marvelous Designer');
+        changed = true;
+      }
+      if (detected.pythonPath && !localPythonPathInput.trim()) {
+        setLocalPythonPathInput(detected.pythonPath);
+        filled.push('Python');
+        changed = true;
+      }
+
+      if (changed) {
+        localPathsDirtyRef.current = true;
+        setLocalPathsDirty(true);
+        notify(
+          'success',
+          `已自动填入 ${filled.join('、')}`,
+          '请点击「保存本机目录与软件设置」生效。',
+        );
+      } else {
+        const foundAny = [
+          detected.blenderPath && 'Blender',
+          detected.pmxEditorPath && 'PmxEditor',
+          detected.mdPath && 'Marvelous Designer',
+          detected.pythonPath && 'Python',
+        ].filter(Boolean);
+        notify(
+          'info',
+          foundAny.length > 0 ? '探测到的软件均已配置' : '未探测到新软件',
+          foundAny.length > 0
+            ? `已检测到：${foundAny.join('、')}（未覆盖现有路径）`
+            : '请手动输入 Blender / PmxEditor / MD / Python 可执行文件路径。',
+        );
+      }
+    } catch (err) {
+      notify('error', '自动探测本机软件失败', errMessage(err));
+    } finally {
+      setDetectingSoftware(false);
+    }
+  };
+
+  const handleSaveLocalPaths = async () => {
+    const nextVaultRoot = localVaultRootInput.trim();
+    const nextWorkspaceRoot = localWorkspaceRootInput.trim();
+    if (!nextVaultRoot || !nextWorkspaceRoot) {
+      notify('error', '请填写完整的本地镜像缓存目录与本地工作区目录');
+      return;
+    }
+    const patch = {
+      vaultRoot: nextVaultRoot,
+      workspaceRoot: nextWorkspaceRoot,
+      blenderPath: localBlenderPathInput.trim(),
+      pmxEditorPath: localPmxPathInput.trim(),
+      mdPath: localMdPathInput.trim(),
+      pythonPath: localPythonPathInput.trim(),
+      autoSafetyBackup: localAutoSafetyBackup,
+      autoGenerateThumbnails: localAutoGenerateThumbnails,
+    };
+    setSavingLocalPaths(true);
+    try {
+      if (isTauriRuntime()) {
+        await vaultApi.updateLocalSettingsDirect(patch);
+      } else {
+        const current = await vaultApi.getSettings();
+        await vaultApi.updateSettings({
+          ...current,
+          ...patch,
+        });
+      }
+      localPathsDirtyRef.current = false;
+      setLocalPathsDirty(false);
+      notify(
+        'success',
+        '本机目录与软件设置已保存',
+        '路径与软件配置已持久化到本机，重启桌面端后依然生效。',
+      );
+      await loadMirrorTab({ forceResetForms: false });
+    } catch (err) {
+      notify('error', '保存本机目录与软件设置失败', errMessage(err));
+    } finally {
+      setSavingLocalPaths(false);
+    }
+  };
 
   useEffect(() => {
     if (subTab === 'mirror') {
@@ -995,6 +1204,7 @@ export function SkillsCollabView({
         pinnedTargets: pinTargets,
       };
       const updated = await collabApi.saveMirrorConfig(payload);
+      mirrorConfigDirtyRef.current = false;
       applyConfigToForm(updated);
       notify('success', '镜像与同步配置已保存');
       const status = await collabApi.getMirrorStatus();
@@ -1011,24 +1221,34 @@ export function SkillsCollabView({
     setSpeedtestingMirror(true);
     setMirrorSpeedtestResult(null);
     const trimmedRemote = mirrorConfig.remoteUrl.trim();
-    const useEdgeBackend = Boolean(trimmedRemote) && mirrorConfig.mode !== 'primary';
+    const useEdgeBackend =
+      isTauriRuntime() || (Boolean(trimmedRemote) && mirrorConfig.mode !== 'primary');
     try {
       let res: NasSpeedtestResult;
       if (useEdgeBackend) {
-        try {
+        if (isTauriRuntime()) {
           res = await collabApi.runNasSpeedtest({
-            remoteUrl: trimmedRemote,
+            ...(trimmedRemote ? { remoteUrl: trimmedRemote } : {}),
             ...(tokenInput.trim() ? { apiToken: tokenInput.trim() } : {}),
             ...(cfClientIdInput.trim() ? { cfAccessClientId: cfClientIdInput.trim() } : {}),
             ...(cfSecretInput.trim() ? { cfAccessClientSecret: cfSecretInput.trim() } : {}),
           });
-        } catch {
-          res = await runBrowserDirectSpeedtest({
-            baseUrl: trimmedRemote,
-            token: tokenInput.trim() || undefined,
-            cfAccessClientId: cfClientIdInput.trim() || undefined,
-            cfAccessClientSecret: cfSecretInput.trim() || undefined,
-          });
+        } else {
+          try {
+            res = await collabApi.runNasSpeedtest({
+              remoteUrl: trimmedRemote,
+              ...(tokenInput.trim() ? { apiToken: tokenInput.trim() } : {}),
+              ...(cfClientIdInput.trim() ? { cfAccessClientId: cfClientIdInput.trim() } : {}),
+              ...(cfSecretInput.trim() ? { cfAccessClientSecret: cfSecretInput.trim() } : {}),
+            });
+          } catch {
+            res = await runBrowserDirectSpeedtest({
+              baseUrl: trimmedRemote,
+              token: tokenInput.trim() || undefined,
+              cfAccessClientId: cfClientIdInput.trim() || undefined,
+              cfAccessClientSecret: cfSecretInput.trim() || undefined,
+            });
+          }
         }
       } else {
         res = await runBrowserDirectSpeedtest();
@@ -1084,11 +1304,17 @@ export function SkillsCollabView({
           ? { direction: 'both', includeSkills: true, hydratePinned: false }
           : { direction: 'both', includeSkills: mirrorConfig.syncSkills, hydratePinned: true },
       );
+      const materializedNote =
+        res.materializedSkills && res.materializedSkills > 0
+          ? ` · 已落盘 ${res.materializedSkills} 个技能到本机 AI 目录`
+          : '';
+      const baseDetail =
+        res.message ||
+        `拉取提交 ${res.pulledCommits ?? 0} · 推送提交 ${res.pushedCommits ?? 0} · 技能 ↑${res.pushedSkills ?? 0}/↓${res.pulledSkills ?? 0}`;
       notify(
         'success',
         kind === 'skills' ? '技能同步已完成' : '双向同步已完成',
-        res.message ||
-          `拉取提交 ${res.pulledCommits ?? 0} · 推送提交 ${res.pushedCommits ?? 0} · 技能 ↑${res.pushedSkills ?? 0}/↓${res.pulledSkills ?? 0}`,
+        `${baseDetail}${materializedNote}`,
       );
       await loadMirrorTab();
     } catch (err) {
@@ -2394,11 +2620,346 @@ export function SkillsCollabView({
         {subTab === 'mirror' && (
           <div className="flex-1 min-h-0 overflow-y-auto p-5">
             <div className="max-w-6xl mx-auto space-y-4">
-              {mirrorError && (
-                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-400/35 text-[12px] text-rose-200">
-                  {mirrorError}
+              {isTauriRuntime() && getActiveDataSource() === 'nas' && (
+                <div
+                  data-testid="mirror-local-scope-pill"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-500/12 border border-sky-400/35 text-[11px] font-medium text-sky-200"
+                >
+                  <HardDrive className="w-3 h-3 text-sky-300" />
+                  <span>边缘镜像配置与目录始终作用于本机桌面端（127.0.0.1）</span>
                 </div>
               )}
+
+              {mirrorStatus?.runtimeMode === 'docker' && (
+                <div
+                  data-testid="mirror-docker-banner"
+                  className="p-3.5 rounded-xl bg-sky-500/12 border border-sky-400/40 text-[12px] text-sky-100 flex items-start gap-2.5 leading-relaxed"
+                >
+                  <CloudCog className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                  <span>
+                    当前页面是 NAS 主服务端（Docker）。若要在其他电脑建立本地镜像缓存空间，请点击右上角下载并运行 Windows 桌面客户端，在「本地库」模式下配置本地目录与同步。
+                  </span>
+                </div>
+              )}
+
+              {mirrorError && (
+                <div
+                  data-testid="mirror-error-banner"
+                  className={`p-3 rounded-xl border text-[12px] flex items-start gap-2 ${
+                    mirrorErrorIsCfAccess
+                      ? 'bg-amber-500/12 border-amber-400/40 text-amber-100'
+                      : 'bg-rose-500/12 border-rose-400/35 text-rose-200'
+                  }`}
+                >
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      mirrorErrorIsCfAccess ? 'text-amber-300' : 'text-rose-300'
+                    }`}
+                  />
+                  <div className="space-y-0.5 leading-snug">
+                    {mirrorErrorIsCfAccess && (
+                      <div className="font-semibold text-amber-200">
+                        检测到 Cloudflare Access 拦截（CF_ACCESS_REQUIRED）
+                      </div>
+                    )}
+                    <div>{mirrorError}</div>
+                  </div>
+                </div>
+              )}
+
+              {/* Live Mirror Sync / Hydrate Progress Banner */}
+              {(liveTransfers?.tasks ?? [])
+                .filter(
+                  (t) =>
+                    t.status === 'running' &&
+                    (t.kind === 'mirror_sync' || t.kind === 'mirror_hydrate'),
+                )
+                .map((task) => {
+                  const pct =
+                    task.progress >= 0
+                      ? Math.max(0, Math.min(100, Math.round(task.progress * 100)))
+                      : null;
+                  return (
+                    <div
+                      key={task.id}
+                      data-testid="mirror-live-progress-banner"
+                      className="p-3 rounded-xl bg-[#111D30] border border-[#355A8E] space-y-1.5 text-[12px] text-[#DCEBFF]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#6EA8FF] shrink-0" />
+                          <span className="font-semibold truncate">{task.title}</span>
+                          <span className="text-[11px] text-[#9EB7E5] truncate">
+                            {task.stage}
+                            {task.message ? ` · ${task.message}` : ''}
+                          </span>
+                        </div>
+                        <span className="font-mono-num text-[11px] text-[#9DD3FF] shrink-0">
+                          {pct !== null ? `${pct}%` : '进行中'}
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[#0C121D] overflow-hidden">
+                        <div
+                          className={`h-full bg-[#4F8CFF] transition-all duration-200 ${
+                            pct === null ? 'w-2/5 animate-pulse' : ''
+                          }`}
+                          style={pct !== null ? { width: `${pct}%` } : undefined}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+
+              {/* Local Working Directory & Software Environment Card */}
+              <div
+                data-testid="mirror-local-storage-card"
+                className="rounded-xl bg-[#14171D] border border-[#2A364B] p-4 space-y-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FolderOpen className="w-4 h-4 text-[#6EA8FF]" />
+                    <div>
+                      <h2 className="text-[13px] font-semibold text-white">
+                        {mirrorStatus?.runtimeMode === 'docker'
+                          ? '本机镜像映射目录'
+                          : '本机工作目录与软件环境'}
+                      </h2>
+                      <p className="text-[11px] text-[#7E899E]">
+                        {mirrorStatus?.runtimeMode === 'docker'
+                          ? '展示当前 NAS 容器内的数据挂载目录与工作区路径（只读）'
+                          : '配置本机镜像缓存、工作区目录及外部 3D 软件位置，更改后持久化保存，重启桌面端依然生效'}
+                      </p>
+                    </div>
+                  </div>
+                  {mirrorStatus?.runtimeMode !== 'docker' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="mirror-detect-software-btn"
+                        disabled={detectingSoftware || savingLocalPaths}
+                        onClick={() => void handleDetectSoftware()}
+                        className="h-8 px-3 rounded-lg bg-[#1A2438] hover:bg-[#23314C] border border-[#32466B] disabled:opacity-50 text-[12px] font-medium text-[#BFD7FF] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {detectingSoftware ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5 text-[#6EA8FF]" />
+                        )}
+                        <span>{detectingSoftware ? '探测中…' : '自动探测本机软件'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="mirror-save-local-paths-btn"
+                        disabled={savingLocalPaths}
+                        onClick={() => void handleSaveLocalPaths()}
+                        className="h-8 px-3.5 rounded-lg bg-[#24437A] hover:bg-[#2E5496] border border-[#4572BF] disabled:opacity-50 text-[12px] font-medium text-[#E0ECFF] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {savingLocalPaths ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        <span>{savingLocalPaths ? '保存中…' : '保存本机目录与软件设置'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span className="flex items-center justify-between gap-2">
+                      <span>镜像缓存仓库目录 (vaultRoot) · SQLite + 缩略图 + GLB</span>
+                      {mirrorStatus?.localEnv && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded border text-[9.5px] shrink-0 ${
+                            mirrorStatus.localEnv.vaultRootExists
+                              ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                              : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                          }`}
+                        >
+                          {mirrorStatus.localEnv.vaultRootExists ? '已就绪' : '将自动创建'}
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="text"
+                      data-testid="mirror-vault-root-input"
+                      value={localVaultRootInput}
+                      readOnly={mirrorStatus?.runtimeMode === 'docker'}
+                      onChange={(e) => {
+                        setLocalVaultRootInput(e.target.value);
+                        localPathsDirtyRef.current = true;
+                        setLocalPathsDirty(true);
+                      }}
+                      placeholder="例如：D:\MMD-Vault\.vault"
+                      className="w-full h-8.5 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                  </label>
+                  <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span className="flex items-center justify-between gap-2">
+                      <span>工作区根目录 (workspaceRoot) · 模型工程 + 自动落盘技能</span>
+                      {mirrorStatus?.localEnv && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded border text-[9.5px] shrink-0 ${
+                            mirrorStatus.localEnv.workspaceRootExists
+                              ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                              : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                          }`}
+                        >
+                          {mirrorStatus.localEnv.workspaceRootExists ? '已就绪' : '将自动创建'}
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="text"
+                      data-testid="mirror-workspace-root-input"
+                      value={localWorkspaceRootInput}
+                      readOnly={mirrorStatus?.runtimeMode === 'docker'}
+                      onChange={(e) => {
+                        setLocalWorkspaceRootInput(e.target.value);
+                        localPathsDirtyRef.current = true;
+                        setLocalPathsDirty(true);
+                      }}
+                      placeholder="例如：D:\MMD-Workspace"
+                      className="w-full h-8.5 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                  </label>
+                </div>
+
+                {mirrorStatus?.runtimeMode !== 'docker' && (
+                  <>
+                    <div className="pt-2 border-t border-[#222B3C] grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {(
+                        [
+                          {
+                            testId: 'mirror-blender-path-input',
+                            label: 'Blender 路径 (blenderPath)',
+                            value: localBlenderPathInput,
+                            setValue: setLocalBlenderPathInput,
+                            exists: mirrorStatus?.localEnv?.blenderExists,
+                            placeholder: 'C:\\Program Files\\Blender Foundation\\Blender 4.3\\blender.exe',
+                          },
+                          {
+                            testId: 'mirror-pmx-path-input',
+                            label: 'PmxEditor 路径 (pmxEditorPath)',
+                            value: localPmxPathInput,
+                            setValue: setLocalPmxPathInput,
+                            exists: mirrorStatus?.localEnv?.pmxEditorExists,
+                            placeholder: 'D:\\Tools\\PmxEditor\\PmxEditor_x64.exe',
+                          },
+                          {
+                            testId: 'mirror-md-path-input',
+                            label: 'Marvelous Designer 路径 (mdPath)',
+                            value: localMdPathInput,
+                            setValue: setLocalMdPathInput,
+                            exists: mirrorStatus?.localEnv?.mdExists,
+                            placeholder: 'C:\\Program Files\\Marvelous Designer\\MarvelousDesigner.exe',
+                          },
+                          {
+                            testId: 'mirror-python-path-input',
+                            label: 'Python 路径 (pythonPath)',
+                            value: localPythonPathInput,
+                            setValue: setLocalPythonPathInput,
+                            exists: mirrorStatus?.localEnv?.pythonExists,
+                            placeholder: 'C:\\Users\\...\\Python311\\python.exe',
+                          },
+                        ] as const
+                      ).map((field) => {
+                        const configured = field.value.trim().length > 0;
+                        const badgeText = !configured
+                          ? '未配置'
+                          : field.exists === true
+                            ? '已找到'
+                            : field.exists === false
+                              ? '路径不存在'
+                              : '已填写';
+                        const badgeCls = !configured
+                          ? 'bg-slate-500/15 border-slate-400/30 text-slate-300'
+                          : field.exists === true
+                            ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                            : field.exists === false
+                              ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+                              : 'bg-sky-500/15 border-sky-400/35 text-sky-200';
+                        return (
+                          <label key={field.testId} className="space-y-1 text-[11px] text-[#9BA6BC]">
+                            <span className="flex items-center justify-between gap-2">
+                              <span>{field.label}</span>
+                              <span
+                                className={`px-1.5 py-0.2 rounded border text-[9.5px] shrink-0 ${badgeCls}`}
+                              >
+                                {badgeText}
+                              </span>
+                            </span>
+                            <input
+                              type="text"
+                              data-testid={field.testId}
+                              value={field.value}
+                              onChange={(e) => {
+                                field.setValue(e.target.value);
+                                localPathsDirtyRef.current = true;
+                                setLocalPathsDirty(true);
+                              }}
+                              placeholder={field.placeholder}
+                              className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[11.5px] text-white font-mono-num focus:outline-none focus:border-[#4F8CFF]"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-5 pt-1 text-[11.5px] text-[#CBD6EC]">
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          data-testid="mirror-auto-safety-backup-toggle"
+                          checked={localAutoSafetyBackup}
+                          onChange={(e) => {
+                            setLocalAutoSafetyBackup(e.target.checked);
+                            localPathsDirtyRef.current = true;
+                            setLocalPathsDirty(true);
+                          }}
+                          className="accent-emerald-400"
+                        />
+                        <span>自动安全备份 (autoSafetyBackup)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          data-testid="mirror-auto-thumbnails-toggle"
+                          checked={localAutoGenerateThumbnails}
+                          onChange={(e) => {
+                            setLocalAutoGenerateThumbnails(e.target.checked);
+                            localPathsDirtyRef.current = true;
+                            setLocalPathsDirty(true);
+                          }}
+                          className="accent-[#4F8CFF]"
+                        />
+                        <span>自动生成缩略图 (autoGenerateThumbnails)</span>
+                      </label>
+                    </div>
+                  </>
+                )}
+
+                {(mirrorStatus?.skillTargetDirs?.length ?? 0) > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#97A6C2]">
+                    <span className="shrink-0">自动落盘 AI 技能目录：</span>
+                    {mirrorStatus!.skillTargetDirs!.map((dir) => (
+                      <code
+                        key={dir}
+                        className="px-2 py-0.5 rounded bg-[#0F131C] border border-[#273247] font-mono-num text-[10.5px] text-[#AFC8F5]"
+                      >
+                        {dir}
+                      </code>
+                    ))}
+                  </div>
+                )}
+
+                {localPathsDirty && mirrorStatus?.runtimeMode !== 'docker' && (
+                  <div className="text-[11px] text-amber-200/90">
+                    有未保存的目录或软件配置修改，请点击右上角「保存本机目录与软件设置」。
+                  </div>
+                )}
+              </div>
 
               {/* Status Cards */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -2503,7 +3064,7 @@ export function SkillsCollabView({
                     <HardDrive className="w-3.5 h-3.5" />
                     <span>释放未固定缓存</span>
                   </button>
-                  {onOpenClientDownload && (
+                  {!isTauriRuntime() && onOpenClientDownload && (
                     <button
                       type="button"
                       data-testid="mirror-client-download-btn"
@@ -2599,9 +3160,10 @@ export function SkillsCollabView({
                       <input
                         type="text"
                         value={mirrorConfig.nodeName}
-                        onChange={(e) =>
-                          setMirrorConfig((prev) => ({ ...prev, nodeName: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setMirrorConfig((prev) => ({ ...prev, nodeName: e.target.value }));
+                        }}
                         placeholder="例：studio-win / home-nas"
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
                       />
@@ -2610,12 +3172,13 @@ export function SkillsCollabView({
                       <span>节点角色 (mode)</span>
                       <select
                         value={mirrorConfig.mode}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
                           setMirrorConfig((prev) => ({
                             ...prev,
                             mode: e.target.value as EdgeMirrorMode,
-                          }))
-                        }
+                          }));
+                        }}
                         className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
                       >
                         <option value="standalone">standalone（独立节点）</option>
@@ -2631,9 +3194,10 @@ export function SkillsCollabView({
                       <input
                         type="text"
                         value={mirrorConfig.remoteUrl}
-                        onChange={(e) =>
-                          setMirrorConfig((prev) => ({ ...prev, remoteUrl: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setMirrorConfig((prev) => ({ ...prev, remoteUrl: e.target.value }));
+                        }}
                         placeholder="http://192.168.31.77:17420"
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
                       />
@@ -2651,7 +3215,10 @@ export function SkillsCollabView({
                         type="password"
                         value={tokenInput}
                         disabled={clearToken}
-                        onChange={(e) => setTokenInput(e.target.value)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setTokenInput(e.target.value);
+                        }}
                         placeholder="留空则保持现有 Token 不变"
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-50"
                       />
@@ -2663,7 +3230,10 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={clearToken}
-                        onChange={(e) => setClearToken(e.target.checked)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setClearToken(e.target.checked);
+                        }}
                         className="accent-rose-400"
                       />
                       <span>清除已保存的远端 Token</span>
@@ -2677,7 +3247,10 @@ export function SkillsCollabView({
                       <input
                         type="text"
                         value={cfClientIdInput}
-                        onChange={(e) => setCfClientIdInput(e.target.value)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setCfClientIdInput(e.target.value);
+                        }}
                         placeholder="Cloudflare Zero Trust Client ID"
                         data-testid="mirror-cf-id-input"
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
@@ -2696,7 +3269,10 @@ export function SkillsCollabView({
                         type="password"
                         value={cfSecretInput}
                         disabled={clearCfSecret}
-                        onChange={(e) => setCfSecretInput(e.target.value)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setCfSecretInput(e.target.value);
+                        }}
                         placeholder="留空则保持现有 Secret 不变"
                         data-testid="mirror-cf-secret-input"
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-50"

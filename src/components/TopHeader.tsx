@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import {
+  ArrowUpCircle,
   BarChart3,
   Database,
   FolderGit2,
@@ -19,8 +20,10 @@ import {
   X,
 } from 'lucide-react';
 import type { DataSourceMode } from '../api/vaultApi';
+import type { LiveTransferStatus } from '../types/collab';
 import type { AuthStatusResponse, QuickFilterKey, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
+import { TransferStatusBar } from './TransferStatusBar';
 
 export type MainViewKey =
   | 'library'
@@ -55,6 +58,11 @@ interface TopHeaderProps {
   authStatus?: AuthStatusResponse | null;
   onOpenAccountSecurity?: () => void;
   onOpenClientDownload?: () => void;
+  desktopUpdateAvailable?: boolean;
+  onOpenDesktopUpdate?: () => void;
+  transfersEnabled?: boolean;
+  onCancelJob?: (jobId: string) => Promise<void> | void;
+  onLiveTransfersUpdate?: (status: LiveTransferStatus) => void;
 }
 
 const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
@@ -89,6 +97,11 @@ export function TopHeader({
   authStatus,
   onOpenAccountSecurity,
   onOpenClientDownload,
+  desktopUpdateAvailable = false,
+  onOpenDesktopUpdate,
+  transfersEnabled = false,
+  onCancelJob,
+  onLiveTransfersUpdate,
 }: TopHeaderProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -422,6 +435,13 @@ export function TopHeader({
         <span>新建版本</span>
       </button>}
 
+      {/* Live Upload/Download Speed & Task Progress Center */}
+      <TransferStatusBar
+        enabled={transfersEnabled}
+        onCancelJob={onCancelJob}
+        onStatusUpdate={onLiveTransfersUpdate}
+      />
+
       {/* Web Browser Mode: Windows Desktop Client Download Button */}
       {!showDataSourceSwitcher && onOpenClientDownload && (
         <button
@@ -433,6 +453,28 @@ export function TopHeader({
         >
           <MonitorDown className="w-3.5 h-3.5 shrink-0" />
           <span>下载客户端</span>
+        </button>
+      )}
+
+      {/* Desktop Tauri Mode: In-Place Self-Upgrade Button */}
+      {showDataSourceSwitcher && onOpenDesktopUpdate && (
+        <button
+          type="button"
+          data-testid="header-desktop-update-btn"
+          onClick={onOpenDesktopUpdate}
+          title={
+            desktopUpdateAvailable
+              ? '检测到桌面客户端新版本，点击原地升级并重启'
+              : '检查桌面客户端更新或原地重装'
+          }
+          className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap ${
+            desktopUpdateAvailable
+              ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/50 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.22)]'
+              : 'bg-[#171C24] hover:bg-[#1E2531] border-[#283142] text-[#B8C2D4]'
+          }`}
+        >
+          <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" />
+          <span>{desktopUpdateAvailable ? '有新版本 · 升级' : '检查更新'}</span>
         </button>
       )}
 

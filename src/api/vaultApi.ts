@@ -413,16 +413,24 @@ export function isUsingRemoteNasSource(): boolean {
   return isTauriRuntime() && runtimeDataSource === 'nas' && runtimeRemoteUrl.length > 0;
 }
 
+export function getLocalDesktopApiBaseUrl(): string {
+  const envBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
+  if (envBase && envBase.trim().length > 0) {
+    return envBase.replace(/\/+$/, '');
+  }
+  return 'http://127.0.0.1:17420';
+}
+
 export function getApiBaseUrl(): string {
   if (isUsingRemoteNasSource()) {
-    return runtimeRemoteUrl;
+    return `${getLocalDesktopApiBaseUrl()}/api/v2/remote-proxy`;
   }
   const envBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
   if (envBase && envBase.trim().length > 0) {
     return envBase.replace(/\/+$/, '');
   }
   if (isTauriRuntime()) {
-    return 'http://127.0.0.1:17420';
+    return getLocalDesktopApiBaseUrl();
   }
   return '';
 }
@@ -1247,54 +1255,50 @@ export const vaultApi = {
 
   async updateLocalSettingsDirect(partial: Partial<AppSettings>): Promise<AppSettings | null> {
     if (!isTauriRuntime()) return null;
-    try {
-      const current = await this.getLocalSettingsDirect();
-      const base: AppSettings = current ?? {
-        workspaceRoot: '',
-        vaultRoot: '',
-        blenderPath: '',
-        pmxEditorPath: '',
-        mdPath: '',
-        pythonPath: '',
-        autoSafetyBackup: true,
-        autoGenerateThumbnails: true,
-        remoteVaultUrl: '',
-        remoteApiToken: '',
-        autoPushToNas: false,
-        extra: {},
-      };
-      const merged: AppSettings = {
-        ...base,
-        ...partial,
-        extra: {
-          ...(base.extra ?? {}),
-          ...(partial.extra ?? {}),
-        },
-      };
-      const data = await window.__TAURI_INTERNALS__!.invoke<Record<string, unknown>>(
-        'update_settings',
-        { settings: merged },
-      );
-      return {
-        workspaceRoot: String(data?.workspaceRoot ?? merged.workspaceRoot),
-        vaultRoot: String(data?.vaultRoot ?? merged.vaultRoot),
-        blenderPath: String(data?.blenderPath ?? merged.blenderPath),
-        pmxEditorPath: String(data?.pmxEditorPath ?? merged.pmxEditorPath),
-        mdPath: String(data?.mdPath ?? merged.mdPath),
-        pythonPath: String(data?.pythonPath ?? merged.pythonPath),
-        autoSafetyBackup: data?.autoSafetyBackup !== false,
-        autoGenerateThumbnails: data?.autoGenerateThumbnails !== false,
-        remoteVaultUrl: String(data?.remoteVaultUrl ?? merged.remoteVaultUrl ?? ''),
-        remoteApiToken: String(data?.remoteApiToken ?? merged.remoteApiToken ?? ''),
-        autoPushToNas: Boolean(data?.autoPushToNas ?? merged.autoPushToNas ?? false),
-        extra:
-          data?.extra && typeof data.extra === 'object'
-            ? (data.extra as Record<string, string>)
-            : merged.extra ?? {},
-      };
-    } catch {
-      return null;
-    }
+    const current = await this.getLocalSettingsDirect();
+    const base: AppSettings = current ?? {
+      workspaceRoot: '',
+      vaultRoot: '',
+      blenderPath: '',
+      pmxEditorPath: '',
+      mdPath: '',
+      pythonPath: '',
+      autoSafetyBackup: true,
+      autoGenerateThumbnails: true,
+      remoteVaultUrl: '',
+      remoteApiToken: '',
+      autoPushToNas: false,
+      extra: {},
+    };
+    const merged: AppSettings = {
+      ...base,
+      ...partial,
+      extra: {
+        ...(base.extra ?? {}),
+        ...(partial.extra ?? {}),
+      },
+    };
+    const data = await window.__TAURI_INTERNALS__!.invoke<Record<string, unknown>>(
+      'update_settings',
+      { settings: merged },
+    );
+    return {
+      workspaceRoot: String(data?.workspaceRoot ?? merged.workspaceRoot),
+      vaultRoot: String(data?.vaultRoot ?? merged.vaultRoot),
+      blenderPath: String(data?.blenderPath ?? merged.blenderPath),
+      pmxEditorPath: String(data?.pmxEditorPath ?? merged.pmxEditorPath),
+      mdPath: String(data?.mdPath ?? merged.mdPath),
+      pythonPath: String(data?.pythonPath ?? merged.pythonPath),
+      autoSafetyBackup: data?.autoSafetyBackup !== false,
+      autoGenerateThumbnails: data?.autoGenerateThumbnails !== false,
+      remoteVaultUrl: String(data?.remoteVaultUrl ?? merged.remoteVaultUrl ?? ''),
+      remoteApiToken: String(data?.remoteApiToken ?? merged.remoteApiToken ?? ''),
+      autoPushToNas: Boolean(data?.autoPushToNas ?? merged.autoPushToNas ?? false),
+      extra:
+        data?.extra && typeof data.extra === 'object'
+          ? (data.extra as Record<string, string>)
+          : merged.extra ?? {},
+    };
   },
 
   async getSettings(): Promise<AppSettings> {
@@ -1545,13 +1549,32 @@ export const vaultApi = {
         ? { cfAccessClientSecret: cfAccessClientSecret.trim() }
         : {}),
     };
-    const data = await callBackend<Record<string, unknown>>(
-      'test_nas_connection',
-      body,
-      'POST',
-      '/api/sync/test',
-      body,
-    );
+    let data: Record<string, unknown>;
+    if (isTauriRuntime()) {
+      try {
+        data = await window.__TAURI_INTERNALS__!.invoke<Record<string, unknown>>(
+          'test_nas_connection',
+          body,
+        );
+      } catch (err) {
+        console.warn('[vaultApi] Tauri invoke "test_nas_connection" failed, falling back to HTTP:', err);
+        data = await callBackend<Record<string, unknown>>(
+          'test_nas_connection',
+          body,
+          'POST',
+          '/api/sync/test',
+          body,
+        );
+      }
+    } else {
+      data = await callBackend<Record<string, unknown>>(
+        'test_nas_connection',
+        body,
+        'POST',
+        '/api/sync/test',
+        body,
+      );
+    }
     const rawStats =
       data.remoteStats && typeof data.remoteStats === 'object'
         ? (data.remoteStats as Record<string, unknown>)

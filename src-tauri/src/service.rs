@@ -184,6 +184,15 @@ impl ApiError {
         }
     }
 
+    pub fn cf_access_required(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: msg.into(),
+            error_code: Some("CF_ACCESS_REQUIRED"),
+            extra: None,
+        }
+    }
+
     pub fn auth_setup_required(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -483,6 +492,7 @@ pub struct AppState {
     workspace_plans: WorkspacePlanRegistry,
     job_cancel: JobCancelRegistry,
     pub(crate) mirror_runtime: Arc<crate::v2_mirror::EdgeMirrorRuntime>,
+    pub transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
 }
 
 impl AppState {
@@ -593,6 +603,7 @@ impl AppState {
             workspace_plans: WorkspacePlanRegistry::default(),
             job_cancel: JobCancelRegistry::default(),
             mirror_runtime: Arc::new(crate::v2_mirror::EdgeMirrorRuntime::new()),
+            transfers: Arc::new(crate::transfer_telemetry::TransferTelemetryHub::new()),
         })
     }
 
@@ -1097,6 +1108,19 @@ impl AppState {
         self.api_token.as_deref()
     }
 
+    pub fn runtime_mode(&self) -> &str {
+        &self.runtime_mode
+    }
+
+    pub fn live_transfer_status(&self) -> crate::transfer_telemetry::LiveTransferStatus {
+        let jobs = self
+            .lock_engine()
+            .ok()
+            .and_then(|eng| eng.db().list_jobs(30).ok())
+            .unwrap_or_default();
+        self.transfers.snapshot_with_jobs(&jobs)
+    }
+
     pub fn health(&self) -> Result<HealthResponse, ApiError> {
         let settings = self.lock_settings()?;
         Ok(HealthResponse {
@@ -1109,6 +1133,9 @@ impl AppState {
             auth_required: self.api_token.is_some(),
             vault_root: settings.vault_root.clone(),
             workspace_root: settings.workspace_root.clone(),
+            build_commit: crate::desktop_updater::current_build_commit_short(),
+            build_commit_full: crate::desktop_updater::current_build_commit_full().to_string(),
+            build_time: crate::desktop_updater::current_build_time().to_string(),
         })
     }
 
@@ -1894,6 +1921,13 @@ impl AppState {
         }
 
         *current = new_settings.clone();
+        drop(current);
+        if self.runtime_mode == "desktop" {
+            crate::defaults::save_bootstrap_paths(
+                &new_settings.vault_root,
+                &new_settings.workspace_root,
+            );
+        }
         Ok(new_settings)
     }
 

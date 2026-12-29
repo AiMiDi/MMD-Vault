@@ -3,9 +3,12 @@ import {
   AlertCircle,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
   Loader2,
   Lock,
+  Settings,
+  ShieldAlert,
   ShieldCheck,
   UserRound,
 } from 'lucide-react';
@@ -14,11 +17,26 @@ import type { AuthLoginRequest, AuthSetupRequest, AuthStatusResponse } from '../
 interface AuthGateProps {
   status: AuthStatusResponse;
   notice?: string | null;
+  cfAccessBlocked?: boolean;
+  desktopNasMode?: boolean;
+  remoteUrl?: string;
+  onOpenSettings?: () => void;
+  onSwitchToLocal?: () => void;
   onSetup: (req: AuthSetupRequest) => Promise<void>;
   onLogin: (req: AuthLoginRequest) => Promise<void>;
 }
 
-export function AuthGate({ status, notice, onSetup, onLogin }: AuthGateProps) {
+export function AuthGate({
+  status,
+  notice,
+  cfAccessBlocked = false,
+  desktopNasMode = false,
+  remoteUrl,
+  onOpenSettings,
+  onSwitchToLocal,
+  onSetup,
+  onLogin,
+}: AuthGateProps) {
   const isSetup = status.needsSetup;
   const defaultTab: 'password' | 'token' =
     !isSetup && !status.hasPasswordAccount && status.hasApiToken ? 'token' : 'password';
@@ -137,7 +155,30 @@ export function AuthGate({ status, notice, onSetup, onLogin }: AuthGateProps) {
 
         {/* Body */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {notice && (
+          {cfAccessBlocked && (
+            <div
+              role="alert"
+              data-testid="auth-cf-access-alert"
+              className="rounded-xl bg-amber-500/15 border border-amber-400/45 px-3.5 py-3 text-[12px] text-amber-100 flex items-start gap-2.5 leading-relaxed"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+              <div className="space-y-1">
+                <div className="font-semibold text-amber-200">
+                  远端 NAS 被 Cloudflare Access 拦截（CF_ACCESS_REQUIRED）
+                </div>
+                <div className="text-[11.5px] text-amber-100/85">
+                  请点击下方「打开设置修改远端连接」填写 Service Token（
+                  <code className="font-mono">CF-Access-Client-Id</code> /{' '}
+                  <code className="font-mono">CF-Access-Client-Secret</code>
+                  ），或在 Cloudflare Zero Trust 中放行{' '}
+                  <code className="font-mono">/api/*</code> 与{' '}
+                  <code className="font-mono">/mcp</code>，也可以直接切回本地库。
+                </div>
+              </div>
+            </div>
+          )}
+
+          {notice && !cfAccessBlocked && (
             <div
               role="status"
               className="rounded-xl bg-amber-500/12 border border-amber-400/35 px-3.5 py-2.5 text-[12px] text-amber-200 flex items-start gap-2"
@@ -322,6 +363,41 @@ export function AuthGate({ status, notice, onSetup, onLogin }: AuthGateProps) {
                   : '安全登录'}
             </span>
           </button>
+
+          {desktopNasMode && (onOpenSettings || onSwitchToLocal) && (
+            <div
+              data-testid="auth-desktop-escape-hatch"
+              className="pt-3 border-t border-[#222938] space-y-2.5"
+            >
+              <div className="text-[11px] text-[#8E9BB4] text-center truncate">
+                当前桌面端正在连接远端 NAS{remoteUrl ? `：${remoteUrl}` : ''}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    data-testid="auth-open-settings-btn"
+                    onClick={onOpenSettings}
+                    className="h-9 px-3 rounded-xl bg-[#1D283D] hover:bg-[#263552] border border-[#344B73] text-[12px] font-medium text-[#CBE0FF] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5 shrink-0" />
+                    <span>打开设置修改远端连接</span>
+                  </button>
+                )}
+                {onSwitchToLocal && (
+                  <button
+                    type="button"
+                    data-testid="auth-switch-local-btn"
+                    onClick={onSwitchToLocal}
+                    className="h-9 px-3 rounded-xl bg-[#1C212D] hover:bg-[#252C3C] border border-[#30394E] text-[12px] font-medium text-[#D6DEEC] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                    <span>切回本地库</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </form>
       </div>
     </div>

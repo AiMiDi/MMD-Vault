@@ -65,8 +65,10 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($version)) {
             throw "Missing version in src-tauri/tauri.conf.json"
           }
+          $buildTimeIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "App version: $version"
+          "build_time=$buildTimeIso" >> $env:GITHUB_OUTPUT
+          Write-Host "App version: $version (buildTime=$buildTimeIso)"
 
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME.StartsWith("v")) {
             $tagVer = $env:GITHUB_REF_NAME.Substring(1)
@@ -77,6 +79,8 @@ jobs:
 
       - name: Build desktop client (NSIS + MSI)
         shell: pwsh
+        env:
+          MODEL_VAULT_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
         run: |
           $ErrorActionPreference = "Stop"
           # `desktop` is in `default` features of src-tauri/Cargo.toml, so no --features desktop needed.
@@ -90,6 +94,8 @@ jobs:
         shell: pwsh
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_TIME: ${{ steps.meta.outputs.build_time }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -165,6 +171,42 @@ jobs:
           $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), $utf8NoBom)
+
+          $commitSha = if ([string]::IsNullOrWhiteSpace($env:COMMIT_SHA)) { "unknown" } else { $env:COMMIT_SHA.Trim().ToLowerInvariant() }
+          $shortSha = if ($commitSha.Length -ge 7 -and $commitSha -ne "unknown") { $commitSha.Substring(0, 7) } else { "unknown" }
+          $assetsMeta = @()
+          foreach ($item in $hashTargets) {
+            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lowerName = $item.Name.ToLowerInvariant()
+            $ext = $item.Extension.ToLowerInvariant()
+            $kind = switch ($ext) {
+              ".msi" { "msi" }
+              ".exe" {
+                if ($lowerName -match "setup|nsis|install") { "installer_nsis" } else { "executable" }
+              }
+              ".zip" {
+                if ($lowerName -match "portable") { "portable_zip" } else { "archive" }
+              }
+              default { "other" }
+            }
+            $assetsMeta += [ordered]@{
+              name = $item.Name
+              kind = $kind
+              sizeBytes = [int64]$item.Length
+              sha256 = $hash
+            }
+          }
+          $releaseMeta = [ordered]@{
+            version = $env:APP_VERSION
+            commitSha = $commitSha
+            shortSha = $shortSha
+            builtAt = $env:BUILD_TIME
+            tagName = "desktop-latest"
+            assets = $assetsMeta
+          }
+          $metaPath = Join-Path $outDir "release-meta.json"
+          $metaJson = $releaseMeta | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText($metaPath, ($metaJson + "`n"), $utf8NoBom)
 
           Write-Host "Packaged artifacts in dist-release:"
           Get-ChildItem -LiteralPath $outDir -File | Sort-Object Name | Select-Object Name, Length | Format-Table -AutoSize
