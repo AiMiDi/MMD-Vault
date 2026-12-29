@@ -2,21 +2,6 @@ name: Build & Release Windows Desktop Client (mmd-vault-manager)
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - "src/**"
-      - "src-tauri/**"
-      - "crates/**"
-      - "python/model_vault_worker/**"
-      - "index.html"
-      - "vite.config.*"
-      - "tsconfig*.json"
-      - "package.json"
-      - "package-lock.json"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/build-desktop-client.yml"
     tags:
       - "v*"
   workflow_dispatch:
@@ -73,7 +58,15 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME.StartsWith("v")) {
             $tagVer = $env:GITHUB_REF_NAME.Substring(1)
             if ($tagVer -ne $version) {
-              Write-Warning "Git tag '$($env:GITHUB_REF_NAME)' does not match tauri.conf.json version '$version'. Artifacts will use '$version'."
+              throw "Git tag '$($env:GITHUB_REF_NAME)' does not match src-tauri/tauri.conf.json version '$version'. Bump package.json, src-tauri/tauri.conf.json, and src-tauri/Cargo.toml before tagging."
+            }
+            $pkg = Get-Content -Raw -LiteralPath "package.json" | ConvertFrom-Json
+            if ([string]$pkg.version -ne $version) {
+              throw "package.json version '$($pkg.version)' does not match tag '$($env:GITHUB_REF_NAME)'."
+            }
+            $cargoToml = Get-Content -Raw -LiteralPath "src-tauri/Cargo.toml"
+            if ($cargoToml -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($version))`"") {
+              throw "src-tauri/Cargo.toml version does not match tag '$($env:GITHUB_REF_NAME)'."
             }
           }
 
