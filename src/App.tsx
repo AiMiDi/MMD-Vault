@@ -14,6 +14,7 @@ import {
   vaultApi,
   type DataSourceMode,
 } from './api/vaultApi';
+import { collabApi, formatCommitSyncError } from './api/collabApi';
 import { compareCovers, coverKey, coverPaths, groupCharacters, loadCoverChoices } from './utils/gallery';
 import { buildOutfitDerivedBranchInput } from './utils/branchCompose';
 import { legacyTrackIndex, localPairings } from './preview/media';
@@ -50,6 +51,11 @@ import {
 const AccountSecurityModal = lazy(() =>
   import('./components/modals/AccountSecurityModal').then((m) => ({
     default: m.AccountSecurityModal,
+  })),
+);
+const SkillsCollabView = lazy(() =>
+  import('./components/SkillsCollabView').then((m) => ({
+    default: m.SkillsCollabView,
   })),
 );
 const BranchSyncModal = lazy(() =>
@@ -1756,10 +1762,11 @@ export function App() {
     } catch (err) {
       if (request !== downloadRequest.current) return;
       setManifestFiles([]);
+      const syncHint = formatCommitSyncError(err);
       pushToast(
         'error',
-        '加载版本文件清单失败',
-        err instanceof Error ? err.message : String(err),
+        syncHint ? '提交尚未就绪' : '加载版本文件清单失败',
+        syncHint ?? (err instanceof Error ? err.message : String(err)),
       );
     } finally {
       if (request === downloadRequest.current) setManifestLoading(false);
@@ -1771,7 +1778,16 @@ export function App() {
       if (offlineDemo && selectedVariant) {
         return vaultApi.demo.downloadPlan(selectedVariant.id, req);
       }
-      return vaultApi.createDownloadPlan(req);
+      try {
+        return await vaultApi.createDownloadPlan(req);
+      } catch (err) {
+        const syncHint = formatCommitSyncError(err);
+        if (syncHint) {
+          pushToast('error', '无法生成下载计划', syncHint);
+          throw new Error(syncHint);
+        }
+        throw err;
+      }
     },
     [offlineDemo, selectedVariant],
   );
@@ -1788,9 +1804,18 @@ export function App() {
           downloadUrl: '#demo-download',
         };
       }
-      const res = await vaultApi.executeDownload(planId);
-      pushToast('success', '历史版本包已准备就绪', res.fileName);
-      return res;
+      try {
+        const res = await vaultApi.executeDownload(planId);
+        pushToast('success', '历史版本包已准备就绪', res.fileName);
+        return res;
+      } catch (err) {
+        const syncHint = formatCommitSyncError(err);
+        if (syncHint) {
+          pushToast('error', '无法执行下载', syncHint);
+          throw new Error(syncHint);
+        }
+        throw err;
+      }
     },
     [offlineDemo, selectedVariant?.name, downloadModalCommit?.versionLabel, pushToast],
   );
@@ -3266,7 +3291,9 @@ export function App() {
       } catch (err) {
         if (signal?.aborted) return;
         setPreview3dData(null);
-        setPreview3dError(err instanceof Error ? err.message : String(err));
+        setPreview3dError(
+          formatCommitSyncError(err) ?? (err instanceof Error ? err.message : String(err)),
+        );
       } finally {
         if (!signal?.aborted) setPreview3dLoading(false);
       }
@@ -3276,6 +3303,14 @@ export function App() {
 
   const handleOpenPreview3d = useCallback(
     async (commit: GraphCommitNode) => {
+      if (commit.syncState === 'placeholder' || commit.syncState === 'uploading') {
+        pushToast(
+          'info',
+          '该提交仍在上传占位中',
+          `已上传 ${commit.uploadedFiles ?? 0}/${commit.totalFiles ?? commit.fileCount} 文件${commit.originNodeName ? `（来源：${commit.originNodeName}）` : ''}，请等待完成后再预览。`,
+        );
+        return;
+      }
       setPreview3dOpen(true);
       setPreview3dError(null);
       setPreview3dData(null);
@@ -3296,7 +3331,15 @@ export function App() {
       let sources: CommitPreviewSourcesResponse | null = null;
       try {
         sources = await vaultApi.getCommitPreviewSources(commit.id);
-      } catch {
+      } catch (err) {
+        const syncHint = formatCommitSyncError(err);
+        if (syncHint) {
+          if (!request.signal.aborted) {
+            setPreview3dSourcesLoading(false);
+            setPreview3dError(syncHint);
+          }
+          return;
+        }
         sources = null;
       } finally {
         if (!request.signal.aborted) setPreview3dSourcesLoading(false);
@@ -3335,7 +3378,34 @@ export function App() {
         await loadPmxForPreview(commit.id, undefined, commit.versionLabel, request.signal);
       }
     },
-    [offlineDemo, selectedVariant?.name, loadPmxForPreview],
+    [offlineDemo, selectedVariant?.name, loadPmxForPreview, pushToast],
+  );
+
+  const [hydratingCommitId, setHydratingCommitId] = useState<string | null>(null);
+  const handleHydrateCommit = useCallback(
+    async (commitId: string) => {
+      setHydratingCommitId(commitId);
+      try {
+        const res = await collabApi.hydrateCommit(commitId);
+        pushToast(
+          'success',
+          '已拉取提交本体',
+          `已同步 ${res.hydratedFiles} 个文件（${formatBytes(res.downloadedBytes)}）`,
+        );
+        if (selectedVariant) {
+          await loadVariantDetail(selectedVariant);
+        }
+      } catch (err) {
+        pushToast(
+          'error',
+          '按需拉取本体失败',
+          formatCommitSyncError(err) ?? (err instanceof Error ? err.message : String(err)),
+        );
+      } finally {
+        setHydratingCommitId(null);
+      }
+    },
+    [pushToast, selectedVariant, loadVariantDetail],
   );
 
   const handleSelectPreviewSourceTab = useCallback(
@@ -4650,6 +4720,16 @@ export function App() {
             onRefresh={() => void loadStorageStats()}
             onRunGc={v2Enabled && !offlineDemo ? handleRunVaultGc : undefined}
           />
+        ) : activeView === 'skills' ? (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-[13px] text-[#8E98AD]">
+                正在加载技能与协作中心…
+              </div>
+            }
+          >
+            <SkillsCollabView onNotify={pushToast} />
+          </Suspense>
         ) : (
           <>
             <Sidebar
@@ -4845,6 +4925,8 @@ export function App() {
               onOpenSnapshotForShadow={handleOpenSnapshotForShadow}
               onJumpToShadowAsset={handleJumpToShadowAsset}
               onPreviewShadow={(shadow) => void handlePreviewShadow(shadow)}
+              onHydrateCommit={handleHydrateCommit}
+              hydratingCommitId={hydratingCommitId}
             />}
           </>
         )}

@@ -330,6 +330,14 @@ pub fn commit_staged_version(
         file_count: prepared_files.len() as u64,
         pmx_stats: input.pmx_stats.clone(),
         created_at: now,
+        sync_state: crate::models::CommitSyncState::Complete,
+        origin_node_id: String::new(),
+        origin_node_name: String::new(),
+        uploaded_files: prepared_files.len() as u64,
+        total_files: prepared_files.len() as u64,
+        uploaded_bytes: total_raw_size,
+        total_bytes: total_raw_size,
+        sync_updated_at: String::new(),
     };
 
     // Persist blobs + version + version_files atomically inside a SQLite transaction.
@@ -603,6 +611,8 @@ pub enum VerifyTarget {
 
 /// Collects all verification targets purely from SQLite (0 disk I/O), so the caller can drop
 /// the DB/engine mutex before streaming and re-hashing every object on disk.
+/// Note: `remote_stub` commits store their manifest in `pending_commit_files` rather than
+/// `version_files`/`blobs`, so they are inherently excluded from local CAS verification.
 pub fn snapshot_verify_targets(db: &VaultDb) -> VaultResult<Vec<VerifyTarget>> {
     let blobs = db.list_blobs()?;
     let layouts: HashMap<String, crate::models::FileLayoutRecord> = db

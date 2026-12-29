@@ -833,6 +833,14 @@ where
         file_count,
         pmx_stats: variant.pmx_stats.clone(),
         created_at: now.clone(),
+        sync_state: crate::models::CommitSyncState::Complete,
+        origin_node_id: String::new(),
+        origin_node_name: String::new(),
+        uploaded_files: file_count,
+        total_files: file_count,
+        uploaded_bytes: total_raw_size,
+        total_bytes: total_raw_size,
+        sync_updated_at: String::new(),
     };
 
     let outbox_rec = OutboxRecord {

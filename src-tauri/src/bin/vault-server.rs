@@ -1,6 +1,7 @@
 use model_manager_lib::defaults::{
     resolve_api_token, resolve_auth_enabled_override, resolve_bootstrap_auth_credentials,
-    resolve_static_dir,
+    resolve_mirror_remote_token, resolve_mirror_remote_url, resolve_mirror_sync_interval_mins,
+    resolve_node_name, resolve_static_dir,
 };
 use model_manager_lib::http_server::{serve_http_api, DEFAULT_API_HOST, DEFAULT_API_PORT};
 use model_manager_lib::service::AppState;
@@ -22,7 +23,11 @@ async fn main() {
                --vault-root <DIR>        CAS & SQLite vault root (or MODEL_VAULT_VAULT_ROOT / MODEL_VAULT_ROOT)\n  \
                --workspace-root <DIR>    3D workspace directory (or MODEL_VAULT_WORKSPACE_ROOT / MODEL_VAULT_WORKSPACE)\n  \
                --static-dir <DIR>        Optional built frontend dist dir (or MODEL_VAULT_STATIC_DIR)\n  \
-               --api-token <TOKEN>       Optional auth token (or MODEL_VAULT_API_TOKEN)\n"
+               --api-token <TOKEN>       Optional auth token (or MODEL_VAULT_API_TOKEN)\n  \
+               --node-name <NAME>        Optional node name for edge mirror (or MODEL_VAULT_NODE_NAME)\n  \
+               --mirror-remote-url <URL> Optional remote primary URL (or MODEL_VAULT_MIRROR_REMOTE_URL)\n  \
+               --mirror-remote-token <T> Optional remote mirror token (or MODEL_VAULT_MIRROR_REMOTE_TOKEN)\n  \
+               --mirror-sync-interval-mins <N> Optional scheduled sync interval minutes (or MODEL_VAULT_MIRROR_SYNC_INTERVAL_MINS)\n"
         );
         return;
     }
@@ -46,6 +51,14 @@ async fn main() {
     let workspace_root = parse_flag(&args, "--workspace-root").map(PathBuf::from);
     let static_dir = resolve_static_dir(parse_flag(&args, "--static-dir").map(PathBuf::from));
     let api_token = parse_flag(&args, "--api-token").or_else(resolve_api_token);
+    let node_name = parse_flag(&args, "--node-name").or_else(resolve_node_name);
+    let mirror_remote_url =
+        parse_flag(&args, "--mirror-remote-url").or_else(resolve_mirror_remote_url);
+    let mirror_remote_token =
+        parse_flag(&args, "--mirror-remote-token").or_else(resolve_mirror_remote_token);
+    let mirror_sync_interval_mins = parse_flag(&args, "--mirror-sync-interval-mins")
+        .and_then(|s| s.parse::<u32>().ok())
+        .or_else(resolve_mirror_sync_interval_mins);
     let mode = if Path::new("/.dockerenv").exists() {
         "docker"
     } else {
@@ -68,6 +81,21 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    if node_name.is_some()
+        || mirror_remote_url.is_some()
+        || mirror_remote_token.is_some()
+        || mirror_sync_interval_mins.is_some()
+    {
+        if let Err(err) = state.apply_startup_mirror_overrides(
+            node_name,
+            mirror_remote_url,
+            mirror_remote_token,
+            mirror_sync_interval_mins,
+        ) {
+            tracing::warn!("Failed to apply startup mirror overrides: {}", err.message);
+        }
+    }
 
     if let Ok(settings) = state.get_settings() {
         let auth_status = state.get_auth_status(None, None, false).ok();

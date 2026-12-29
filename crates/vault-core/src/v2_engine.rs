@@ -184,7 +184,9 @@ pub fn get_asset_graph(
             }
         }
         let file_hashes = hashes_by_ver.remove(&v.id).unwrap_or_default();
-        let availability = if file_hashes.is_empty() {
+        let availability = if !v.sync_state.is_complete() {
+            v.sync_state.as_str().to_string()
+        } else if file_hashes.is_empty() {
             "archived".to_string()
         } else if file_hashes.iter().all(|h| {
             *availability_cache
@@ -219,6 +221,14 @@ pub fn get_asset_graph(
             tag_pins,
             availability,
             created_at: v.created_at,
+            sync_state: v.sync_state,
+            origin_node_id: v.origin_node_id,
+            origin_node_name: v.origin_node_name,
+            uploaded_files: v.uploaded_files,
+            total_files: v.total_files,
+            uploaded_bytes: v.uploaded_bytes,
+            total_bytes: v.total_bytes,
+            sync_updated_at: v.sync_updated_at,
         });
     }
 
@@ -589,7 +599,9 @@ pub fn build_commit_graph_node(
     }
     let files = db.list_version_files(&v.id)?;
     let mut availability_cache: HashMap<String, bool> = HashMap::new();
-    let availability = if files.iter().all(|f| {
+    let availability = if !v.sync_state.is_complete() {
+        v.sync_state.as_str().to_string()
+    } else if files.iter().all(|f| {
         *availability_cache
             .entry(f.blake3_hash.clone())
             .or_insert_with(|| is_archived_file_available(db, cas, &f.blake3_hash))
@@ -619,6 +631,14 @@ pub fn build_commit_graph_node(
         tag_pins,
         availability,
         created_at: v.created_at,
+        sync_state: v.sync_state,
+        origin_node_id: v.origin_node_id,
+        origin_node_name: v.origin_node_name,
+        uploaded_files: v.uploaded_files,
+        total_files: v.total_files,
+        uploaded_bytes: v.uploaded_bytes,
+        total_bytes: v.total_bytes,
+        sync_updated_at: v.sync_updated_at,
     })
 }
 
@@ -780,6 +800,14 @@ pub fn commit_staged_v2(
             file_count: vf_list.len() as u64,
             pmx_stats: input.pmx_stats.clone(),
             created_at: now,
+            sync_state: crate::models::CommitSyncState::Complete,
+            origin_node_id: String::new(),
+            origin_node_name: String::new(),
+            uploaded_files: vf_list.len() as u64,
+            total_files: vf_list.len() as u64,
+            uploaded_bytes: total_raw_size,
+            total_bytes: total_raw_size,
+            sync_updated_at: String::new(),
         };
 
         db.insert_version(&version)?;
@@ -1322,6 +1350,14 @@ pub fn commit_merge(
             file_count,
             pmx_stats: source_ver.pmx_stats.clone().or(target_ver.pmx_stats.clone()),
             created_at: now,
+            sync_state: crate::models::CommitSyncState::Complete,
+            origin_node_id: String::new(),
+            origin_node_name: String::new(),
+            uploaded_files: file_count,
+            total_files: file_count,
+            uploaded_bytes: total_raw_size,
+            total_bytes: total_raw_size,
+            sync_updated_at: String::new(),
         };
 
         db.insert_version(&version)?;
@@ -1408,52 +1444,114 @@ pub fn get_commit_manifest(
     let mut files = db.list_version_files(commit_id)?;
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    // Determine primary PMX & primary Blend (largest non-Lite)
-    let primary_pmx_id = files
-        .iter()
-        .filter(|f| f.role == FileRole::Pmx)
-        .max_by_key(|f| {
-            let is_lite = f.rel_path.to_ascii_lowercase().contains("lite");
-            (if is_lite { 0 } else { 1 }, f.raw_size)
-        })
-        .map(|f| f.id.clone());
-
-    let primary_blend_id = files
-        .iter()
-        .filter(|f| f.role == FileRole::Blend)
-        .max_by_key(|f| f.raw_size)
-        .map(|f| f.id.clone());
-
-    let mut entries = Vec::with_capacity(files.len());
-    let mut all_available = true;
+    let mut entries = Vec::new();
+    let mut all_available = version.sync_state.is_complete();
     let mut hash_buf = String::new();
 
-    for f in &files {
-        let avail = is_archived_file_available(db, cas, &f.blake3_hash);
-        if !avail {
-            all_available = false;
+    if files.is_empty() && !version.sync_state.is_complete() {
+        let mut pending = db.list_pending_commit_files(commit_id)?;
+        pending.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let primary_pmx_path = pending
+            .iter()
+            .filter(|f| f.file_role == FileRole::Pmx)
+            .max_by_key(|f| {
+                let is_lite = f.rel_path.to_ascii_lowercase().contains("lite");
+                (if is_lite { 0 } else { 1 }, f.raw_size)
+            })
+            .map(|f| f.rel_path.clone());
+
+        let primary_blend_path = pending
+            .iter()
+            .filter(|f| f.file_role == FileRole::Blend)
+            .max_by_key(|f| f.raw_size)
+            .map(|f| f.rel_path.clone());
+
+        entries.reserve(pending.len());
+        for pf in &pending {
+            let avail = match pf.layout {
+                crate::models::LayoutKind::WholeBlob => cas
+                    .locate_existing_blob(&pf.blake3_hash)
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                crate::models::LayoutKind::Chunked => {
+                    !pf.chunks.is_empty()
+                        && pf.chunks.iter().all(|c| {
+                            cas.locate_existing_chunk(&c.chunk_hash)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        })
+                }
+            };
+            let is_primary = primary_pmx_path.as_deref() == Some(pf.rel_path.as_str())
+                || primary_blend_path.as_deref() == Some(pf.rel_path.as_str());
+
+            hash_buf.push_str(&pf.rel_path);
+            hash_buf.push('|');
+            hash_buf.push_str(pf.file_role.as_str());
+            hash_buf.push('|');
+            hash_buf.push_str(&pf.blake3_hash);
+            hash_buf.push('|');
+            hash_buf.push_str(&pf.raw_size.to_string());
+            hash_buf.push('\n');
+
+            entries.push(ManifestFileEntry {
+                file_id: format!("pending:{}", pf.rel_path),
+                rel_path: pf.rel_path.clone(),
+                role: pf.file_role,
+                blake3_hash: pf.blake3_hash.clone(),
+                raw_size: pf.raw_size,
+                is_primary,
+                available_in_vault: avail,
+            });
         }
-        let is_primary = primary_pmx_id.as_deref() == Some(&f.id)
-            || primary_blend_id.as_deref() == Some(&f.id);
+    } else {
+        // Determine primary PMX & primary Blend (largest non-Lite)
+        let primary_pmx_id = files
+            .iter()
+            .filter(|f| f.role == FileRole::Pmx)
+            .max_by_key(|f| {
+                let is_lite = f.rel_path.to_ascii_lowercase().contains("lite");
+                (if is_lite { 0 } else { 1 }, f.raw_size)
+            })
+            .map(|f| f.id.clone());
 
-        hash_buf.push_str(&f.rel_path);
-        hash_buf.push('|');
-        hash_buf.push_str(f.role.as_str());
-        hash_buf.push('|');
-        hash_buf.push_str(&f.blake3_hash);
-        hash_buf.push('|');
-        hash_buf.push_str(&f.raw_size.to_string());
-        hash_buf.push('\n');
+        let primary_blend_id = files
+            .iter()
+            .filter(|f| f.role == FileRole::Blend)
+            .max_by_key(|f| f.raw_size)
+            .map(|f| f.id.clone());
 
-        entries.push(ManifestFileEntry {
-            file_id: f.id.clone(),
-            rel_path: f.rel_path.clone(),
-            role: f.role,
-            blake3_hash: f.blake3_hash.clone(),
-            raw_size: f.raw_size,
-            is_primary,
-            available_in_vault: avail,
-        });
+        entries.reserve(files.len());
+        for f in &files {
+            let avail = is_archived_file_available(db, cas, &f.blake3_hash);
+            if !avail {
+                all_available = false;
+            }
+            let is_primary = primary_pmx_id.as_deref() == Some(&f.id)
+                || primary_blend_id.as_deref() == Some(&f.id);
+
+            hash_buf.push_str(&f.rel_path);
+            hash_buf.push('|');
+            hash_buf.push_str(f.role.as_str());
+            hash_buf.push('|');
+            hash_buf.push_str(&f.blake3_hash);
+            hash_buf.push('|');
+            hash_buf.push_str(&f.raw_size.to_string());
+            hash_buf.push('\n');
+
+            entries.push(ManifestFileEntry {
+                file_id: f.id.clone(),
+                rel_path: f.rel_path.clone(),
+                role: f.role,
+                blake3_hash: f.blake3_hash.clone(),
+                raw_size: f.raw_size,
+                is_primary,
+                available_in_vault: avail,
+            });
+        }
     }
 
     let manifest_hash = CasStore::hash_bytes(hash_buf.as_bytes());
@@ -1604,6 +1702,14 @@ pub fn create_commit_from_entries(
             file_count: resolved_files.len() as u64,
             pmx_stats: None,
             created_at: now,
+            sync_state: crate::models::CommitSyncState::Complete,
+            origin_node_id: String::new(),
+            origin_node_name: String::new(),
+            uploaded_files: resolved_files.len() as u64,
+            total_files: resolved_files.len() as u64,
+            uploaded_bytes: total_raw_size,
+            total_bytes: total_raw_size,
+            sync_updated_at: String::new(),
         };
 
         db.insert_version(&version)?;

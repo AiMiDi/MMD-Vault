@@ -412,7 +412,9 @@ pub async fn vault_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if req.method() == Method::OPTIONS || !path.starts_with("/api/") || is_public_auth_path(path) {
+    let is_protected_path =
+        path.starts_with("/api/") || path == "/mcp" || path.starts_with("/mcp/");
+    if req.method() == Method::OPTIONS || !is_protected_path || is_public_auth_path(path) {
         return next.run(req).await;
     }
 

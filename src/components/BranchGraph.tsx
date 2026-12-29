@@ -1,11 +1,13 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  CloudDownload,
   CloudOff,
   Copy,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
+  Loader2,
   Lock,
   Plus,
   Star,
@@ -41,6 +43,8 @@ interface BranchGraphProps {
   onDeleteRef?: (kind: RefKind, name: string) => void;
   onCopyCommitRef?: (commit: GraphCommitNode) => void;
   onJumpToShadowAsset?: (shadow: DependentBranchSummary) => void;
+  onHydrateCommit?: (commitId: string) => void;
+  hydratingCommitId?: string | null;
   copiedCommitId?: string | null;
 }
 
@@ -429,6 +433,8 @@ export function BranchGraph({
   onDeleteRef,
   onCopyCommitRef,
   onJumpToShadowAsset,
+  onHydrateCommit,
+  hydratingCommitId = null,
   copiedCommitId = null,
 }: BranchGraphProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -1201,6 +1207,58 @@ export function BranchGraph({
                         SavePoints
                       </span>
                     )}
+
+                    {commit.syncState === 'placeholder' && (
+                      <span
+                        data-testid={`commit-sync-badge-${commit.id}`}
+                        title={
+                          commit.originNodeName || commit.originNodeId
+                            ? `来源节点：${commit.originNodeName || commit.originNodeId}`
+                            : '待上传占位提交'
+                        }
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/18 border border-amber-400/45 text-amber-200 text-[9.5px] font-semibold"
+                      >
+                        <span>
+                          待上传占位 ({commit.uploadedFiles ?? 0}/{commit.totalFiles ?? commit.fileCount})
+                        </span>
+                      </span>
+                    )}
+
+                    {commit.syncState === 'uploading' && (() => {
+                      const pct =
+                        commit.totalBytes && commit.totalBytes > 0
+                          ? Math.min(100, Math.round(((commit.uploadedBytes ?? 0) / commit.totalBytes) * 100))
+                          : commit.totalFiles && commit.totalFiles > 0
+                            ? Math.min(100, Math.round(((commit.uploadedFiles ?? 0) / commit.totalFiles) * 100))
+                            : 0;
+                      return (
+                        <span
+                          data-testid={`commit-sync-badge-${commit.id}`}
+                          title={
+                            commit.originNodeName || commit.originNodeId
+                              ? `来源节点：${commit.originNodeName || commit.originNodeId}`
+                              : '正在后台上传'
+                          }
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-sky-500/18 border border-sky-400/45 text-sky-200 text-[9.5px] font-semibold animate-pulse"
+                        >
+                          <span>上传中 {pct}%</span>
+                        </span>
+                      );
+                    })()}
+
+                    {commit.syncState === 'remote_stub' && (
+                      <span
+                        data-testid={`commit-sync-badge-${commit.id}`}
+                        title={
+                          commit.originNodeName || commit.originNodeId
+                            ? `远端节点：${commit.originNodeName || commit.originNodeId}`
+                            : '本地仅存远端元数据，尚未拉取文件本体'
+                        }
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-violet-500/18 border border-violet-400/45 text-violet-200 text-[9.5px] font-semibold"
+                      >
+                        <span>远端元数据（未拉取本体）</span>
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
@@ -1420,6 +1478,27 @@ export function BranchGraph({
                         <CloudOff className="w-2.5 h-2.5" />
                         <span>源离线·可下</span>
                       </span>
+                    )}
+
+                    {commit.syncState === 'remote_stub' && onHydrateCommit && (
+                      <button
+                        type="button"
+                        data-testid={`commit-hydrate-btn-${commit.id}`}
+                        disabled={hydratingCommitId === commit.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onHydrateCommit(commit.id);
+                        }}
+                        title="按需从远端 NAS 拉取该提交的完整文件本体"
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-violet-600/85 hover:bg-violet-500 disabled:opacity-50 text-white text-[10px] font-sans font-medium transition cursor-pointer"
+                      >
+                        {hydratingCommitId === commit.id ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <CloudDownload className="w-2.5 h-2.5" />
+                        )}
+                        <span>按需拉取本体 (Hydrate)</span>
+                      </button>
                     )}
 
                     {v2Enabled && isSelected && (

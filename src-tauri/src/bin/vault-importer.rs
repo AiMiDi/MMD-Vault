@@ -762,6 +762,7 @@ async fn main() {
                             variant_name: var.name.clone(),
                             variant_work_dir: var.canonical_work_dir.clone(),
                             variant_tags: var.tags.clone(),
+                            asset_kind: None,
                             thumbnail_path: nas_thumb_path.clone(),
                             version_id: version_id.clone(),
                             parent_version_id: prev_version_id.clone(),

@@ -1,0 +1,1221 @@
+use crate::service::{ApiError, AppState};
+use crate::v2_parts::SearchPartsQuery;
+use crate::v2_references::ListReferencesQuery;
+use crate::v2_skills::{
+    compute_budget_sync, encode_base64, get_skill_detail_sync, get_skills_manifest_sync,
+    list_candidates_sync, list_lessons_sync, list_skills_sync, read_skill_file_sync,
+    record_lesson_sync, review_candidate_sync, run_blocking_skill, upsert_skill_detail_sync,
+    RecordLessonHttpRequest, ReviewCandidateHttpRequest, UpsertSkillHttpRequest,
+};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router;
+use futures_core::Stream;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::time::{interval_at, Instant as TokioInstant, Interval};
+use uuid::Uuid;
+
+const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_COMPAT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const MCP_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const MCP_MAX_SESSIONS: usize = 256;
+const MCP_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const MCP_SSE_KEEPALIVE_SECS: u64 = 25;
+
+// -----------------------------------------------------------------------------
+// Bounded In-Memory Session Store (safe for 1 GiB RAM NAS)
+// -----------------------------------------------------------------------------
+
+fn session_store() -> &'static RwLock<HashMap<String, Instant>> {
+    static STORE: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn create_mcp_session() -> String {
+    let sid = Uuid::new_v4().to_string();
+    let now = Instant::now();
+    if let Ok(mut map) = session_store().write() {
+        map.retain(|_, last_seen| now.duration_since(*last_seen) < MCP_SESSION_TTL);
+        while map.len() >= MCP_MAX_SESSIONS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        map.insert(sid.clone(), now);
+    }
+    sid
+}
+
+fn touch_mcp_session(headers: &HeaderMap) -> Option<String> {
+    let sid = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let now = Instant::now();
+    if let Ok(mut map) = session_store().write() {
+        map.retain(|_, last_seen| now.duration_since(*last_seen) < MCP_SESSION_TTL);
+        if let Some(ts) = map.get_mut(&sid) {
+            *ts = now;
+        }
+    }
+    Some(sid)
+}
+
+fn delete_mcp_session(headers: &HeaderMap) {
+    let Some(sid) = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if let Ok(mut map) = session_store().write() {
+        map.remove(sid);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Axum Router (mounted on BOTH /mcp and /api/mcp)
+// -----------------------------------------------------------------------------
+
+pub fn mcp_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/mcp",
+            post(handle_mcp_post)
+                .get(handle_mcp_get)
+                .delete(handle_mcp_delete),
+        )
+        .route(
+            "/api/mcp",
+            post(handle_mcp_post)
+                .get(handle_mcp_get)
+                .delete(handle_mcp_delete),
+        )
+        .layer(DefaultBodyLimit::max(MCP_BODY_LIMIT))
+}
+
+struct SseKeepaliveStream {
+    sent_initial: bool,
+    ticker: Interval,
+}
+
+impl Stream for SseKeepaliveStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if !self.sent_initial {
+            self.sent_initial = true;
+            return Poll::Ready(Some(Ok(Bytes::from_static(b": connected\n\n"))));
+        }
+        match self.ticker.poll_tick(cx) {
+            Poll::Ready(_) => Poll::Ready(Some(Ok(Bytes::from_static(b": ping\n\n")))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn handle_mcp_get(headers: HeaderMap) -> Response {
+    let wants_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    if !wants_sse {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST, DELETE")],
+            "Use POST for JSON-RPC requests or Accept: text/event-stream for SSE keepalive",
+        )
+            .into_response();
+    }
+
+    let _ = touch_mcp_session(&headers);
+    let period = Duration::from_secs(MCP_SSE_KEEPALIVE_SECS);
+    let mut ticker = interval_at(TokioInstant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stream = SseKeepaliveStream {
+        sent_initial: false,
+        ticker,
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|e| ApiError::internal(format!("SSE error: {e}")).into_response())
+}
+
+async fn handle_mcp_delete(headers: HeaderMap) -> Response {
+    delete_mcp_session(&headers);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_mcp_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return jsonrpc_response(
+                jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}")),
+                None,
+            );
+        }
+    };
+
+    let existing_session = touch_mcp_session(&headers);
+
+    if let Some(batch) = payload.as_array() {
+        if batch.is_empty() {
+            return jsonrpc_response(
+                jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch"),
+                existing_session.as_deref(),
+            );
+        }
+        let mut out_items = Vec::new();
+        let mut issued_session: Option<String> = existing_session;
+        for msg in batch {
+            let (resp_opt, sid) = dispatch_single_message(&state, msg.clone()).await;
+            if sid.is_some() {
+                issued_session = sid;
+            }
+            if let Some(resp) = resp_opt {
+                out_items.push(resp);
+            }
+        }
+        if out_items.is_empty() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return jsonrpc_response(Value::Array(out_items), issued_session.as_deref());
+    }
+
+    let (resp_opt, new_session) = dispatch_single_message(&state, payload).await;
+    match resp_opt {
+        Some(resp) => {
+            let sid = new_session.as_deref().or(existing_session.as_deref());
+            jsonrpc_response(resp, sid)
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+fn jsonrpc_response(body: Value, session_id: Option<&str>) -> Response {
+    let encoded = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(sid) = session_id {
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            builder = builder.header(MCP_SESSION_HEADER, val);
+        }
+    }
+    builder
+        .body(Body::from(encoded))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+}
+
+async fn dispatch_single_message(
+    state: &Arc<AppState>,
+    msg: Value,
+) -> (Option<Value>, Option<String>) {
+    let Some(obj) = msg.as_object() else {
+        return (
+            Some(jsonrpc_error(Value::Null, -32600, "Invalid Request")),
+            None,
+        );
+    };
+
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            return (
+                Some(jsonrpc_error(
+                    obj.get("id").cloned().unwrap_or(Value::Null),
+                    -32600,
+                    "Invalid Request: missing method",
+                )),
+                None,
+            );
+        }
+    };
+
+    let id_opt = obj.get("id").cloned();
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Notifications (no `id` or `notifications/*`) -> 202 Accepted with no body
+    if id_opt.is_none() || method.starts_with("notifications/") {
+        return (None, None);
+    }
+    let id = id_opt.unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_DEFAULT_PROTOCOL_VERSION);
+            let negotiated = if requested == MCP_COMPAT_PROTOCOL_VERSION {
+                MCP_COMPAT_PROTOCOL_VERSION
+            } else {
+                MCP_DEFAULT_PROTOCOL_VERSION
+            };
+            let sid = create_mcp_session();
+            let result = json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false },
+                    "prompts": { "listChanged": false },
+                },
+                "serverInfo": {
+                    "name": "model-vault-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": "Model Vault native Streamable HTTP MCP server providing SQL Skill Hub, Auto-Skill Lessons, Vault Asset/Part/Reference inspection, and Edge Mirror control.",
+            });
+            (Some(jsonrpc_ok(id, result)), Some(sid))
+        }
+        "ping" => (Some(jsonrpc_ok(id, json!({}))), None),
+        "tools/list" => (
+            Some(jsonrpc_ok(id, json!({ "tools": frozen_tool_definitions() }))),
+            None,
+        ),
+        "tools/call" => {
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return (
+                    Some(jsonrpc_error(id, -32602, "Missing required param 'name'")),
+                    None,
+                );
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match call_mcp_tool(state, tool_name, args).await {
+                Ok(tool_res) => (Some(jsonrpc_ok(id, tool_res)), None),
+                Err((code, msg)) => (Some(jsonrpc_error(id, code, msg)), None),
+            }
+        }
+        "resources/list" => {
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let skills = list_skills_sync(&st, None, None, false, None)?;
+                let resources: Vec<Value> = skills
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "uri": format!("skill://{}/SKILL.md", s.slug),
+                            "name": s.name,
+                            "description": s.description,
+                            "mimeType": "text/markdown",
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "resources": resources }))
+            })
+            .await;
+            match res {
+                Ok(val) => (Some(jsonrpc_ok(id, val)), None),
+                Err(err) => (Some(jsonrpc_error(id, -32603, err.message)), None),
+            }
+        }
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return (
+                    Some(jsonrpc_error(id, -32602, "Missing required param 'uri'")),
+                    None,
+                );
+            };
+            match read_skill_resource(state, uri).await {
+                Ok(val) => (Some(jsonrpc_ok(id, val)), None),
+                Err((code, msg)) => (Some(jsonrpc_error(id, code, msg)), None),
+            }
+        }
+        "prompts/list" => (
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "prompts": [
+                        {
+                            "name": "use_skill",
+                            "description": "加载指定 Skill 的完整 SKILL.md 指导与文件清单",
+                            "arguments": [
+                                {
+                                    "name": "slug",
+                                    "description": "技能 slug（例如 model-vault、tressform）",
+                                    "required": true
+                                }
+                            ]
+                        }
+                    ]
+                }),
+            )),
+            None,
+        ),
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if name != "use_skill" {
+                return (
+                    Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        format!("Unknown prompt: {name}"),
+                    )),
+                    None,
+                );
+            }
+            let slug = params
+                .get("arguments")
+                .and_then(|a| a.get("slug"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if slug.is_empty() {
+                return (
+                    Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        "Prompt 'use_skill' requires argument 'slug'",
+                    )),
+                    None,
+                );
+            }
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let detail = get_skill_detail_sync(&st, &slug, None, false)?;
+                let mut file_lines = String::new();
+                for f in &detail.files {
+                    file_lines.push_str(&format!("- `{}` ({} bytes)\n", f.rel_path, f.raw_size));
+                }
+                let text = format!(
+                    "# Skill: {} (`{}`)\nScope: {} | Revision: r{}\n\n{}\n\n## Companion Files\n{}",
+                    detail.skill.name,
+                    detail.skill.slug,
+                    detail.skill.scope,
+                    detail.skill.current_revision_no,
+                    detail.skill_md.trim_end(),
+                    if file_lines.is_empty() {
+                        "(none)\n".to_string()
+                    } else {
+                        file_lines
+                    }
+                );
+                Ok(json!({
+                    "description": detail.skill.description,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": text,
+                            }
+                        }
+                    ]
+                }))
+            })
+            .await;
+            match res {
+                Ok(val) => (Some(jsonrpc_ok(id, val)), None),
+                Err(err) => (Some(jsonrpc_error(id, -32603, err.message)), None),
+            }
+        }
+        other => (
+            Some(jsonrpc_error(
+                id,
+                -32601,
+                format!("Method not found: {other}"),
+            )),
+            None,
+        ),
+    }
+}
+
+async fn read_skill_resource(state: &Arc<AppState>, uri: &str) -> Result<Value, (i32, String)> {
+    let Some(rest) = uri.strip_prefix("skill://") else {
+        return Err((-32602, format!("Unsupported resource URI scheme: {uri}")));
+    };
+    let (slug, rel_path) = rest.split_once('/').ok_or_else(|| {
+        (
+            -32602,
+            format!("Invalid skill resource URI '{uri}' (expected skill://<slug>/<rel_path>)"),
+        )
+    })?;
+    let slug_owned = slug.trim().to_string();
+    let rel_owned = rel_path.trim().to_string();
+    let uri_owned = uri.to_string();
+    let st = Arc::clone(state);
+    let (rec, bytes) = run_blocking_skill(move || {
+        let (rec, bytes, _, _) = read_skill_file_sync(&st, &slug_owned, &rel_owned, None)?;
+        Ok((rec, bytes))
+    })
+    .await
+    .map_err(|e| (-32603, e.message))?;
+
+    if rec.is_text {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri_owned,
+                    "mimeType": rec.mime_type,
+                    "text": text,
+                }]
+            }));
+        }
+    }
+    Ok(json!({
+        "contents": [{
+            "uri": uri_owned,
+            "mimeType": rec.mime_type,
+            "blob": encode_base64(&bytes),
+        }]
+    }))
+}
+
+// -----------------------------------------------------------------------------
+// 20 Frozen MCP Tools (strictly aligned with spec #191 & SkillsCollabView.tsx)
+// -----------------------------------------------------------------------------
+
+fn frozen_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "skills_list",
+            "description": "搜索并列出 NAS SQLite 中的技能（支持 FTS5 + 中文混合检索）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "搜索关键词（支持中文和英文）" },
+                    "scope": { "type": "string", "description": "作用域过滤（如 blender-workspace、global）" },
+                    "includeDeleted": { "type": "boolean", "description": "是否包含已软删除的技能" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "skills_get",
+            "description": "获取指定技能的 SKILL.md 正文、文件列表与修订历史",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "技能 slug" }
+                },
+                "required": ["slug"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "skills_read_file",
+            "description": "读取技能包内指定相对路径文件（references/、scripts/ 等）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "技能 slug" },
+                    "path": { "type": "string", "description": "技能包内相对路径" }
+                },
+                "required": ["slug", "path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "skills_upsert",
+            "description": "新增或更新技能并生成新修订版本（支持乐观并发检查）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "技能 slug" },
+                    "scope": { "type": "string", "description": "作用域" },
+                    "skillMd": { "type": "string", "description": "完整的 SKILL.md 内容" },
+                    "changelog": { "type": "string", "description": "修订说明" },
+                    "expectedRevisionNo": { "type": "integer", "description": "期望当前修订号（乐观并发检查）" },
+                    "force": { "type": "boolean", "description": "强制覆盖并发检查" }
+                },
+                "required": ["slug", "skillMd"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "skills_manifest",
+            "description": "获取技能包内容哈希与文件清单，用于多端增量同步",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "作用域过滤" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "search_lessons",
+            "description": "按问题/报错签名混合检索历史经验（自动递增 hitCount）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "搜索关键词或报错签名" },
+                    "scope": { "type": "string", "description": "作用域" },
+                    "tier": { "type": "string", "enum": ["memory", "rule", "skill"] },
+                    "includeGlobal": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "record_lesson",
+            "description": "记录经验：memory 直入库，rule/skill 自动进入待审核候选队列",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "problem": { "type": "string" },
+                    "solution": { "type": "string" },
+                    "errorSignature": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "scope": { "type": "string" },
+                    "tier": { "type": "string", "enum": ["memory", "rule", "skill"] }
+                },
+                "required": ["title", "problem", "solution"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_lesson_candidates",
+            "description": "列出待审核或已处理的经验候选条目",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "approved_memory", "approved_rule", "approved_skill", "rejected", "all"]
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "review_lesson_candidate",
+            "description": "批准或忽略经验候选（可指定目标层级）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "candidateId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["approve", "reject"] },
+                    "targetTier": { "type": "string", "enum": ["memory", "rule", "skill"] },
+                    "note": { "type": "string" }
+                },
+                "required": ["candidateId", "action"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_repo_rules_budget",
+            "description": "统计技能与规则的字节数与 CJK 感知 Token 预算",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_health",
+            "description": "查询模型仓库服务健康度与运行模式",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_list_assets",
+            "description": "列出角色/皮肤/服装资产清单",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_get_asset_graph",
+            "description": "获取资产分支 DAG 与提交同步状态",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assetId": { "type": "string" }
+                },
+                "required": ["assetId"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_get_commit_manifest",
+            "description": "获取提交文件清单与 BLAKE3 校验信息",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "commitId": { "type": "string" }
+                },
+                "required": ["commitId"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_resolve_ref",
+            "description": "解析 mv://... AI 引用到具体资产/版本/文件",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" }
+                },
+                "required": ["ref"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_search_parts",
+            "description": "按槽位/关键词检索已索引的模型部件",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "slot": { "type": "string" },
+                    "assetId": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_list_references",
+            "description": "检索角色设定图与三视图参考库",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "character": { "type": "string" },
+                    "skin": { "type": "string" },
+                    "refType": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "vault_list_placeholders",
+            "description": "查看正在上传中的占位快照队列",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "mirror_status",
+            "description": "查看多地边缘镜像节点状态与缓存占用",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "mirror_trigger_sync",
+            "description": "手动触发双向元数据/技能/固定资产同步",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["both", "push", "pull"] },
+                    "includeSkills": { "type": "boolean" },
+                    "hydratePinned": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn tool_ok_json(val: &Value) -> Value {
+    let text = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+    let mut out = json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    });
+    if val.is_object() {
+        out["structuredContent"] = val.clone();
+    }
+    out
+}
+
+fn tool_err_text(msg: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": msg.into() }],
+        "isError": true,
+    })
+}
+
+fn str_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn req_str_arg(args: &Value, key: &str) -> Result<String, (i32, String)> {
+    str_arg(args, key).ok_or_else(|| (-32602, format!("Missing required argument '{key}'")))
+}
+
+async fn call_mcp_tool(
+    state: &Arc<AppState>,
+    tool_name: &str,
+    args: Value,
+) -> Result<Value, (i32, String)> {
+    match tool_name {
+        "skills_list" => {
+            let query = str_arg(&args, "query");
+            let scope = str_arg(&args, "scope");
+            let include_deleted = args
+                .get("includeDeleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let skills = list_skills_sync(
+                    &st,
+                    query.as_deref(),
+                    scope.as_deref(),
+                    include_deleted,
+                    None,
+                )?;
+                Ok(json!({ "skills": skills, "total": skills.len() }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "skills_get" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let detail = get_skill_detail_sync(&st, &slug, None, false)?;
+                Ok(serde_json::to_value(detail).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "skills_read_file" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let path = req_str_arg(&args, "path")?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let (rec, bytes, rev_no, skill_hash) = read_skill_file_sync(&st, &slug, &path, None)?;
+                let mut obj = serde_json::Map::new();
+                obj.insert("slug".into(), json!(slug));
+                obj.insert("path".into(), json!(rec.rel_path));
+                obj.insert("mimeType".into(), json!(rec.mime_type));
+                obj.insert("rawSize".into(), json!(rec.raw_size));
+                obj.insert("blake3Hash".into(), json!(rec.blake3_hash));
+                obj.insert("revisionNo".into(), json!(rev_no));
+                obj.insert("contentHash".into(), json!(skill_hash));
+                if rec.is_text {
+                    if let Ok(text) = String::from_utf8(bytes.clone()) {
+                        obj.insert("contentText".into(), json!(text));
+                    } else {
+                        obj.insert("contentBase64".into(), json!(encode_base64(&bytes)));
+                    }
+                } else {
+                    obj.insert("contentBase64".into(), json!(encode_base64(&bytes)));
+                }
+                Ok(Value::Object(obj))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "skills_upsert" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let skill_md = req_str_arg(&args, "skillMd")?;
+            let req = UpsertSkillHttpRequest {
+                scope: str_arg(&args, "scope"),
+                name: None,
+                description: None,
+                changelog: str_arg(&args, "changelog"),
+                expected_revision_no: args.get("expectedRevisionNo").and_then(Value::as_u64),
+                expected_content_hash: None,
+                force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                source_node: Some("mcp-http".to_string()),
+                skill_md: Some(skill_md),
+                files: None,
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let detail = upsert_skill_detail_sync(&st, &slug, req)?;
+                Ok(serde_json::to_value(detail).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "skills_manifest" => {
+            let scope = str_arg(&args, "scope");
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let manifest = get_skills_manifest_sync(&st, scope.as_deref())?;
+                Ok(serde_json::to_value(manifest).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "search_lessons" => {
+            let query = req_str_arg(&args, "query")?;
+            let scope = str_arg(&args, "scope");
+            let tier = str_arg(&args, "tier");
+            let include_global = args
+                .get("includeGlobal")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let lessons = list_lessons_sync(
+                    &st,
+                    Some(&query),
+                    scope.as_deref(),
+                    tier.as_deref(),
+                    Some("active"),
+                    include_global,
+                    limit,
+                )?;
+                Ok(json!({ "lessons": lessons, "total": lessons.len() }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "record_lesson" => {
+            let title = req_str_arg(&args, "title")?;
+            let problem = req_str_arg(&args, "problem")?;
+            let solution = req_str_arg(&args, "solution")?;
+            let tags = args.get("tags").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+            let req = RecordLessonHttpRequest {
+                title,
+                problem,
+                solution,
+                error_signature: str_arg(&args, "errorSignature"),
+                tags,
+                scope: str_arg(&args, "scope"),
+                tier: str_arg(&args, "tier"),
+                signal_type: Some("mcp".to_string()),
+                confidence: None,
+                slug: None,
+                target_path: None,
+                evidence: None,
+                source_node: Some("mcp-http".to_string()),
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let saved = record_lesson_sync(&st, req)?;
+                Ok(serde_json::to_value(saved).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "list_lesson_candidates" => {
+            let scope = str_arg(&args, "scope");
+            let status = str_arg(&args, "status").or_else(|| Some("pending".to_string()));
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let candidates =
+                    list_candidates_sync(&st, scope.as_deref(), status.as_deref(), None)?;
+                Ok(json!({ "candidates": candidates, "total": candidates.len() }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "review_lesson_candidate" => {
+            let candidate_id = req_str_arg(&args, "candidateId")?;
+            let action = req_str_arg(&args, "action")?;
+            let req = ReviewCandidateHttpRequest {
+                action,
+                target_tier: str_arg(&args, "targetTier"),
+                note: str_arg(&args, "note"),
+                actor_node: Some("mcp-http".to_string()),
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let reviewed = review_candidate_sync(&st, &candidate_id, req)?;
+                Ok(serde_json::to_value(reviewed).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "list_repo_rules_budget" => {
+            let scope = str_arg(&args, "scope");
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let budget = compute_budget_sync(&st, scope.as_deref())?;
+                Ok(serde_json::to_value(budget).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_health" => {
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let health = st.health()?;
+                Ok(serde_json::to_value(health).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_list_assets" => {
+            let kind = str_arg(&args, "kind");
+            let query = str_arg(&args, "query").map(|s| s.to_lowercase());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 500) as usize);
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let mut assets = st.list_assets_v2()?;
+                if let Some(ref k) = kind {
+                    assets.retain(|a| a.kind.eq_ignore_ascii_case(k));
+                }
+                if let Some(ref q) = query {
+                    assets.retain(|a| {
+                        a.name.to_lowercase().contains(q)
+                            || a.id.to_lowercase().contains(q)
+                            || a.kind.to_lowercase().contains(q)
+                            || a.character_name
+                                .as_deref()
+                                .map(|c| c.to_lowercase().contains(q))
+                                .unwrap_or(false)
+                            || a.skin_name
+                                .as_deref()
+                                .map(|s| s.to_lowercase().contains(q))
+                                .unwrap_or(false)
+                    });
+                }
+                if let Some(max_items) = limit {
+                    assets.truncate(max_items);
+                }
+                Ok(json!({ "assets": assets, "total": assets.len() }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_get_asset_graph" => {
+            let asset_id = req_str_arg(&args, "assetId")?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let graph = st.get_asset_graph_v2(&asset_id)?;
+                Ok(serde_json::to_value(graph).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_get_commit_manifest" => {
+            let commit_id = req_str_arg(&args, "commitId")?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let manifest = st.get_commit_manifest_v2(&commit_id)?;
+                Ok(serde_json::to_value(manifest).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_resolve_ref" => {
+            let raw_ref = req_str_arg(&args, "ref")?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let resolved = st.resolve_ai_ref_v2(&raw_ref)?;
+                Ok(serde_json::to_value(resolved).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_search_parts" => {
+            let asset_filter = str_arg(&args, "assetId");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 200) as usize);
+            let query = SearchPartsQuery {
+                q: str_arg(&args, "query"),
+                slot: str_arg(&args, "slot"),
+                character: None,
+                format: None,
+                level: None,
+                include_excluded: false,
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let mut parts = st.search_parts_v2(query)?;
+                if let Some(ref aid) = asset_filter {
+                    parts.retain(|p| {
+                        p.asset_id == *aid || p.part_asset_id.as_deref() == Some(aid.as_str())
+                    });
+                }
+                if let Some(max_items) = limit {
+                    parts.truncate(max_items);
+                }
+                Ok(json!({ "parts": parts, "total": parts.len() }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_list_references" => {
+            let query = ListReferencesQuery {
+                q: str_arg(&args, "query"),
+                character: str_arg(&args, "character"),
+                skin: str_arg(&args, "skin"),
+                ref_type: str_arg(&args, "refType"),
+                tag: None,
+                category_id: None,
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let list = st.list_references_v2(query)?;
+                Ok(serde_json::to_value(list).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "vault_list_placeholders" => {
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let engine = st.lock_engine()?;
+                let placeholders = engine.list_placeholder_commits()?;
+                Ok(json!({ "placeholders": placeholders, "total": placeholders.len() }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "mirror_status" => match crate::v2_mirror::get_mirror_status_json(state).await {
+            Ok(v) => Ok(tool_ok_json(&v)),
+            Err(e) => Ok(tool_err_text(e.message)),
+        },
+        "mirror_trigger_sync" => {
+            let direction = str_arg(&args, "direction");
+            let include_skills = args.get("includeSkills").and_then(Value::as_bool);
+            let hydrate_pinned = args.get("hydratePinned").and_then(Value::as_bool);
+            match crate::v2_mirror::trigger_mirror_sync_json(
+                state,
+                direction,
+                include_skills,
+                hydrate_pinned,
+            )
+            .await
+            {
+                Ok(v) => Ok(tool_ok_json(&v)),
+                Err(e) => Ok(tool_err_text(e.message)),
+            }
+        }
+        other => Err((-32602, format!("Unknown tool: {other}"))),
+    }
+}

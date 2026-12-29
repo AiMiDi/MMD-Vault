@@ -581,6 +581,174 @@ impl VaultDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_blob_preview_glbs_glb_hash ON blob_preview_glbs(glb_blake3_hash);
+
+            -- Skill & Lesson Hub DDL (100% additive, FTS5 native in bundled rusqlite)
+            CREATE TABLE IF NOT EXISTS skills (
+                slug TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                scope TEXT NOT NULL DEFAULT 'global',
+                current_revision_id TEXT,
+                current_revision_no INTEGER NOT NULL DEFAULT 0,
+                content_hash TEXT NOT NULL DEFAULT '',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                frontmatter_json TEXT NOT NULL DEFAULT '{}',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                tags_text TEXT NOT NULL DEFAULT '',
+                skill_md_body TEXT NOT NULL DEFAULT '',
+                source_node TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_skills_scope_deleted ON skills(scope, deleted_at);
+            CREATE INDEX IF NOT EXISTS idx_skills_updated ON skills(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS skill_revisions (
+                id TEXT PRIMARY KEY,
+                skill_slug TEXT NOT NULL REFERENCES skills(slug) ON DELETE CASCADE,
+                revision_no INTEGER NOT NULL,
+                parent_revision_id TEXT REFERENCES skill_revisions(id) ON DELETE SET NULL,
+                content_hash TEXT NOT NULL,
+                changelog TEXT NOT NULL DEFAULT '',
+                source_node TEXT NOT NULL DEFAULT '',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(skill_slug, revision_no)
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_rev_slug ON skill_revisions(skill_slug, revision_no DESC);
+
+            CREATE TABLE IF NOT EXISTS skill_revision_files (
+                revision_id TEXT NOT NULL REFERENCES skill_revisions(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                blake3_hash TEXT NOT NULL REFERENCES blobs(blake3_hash),
+                raw_size INTEGER NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                is_text INTEGER NOT NULL DEFAULT 0,
+                is_executable INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (revision_id, rel_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_rev_files_hash ON skill_revision_files(blake3_hash);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
+                slug, name, description, tags_text, skill_md_body,
+                content='skills', content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER IF NOT EXISTS skills_ai AFTER INSERT ON skills BEGIN
+                INSERT INTO skills_fts(rowid, slug, name, description, tags_text, skill_md_body)
+                VALUES (new.rowid, new.slug, new.name, new.description, new.tags_text, new.skill_md_body);
+            END;
+            CREATE TRIGGER IF NOT EXISTS skills_ad AFTER DELETE ON skills BEGIN
+                INSERT INTO skills_fts(skills_fts, rowid, slug, name, description, tags_text, skill_md_body)
+                VALUES ('delete', old.rowid, old.slug, old.name, old.description, old.tags_text, old.skill_md_body);
+            END;
+            CREATE TRIGGER IF NOT EXISTS skills_au AFTER UPDATE ON skills BEGIN
+                INSERT INTO skills_fts(skills_fts, rowid, slug, name, description, tags_text, skill_md_body)
+                VALUES ('delete', old.rowid, old.slug, old.name, old.description, old.tags_text, old.skill_md_body);
+                INSERT INTO skills_fts(rowid, slug, name, description, tags_text, skill_md_body)
+                VALUES (new.rowid, new.slug, new.name, new.description, new.tags_text, new.skill_md_body);
+            END;
+
+            CREATE TABLE IF NOT EXISTS skill_lessons (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT 'global',
+                tier TEXT NOT NULL CHECK(tier IN ('memory','rule','skill')),
+                slug TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                problem TEXT NOT NULL,
+                error_signature TEXT NOT NULL DEFAULT '',
+                solution TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                tags_text TEXT NOT NULL DEFAULT '',
+                target_path TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                source_candidate_id TEXT,
+                source_node TEXT NOT NULL DEFAULT '',
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                last_hit_at TEXT,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived','superseded')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_lessons_scope_tier_status ON skill_lessons(scope, tier, status);
+
+            CREATE TABLE IF NOT EXISTS skill_lesson_candidates (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT 'global',
+                signal_type TEXT NOT NULL DEFAULT 'manual',
+                recommended_tier TEXT NOT NULL CHECK(recommended_tier IN ('memory','rule','skill')),
+                confidence REAL NOT NULL DEFAULT 0.8,
+                fingerprint TEXT NOT NULL,
+                title TEXT NOT NULL,
+                problem_summary TEXT NOT NULL,
+                error_signature TEXT NOT NULL DEFAULT '',
+                resolution_summary TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                draft_markdown TEXT NOT NULL DEFAULT '',
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved_memory','approved_rule','approved_skill','rejected')),
+                occurrence_count INTEGER NOT NULL DEFAULT 1,
+                source_node TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(scope, fingerprint)
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_cand_scope_status ON skill_lesson_candidates(scope, status);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS skill_lessons_fts USING fts5(
+                title, problem, error_signature, solution, tags_text,
+                content='skill_lessons', content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER IF NOT EXISTS skill_lessons_ai AFTER INSERT ON skill_lessons BEGIN
+                INSERT INTO skill_lessons_fts(rowid, title, problem, error_signature, solution, tags_text)
+                VALUES (new.rowid, new.title, new.problem, new.error_signature, new.solution, new.tags_text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS skill_lessons_ad AFTER DELETE ON skill_lessons BEGIN
+                INSERT INTO skill_lessons_fts(skill_lessons_fts, rowid, title, problem, error_signature, solution, tags_text)
+                VALUES ('delete', old.rowid, old.title, old.problem, old.error_signature, old.solution, old.tags_text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS skill_lessons_au AFTER UPDATE ON skill_lessons BEGIN
+                INSERT INTO skill_lessons_fts(skill_lessons_fts, rowid, title, problem, error_signature, solution, tags_text)
+                VALUES ('delete', old.rowid, old.title, old.problem, old.error_signature, old.solution, old.tags_text);
+                INSERT INTO skill_lessons_fts(rowid, title, problem, error_signature, solution, tags_text)
+                VALUES (new.rowid, new.title, new.problem, new.error_signature, new.solution, new.tags_text);
+            END;
+
+            CREATE TABLE IF NOT EXISTS skill_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL DEFAULT 'global',
+                action TEXT NOT NULL,
+                target_slug TEXT NOT NULL DEFAULT '',
+                actor_node TEXT NOT NULL DEFAULT '',
+                detail_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_audit_created ON skill_audit_log(created_at DESC);
+
+            -- Placeholder Commits & Multi-Site Edge Mirror DDL (100% additive)
+            CREATE TABLE IF NOT EXISTS pending_commit_files (
+                commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                blake3_hash TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_role TEXT NOT NULL DEFAULT 'other',
+                layout TEXT NOT NULL DEFAULT 'whole_blob',
+                chunks_json TEXT NOT NULL DEFAULT '[]',
+                uploaded INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (commit_id, rel_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_cf_hash ON pending_commit_files(blake3_hash);
+
+            CREATE TABLE IF NOT EXISTS blob_access_lru (
+                blake3_hash TEXT PRIMARY KEY,
+                last_accessed_at TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_blob_lru_pinned_time ON blob_access_lru(pinned, last_accessed_at ASC);
             ",
         )?;
 
@@ -595,6 +763,18 @@ impl VaultDb {
             "TEXT NOT NULL DEFAULT 'source'",
         )?;
         self.ensure_column("branch_compositions", "recipe_json", "TEXT")?;
+        self.ensure_column("versions", "sync_state", "TEXT NOT NULL DEFAULT 'complete'")?;
+        self.ensure_column("versions", "origin_node_id", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("versions", "origin_node_name", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("versions", "uploaded_files", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("versions", "total_files", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("versions", "uploaded_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("versions", "total_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("versions", "sync_updated_at", "TEXT NOT NULL DEFAULT ''")?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_versions_sync_state ON versions(sync_state)",
+            [],
+        )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reference_meta_char_skin ON reference_meta(character_name, skin_name)",
             [],
@@ -1963,11 +2143,67 @@ impl VaultDb {
     }
 
     pub fn delete_blob_record(&self, blake3_hash: &str) -> VaultResult<()> {
-        self.conn.execute(
+        let affected = self.conn.execute(
             "DELETE FROM blobs WHERE blake3_hash = ?1 AND ref_count <= 0",
             params![blake3_hash],
         )?;
+        if affected > 0 {
+            let _ = self.conn.execute(
+                "DELETE FROM blob_access_lru WHERE blake3_hash = ?1",
+                params![blake3_hash],
+            );
+        }
         Ok(())
+    }
+
+    /// Deletes a blob catalog row (and its `blob_access_lru` entry) only when `ref_count <= 0`
+    /// and zero references remain in `version_files`, `skill_revision_files`, or active
+    /// `placeholder`/`uploading` `pending_commit_files`. Returns `true` iff the row was deleted.
+    pub fn delete_blob_record_if_unreferenced(&self, blake3_hash: &str) -> VaultResult<bool> {
+        let hash = blake3_hash.trim().to_ascii_lowercase();
+        if hash.is_empty() {
+            return Ok(false);
+        }
+        let vf_refs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM version_files WHERE blake3_hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )?;
+        if vf_refs > 0 {
+            return Ok(false);
+        }
+        let skill_refs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM skill_revision_files WHERE blake3_hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )?;
+        if skill_refs > 0 {
+            return Ok(false);
+        }
+        let pending_refs: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM pending_commit_files pcf
+             JOIN versions v ON v.id = pcf.commit_id
+             WHERE pcf.blake3_hash = ?1 AND v.sync_state IN ('placeholder', 'uploading')",
+            params![hash],
+            |row| row.get(0),
+        )?;
+        if pending_refs > 0 {
+            return Ok(false);
+        }
+        let affected = self.conn.execute(
+            "DELETE FROM blobs WHERE blake3_hash = ?1 AND ref_count <= 0",
+            params![hash],
+        )?;
+        if affected > 0 {
+            self.conn.execute(
+                "DELETE FROM blob_access_lru WHERE blake3_hash = ?1",
+                params![hash],
+            )?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1980,8 +2216,10 @@ impl VaultDb {
             "INSERT INTO versions (
                 id, variant_id, parent_version_id, branch_name, version_label, message,
                 is_release, source_type, source_ref, thumbnail_path,
-                total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                sync_state, origin_node_id, origin_node_name,
+                uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 v.id,
                 v.variant_id,
@@ -1997,7 +2235,15 @@ impl VaultDb {
                 v.total_stored_size as i64,
                 v.file_count as i64,
                 pmx_json,
-                v.created_at
+                v.created_at,
+                v.sync_state.as_str(),
+                v.origin_node_id,
+                v.origin_node_name,
+                v.uploaded_files as i64,
+                v.total_files as i64,
+                v.uploaded_bytes as i64,
+                v.total_bytes as i64,
+                v.sync_updated_at,
             ],
         )?;
         Ok(())
@@ -2028,7 +2274,9 @@ impl VaultDb {
             .query_row(
                 "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                         is_release, source_type, source_ref, thumbnail_path,
-                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                        sync_state, origin_node_id, origin_node_name,
+                        uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
                  FROM versions WHERE id = ?1",
                 params![version_id],
                 Self::map_version,
@@ -2041,7 +2289,9 @@ impl VaultDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                     is_release, source_type, source_ref, thumbnail_path,
-                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                    sync_state, origin_node_id, origin_node_name,
+                    uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
              FROM versions WHERE variant_id = ?1 ORDER BY created_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map(params![variant_id], Self::map_version)?;
@@ -2056,7 +2306,9 @@ impl VaultDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                     is_release, source_type, source_ref, thumbnail_path,
-                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                    sync_state, origin_node_id, origin_node_name,
+                    uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
              FROM versions WHERE variant_id = ?1 AND branch_name = ?2 ORDER BY created_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map(params![variant_id, branch_name], Self::map_version)?;
@@ -2073,7 +2325,9 @@ impl VaultDb {
             .query_row(
                 "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                         is_release, source_type, source_ref, thumbnail_path,
-                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                        sync_state, origin_node_id, origin_node_name,
+                        uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
                  FROM versions WHERE variant_id = ?1 AND source_type = ?2 AND source_ref = ?3 LIMIT 1",
                 params![variant_id, source_type.as_str(), source_ref],
                 Self::map_version,
@@ -2705,7 +2959,9 @@ impl VaultDb {
             let mut stmt = self.conn.prepare(
                 "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                         is_release, source_type, source_ref, thumbnail_path,
-                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                        sync_state, origin_node_id, origin_node_name,
+                        uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
                  FROM versions
                  WHERE variant_id = ?1 AND id LIKE ?2 ESCAPE '\\'
                  LIMIT 3",
@@ -2728,7 +2984,9 @@ impl VaultDb {
             .query_row(
                 "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                         is_release, source_type, source_ref, thumbnail_path,
-                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                        total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                        sync_state, origin_node_id, origin_node_name,
+                        uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
                  FROM versions
                  WHERE variant_id = ?1 AND version_label = ?2
                  ORDER BY created_at DESC, rowid DESC
@@ -3879,11 +4137,18 @@ impl VaultDb {
         Ok(())
     }
 
+    pub const EDGE_MIRROR_CONFIG_SETTING_KEY: &'static str = "edge_mirror_config";
+    pub const EDGE_MIRROR_STATE_SETTING_KEY: &'static str = "edge_mirror_state";
+    pub const EDGE_MIRROR_PREFS_SETTING_KEY: &'static str = "edge_mirror_prefs";
+
     pub fn is_protected_internal_setting_key(key: &str) -> bool {
         matches!(
             key,
             Self::REFERENCE_TYPE_LABELS_SETTING_KEY
                 | Self::PART_SLOT_REGISTRY_SETTING_KEY
+                | Self::EDGE_MIRROR_CONFIG_SETTING_KEY
+                | Self::EDGE_MIRROR_STATE_SETTING_KEY
+                | Self::EDGE_MIRROR_PREFS_SETTING_KEY
                 | crate::auth::AUTH_ADMIN_CONFIG_KEY
                 | crate::auth::AUTH_SESSIONS_KEY
                 | crate::auth::AUTH_API_TOKEN_KEY
@@ -4357,6 +4622,11 @@ impl VaultDb {
             reasons.push("已标记为正式版（请先取消正式版标记再删除）".to_string());
         }
 
+        // 2b. Uncompleted placeholder / uploading commit
+        if version.sync_state.is_incomplete() {
+            reasons.push("待同步占位提交（上传中或等待上传完成）".to_string());
+        }
+
         // 3. Variant's active_version_id
         if variant.active_version_id.as_deref() == Some(version.id.as_str()) {
             reasons.push("当前活跃版本".to_string());
@@ -4619,7 +4889,9 @@ impl VaultDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, variant_id, parent_version_id, branch_name, version_label, message,
                     is_release, source_type, source_ref, thumbnail_path,
-                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at
+                    total_raw_size, total_stored_size, file_count, pmx_stats_json, created_at,
+                    sync_state, origin_node_id, origin_node_name,
+                    uploaded_files, total_files, uploaded_bytes, total_bytes, sync_updated_at
              FROM versions",
         )?;
         let rows = stmt.query_map([], Self::map_version)?;
@@ -8482,6 +8754,11 @@ impl VaultDb {
         let pmx_stats: Option<PmxQuickStats> = pmx_stats_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let sync_state_str: String = row.get(15)?;
+        let uploaded_files: i64 = row.get(18)?;
+        let total_files: i64 = row.get(19)?;
+        let uploaded_bytes: i64 = row.get(20)?;
+        let total_bytes: i64 = row.get(21)?;
 
         Ok(Version {
             id: row.get(0)?,
@@ -8499,6 +8776,14 @@ impl VaultDb {
             file_count: file_count.max(0) as u64,
             pmx_stats,
             created_at: row.get(14)?,
+            sync_state: crate::models::CommitSyncState::from_db_str(&sync_state_str),
+            origin_node_id: row.get(16)?,
+            origin_node_name: row.get(17)?,
+            uploaded_files: uploaded_files.max(0) as u64,
+            total_files: total_files.max(0) as u64,
+            uploaded_bytes: uploaded_bytes.max(0) as u64,
+            total_bytes: total_bytes.max(0) as u64,
+            sync_updated_at: row.get(22)?,
         })
     }
 

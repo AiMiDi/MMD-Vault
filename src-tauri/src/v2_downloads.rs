@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vault_core::{
-    collect_directory_files, normalize_rel_path, CasStore, CreateVersionInput, FileRole,
-    SourceType, VaultEngine, VersionFile, SAFETY_BACKUP_BRANCH,
+    collect_directory_files, normalize_rel_path, CasStore, CommitSyncState, CreateVersionInput,
+    FileRole, SourceType, VaultEngine, Version, VersionFile, SAFETY_BACKUP_BRANCH,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -473,6 +473,88 @@ fn sanitize_filename_component(s: &str) -> String {
 // Download Plan Builder & ZIP64 Execution
 // -----------------------------------------------------------------------------
 
+/// Ensures a commit's files are fully materialized locally before preview, download, or restore.
+/// Returns structured HTTP `409 Conflict` (`COMMIT_INCOMPLETE` or `REMOTE_STUB_NOT_HYDRATED`) otherwise.
+pub fn ensure_commit_materialized(version: &Version) -> Result<(), ApiError> {
+    match version.sync_state {
+        CommitSyncState::Complete => Ok(()),
+        CommitSyncState::Placeholder | CommitSyncState::Uploading => {
+            let mut extra = serde_json::Map::new();
+            extra.insert("commitId".to_string(), serde_json::json!(version.id));
+            extra.insert(
+                "syncState".to_string(),
+                serde_json::json!(version.sync_state.as_str()),
+            );
+            extra.insert(
+                "originNodeName".to_string(),
+                serde_json::json!(version.origin_node_name),
+            );
+            extra.insert(
+                "uploadedFiles".to_string(),
+                serde_json::json!(version.uploaded_files),
+            );
+            extra.insert(
+                "totalFiles".to_string(),
+                serde_json::json!(version.total_files),
+            );
+            extra.insert(
+                "uploadedBytes".to_string(),
+                serde_json::json!(version.uploaded_bytes),
+            );
+            extra.insert(
+                "totalBytes".to_string(),
+                serde_json::json!(version.total_bytes),
+            );
+            let origin_hint = if version.origin_node_name.trim().is_empty() {
+                String::new()
+            } else {
+                format!("（来源：{}）", version.origin_node_name)
+            };
+            Err(ApiError::conflict_code(
+                "COMMIT_INCOMPLETE",
+                format!(
+                    "该提交仍在上传占位中（{}/{} 文件）{}，请等待上传完成后再下载或预览。",
+                    version.uploaded_files, version.total_files, origin_hint
+                ),
+                Some(extra),
+            ))
+        }
+        CommitSyncState::RemoteStub => {
+            let mut extra = serde_json::Map::new();
+            extra.insert("commitId".to_string(), serde_json::json!(version.id));
+            extra.insert(
+                "originNodeName".to_string(),
+                serde_json::json!(version.origin_node_name),
+            );
+            extra.insert(
+                "totalFiles".to_string(),
+                serde_json::json!(version.total_files),
+            );
+            extra.insert(
+                "totalBytes".to_string(),
+                serde_json::json!(version.total_bytes),
+            );
+            extra.insert(
+                "hydrateEndpoint".to_string(),
+                serde_json::json!(format!("/api/v2/mirror/hydrate/{}", version.id)),
+            );
+            let origin_hint = if version.origin_node_name.trim().is_empty() {
+                String::new()
+            } else {
+                format!("（来源：{}）", version.origin_node_name)
+            };
+            Err(ApiError::conflict_code(
+                "REMOTE_STUB_NOT_HYDRATED",
+                format!(
+                    "该提交当前仅为远端元数据{}，本地尚未拉取文件本体，请先按需拉取（Hydrate）。",
+                    origin_hint
+                ),
+                Some(extra),
+            ))
+        }
+    }
+}
+
 pub fn build_download_plan(
     engine: &VaultEngine,
     req: DownloadPlanRequest,
@@ -525,7 +607,9 @@ pub fn build_download_plan(
             })?;
 
         let ver_a = engine.db().get_version(&first.commit_id)?;
+        ensure_commit_materialized(&ver_a)?;
         let ver_b = engine.db().get_version(&commit_b_id)?;
+        ensure_commit_materialized(&ver_b)?;
         let files_a = engine.db().list_version_files(&ver_a.id)?;
         let files_b = engine.db().list_version_files(&ver_b.id)?;
         let (asset_id_a, _) = engine.db().resolve_asset_ids(&ver_a.variant_id)?;
@@ -579,6 +663,7 @@ pub fn build_download_plan(
     } else {
         for item in &req.items {
             let version = engine.db().get_version(&item.commit_id)?;
+            ensure_commit_materialized(&version)?;
             let (asset_id, variant_id) = engine.db().resolve_asset_ids(&item.asset_id)?;
             if variant_id.as_deref() != Some(version.variant_id.as_str()) {
                 return Err(ApiError::bad_request(format!(
@@ -889,6 +974,7 @@ pub fn build_restore_plan(
     req: RestorePlanRequest,
 ) -> Result<FrozenRestorePlan, ApiError> {
     let version = engine.db().get_version(&req.commit_id)?;
+    ensure_commit_materialized(&version)?;
     let (asset_id, variant_id) = match req.asset_id.as_deref() {
         Some(aid) if !aid.trim().is_empty() => engine.db().resolve_asset_ids(aid)?,
         _ => engine.db().resolve_asset_ids(&version.variant_id)?,

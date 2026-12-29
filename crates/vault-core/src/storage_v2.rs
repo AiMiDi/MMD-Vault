@@ -594,6 +594,18 @@ pub fn sweep_unreferenced_storage_with_options(
         }
     }
 
+    // 3b. Skill & Lesson Hub revision attachments
+    if let Ok(skill_hashes) = db.list_all_skill_protected_blob_hashes() {
+        protected_files.extend(skill_hashes);
+    }
+
+    // 3c. Pending placeholder / uploading commits and any already-uploaded blobs/chunks
+    let mut pending_protected_chunks: HashSet<String> = HashSet::new();
+    if let Ok((_, pending_blobs, pending_chunks)) = db.list_pending_commit_protected_hashes() {
+        protected_files.extend(pending_blobs);
+        pending_protected_chunks.extend(pending_chunks);
+    }
+
     let now_sys = SystemTime::now();
 
     // 4. Protect live Blender 3D preview GLB sidecars whose source `.blend` is protected;
@@ -726,11 +738,12 @@ pub fn sweep_unreferenced_storage_with_options(
         }
     }
 
-    // Collect all chunks still referenced by any remaining file_chunks row or pinned in-flight
+    // Collect all chunks still referenced by any remaining file_chunks row, pending commits, or pinned in-flight
     let mut live_chunks: HashSet<String> = HashSet::new();
     for h in pinned_hashes {
         live_chunks.insert(h.to_ascii_lowercase());
     }
+    live_chunks.extend(pending_protected_chunks);
     {
         let mut stmt = db
             .connection()
@@ -908,6 +921,12 @@ pub fn delete_history_versions_with_pins(
                 direct_protected_files.insert(fh);
             }
         }
+    }
+    if let Ok(skill_hashes) = db.list_all_skill_protected_blob_hashes() {
+        direct_protected_files.extend(skill_hashes);
+    }
+    if let Ok((_, pending_blobs, _)) = db.list_pending_commit_protected_hashes() {
+        direct_protected_files.extend(pending_blobs);
     }
 
     // Gather file hashes per deletable version
@@ -1361,6 +1380,29 @@ pub fn root_tracing_gc_with_options(
         }
     }
 
+    // Root 7: Skill & Lesson Hub revision attachment blobs
+    let skill_blob_roots = db.list_all_skill_protected_blob_hashes()?;
+    if !skill_blob_roots.is_empty() {
+        retained_reasons.push(format!("技能库附件保护: {} 项", skill_blob_roots.len()));
+        direct_file_roots.extend(skill_blob_roots);
+    }
+
+    // Root 8: Pending placeholder / uploading commits + any existing blobs/chunks referenced in pending_commit_files
+    let (pending_commit_ids, pending_blob_roots, pending_chunk_roots) =
+        db.list_pending_commit_protected_hashes()?;
+    let pending_protected_count =
+        pending_commit_ids.len() + pending_blob_roots.len() + pending_chunk_roots.len();
+    if pending_protected_count > 0 {
+        retained_reasons.push(format!(
+            "待同步占位提交保护: {} 项",
+            pending_commit_ids.len()
+        ));
+        for cid in pending_commit_ids {
+            root_commits.insert(cid);
+        }
+        direct_file_roots.extend(pending_blob_roots);
+    }
+
     // BFS over commit_parents + legacy parent_version_id to collect ALL reachable commits
     let mut reachable_commits: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = root_commits.iter().cloned().collect();
@@ -1394,8 +1436,9 @@ pub fn root_tracing_gc_with_options(
         }
     }
 
-    // Collect all reachable chunk hashes from reachable chunked files + pinned in-flight uploads
+    // Collect all reachable chunk hashes from reachable chunked files + pending commits + pinned in-flight uploads
     let mut reachable_chunks: HashSet<String> = pinned_lower.clone();
+    reachable_chunks.extend(pending_chunk_roots);
     for fh in &reachable_files {
         for cr in db.list_file_chunks(fh)? {
             reachable_chunks.insert(cr.chunk_hash);

@@ -13,6 +13,7 @@ import {
   Server,
   ShieldCheck,
   Shirt,
+  Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
@@ -27,7 +28,8 @@ export type MainViewKey =
   | 'media'
   | 'outfit'
   | 'workspace'
-  | 'storage';
+  | 'storage'
+  | 'skills';
 
 interface TopHeaderProps {
   activeView: MainViewKey;
@@ -302,6 +304,20 @@ export function TopHeader({
         >
           <BarChart3 className="w-3.5 h-3.5 shrink-0" />
           <span>存储统计</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('skills')}
+          title="技能与协作：NAS SQL 技能库、经验沉淀、URL MCP 接入与多地镜像同步"
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer ${
+            activeView === 'skills'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span>技能与协作</span>
         </button>
       </nav>
 

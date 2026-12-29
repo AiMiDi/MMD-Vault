@@ -8,15 +8,22 @@ Use `--local` to target the local Windows bridge at `http://127.0.0.1:17420`.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
+import mimetypes
 import os
 import re
+import shutil
+import socket
+import stat
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -136,6 +143,23 @@ def _fmt_delta(delta: Any) -> str:
     return "0"
 
 
+class ApiHttpError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        error_code: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        url: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.payload = payload
+        self.url = url
+
+
 class ApiClient:
     def __init__(self, base_url: str, token: str = "", timeout: float = 60.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -175,15 +199,23 @@ class ApiClient:
             err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
             detail = err_raw
             err_code = None
+            parsed_dict: Optional[Dict[str, Any]] = None
             try:
                 parsed = json.loads(err_raw)
                 if isinstance(parsed, dict):
+                    parsed_dict = parsed
                     err_code = parsed.get("errorCode") or parsed.get("code")
                     detail = parsed.get("error") or parsed.get("message") or err_raw
             except Exception:
                 pass
             prefix = f"HTTP {exc.code} [{err_code}]" if err_code else f"HTTP {exc.code}"
-            raise RuntimeError(f"{prefix} {method.upper()} {url}: {detail or exc.reason}") from exc
+            raise ApiHttpError(
+                f"{prefix} {method.upper()} {url}: {detail or exc.reason}",
+                status_code=exc.code,
+                error_code=str(err_code) if err_code else None,
+                payload=parsed_dict,
+                url=url,
+            ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 f"无法连接到 Model Vault 服务 ({self.base_url}): {exc.reason}"
@@ -202,7 +234,7 @@ class ApiClient:
             content_type = "application/json; charset=utf-8"
         return self.request_raw(method, path, data=data, content_type=content_type)
 
-    def request_bytes(self, method: str, path_or_url: str) -> Tuple[bytes, str]:
+    def request_bytes_with_headers(self, method: str, path_or_url: str) -> Tuple[bytes, str, Dict[str, str]]:
         url = (
             path_or_url
             if path_or_url.startswith(("http://", "https://"))
@@ -217,12 +249,35 @@ class ApiClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read()
                 ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
-                return raw, ctype
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return raw, ctype, resp_headers
         except urllib.error.HTTPError as exc:
             err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-            raise RuntimeError(f"HTTP {exc.code} {method.upper()} {url}: {err_raw or exc.reason}") from exc
+            err_code = None
+            parsed_dict: Optional[Dict[str, Any]] = None
+            detail = err_raw
+            try:
+                parsed = json.loads(err_raw)
+                if isinstance(parsed, dict):
+                    parsed_dict = parsed
+                    err_code = parsed.get("errorCode") or parsed.get("code")
+                    detail = parsed.get("error") or parsed.get("message") or err_raw
+            except Exception:
+                pass
+            prefix = f"HTTP {exc.code} [{err_code}]" if err_code else f"HTTP {exc.code}"
+            raise ApiHttpError(
+                f"{prefix} {method.upper()} {url}: {detail or exc.reason}",
+                status_code=exc.code,
+                error_code=str(err_code) if err_code else None,
+                payload=parsed_dict,
+                url=url,
+            ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"无法连接到 Model Vault 服务 ({self.base_url}): {exc.reason}") from exc
+
+    def request_bytes(self, method: str, path_or_url: str) -> Tuple[bytes, str]:
+        raw, ctype, _ = self.request_bytes_with_headers(method, path_or_url)
+        return raw, ctype
 
     def download_to_file(
         self,
@@ -2882,6 +2937,1541 @@ def _cmd_map_path(_client: ApiClient, args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Skill Hub, Lesson Hub, Edge Mirror & Placeholder Commits
+# ---------------------------------------------------------------------------
+
+SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
+SKILL_SYNC_STATE_FILE = ".mv-skill-sync.json"
+SKILL_BACKUP_DIR = ".mv-skill-backups"
+SKILL_CLIENT_TARGETS: Dict[str, Optional[str]] = {
+    "antigravity": os.path.join(".agents", "skills"),
+    "claude": os.path.join(".claude", "skills"),
+    "codex": os.path.join(".codex", "skills"),
+    "cursor": os.path.join(".cursor", "skills"),
+    "custom": None,
+}
+SKILL_SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    SKILL_BACKUP_DIR,
+    ".pytest_cache",
+    "node_modules",
+}
+SKILL_SKIP_FILES = {
+    ".DS_Store",
+    "Thumbs.db",
+    SKILL_SYNC_STATE_FILE,
+    "desktop.ini",
+}
+SKILL_TEXT_EXTENSIONS = {
+    ".md", ".markdown", ".txt", ".py", ".ps1", ".psm1", ".psd1", ".sh", ".bash",
+    ".zsh", ".bat", ".cmd", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".html", ".htm",
+    ".xml", ".svg", ".csv", ".tsv", ".sql", ".rs", ".go", ".c", ".h", ".cpp",
+}
+_WIN_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_bool_arg(value: Optional[str]) -> Optional[bool]:
+    if value is None:
+        return None
+    low = str(value).strip().lower()
+    if low in ("true", "1", "yes", "on"):
+        return True
+    if low in ("false", "0", "no", "off"):
+        return False
+    raise RuntimeError(f"无效的布尔值: {value!r}（请使用 true/false 或 on/off）")
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & _WIN_REPARSE_ATTR:
+            return True
+    return False
+
+
+def _validate_skill_slug(slug: str) -> str:
+    cleaned = str(slug or "").strip()
+    if not SKILL_SLUG_RE.match(cleaned):
+        raise RuntimeError(
+            f"无效的 skill slug: {slug!r}（需匹配 ^[a-z0-9][a-z0-9-]{{1,62}}$）"
+        )
+    return cleaned
+
+
+def _validate_skill_rel_path(rel_path: str) -> str:
+    if not isinstance(rel_path, str):
+        raise RuntimeError(f"无效的相对路径: {rel_path!r}")
+    if "\x00" in rel_path:
+        raise RuntimeError(f"路径包含非法空字符: {rel_path!r}")
+    norm = rel_path.replace("\\", "/")
+    if not norm or norm.startswith("/"):
+        raise RuntimeError(f"禁止绝对路径: {rel_path!r}")
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        raise RuntimeError(f"禁止带盘符的路径: {rel_path!r}")
+    parts = norm.split("/")
+    clean_parts: List[str] = []
+    for seg in parts:
+        if seg in ("", ".", ".."):
+            raise RuntimeError(f"路径包含非法遍历段 ({seg!r}): {rel_path!r}")
+        if ":" in seg:
+            raise RuntimeError(f"路径段包含非法冒号: {rel_path!r}")
+        clean_parts.append(seg)
+    return "/".join(clean_parts)
+
+
+def _assert_safe_under_root(root: Path, rel_path: str) -> Path:
+    """Reject symlinks, Windows junctions/reparse points, and path traversal outside root."""
+    norm_rel = _validate_skill_rel_path(rel_path)
+    if os.path.lexists(root) and _is_reparse_or_symlink(root):
+        raise RuntimeError(f"拒绝操作指向符号链接/联接点的根目录: {root}")
+    cur = root
+    for seg in norm_rel.split("/"):
+        cur = cur / seg
+        if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
+            raise RuntimeError(f"拒绝访问符号链接或 Windows 目录联接 (junction): {cur}")
+    root_real = os.path.normcase(os.path.realpath(str(root)))
+    cur_real = os.path.normcase(os.path.realpath(str(cur)))
+    try:
+        common = os.path.commonpath([root_real, cur_real])
+    except ValueError as exc:
+        raise RuntimeError(f"路径越界（跨盘符）: {rel_path!r}") from exc
+    if common != root_real or cur_real == root_real:
+        raise RuntimeError(f"路径越界逃逸目标根目录: {rel_path!r}")
+    return cur
+
+
+def _atomic_write_bytes(dest: Path, data: bytes, *, is_executable: bool = False) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dest.with_name(f".{dest.name}.mvtmp.{os.getpid()}.{time.time_ns()}")
+    try:
+        with open(tmp_p, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if is_executable and os.name != "nt":
+            try:
+                os.chmod(tmp_p, 0o755)
+            except OSError:
+                pass
+        os.replace(tmp_p, dest)
+    finally:
+        if os.path.lexists(tmp_p):
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _try_blake3_bytes(data: bytes) -> Optional[str]:
+    try:
+        import blake3  # type: ignore
+
+        return blake3.blake3(data).hexdigest()
+    except Exception:
+        return None
+
+
+def _compute_skill_content_hash_b3(file_b3_entries: Sequence[Tuple[str, str, int]]) -> Optional[str]:
+    try:
+        import blake3  # type: ignore
+    except Exception:
+        return None
+    h = blake3.blake3()
+    for rel_path, b3_hex, raw_size in sorted(file_b3_entries, key=lambda x: x[0]):
+        h.update(f"{rel_path}\0{b3_hex}\0{raw_size}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _should_skip_skill_rel_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    parts = norm.split("/")
+    for seg in parts[:-1]:
+        if seg in SKILL_SKIP_DIRS:
+            return True
+    fname = parts[-1]
+    if fname in SKILL_SKIP_FILES:
+        return True
+    if fname.startswith(".tmp-") or ".mvtmp." in fname:
+        return True
+    low = fname.lower()
+    if low.endswith((".pyc", ".pyo")):
+        return True
+    return False
+
+
+def _guess_mime_and_text(rel_path: str, data: bytes) -> Tuple[str, bool]:
+    ext = os.path.splitext(rel_path)[1].lower()
+    if ext in SKILL_TEXT_EXTENSIONS and b"\x00" not in data:
+        try:
+            data.decode("utf-8")
+            mime = {
+                ".md": "text/markdown; charset=utf-8",
+                ".markdown": "text/markdown; charset=utf-8",
+                ".json": "application/json; charset=utf-8",
+                ".yaml": "text/yaml; charset=utf-8",
+                ".yml": "text/yaml; charset=utf-8",
+                ".py": "text/x-python; charset=utf-8",
+                ".ps1": "text/plain; charset=utf-8",
+                ".sh": "text/x-shellscript; charset=utf-8",
+                ".toml": "application/toml; charset=utf-8",
+                ".html": "text/html; charset=utf-8",
+                ".htm": "text/html; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
+                ".js": "text/javascript; charset=utf-8",
+                ".ts": "text/typescript; charset=utf-8",
+                ".xml": "application/xml; charset=utf-8",
+                ".svg": "image/svg+xml",
+            }.get(ext, "text/plain; charset=utf-8")
+            return mime, True
+        except UnicodeDecodeError:
+            pass
+    guessed, _ = mimetypes.guess_type(rel_path)
+    return (guessed or "application/octet-stream"), False
+
+
+def _parse_yaml_frontmatter(md_text: str) -> Dict[str, Any]:
+    """Minimal zero-dependency YAML frontmatter parser for SKILL.md."""
+    text = md_text.lstrip("\ufeff")
+    if not text.startswith("---"):
+        return {}
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}
+
+    fm: Dict[str, Any] = {}
+    i = 1
+    while i < end_idx:
+        raw = lines[i]
+        stripped = raw.strip()
+        i += 1
+        if not stripped or stripped.startswith("#") or ":" not in raw:
+            continue
+        if raw.startswith((" ", "\t")):
+            continue
+        key, val = raw.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if val in ("|", "|-", "|+", ">", ">-", ">+"):
+            block: List[str] = []
+            while i < end_idx and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                block.append(lines[i].strip())
+                i += 1
+            joiner = "\n" if val.startswith("|") else " "
+            fm[key] = joiner.join(b for b in block if b).strip()
+        elif val == "":
+            items: List[str] = []
+            while i < end_idx and lines[i].strip().startswith("- "):
+                items.append(lines[i].strip()[2:].strip().strip("\"'"))
+                i += 1
+            fm[key] = items if items else ""
+        elif val.startswith("[") and val.endswith("]"):
+            inner = val[1:-1].strip()
+            fm[key] = [p.strip().strip("\"'") for p in inner.split(",") if p.strip()] if inner else []
+        else:
+            fm[key] = val.strip("\"'")
+    return fm
+
+
+def _resolve_skill_target_dir(
+    target: Optional[str],
+    dir_arg: Optional[str],
+    *,
+    default_target: Optional[str] = None,
+    prefer_blender_default: bool = False,
+) -> Path:
+    eff_target = (target or "").strip().lower() or None
+    if eff_target == "custom":
+        if not dir_arg:
+            raise RuntimeError("`--target custom` 需要同时指定 `--dir <路径>`")
+        return Path(dir_arg).expanduser().resolve() if not _is_reparse_or_symlink(Path(dir_arg).expanduser()) else Path(dir_arg).expanduser()
+    if eff_target in SKILL_CLIENT_TARGETS and SKILL_CLIENT_TARGETS[eff_target]:
+        subdir = Path(SKILL_CLIENT_TARGETS[eff_target] or "")
+        if dir_arg:
+            base = Path(dir_arg).expanduser()
+            if len(base.parts) >= 2 and tuple(p.lower() for p in base.parts[-2:]) == tuple(
+                p.lower() for p in subdir.parts[-2:]
+            ):
+                return base
+            return base / subdir
+        return Path.cwd() / subdir
+    if dir_arg:
+        return Path(dir_arg).expanduser()
+    if default_target and default_target in SKILL_CLIENT_TARGETS and SKILL_CLIENT_TARGETS[default_target]:
+        return Path.cwd() / Path(SKILL_CLIENT_TARGETS[default_target] or "")
+    if prefer_blender_default:
+        cwd_skills = Path.cwd() / ".agents" / "skills"
+        if cwd_skills.is_dir():
+            return cwd_skills
+        ws_skills = Path(r"f:\blender\.agents\skills")
+        if ws_skills.is_dir():
+            return ws_skills
+        return cwd_skills
+    return Path.cwd() / ".agents" / "skills"
+
+
+def _normalize_sync_server_key(server_url: Optional[str]) -> str:
+    raw = str(server_url or "").strip()
+    if not raw:
+        return "default"
+    parts = urllib.parse.urlsplit(raw)
+    if not parts.scheme or not parts.hostname:
+        return raw.rstrip("/").lower()
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    port = parts.port
+    default_port = 80 if scheme == "http" else (443 if scheme == "https" else None)
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _load_sync_state(root: Path, server_url: Optional[str] = None) -> Dict[str, Any]:
+    server_key = _normalize_sync_server_key(server_url)
+    state_path = root / SKILL_SYNC_STATE_FILE
+    if not os.path.lexists(state_path):
+        return {"version": 2, "skills": {}, "_serverKey": server_key, "_servers": {}}
+    if _is_reparse_or_symlink(state_path):
+        raise RuntimeError(f"拒绝读取符号链接同步状态文件: {state_path}")
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": 2, "skills": {}, "_serverKey": server_key, "_servers": {}}
+    if not isinstance(data, dict):
+        return {"version": 2, "skills": {}, "_serverKey": server_key, "_servers": {}}
+
+    servers_raw = data.get("servers")
+    if isinstance(servers_raw, dict):
+        servers: Dict[str, Any] = {}
+        for k, v in servers_raw.items():
+            if isinstance(v, dict) and isinstance(v.get("skills"), dict):
+                servers[_normalize_sync_server_key(str(k))] = {
+                    "updatedAt": v.get("updatedAt"),
+                    "skills": dict(v.get("skills") or {}),
+                }
+        cur_skills = dict((servers.get(server_key) or {}).get("skills") or {})
+        return {"version": 2, "skills": cur_skills, "_serverKey": server_key, "_servers": servers}
+
+    # Legacy v1 format (top-level "skills" without "servers"): only migrate/read when baseUrl matches.
+    servers = {}
+    legacy_skills = data.get("skills")
+    legacy_url = data.get("baseUrl") or data.get("serverUrl")
+    if isinstance(legacy_skills, dict) and legacy_url:
+        legacy_key = _normalize_sync_server_key(str(legacy_url))
+        servers[legacy_key] = {
+            "updatedAt": data.get("updatedAt"),
+            "skills": dict(legacy_skills),
+        }
+        if server_url and legacy_key == server_key:
+            return {
+                "version": 2,
+                "skills": dict(legacy_skills),
+                "_serverKey": server_key,
+                "_servers": servers,
+            }
+    return {"version": 2, "skills": {}, "_serverKey": server_key, "_servers": servers}
+
+
+def _save_sync_state(root: Path, state: Dict[str, Any], server_url: Optional[str] = None) -> None:
+    if os.path.lexists(root) and _is_reparse_or_symlink(root):
+        raise RuntimeError(f"拒绝写入符号链接/联接点根目录: {root}")
+    state_path = _assert_safe_under_root(root, SKILL_SYNC_STATE_FILE)
+    now = _utc_now_iso()
+    server_key = _normalize_sync_server_key(server_url) if server_url else str(state.get("_serverKey") or "default")
+    existing_servers = state.get("_servers")
+    servers: Dict[str, Any] = dict(existing_servers) if isinstance(existing_servers, dict) else {}
+    # Refresh from disk to avoid clobbering concurrent entries written for other servers
+    if os.path.lexists(state_path) and not _is_reparse_or_symlink(state_path):
+        try:
+            disk = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(disk, dict) and isinstance(disk.get("servers"), dict):
+                for k, v in disk["servers"].items():
+                    nk = _normalize_sync_server_key(str(k))
+                    if nk != server_key and nk not in servers and isinstance(v, dict) and isinstance(v.get("skills"), dict):
+                        servers[nk] = v
+        except Exception:
+            pass
+    servers[server_key] = {
+        "updatedAt": now,
+        "skills": dict(state.get("skills") or {}),
+    }
+    doc = {
+        "version": 2,
+        "updatedAt": now,
+        "servers": servers,
+    }
+    payload = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(state_path, payload)
+
+
+def _scan_local_skill_dir(skill_dir: Path, slug: str) -> Dict[str, Any]:
+    """Scan a single local skill directory safely (skipping VCS/cache/junk, refusing symlinks)."""
+    if os.path.lexists(skill_dir) and _is_reparse_or_symlink(skill_dir):
+        raise RuntimeError(f"拒绝扫描符号链接/目录联接 skill 目录: {skill_dir}")
+    files: List[Dict[str, Any]] = []
+    file_sha256: Dict[str, str] = {}
+    b3_entries: List[Tuple[str, str, int]] = []
+    all_b3_ok = True
+    skill_md_text = ""
+
+    def _walk(cur: Path, rel_prefix: str) -> None:
+        nonlocal all_b3_ok, skill_md_text
+        try:
+            entries = sorted(os.scandir(cur), key=lambda e: e.name)
+        except OSError as exc:
+            raise RuntimeError(f"无法读取 skill 目录 {cur}: {exc}") from exc
+        for entry in entries:
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            ep = Path(entry.path)
+            is_dir_entry = False
+            try:
+                is_link = _is_reparse_or_symlink(ep)
+                is_dir_entry = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir_entry and entry.name in SKILL_SKIP_DIRS:
+                continue
+            if not is_dir_entry and _should_skip_skill_rel_path(rel):
+                continue
+            if is_link:
+                raise RuntimeError(f"拒绝访问 skill 内符号链接或目录联接 (junction): {ep}")
+            if is_dir_entry:
+                _walk(ep, rel)
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            norm_rel = _validate_skill_rel_path(rel)
+            _assert_safe_under_root(skill_dir, norm_rel)
+            raw = ep.read_bytes()
+            sha = _sha256_bytes(raw)
+            b3 = _try_blake3_bytes(raw)
+            if b3 is not None:
+                b3_entries.append((norm_rel, b3, len(raw)))
+            else:
+                all_b3_ok = False
+            mime, is_text = _guess_mime_and_text(norm_rel, raw)
+            is_exec = False
+            if os.name != "nt":
+                try:
+                    is_exec = bool(os.lstat(ep).st_mode & 0o111)
+                except OSError:
+                    pass
+            elif norm_rel.lower().endswith(".sh"):
+                is_exec = True
+            file_sha256[norm_rel] = sha
+            rec: Dict[str, Any] = {
+                "relPath": norm_rel,
+                "rawSize": len(raw),
+                "sha256": sha,
+                "mimeType": mime,
+                "isText": is_text,
+                "isExecutable": is_exec,
+                "_rawBytes": raw,
+            }
+            if b3 is not None:
+                rec["blake3Hash"] = b3
+            if is_text:
+                txt = raw.decode("utf-8")
+                rec["contentText"] = txt
+                if norm_rel == "SKILL.md":
+                    skill_md_text = txt
+            else:
+                rec["contentBase64"] = base64.b64encode(raw).decode("ascii")
+            files.append(rec)
+
+    _walk(skill_dir, "")
+    frontmatter = _parse_yaml_frontmatter(skill_md_text) if skill_md_text else {}
+    content_hash = _compute_skill_content_hash_b3(b3_entries) if (all_b3_ok and files) else None
+    return {
+        "slug": slug,
+        "path": str(skill_dir),
+        "files": files,
+        "fileSha256": file_sha256,
+        "contentHash": content_hash,
+        "totalBytes": sum(f["rawSize"] for f in files),
+        "frontmatter": frontmatter,
+        "skillMd": skill_md_text,
+    }
+
+
+def _scan_local_skills_root(
+    root: Path,
+    *,
+    only_slug: Optional[str] = None,
+    include_agents_md: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    result: Dict[str, Dict[str, Any]] = {}
+    if not os.path.lexists(root):
+        return result
+    if _is_reparse_or_symlink(root):
+        raise RuntimeError(f"拒绝扫描符号链接/目录联接 skill 根目录: {root}")
+    for entry in sorted(os.scandir(root), key=lambda e: e.name):
+        if entry.name in SKILL_SKIP_DIRS or entry.name.startswith("."):
+            continue
+        ep = Path(entry.path)
+        if _is_reparse_or_symlink(ep):
+            if only_slug and entry.name == only_slug:
+                raise RuntimeError(f"拒绝访问符号链接/目录联接 skill 目录: {ep}")
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        slug = entry.name
+        if not SKILL_SLUG_RE.match(slug):
+            continue
+        if only_slug and slug != only_slug:
+            continue
+        if not (ep / "SKILL.md").is_file() and not _is_reparse_or_symlink(ep / "SKILL.md"):
+            continue
+        result[slug] = _scan_local_skill_dir(ep, slug)
+
+    if include_agents_md and (only_slug is None or only_slug == "workspace-agents-md"):
+        candidates = [root.parent.parent / "AGENTS.md", Path.cwd() / "AGENTS.md"]
+        for cand in candidates:
+            if cand.is_file() and not _is_reparse_or_symlink(cand):
+                raw = cand.read_bytes()
+                txt = raw.decode("utf-8", errors="replace")
+                if not txt.lstrip("\ufeff").startswith("---"):
+                    synth = (
+                        "---\n"
+                        "name: workspace-agents-md\n"
+                        "description: Workspace AGENTS.md instructions synced from local repo\n"
+                        "---\n\n"
+                        + txt
+                    )
+                else:
+                    synth = txt
+                s_bytes = synth.encode("utf-8")
+                b3 = _try_blake3_bytes(s_bytes)
+                rec: Dict[str, Any] = {
+                    "relPath": "SKILL.md",
+                    "rawSize": len(s_bytes),
+                    "sha256": _sha256_bytes(s_bytes),
+                    "mimeType": "text/markdown; charset=utf-8",
+                    "isText": True,
+                    "isExecutable": False,
+                    "contentText": synth,
+                    "_rawBytes": s_bytes,
+                }
+                if b3 is not None:
+                    rec["blake3Hash"] = b3
+                result["workspace-agents-md"] = {
+                    "slug": "workspace-agents-md",
+                    "path": str(cand),
+                    "files": [rec],
+                    "fileSha256": {"SKILL.md": rec["sha256"]},
+                    "contentHash": _compute_skill_content_hash_b3([("SKILL.md", b3, len(s_bytes))]) if b3 else None,
+                    "totalBytes": len(s_bytes),
+                    "frontmatter": _parse_yaml_frontmatter(synth),
+                    "skillMd": synth,
+                }
+                break
+    return result
+
+
+def _classify_skill_sync_state(
+    local: Optional[Dict[str, Any]],
+    remote: Optional[Dict[str, Any]],
+    base: Optional[Dict[str, Any]],
+) -> Tuple[str, bool, bool]:
+    """Return (status, local_modified, remote_modified)."""
+    if local is not None and remote is None:
+        return "local_only", True, False
+    if remote is not None and local is None:
+        return "remote_only", False, True
+    if local is None or remote is None:
+        return "in_sync", False, False
+
+    rem_hash = str(remote.get("contentHash") or "")
+    rem_rev = int(remote.get("currentRevisionNo") or 0)
+    loc_b3_hash = local.get("contentHash")
+    if loc_b3_hash and rem_hash and loc_b3_hash == rem_hash:
+        return "in_sync", False, False
+
+    if isinstance(base, dict) and base.get("fileSha256") is not None:
+        base_files = base.get("fileSha256") or {}
+        base_hash = str(base.get("contentHash") or "")
+        base_rev = int(base.get("revisionNo") or 0)
+        local_mod = (local.get("fileSha256") or {}) != base_files
+        remote_mod = (rem_hash != base_hash) or (rem_rev != base_rev)
+        if not local_mod and not remote_mod:
+            return "in_sync", False, False
+        if local_mod and not remote_mod:
+            return "local_ahead", True, False
+        if remote_mod and not local_mod:
+            return "remote_ahead", False, True
+        return "conflict", True, True
+
+    return "conflict", True, True
+
+
+def _backup_skill_file(target_root: Path, slug: str, rel_path: str, backup_stamp: str) -> Path:
+    src = _assert_safe_under_root(target_root, f"{slug}/{rel_path}")
+    backup_rel = f"{SKILL_BACKUP_DIR}/{slug}.{backup_stamp}/{rel_path}"
+    dest = _assert_safe_under_root(target_root, backup_rel)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    raw = src.read_bytes()
+    _atomic_write_bytes(dest, raw)
+    return dest
+
+
+def _cmd_skills_list(client: ApiClient, args: argparse.Namespace) -> int:
+    params: Dict[str, str] = {}
+    if getattr(args, "scope", None):
+        params["scope"] = args.scope
+    if getattr(args, "q", None):
+        params["q"] = args.q
+    if getattr(args, "include_deleted", False):
+        params["includeDeleted"] = "true"
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/v2/skills?{qs}" if qs else "/api/v2/skills")
+    if args.json:
+        _print_json(data)
+        return 0
+    skills = (data or {}).get("skills") or []
+    print(f"# SQL 技能库 ({len(skills)} 项) @ {client.base_url}")
+    if not skills:
+        print("  (无匹配技能)")
+        return 0
+    print("| Slug | 名称 | Scope | 修订 | 文件数 | 大小 | 描述 |")
+    print("| --- | --- | --- | ---: | ---: | ---: | --- |")
+    for s in skills:
+        desc = str(s.get("description") or "").replace("|", "\\|").replace("\n", " ")[:48]
+        print(
+            f"| `{s.get('slug', '-')}` | {s.get('name', '-')} | {s.get('scope', 'global')} | "
+            f"r{s.get('currentRevisionNo', 0)} | {s.get('fileCount', 0)} | "
+            f"{_fmt_bytes(s.get('totalBytes'))} | {desc} |"
+        )
+    return 0
+
+
+def _cmd_skills_search(client: ApiClient, args: argparse.Namespace) -> int:
+    params: Dict[str, str] = {"q": args.query}
+    if getattr(args, "scope", None):
+        params["scope"] = args.scope
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/v2/skills?{qs}")
+    if args.json:
+        _print_json(data)
+        return 0
+    skills = (data or {}).get("skills") or []
+    print(f"# 技能检索 `{args.query}` ({len(skills)} 命中)")
+    for s in skills:
+        mt = f" [{s['matchType']}]" if s.get("matchType") else ""
+        sc = f" score={s['score']:.2f}" if isinstance(s.get("score"), (int, float)) else ""
+        print(
+            f"  - `{s.get('slug', '-')}` ({s.get('scope', 'global')}, r{s.get('currentRevisionNo', 0)}){mt}{sc}: "
+            f"{s.get('name', '-')} — {str(s.get('description') or '')[:80]}"
+        )
+    return 0
+
+
+def _cmd_skills_show(client: ApiClient, args: argparse.Namespace) -> int:
+    slug = _validate_skill_slug(args.slug)
+    enc_slug = urllib.parse.quote(slug, safe="")
+    if getattr(args, "file", None):
+        rel = _validate_skill_rel_path(args.file)
+        qs = urllib.parse.urlencode({"path": rel})
+        raw, ctype, headers = client.request_bytes_with_headers("GET", f"/api/v2/skills/{enc_slug}/file?{qs}")
+        is_text = ctype.startswith("text/") or "json" in ctype or "xml" in ctype or "yaml" in ctype or "toml" in ctype
+        if not is_text and os.path.splitext(rel)[1].lower() in SKILL_TEXT_EXTENSIONS and b"\x00" not in raw:
+            try:
+                raw.decode("utf-8")
+                is_text = True
+            except UnicodeDecodeError:
+                is_text = False
+        if args.json:
+            out: Dict[str, Any] = {
+                "slug": slug,
+                "path": rel,
+                "contentType": ctype,
+                "rawSize": len(raw),
+                "etag": headers.get("etag"),
+                "revisionNo": headers.get("x-skill-revision-no"),
+                "contentHash": headers.get("x-skill-hash"),
+            }
+            if is_text:
+                out["contentText"] = raw.decode("utf-8", errors="replace")
+            else:
+                out["contentBase64"] = base64.b64encode(raw).decode("ascii")
+            _print_json(out)
+            return 0
+        if is_text:
+            print(raw.decode("utf-8", errors="replace"), end="")
+        else:
+            print(f"[Binary file] {slug}/{rel} ({ctype}, {_fmt_bytes(len(raw))})")
+        return 0
+
+    data = client.request("GET", f"/api/v2/skills/{enc_slug}")
+    if args.json:
+        _print_json(data)
+        return 0
+    sk = data.get("skill") or {}
+    files = data.get("files") or []
+    revs = data.get("revisions") or []
+    print(f"# Skill: {sk.get('name', slug)} (`{sk.get('slug', slug)}`)")
+    print(
+        f"  Scope: {sk.get('scope', 'global')} | 修订: r{sk.get('currentRevisionNo', 0)} | "
+        f"文件: {sk.get('fileCount', len(files))} ({_fmt_bytes(sk.get('totalBytes'))}) | "
+        f"Hash: {sk.get('contentHash', '-')}"
+    )
+    if sk.get("description"):
+        print(f"  描述: {sk['description']}")
+    if files:
+        print("\n## 文件清单")
+        for f in files:
+            print(f"  - {f.get('relPath', '-')} ({_fmt_bytes(f.get('rawSize'))})")
+    if revs:
+        print(f"\n## 修订历史 ({len(revs)})")
+        for r in revs[:10]:
+            print(
+                f"  - r{r.get('revisionNo', 0)} `{str(r.get('contentHash') or '')[:10]}` "
+                f"{str(r.get('createdAt') or '')[:19]} | {r.get('changelog') or '-'}"
+            )
+    if data.get("skillMd"):
+        print("\n## SKILL.md\n" + str(data["skillMd"]).rstrip())
+    return 0
+
+
+def _fetch_skill_manifest(client: ApiClient, scope: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    params: Dict[str, str] = {}
+    if scope:
+        params["scope"] = scope
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/v2/skills/manifest?{qs}" if qs else "/api/v2/skills/manifest")
+    out: Dict[str, Dict[str, Any]] = {}
+    for entry in (data or {}).get("skills") or []:
+        if isinstance(entry, dict) and entry.get("slug"):
+            out[str(entry["slug"])] = entry
+    return out
+
+
+def _cmd_skills_diff(client: ApiClient, args: argparse.Namespace) -> int:
+    root = _resolve_skill_target_dir(
+        getattr(args, "target", None),
+        getattr(args, "dir", None),
+        prefer_blender_default=True,
+    )
+    only_slug = _validate_skill_slug(args.slug) if getattr(args, "slug", None) else None
+    local_map = _scan_local_skills_root(root, only_slug=only_slug)
+    remote_map = _fetch_skill_manifest(client, scope=getattr(args, "scope", None))
+    if only_slug:
+        remote_map = {k: v for k, v in remote_map.items() if k == only_slug}
+    sync_state = _load_sync_state(root, client.base_url)
+    base_skills = sync_state.get("skills") or {}
+
+    all_slugs = sorted(set(local_map.keys()) | set(remote_map.keys()))
+    rows: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    for slug in all_slugs:
+        status, loc_mod, rem_mod = _classify_skill_sync_state(
+            local_map.get(slug),
+            remote_map.get(slug),
+            base_skills.get(slug),
+        )
+        counts[status] = counts.get(status, 0) + 1
+        loc = local_map.get(slug)
+        rem = remote_map.get(slug)
+        base = base_skills.get(slug) or {}
+        rows.append(
+            {
+                "slug": slug,
+                "status": status,
+                "localModified": loc_mod,
+                "remoteModified": rem_mod,
+                "localFiles": len(loc["files"]) if loc else 0,
+                "localBytes": loc["totalBytes"] if loc else 0,
+                "baseRevisionNo": base.get("revisionNo"),
+                "remoteRevisionNo": rem.get("currentRevisionNo") if rem else None,
+                "remoteHash": rem.get("contentHash") if rem else None,
+                "remoteScope": rem.get("scope") if rem else None,
+            }
+        )
+
+    payload = {
+        "root": str(root),
+        "counts": counts,
+        "skills": rows,
+    }
+    if args.json:
+        _print_json(payload)
+        return 0
+
+    print(f"# 技能三方同步差异 ({root}) vs {client.base_url}")
+    if not rows:
+        print("  (本地与远端均无技能)")
+        return 0
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"  汇总: {summary}")
+    print("| Slug | 状态 | 本地文件 | 基线修订 | 远端修订 | Scope |")
+    print("| --- | --- | ---: | ---: | ---: | --- |")
+    for r in rows:
+        b_rev = f"r{r['baseRevisionNo']}" if r["baseRevisionNo"] is not None else "-"
+        rm_rev = f"r{r['remoteRevisionNo']}" if r["remoteRevisionNo"] is not None else "-"
+        print(
+            f"| `{r['slug']}` | {r['status']} | {r['localFiles']} | {b_rev} | {rm_rev} | {r['remoteScope'] or '-'} |"
+        )
+    return 0
+
+
+def _cmd_skills_push(client: ApiClient, args: argparse.Namespace) -> int:
+    root = _resolve_skill_target_dir(
+        getattr(args, "target", None),
+        getattr(args, "dir", None),
+        prefer_blender_default=True,
+    )
+    only_slug = _validate_skill_slug(args.slug) if getattr(args, "slug", None) else None
+    local_map = _scan_local_skills_root(
+        root,
+        only_slug=only_slug,
+        include_agents_md=bool(getattr(args, "include_agents_md", False)),
+    )
+    if only_slug and only_slug not in local_map:
+        raise RuntimeError(f"在 {root} 中未找到技能 `{only_slug}`（需含 SKILL.md）")
+
+    remote_map = _fetch_skill_manifest(client, scope=None)
+    sync_state = _load_sync_state(root, client.base_url)
+    base_skills = sync_state.setdefault("skills", {})
+    source_node = getattr(args, "source_node", None) or socket.gethostname() or "cli-node"
+    scope = getattr(args, "scope", None) or "blender-workspace"
+    changelog = getattr(args, "changelog", None) or ""
+    force = bool(getattr(args, "force", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    results: List[Dict[str, Any]] = []
+    conflicts: List[Dict[str, Any]] = []
+    pushed = 0
+    skipped = 0
+
+    for slug in sorted(local_map.keys()):
+        local = local_map[slug]
+        remote = remote_map.get(slug)
+        base = base_skills.get(slug)
+        status, loc_mod, rem_mod = _classify_skill_sync_state(local, remote, base)
+
+        if status == "in_sync" and not force:
+            skipped += 1
+            results.append({"slug": slug, "status": "skipped_unchanged", "revisionNo": remote.get("currentRevisionNo") if remote else 0})
+            continue
+        if status == "conflict" and not force:
+            conflicts.append(
+                {
+                    "slug": slug,
+                    "reason": "both_modified" if (base and rem_mod) else "untracked_remote_exists",
+                    "baseRevisionNo": base.get("revisionNo") if isinstance(base, dict) else None,
+                    "remoteRevisionNo": remote.get("currentRevisionNo") if remote else None,
+                    "remoteHash": remote.get("contentHash") if remote else None,
+                }
+            )
+            results.append({"slug": slug, "status": "conflict"})
+            continue
+
+        if dry_run:
+            results.append(
+                {
+                    "slug": slug,
+                    "status": "would_push",
+                    "scope": scope,
+                    "fileCount": len(local["files"]),
+                    "totalBytes": local["totalBytes"],
+                    "previousStatus": status,
+                }
+            )
+            pushed += 1
+            continue
+
+        files_payload: List[Dict[str, Any]] = []
+        raw_by_b3: Dict[str, bytes] = {}
+        for f in local["files"]:
+            item: Dict[str, Any] = {
+                "relPath": f["relPath"],
+                "rawSize": f["rawSize"],
+                "mimeType": f["mimeType"],
+                "isText": f["isText"],
+                "isExecutable": f["isExecutable"],
+            }
+            if f.get("blake3Hash"):
+                item["blake3Hash"] = f["blake3Hash"]
+                raw_by_b3[f["blake3Hash"]] = f["_rawBytes"]
+            if f["isText"]:
+                item["contentText"] = f["contentText"]
+            else:
+                item["contentBase64"] = f["contentBase64"]
+            files_payload.append(item)
+
+        skill_req: Dict[str, Any] = {
+            "slug": slug,
+            "scope": scope,
+            "changelog": changelog,
+            "files": files_payload,
+        }
+        if not force and isinstance(base, dict) and base.get("revisionNo") is not None:
+            skill_req["expectedRevisionNo"] = int(base["revisionNo"])
+            if base.get("contentHash"):
+                skill_req["expectedContentHash"] = str(base["contentHash"])
+
+        push_body: Dict[str, Any] = {
+            "sourceNode": source_node,
+            "force": force,
+            "skills": [skill_req],
+        }
+        try:
+            resp = client.request("POST", "/api/v2/skills/sync/push", payload=push_body)
+        except ApiHttpError as exc:
+            if exc.status_code == 409 and (exc.error_code == "SKILL_CONFLICT" or not exc.error_code):
+                conflicts.append({"slug": slug, "reason": "server_conflict", "detail": exc.payload or str(exc)})
+                results.append({"slug": slug, "status": "conflict"})
+                continue
+            raise
+
+        res_list = (resp or {}).get("results") or []
+        r0 = res_list[0] if res_list else {"slug": slug, "status": "pushed"}
+
+        # Two-step fallback if server asks for missing CAS blobs
+        if r0.get("status") == "needs_blobs" and r0.get("missingBlobs"):
+            for mh in r0["missingBlobs"]:
+                blob_bytes = raw_by_b3.get(mh)
+                if blob_bytes is None:
+                    raise RuntimeError(f"服务端要求缺失的 BLAKE3 对象 `{mh}`，但本地无法计算对应内容")
+                client.request_raw("PUT", f"/api/blobs/{urllib.parse.quote(mh, safe='')}", data=blob_bytes, content_type="application/octet-stream")
+            resp2 = client.request("POST", "/api/v2/skills/sync/push", payload=push_body)
+            res_list2 = (resp2 or {}).get("results") or []
+            r0 = res_list2[0] if res_list2 else r0
+
+        st_val = r0.get("status", "pushed")
+        if st_val in ("pushed", "unchanged"):
+            base_skills[slug] = {
+                "revisionNo": int(r0.get("revisionNo") or (remote.get("currentRevisionNo") if remote else 0) or 0),
+                "contentHash": str(r0.get("contentHash") or (remote.get("contentHash") if remote else "") or ""),
+                "scope": scope,
+                "syncedAt": _utc_now_iso(),
+                "fileSha256": dict(local["fileSha256"]),
+            }
+            if st_val == "pushed":
+                pushed += 1
+            else:
+                skipped += 1
+        results.append(r0)
+
+    if not dry_run:
+        _save_sync_state(root, sync_state, client.base_url)
+
+    out = {
+        "ok": len(conflicts) == 0,
+        "dryRun": dry_run,
+        "root": str(root),
+        "scope": scope,
+        "pushed": pushed,
+        "skipped": skipped,
+        "conflicts": conflicts,
+        "results": results,
+    }
+    if args.json:
+        _print_json(out)
+        return 0 if not conflicts else 1
+
+    tag = "[DRY-RUN] " if dry_run else ""
+    print(
+        f"{tag}技能推送完成 ({root} -> {client.base_url}): "
+        f"推送 {pushed} | 跳过未变 {skipped} | 冲突 {len(conflicts)}"
+    )
+    for r in results:
+        if r.get("status") in ("pushed", "would_push"):
+            rev = f" r{r['revisionNo']}" if r.get("revisionNo") is not None else ""
+            print(f"  + `{r['slug']}` [{r['status']}{rev}] ({r.get('fileCount', '-')} 文件)")
+    for c in conflicts:
+        print(f"  [CONFLICT] `{c['slug']}` ({c.get('reason')}) — 加 `--force` 可强制覆盖")
+    return 0 if not conflicts else 1
+
+
+def _cmd_skills_pull(client: ApiClient, args: argparse.Namespace) -> int:
+    target = getattr(args, "target", None) or ("custom" if getattr(args, "dir", None) else "antigravity")
+    root = _resolve_skill_target_dir(target, getattr(args, "dir", None), default_target="antigravity")
+    only_slug = _validate_skill_slug(args.slug) if getattr(args, "slug", None) else None
+    dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
+
+    if os.path.lexists(root) and _is_reparse_or_symlink(root):
+        raise RuntimeError(f"拒绝拉取到符号链接/目录联接根目录: {root}")
+
+    remote_map = _fetch_skill_manifest(client, scope=getattr(args, "scope", None))
+    if only_slug:
+        if only_slug not in remote_map:
+            raise RuntimeError(f"远端技能库中未找到 `{only_slug}`")
+        remote_map = {only_slug: remote_map[only_slug]}
+
+    sync_state = _load_sync_state(root, client.base_url)
+    base_skills = sync_state.setdefault("skills", {})
+    backup_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    pulled = 0
+    skipped = 0
+    deleted_total = 0
+    backups_created: List[str] = []
+    conflicts: List[Dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []
+
+    for slug in sorted(remote_map.keys()):
+        _validate_skill_slug(slug)
+        remote = remote_map[slug]
+        skill_dir = _assert_safe_under_root(root, slug)
+        local = _scan_local_skill_dir(skill_dir, slug) if os.path.lexists(skill_dir) else None
+        base = base_skills.get(slug)
+        status, loc_mod, rem_mod = _classify_skill_sync_state(local, remote, base)
+
+        if status == "in_sync" and not force:
+            skipped += 1
+            results.append({"slug": slug, "status": "skipped_in_sync", "revisionNo": remote.get("currentRevisionNo", 0)})
+            continue
+        if status == "local_ahead" and not force:
+            skipped += 1
+            conflicts.append({"slug": slug, "reason": "local_modified", "remoteRevisionNo": remote.get("currentRevisionNo", 0)})
+            results.append({"slug": slug, "status": "skipped_local_modified"})
+            continue
+        if status == "conflict" and not force:
+            conflicts.append(
+                {
+                    "slug": slug,
+                    "reason": "both_modified" if (base and rem_mod) else "untracked_local_exists",
+                    "localModified": loc_mod,
+                    "remoteModified": rem_mod,
+                    "remoteRevisionNo": remote.get("currentRevisionNo", 0),
+                }
+            )
+            results.append({"slug": slug, "status": "conflict"})
+            continue
+
+        rem_files = remote.get("files") or []
+        if not rem_files:
+            enc_slug = urllib.parse.quote(slug, safe="")
+            detail = client.request("GET", f"/api/v2/skills/{enc_slug}")
+            rem_files = detail.get("files") or []
+
+        # Validate every target path up-front before touching disk
+        validated_files: List[Tuple[str, Dict[str, Any], Path]] = []
+        for rf in rem_files:
+            rel = _validate_skill_rel_path(str(rf.get("relPath") or ""))
+            dest = _assert_safe_under_root(root, f"{slug}/{rel}")
+            validated_files.append((rel, rf, dest))
+
+        if dry_run:
+            pulled += 1
+            results.append(
+                {
+                    "slug": slug,
+                    "status": "would_pull",
+                    "targetDir": str(skill_dir),
+                    "fileCount": len(validated_files),
+                    "revisionNo": remote.get("currentRevisionNo", 0),
+                    "previousStatus": status,
+                }
+            )
+            continue
+
+        enc_slug = urllib.parse.quote(slug, safe="")
+        new_sha256: Dict[str, str] = {}
+        written_count = 0
+        deleted_files: List[str] = []
+        skill_backed_up = False
+        for rel, rf, dest in validated_files:
+            qs = urllib.parse.urlencode({"path": rel})
+            raw, _, _ = client.request_bytes_with_headers("GET", f"/api/v2/skills/{enc_slug}/file?{qs}")
+            new_sha = _sha256_bytes(raw)
+            new_sha256[rel] = new_sha
+            if os.path.lexists(dest):
+                if _is_reparse_or_symlink(dest):
+                    raise RuntimeError(f"拒绝覆盖符号链接/联接点文件: {dest}")
+                existing_raw = dest.read_bytes()
+                if _sha256_bytes(existing_raw) != new_sha:
+                    bp = _backup_skill_file(root, slug, rel, backup_stamp)
+                    backups_created.append(str(bp))
+                    skill_backed_up = True
+            _atomic_write_bytes(dest, raw, is_executable=bool(rf.get("isExecutable")))
+            written_count += 1
+
+        # Remove stale files that were deleted/renamed remotely (backed up before unlink)
+        stale_rels: set[str] = set(((base or {}).get("fileSha256") or {}).keys()) - set(new_sha256.keys())
+        if force and local is not None:
+            stale_rels |= set((local.get("fileSha256") or {}).keys()) - set(new_sha256.keys())
+        skill_dir_real = os.path.normcase(os.path.realpath(str(skill_dir)))
+        for old_rel in sorted(stale_rels):
+            norm_old = _validate_skill_rel_path(str(old_rel))
+            old_path = _assert_safe_under_root(root, f"{slug}/{norm_old}")
+            if not os.path.lexists(old_path):
+                continue
+            if _is_reparse_or_symlink(old_path):
+                raise RuntimeError(f"拒绝删除符号链接/联接点文件: {old_path}")
+            if old_path.is_file():
+                bp = _backup_skill_file(root, slug, norm_old, backup_stamp)
+                backups_created.append(str(bp))
+                skill_backed_up = True
+                old_path.unlink()
+                deleted_files.append(norm_old)
+                deleted_total += 1
+                cur_dir = old_path.parent
+                while True:
+                    cur_real = os.path.normcase(os.path.realpath(str(cur_dir)))
+                    if cur_real == skill_dir_real or not cur_real.startswith(skill_dir_real + os.sep):
+                        break
+                    if _is_reparse_or_symlink(cur_dir):
+                        break
+                    try:
+                        cur_dir.rmdir()
+                    except OSError:
+                        break
+                    cur_dir = cur_dir.parent
+
+        base_skills[slug] = {
+            "revisionNo": int(remote.get("currentRevisionNo") or 0),
+            "contentHash": str(remote.get("contentHash") or ""),
+            "scope": str(remote.get("scope") or "global"),
+            "syncedAt": _utc_now_iso(),
+            "fileSha256": new_sha256,
+        }
+        pulled += 1
+        results.append(
+            {
+                "slug": slug,
+                "status": "pulled",
+                "targetDir": str(skill_dir),
+                "fileCount": written_count,
+                "deletedFiles": deleted_files,
+                "revisionNo": remote.get("currentRevisionNo", 0),
+                "backedUp": skill_backed_up,
+            }
+        )
+
+    if not dry_run and pulled > 0:
+        _save_sync_state(root, sync_state, client.base_url)
+
+    out = {
+        "ok": len(conflicts) == 0,
+        "dryRun": dry_run,
+        "target": target,
+        "root": str(root),
+        "pulled": pulled,
+        "skipped": skipped,
+        "deleted": deleted_total,
+        "backupsCreated": backups_created,
+        "conflicts": conflicts,
+        "results": results,
+    }
+    if args.json:
+        _print_json(out)
+        return 0 if not conflicts else 1
+
+    tag = "[DRY-RUN] " if dry_run else ""
+    print(
+        f"{tag}技能拉取完成 ({target} -> {root}): "
+        f"拉取 {pulled} | 跳过 {skipped} | 备份 {len(backups_created)} 文件 | 冲突 {len(conflicts)}"
+    )
+    for r in results:
+        if r.get("status") in ("pulled", "would_pull"):
+            bk = " (已备份)" if r.get("backedUp") else ""
+            print(f"  ↓ `{r['slug']}` r{r.get('revisionNo', 0)} ({r.get('fileCount', 0)} 文件){bk}")
+    for c in conflicts:
+        print(f"  [CONFLICT] `{c['slug']}` ({c.get('reason')}) — 加 `--force` 可备份后强制覆盖")
+    return 0 if not conflicts else 1
+
+
+def _cmd_lessons_search(client: ApiClient, args: argparse.Namespace) -> int:
+    params: Dict[str, str] = {
+        "q": args.query,
+        "limit": str(int(args.limit)),
+        "includeGlobal": "false" if getattr(args, "no_global", False) else "true",
+    }
+    if getattr(args, "scope", None):
+        params["scope"] = args.scope
+    if getattr(args, "tier", None):
+        params["tier"] = args.tier
+    if getattr(args, "status", None):
+        params["status"] = args.status
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/v2/skill-lessons?{qs}")
+    if args.json:
+        _print_json(data)
+        return 0
+    lessons = (data or {}).get("lessons") or []
+    print(f"# 经验检索 `{args.query}` ({len(lessons)} 命中)")
+    for ls in lessons:
+        mt = f" [{ls['matchType']}]" if ls.get("matchType") else ""
+        print(
+            f"  - `{ls.get('id', '-')}` [{ls.get('tier', 'memory')}/{ls.get('scope', 'global')}]{mt} "
+            f"{ls.get('title', '-')}"
+        )
+        if ls.get("problem"):
+            print(f"      问题: {str(ls['problem'])[:100]}")
+        if ls.get("solution"):
+            print(f"      方案: {str(ls['solution'])[:120]}")
+    return 0
+
+
+def _cmd_lessons_record(client: ApiClient, args: argparse.Namespace) -> int:
+    body: Dict[str, Any] = {
+        "title": args.title,
+        "problem": args.problem,
+        "solution": args.solution,
+        "scope": args.scope or "global",
+        "tier": args.tier or "memory",
+    }
+    if args.error_sig:
+        body["errorSignature"] = args.error_sig
+    if args.tags:
+        body["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+    if getattr(args, "signal_type", None):
+        body["signalType"] = args.signal_type
+    if getattr(args, "confidence", None) is not None:
+        body["confidence"] = float(args.confidence)
+    if getattr(args, "source_node", None):
+        body["sourceNode"] = args.source_node
+    data = client.request("POST", "/api/v2/skill-lessons", payload=body)
+    if args.json:
+        _print_json(data)
+        return 0
+    if data.get("writtenDirectly"):
+        ls = data.get("lesson") or {}
+        print(f"经验已直接写入 memory: `{ls.get('id', '-')}` {ls.get('title', args.title)}")
+    else:
+        cand = data.get("candidate") or {}
+        print(
+            f"经验已进入待审候选队列 ({body['tier']}): `{cand.get('id', '-')}` "
+            f"{cand.get('title', args.title)} (出现次数: {cand.get('occurrenceCount', 1)})"
+        )
+    return 0
+
+
+def _cmd_lessons_candidates(client: ApiClient, args: argparse.Namespace) -> int:
+    params: Dict[str, str] = {}
+    if getattr(args, "scope", None):
+        params["scope"] = args.scope
+    if getattr(args, "status", None):
+        params["status"] = args.status
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/v2/skill-lessons/candidates?{qs}" if qs else "/api/v2/skill-lessons/candidates")
+    if args.json:
+        _print_json(data)
+        return 0
+    cands = (data or {}).get("candidates") or []
+    print(f"# 经验候选队列 ({len(cands)})")
+    for c in cands:
+        print(
+            f"  - `{c.get('id', '-')}` [{c.get('status', 'pending')}/{c.get('recommendedTier', '-')}] "
+            f"x{c.get('occurrenceCount', 1)} | {c.get('title', '-')}"
+        )
+    return 0
+
+
+def _cmd_lessons_review(client: ApiClient, args: argparse.Namespace) -> int:
+    cid = urllib.parse.quote(args.candidate_id.strip(), safe="")
+    body: Dict[str, Any] = {"action": args.action}
+    if getattr(args, "target_tier", None):
+        body["targetTier"] = args.target_tier
+    if getattr(args, "note", None):
+        body["note"] = args.note
+    if getattr(args, "actor_node", None):
+        body["actorNode"] = args.actor_node
+    data = client.request("POST", f"/api/v2/skill-lessons/candidates/{cid}/review", payload=body)
+    if args.json:
+        _print_json(data)
+        return 0
+    cand = data.get("candidate") or {}
+    ls = data.get("lesson") or {}
+    extra = f" -> 晋升为 `{ls.get('id')}` ({ls.get('tier')})" if ls.get("id") else ""
+    print(f"审核完成: `{cand.get('id', args.candidate_id)}` -> {cand.get('status', args.action)}{extra}")
+    return 0
+
+
+def _cmd_lessons_budget(client: ApiClient, args: argparse.Namespace) -> int:
+    params: Dict[str, str] = {}
+    if getattr(args, "scope", None):
+        params["scope"] = args.scope
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/v2/skill-lessons/budget?{qs}" if qs else "/api/v2/skill-lessons/budget")
+    if args.json:
+        _print_json(data)
+        return 0
+    lim = int(data.get("aggregateTokenLimit") or 20000)
+    used = int(data.get("totalEstimatedTokens") or 0)
+    pct = (used / lim * 100.0) if lim > 0 else 0.0
+    flag = "OVER_BUDGET" if data.get("overBudget") else ("WARN" if data.get("warn") else "OK")
+    print(
+        f"[{flag}] 上下文 Token 预算 (scope={data.get('scope', 'all')}): "
+        f"{used:,} / {lim:,} tokens ({pct:.1f}%) | {_fmt_bytes(data.get('totalBytes'))}"
+    )
+    for item in (data.get("items") or [])[:25]:
+        over = " [OVER]" if item.get("overFileLimit") else ""
+        print(
+            f"  - [{item.get('kind', '-')}] `{item.get('slug') or item.get('title', '-')}`: "
+            f"{_fmt_bytes(item.get('bytes'))} (~{item.get('estimatedTokens', 0)} tok){over}"
+        )
+    return 0
+
+
+def _cmd_mirror_status(client: ApiClient, args: argparse.Namespace) -> int:
+    data = client.request("GET", "/api/v2/mirror/status")
+    if args.json:
+        _print_json(data)
+        return 0
+    print(f"# 边缘镜像状态 @ {client.base_url}")
+    print(
+        f"  节点: {data.get('nodeName', '-')} (`{data.get('nodeId', '-')}`) | "
+        f"模式: {data.get('mode', '-')} | 启用: {data.get('enabled', False)} | "
+        f"运行中: {data.get('running', False)}"
+    )
+    print(
+        f"  远端: {data.get('remoteUrl') or '(未配置)'} | "
+        f"间隔: {data.get('syncIntervalMins', 0)} 分钟 | "
+        f"上次同步: {data.get('lastSyncAt') or '-'} (ok={data.get('lastSyncOk', '-')})"
+    )
+    print(
+        f"  占位提交: {data.get('pendingPlaceholders', 0)} | "
+        f"远端元数据 Stub: {data.get('remoteStubs', 0)} | "
+        f"缓存: {_fmt_bytes(data.get('cacheBytes'))} / {_fmt_bytes(data.get('maxCacheBytes'))} "
+        f"({data.get('cachedBlobs', 0)} blobs, pinned={data.get('pinnedCount', 0)})"
+    )
+    if data.get("lastSyncError"):
+        print(f"  [LAST_ERROR] {data['lastSyncError']}")
+    return 0
+
+
+def _cmd_mirror_config(client: ApiClient, args: argparse.Namespace) -> int:
+    mut_attrs = (
+        "mode",
+        "enabled",
+        "remote_url",
+        "remote_token",
+        "clear_remote_token",
+        "node_name",
+        "interval_mins",
+        "upload_mode",
+        "max_cache_gb",
+        "auto_hydrate",
+        "auto_sync_skills",
+        "sync_thumbnails",
+        "sync_glb_previews",
+        "pin_character",
+        "unpin_character",
+        "pin_asset",
+        "unpin_asset",
+        "pin_branch",
+        "unpin_branch",
+    )
+    has_mutation = any(
+        (getattr(args, a, None) is not None and getattr(args, a, None) is not False and getattr(args, a, None) != [])
+        for a in mut_attrs
+    )
+    current = client.request("GET", "/api/v2/mirror/config")
+    if args.show or not has_mutation:
+        if args.json:
+            _print_json(current)
+            return 0
+        tok_state = current.get("remoteTokenMask") if current.get("remoteTokenSet") else "(未设置)"
+        print(f"# 边缘镜像配置 @ {client.base_url}")
+        print(
+            f"  节点: {current.get('nodeName', '-')} (`{current.get('nodeId', '-')}`) | "
+            f"模式: {current.get('mode', 'standalone')} | 启用: {current.get('enabled', False)}"
+        )
+        print(f"  远端: {current.get('remoteUrl') or '(未配置)'} | Token: {tok_state}")
+        print(
+            f"  周期: {current.get('syncIntervalMins', 0)} min | "
+            f"缓存上限: {_fmt_bytes(current.get('maxCacheBytes'))} | "
+            f"按需拉取: {current.get('autoHydrateOnDemand', False)} | "
+            f"技能同步: {current.get('syncSkills', True)}"
+        )
+        if current.get("pinnedAssetIds"):
+            print(f"  置顶资产: {', '.join(str(x) for x in current['pinnedAssetIds'])}")
+        if current.get("pinnedBranches"):
+            print(f"  置顶分支: {', '.join(str(x) for x in current['pinnedBranches'])}")
+        if current.get("pinnedCharacters"):
+            print(f"  置顶角色: {', '.join(str(x) for x in current['pinnedCharacters'])}")
+        return 0
+
+    body = dict(current) if isinstance(current, dict) else {}
+    # Never echo back masked placeholder as literal token unless caller supplied --remote-token
+    body.pop("remoteTokenSet", None)
+    body.pop("remoteTokenMask", None)
+    body["remoteToken"] = ""
+    if args.mode is not None:
+        body["mode"] = args.mode
+    if args.enabled is not None:
+        body["enabled"] = _parse_bool_arg(args.enabled)
+    if args.remote_url is not None:
+        body["remoteUrl"] = args.remote_url
+    if args.remote_token is not None:
+        body["remoteToken"] = args.remote_token
+    if args.clear_remote_token:
+        body["clearRemoteToken"] = True
+        body["remoteToken"] = ""
+    if args.node_name is not None:
+        body["nodeName"] = args.node_name
+    if args.interval_mins is not None:
+        body["syncIntervalMins"] = int(args.interval_mins)
+    if args.upload_mode is not None:
+        raw_mode = str(args.upload_mode).strip()
+        body["uploadMode"] = "placeholder_first" if raw_mode == "placeholder_then_sync" else raw_mode
+    if args.max_cache_gb is not None:
+        body["maxCacheBytes"] = int(float(args.max_cache_gb) * (1024 ** 3))
+    if args.auto_hydrate is not None:
+        body["autoHydrateOnDemand"] = _parse_bool_arg(args.auto_hydrate)
+    if args.auto_sync_skills is not None:
+        body["syncSkills"] = _parse_bool_arg(args.auto_sync_skills)
+    if args.sync_thumbnails is not None:
+        body["syncThumbnails"] = _parse_bool_arg(args.sync_thumbnails)
+    if args.sync_glb_previews is not None:
+        body["syncGlbPreviews"] = _parse_bool_arg(args.sync_glb_previews)
+
+    pinned_assets = list(body.get("pinnedAssetIds") or [])
+    for a in args.pin_asset or []:
+        if a not in pinned_assets:
+            pinned_assets.append(a)
+    for a in args.unpin_asset or []:
+        pinned_assets = [x for x in pinned_assets if x != a]
+    body["pinnedAssetIds"] = pinned_assets
+
+    pinned_branches = list(body.get("pinnedBranches") or [])
+    for b in args.pin_branch or []:
+        if b not in pinned_branches:
+            pinned_branches.append(b)
+    for b in args.unpin_branch or []:
+        pinned_branches = [x for x in pinned_branches if x != b]
+    body["pinnedBranches"] = pinned_branches
+
+    if args.pin_character or args.unpin_character:
+        pinned_chars = list(body.get("pinnedCharacters") or [])
+        for c in args.pin_character or []:
+            if c not in pinned_chars:
+                pinned_chars.append(c)
+        for c in args.unpin_character or []:
+            pinned_chars = [x for x in pinned_chars if x != c]
+        body["pinnedCharacters"] = pinned_chars
+
+    updated = client.request("PUT", "/api/v2/mirror/config", payload=body)
+    if args.json:
+        _print_json(updated)
+        return 0
+    print(
+        f"镜像配置已更新: node={updated.get('nodeName', body.get('nodeName', '-'))} | "
+        f"mode={updated.get('mode', body.get('mode', '-'))} | "
+        f"interval={updated.get('syncIntervalMins', body.get('syncIntervalMins', 0))}m"
+    )
+    return 0
+
+
+def _cmd_mirror_sync(client: ApiClient, args: argparse.Namespace) -> int:
+    hydrate_pinned = not bool(getattr(args, "no_hydrate_pinned", False))
+    if getattr(args, "hydrate_pinned", False):
+        hydrate_pinned = True
+    body: Dict[str, Any] = {
+        "direction": args.direction,
+        "includeSkills": not bool(getattr(args, "no_skills", False)),
+        "hydratePinned": hydrate_pinned,
+    }
+    data = client.request("POST", "/api/v2/mirror/sync", payload=body)
+    if args.json:
+        _print_json(data)
+        return 0
+    print(f"镜像同步已完成 (direction={body['direction']}): {json.dumps(data, ensure_ascii=False)}")
+    return 0
+
+
+def _cmd_mirror_hydrate(client: ApiClient, args: argparse.Namespace) -> int:
+    cid = urllib.parse.quote(args.commit_id.strip(), safe="")
+    data = client.request("POST", f"/api/v2/mirror/hydrate/{cid}", payload={})
+    if args.json:
+        _print_json(data)
+        return 0
+    print(
+        f"本体拉取完成 (Hydrate): `{data.get('commitId', args.commit_id)}` -> {data.get('syncState', 'complete')} | "
+        f"文件 {data.get('hydratedFiles', 0)} | 下载 {data.get('downloadedBlobs', 0)} blobs / "
+        f"{data.get('downloadedChunks', 0)} chunks ({_fmt_bytes(data.get('downloadedBytes'))})"
+    )
+    return 0
+
+
+def _cmd_mirror_evict(client: ApiClient, args: argparse.Namespace) -> int:
+    body: Dict[str, Any] = {"dryRun": bool(args.dry_run)}
+    if args.target_gb is not None:
+        body["targetBytes"] = int(float(args.target_gb) * (1024 ** 3))
+    data = client.request("POST", "/api/v2/mirror/evict", payload=body)
+    if args.json:
+        _print_json(data)
+        return 0
+    tag = "[DRY-RUN] " if data.get("dryRun") else ""
+    print(
+        f"{tag}LRU 缓存回收: 释放 {_fmt_bytes(data.get('freedBytes'))} | "
+        f"清理 {data.get('evictedBlobs', 0)} blobs / {data.get('evictedChunks', 0)} chunks | "
+        f"降级 Stub 提交 {data.get('demotedCommits', 0)} | "
+        f"剩余缓存 {_fmt_bytes(data.get('remainingCacheBytes'))}"
+    )
+    return 0
+
+
+def _cmd_placeholders_list(client: ApiClient, args: argparse.Namespace) -> int:
+    data = client.request("GET", "/api/v2/sync/placeholders")
+    if args.json:
+        _print_json(data)
+        return 0
+    items = (data or {}).get("placeholders") or []
+    print(f"# 活动占位提交 ({len(items)}) @ {client.base_url}")
+    if not items:
+        print("  (当前无待上传/上传中占位提交)")
+        return 0
+    for p in items:
+        print(
+            f"  - `{p.get('commitId', '-')}` [{p.get('syncState', '-')}] "
+            f"{p.get('characterName', '-')}/{p.get('variantName', '-')} "
+            f"({p.get('branchName', 'main')} {p.get('versionLabel', '-')}) | "
+            f"文件 {p.get('uploadedFiles', 0)}/{p.get('totalFiles', 0)} | "
+            f"{_fmt_bytes(p.get('uploadedBytes'))}/{_fmt_bytes(p.get('totalBytes'))} | "
+            f"来源 {p.get('originNodeName') or p.get('originNodeId') or '-'}"
+        )
+    return 0
+
+
+def _cmd_placeholders_cancel(client: ApiClient, args: argparse.Namespace) -> int:
+    cid = urllib.parse.quote(args.commit_id.strip(), safe="")
+    data = client.request("DELETE", f"/api/v2/sync/placeholder/{cid}")
+    if args.json:
+        _print_json(data)
+        return 0
+    restored = f" | 恢复头指针 -> `{data['restoredHeadId']}`" if data.get("restoredHeadId") else ""
+    print(f"已取消占位提交: `{data.get('commitId', args.commit_id)}`{restored}")
+    return 0
+
+
 def _add_common_flags(p: argparse.ArgumentParser, suppress_defaults: bool = False) -> None:
     d_url = argparse.SUPPRESS if suppress_defaults else None
     d_bool = argparse.SUPPRESS if suppress_defaults else False
@@ -3504,6 +5094,160 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_map.add_argument("path", help="待转换的 NAS 路径或 Windows 路径")
     p_map.set_defaults(func=_cmd_map_path)
+
+    # skills (SQL Skill Hub multi-client sync)
+    p_sk = sub.add_parser("skills", parents=[sub_common], help="SQL 技能库与多客户端本地同步（list/search/show/push/pull/diff）")
+    sk_sub = p_sk.add_subparsers(dest="skills_action", required=True)
+
+    p_sk_ls = sk_sub.add_parser("list", parents=[sub_common], help="列出服务端技能库")
+    p_sk_ls.add_argument("--scope", default=None, help="按 scope 筛选")
+    p_sk_ls.add_argument("--q", default=None, help="可选关键词筛选")
+    p_sk_ls.add_argument("--include-deleted", "--deleted", dest="include_deleted", action="store_true", help="包含软删除技能")
+    p_sk_ls.set_defaults(func=_cmd_skills_list)
+
+    p_sk_sr = sk_sub.add_parser("search", parents=[sub_common], help="混合检索服务端技能库（FTS5 + CJK LIKE）")
+    p_sk_sr.add_argument("query", help="检索关键词")
+    p_sk_sr.add_argument("--scope", default=None, help="按 scope 筛选")
+    p_sk_sr.set_defaults(func=_cmd_skills_search)
+
+    p_sk_sh = sk_sub.add_parser("show", parents=[sub_common], help="查看技能详情、修订历史或读取单个伴随文件")
+    p_sk_sh.add_argument("slug", help="技能 slug")
+    p_sk_sh.add_argument("--file", default=None, help="读取指定相对路径文件（如 scripts/run.py）")
+    p_sk_sh.set_defaults(func=_cmd_skills_show)
+
+    p_sk_diff = sk_sub.add_parser("diff", parents=[sub_common], help="无损查看本地与远端三方同步状态")
+    p_sk_diff.add_argument("--target", choices=tuple(SKILL_CLIENT_TARGETS.keys()), default=None, help="客户端适配器目录")
+    p_sk_diff.add_argument("--dir", default=None, help="技能目录或项目根目录")
+    p_sk_diff.add_argument("--scope", default=None, help="可选按 scope 过滤远端 manifest")
+    p_sk_diff.add_argument("--slug", default=None, help="可选仅查看单个技能")
+    p_sk_diff.set_defaults(func=_cmd_skills_diff)
+
+    p_sk_push = sk_sub.add_parser("push", parents=[sub_common], help="扫描本地技能并增量推送至 SQL 技能库")
+    p_sk_push.add_argument("--target", choices=tuple(SKILL_CLIENT_TARGETS.keys()), default=None, help="源客户端适配器目录")
+    p_sk_push.add_argument("--dir", default=None, help="本地技能根目录（默认 ./.agents/skills 或 f:\\blender\\.agents\\skills）")
+    p_sk_push.add_argument("--slug", default=None, help="仅推送指定 slug")
+    p_sk_push.add_argument("--scope", default="blender-workspace", help="目标 scope（默认 blender-workspace）")
+    p_sk_push.add_argument("--changelog", default="", help="本次修订说明")
+    p_sk_push.add_argument("--source-node", dest="source_node", default=None, help="来源节点名称")
+    p_sk_push.add_argument("--include-agents-md", dest="include_agents_md", action="store_true", help="同时同步上级 AGENTS.md 为 workspace-agents-md")
+    p_sk_push.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅预演不实际写入远端")
+    p_sk_push.add_argument("--force", action="store_true", help="忽略三方冲突与未变更跳过，强制推送")
+    p_sk_push.set_defaults(func=_cmd_skills_push)
+
+    p_sk_pull = sk_sub.add_parser("pull", parents=[sub_common], help="从 SQL 技能库安全拉取至多客户端目录")
+    p_sk_pull.add_argument("--target", choices=tuple(SKILL_CLIENT_TARGETS.keys()), default=None, help="目标客户端：antigravity/claude/codex/cursor/custom")
+    p_sk_pull.add_argument("--dir", default=None, help="目标项目根目录或 custom 目标目录")
+    p_sk_pull.add_argument("--slug", default=None, help="仅拉取指定 slug")
+    p_sk_pull.add_argument("--scope", default=None, help="可选按 scope 筛选远端技能")
+    p_sk_pull.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅预演不落盘")
+    p_sk_pull.add_argument("--force", action="store_true", help="冲突/本地改动时先自动备份再强制覆盖")
+    p_sk_pull.set_defaults(func=_cmd_skills_pull)
+
+    # lessons (auto-skill compatible Lesson Hub)
+    p_ls = sub.add_parser("lessons", parents=[sub_common], help="跨设备经验库（search/record/candidates/review/budget）")
+    ls_sub = p_ls.add_subparsers(dest="lessons_action", required=True)
+
+    p_ls_sr = ls_sub.add_parser("search", parents=[sub_common], help="混合检索历史经验")
+    p_ls_sr.add_argument("query", help="检索关键词")
+    p_ls_sr.add_argument("--scope", default=None, help="按 scope 筛选")
+    p_ls_sr.add_argument("--tier", choices=("memory", "rule", "skill"), default=None, help="按层级筛选")
+    p_ls_sr.add_argument("--status", choices=("active", "archived", "superseded"), default=None, help="按状态筛选")
+    p_ls_sr.add_argument("--no-global", dest="no_global", action="store_true", help="不包含 global 作用域")
+    p_ls_sr.add_argument("--limit", type=int, default=10, help="最多返回条数（默认 10）")
+    p_ls_sr.set_defaults(func=_cmd_lessons_search)
+
+    p_ls_rec = ls_sub.add_parser("record", parents=[sub_common], help="记录经验（memory 直写；rule/skill 进候选队列）")
+    p_ls_rec.add_argument("--title", required=True, help="经验标题")
+    p_ls_rec.add_argument("--problem", required=True, help="问题现象")
+    p_ls_rec.add_argument("--solution", required=True, help="解决方案")
+    p_ls_rec.add_argument("--tier", choices=("memory", "rule", "skill"), default="memory", help="层级（默认 memory）")
+    p_ls_rec.add_argument("--scope", default="global", help="作用域（默认 global）")
+    p_ls_rec.add_argument("--tags", default=None, help="逗号分隔标签")
+    p_ls_rec.add_argument("--error-sig", "--error-signature", dest="error_sig", default=None, help="报错特征签名")
+    p_ls_rec.add_argument("--signal-type", dest="signal_type", default=None, help="可选信号类型")
+    p_ls_rec.add_argument("--confidence", type=float, default=None, help="可选置信度 0..1")
+    p_ls_rec.add_argument("--source-node", dest="source_node", default=None, help="可选来源节点")
+    p_ls_rec.set_defaults(func=_cmd_lessons_record)
+
+    p_ls_cand = ls_sub.add_parser("candidates", parents=[sub_common], help="查看待审核 rule/skill 候选")
+    p_ls_cand.add_argument("--scope", default=None, help="按 scope 筛选")
+    p_ls_cand.add_argument("--status", default="pending", help="状态筛选（默认 pending）")
+    p_ls_cand.set_defaults(func=_cmd_lessons_candidates)
+
+    p_ls_rev = ls_sub.add_parser("review", parents=[sub_common], help="审批或驳回候选经验")
+    p_ls_rev.add_argument("candidate_id", help="候选经验 ID")
+    p_ls_rev.add_argument("--action", choices=("approve", "reject"), required=True, help="审批动作")
+    p_ls_rev.add_argument("--tier", "--target-tier", dest="target_tier", choices=("memory", "rule", "skill"), default=None, help="可选覆盖晋升层级")
+    p_ls_rev.add_argument("--note", default=None, help="审核备注")
+    p_ls_rev.add_argument("--actor-node", dest="actor_node", default=None, help="操作节点")
+    p_ls_rev.set_defaults(func=_cmd_lessons_review)
+
+    p_ls_bud = ls_sub.add_parser("budget", parents=[sub_common], help="检查 CJK 感知上下文 Token 预算")
+    p_ls_bud.add_argument("--scope", default=None, help="按 scope 统计")
+    p_ls_bud.set_defaults(func=_cmd_lessons_budget)
+
+    # mirror (Edge NAS Mirror Cache)
+    p_mr = sub.add_parser("mirror", parents=[sub_common], help="多地边缘镜像与 LRU 缓存管理（status/config/sync/hydrate/evict）")
+    mr_sub = p_mr.add_subparsers(dest="mirror_action", required=True)
+
+    p_mr_st = mr_sub.add_parser("status", parents=[sub_common], help="查看边缘镜像同步与缓存状态")
+    p_mr_st.set_defaults(func=_cmd_mirror_status)
+
+    p_mr_cf = mr_sub.add_parser("config", parents=[sub_common], help="查看或更新边缘镜像配置")
+    p_mr_cf.add_argument("--show", action="store_true", help="仅显示当前配置")
+    p_mr_cf.add_argument("--mode", choices=("standalone", "primary", "edge_mirror"), default=None, help="节点模式")
+    p_mr_cf.add_argument("--enabled", default=None, help="启用定时同步（true/false）")
+    p_mr_cf.add_argument("--remote-url", dest="remote_url", default=None, help="主仓库 URL")
+    p_mr_cf.add_argument("--remote-token", dest="remote_token", default=None, help="远端访问令牌（省略则保留现有）")
+    p_mr_cf.add_argument("--clear-remote-token", dest="clear_remote_token", action="store_true", help="清空已保存令牌")
+    p_mr_cf.add_argument("--node-name", dest="node_name", default=None, help="当前节点名称")
+    p_mr_cf.add_argument("--interval-mins", dest="interval_mins", type=int, default=None, help="自动同步间隔分钟（0 禁用）")
+    p_mr_cf.add_argument(
+        "--upload-mode",
+        dest="upload_mode",
+        choices=("placeholder_first", "placeholder_then_sync", "direct"),
+        default=None,
+        help="上传模式（placeholder_first；兼容旧别名 placeholder_then_sync）",
+    )
+    p_mr_cf.add_argument("--max-cache-gb", dest="max_cache_gb", type=float, default=None, help="最大缓存空间（GB）")
+    p_mr_cf.add_argument("--auto-hydrate", dest="auto_hydrate", default=None, help="访问远端 Stub 时按需自动拉取（true/false/on/off）")
+    p_mr_cf.add_argument("--auto-sync-skills", dest="auto_sync_skills", default=None, help="随镜像自动同步技能库（true/false）")
+    p_mr_cf.add_argument("--sync-thumbnails", dest="sync_thumbnails", default=None, help="同步缩略图（true/false）")
+    p_mr_cf.add_argument("--sync-glb-previews", dest="sync_glb_previews", default=None, help="同步 GLB 3D 预览侧车（true/false）")
+    p_mr_cf.add_argument("--pin-character", dest="pin_character", action="append", default=None, help="置顶角色（可重复）")
+    p_mr_cf.add_argument("--unpin-character", dest="unpin_character", action="append", default=None, help="取消置顶角色（可重复）")
+    p_mr_cf.add_argument("--pin-asset", dest="pin_asset", action="append", default=None, help="置顶资产 ID（可重复）")
+    p_mr_cf.add_argument("--unpin-asset", dest="unpin_asset", action="append", default=None, help="取消置顶资产 ID（可重复）")
+    p_mr_cf.add_argument("--pin-branch", dest="pin_branch", action="append", default=None, help="置顶分支 assetId:branchName（可重复）")
+    p_mr_cf.add_argument("--unpin-branch", dest="unpin_branch", action="append", default=None, help="取消置顶分支（可重复）")
+    p_mr_cf.set_defaults(func=_cmd_mirror_config)
+
+    p_mr_sy = mr_sub.add_parser("sync", parents=[sub_common], help="立即触发一次镜像增量同步")
+    p_mr_sy.add_argument("--direction", choices=("both", "push", "pull"), default="both", help="同步方向（默认 both）")
+    p_mr_sy.add_argument("--no-skills", dest="no_skills", action="store_true", help="跳过技能库双向同步")
+    p_mr_sy.add_argument("--no-hydrate-pinned", dest="no_hydrate_pinned", action="store_true", help="跳过置顶资产自动拉取")
+    p_mr_sy.add_argument("--hydrate-pinned", dest="hydrate_pinned", action="store_true", help="显式开启置顶资产自动拉取")
+    p_mr_sy.set_defaults(func=_cmd_mirror_sync)
+
+    p_mr_hy = mr_sub.add_parser("hydrate", parents=[sub_common], help="从主仓库按需拉取 remote_stub 提交本体")
+    p_mr_hy.add_argument("commit_id", help="提交 ID")
+    p_mr_hy.set_defaults(func=_cmd_mirror_hydrate)
+
+    p_mr_ev = mr_sub.add_parser("evict", parents=[sub_common], help="按 LRU 策略回收未置顶缓存")
+    p_mr_ev.add_argument("--target-gb", dest="target_gb", type=float, default=None, help="目标缓存上限（GB）")
+    p_mr_ev.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅预览回收计划不实际删除")
+    p_mr_ev.set_defaults(func=_cmd_mirror_evict)
+
+    # placeholders (placeholder/uploading commits)
+    p_ph = sub.add_parser("placeholders", parents=[sub_common], help="管理待上传/上传中占位提交（list/cancel）")
+    ph_sub = p_ph.add_subparsers(dest="placeholders_action", required=True)
+
+    p_ph_ls = ph_sub.add_parser("list", parents=[sub_common], help="列出活动占位提交")
+    p_ph_ls.set_defaults(func=_cmd_placeholders_list)
+
+    p_ph_cn = ph_sub.add_parser("cancel", parents=[sub_common], help="取消未完成占位提交并回滚头指针")
+    p_ph_cn.add_argument("commit_id", help="占位提交 ID")
+    p_ph_cn.set_defaults(func=_cmd_placeholders_cancel)
 
     return parser
 

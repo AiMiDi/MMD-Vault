@@ -1,0 +1,2410 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Clock,
+  CloudCog,
+  Copy,
+  Database,
+  FileCode2,
+  FileText,
+  FolderOpen,
+  HardDrive,
+  History,
+  Link2,
+  Loader2,
+  Pin,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { collabApi, getCollabBaseOrigin, normalizeMirrorUploadMode } from '../api/collabApi';
+import { ApiHttpError, getActiveAuthToken } from '../api/vaultApi';
+import type {
+  EdgeMirrorConfig,
+  EdgeMirrorMode,
+  EdgeMirrorStatus,
+  McpToolDescriptor,
+  MirrorEvictResult,
+  MirrorPinTarget,
+  MirrorSyncMode,
+  MirrorUploadMode,
+  PlaceholderCommitSummary,
+  SkillBudgetSummary,
+  SkillCliTarget,
+  SkillDetail,
+  SkillLesson,
+  SkillLessonCandidate,
+  SkillLessonTier,
+  SkillSummary,
+  SkillSyncTarget,
+} from '../types/collab';
+import { copyTextToClipboard } from '../utils/aiRef';
+import { formatBytes, formatRelativeTime, shortHash } from '../utils/format';
+
+export type CollabSubTab = 'skills' | 'lessons' | 'mcp' | 'mirror';
+
+export interface SkillsCollabViewProps {
+  initialTab?: CollabSubTab;
+  onNotify?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
+}
+
+const DEFAULT_CLI_TARGETS: Array<{ key: SkillCliTarget; label: string; dir: string }> = [
+  { key: 'antigravity', label: 'Antigravity', dir: '.agents/skills' },
+  { key: 'claude', label: 'Claude', dir: '.claude/skills' },
+  { key: 'codex', label: 'Codex', dir: '.codex/skills' },
+  { key: 'cursor', label: 'Cursor', dir: '.cursor/skills' },
+  { key: 'custom', label: '自定义目录', dir: './my-skills' },
+];
+
+const SYNC_INTERVAL_OPTIONS = [5, 15, 30, 60] as const;
+
+const FROZEN_MCP_TOOLS: McpToolDescriptor[] = [
+  { name: 'skills_list', description: '搜索并列出 NAS SQLite 中的技能（支持 FTS5 + 中文混合检索）' },
+  { name: 'skills_get', description: '获取指定技能的 SKILL.md 正文、文件列表与修订历史' },
+  { name: 'skills_read_file', description: '读取技能包内指定相对路径文件（references/、scripts/ 等）' },
+  { name: 'skills_upsert', description: '新增或更新技能并生成新修订版本（支持乐观并发检查）' },
+  { name: 'skills_manifest', description: '获取技能包内容哈希与文件清单，用于多端增量同步' },
+  { name: 'search_lessons', description: '按问题/报错签名混合检索历史经验（自动递增 hitCount）' },
+  { name: 'record_lesson', description: '记录经验：memory 直入库，rule/skill 自动进入待审核候选队列' },
+  { name: 'list_lesson_candidates', description: '列出待审核或已处理的经验候选条目' },
+  { name: 'review_lesson_candidate', description: '批准或忽略经验候选（可指定目标层级）' },
+  { name: 'list_repo_rules_budget', description: '统计技能与规则的字节数与 CJK 感知 Token 预算' },
+  { name: 'vault_health', description: '查询模型仓库服务健康度与运行模式' },
+  { name: 'vault_list_assets', description: '列出角色/皮肤/服装资产清单' },
+  { name: 'vault_get_asset_graph', description: '获取资产分支 DAG 与提交同步状态' },
+  { name: 'vault_get_commit_manifest', description: '获取提交文件清单与 BLAKE3 校验信息' },
+  { name: 'vault_resolve_ref', description: '解析 mv://... AI 引用到具体资产/版本/文件' },
+  { name: 'vault_search_parts', description: '按槽位/关键词检索已索引的模型部件' },
+  { name: 'vault_list_references', description: '检索角色设定图与三视图参考库' },
+  { name: 'vault_list_placeholders', description: '查看正在上传中的占位快照队列' },
+  { name: 'mirror_status', description: '查看多地边缘镜像节点状态与缓存占用' },
+  { name: 'mirror_trigger_sync', description: '手动触发双向元数据/技能/固定资产同步' },
+];
+
+function errMessage(err: unknown): string {
+  if (err instanceof ApiHttpError) return err.message;
+  if (err instanceof Error) return err.message;
+  return '操作失败，请稍后重试';
+}
+
+function tierBadge(tier: SkillLessonTier) {
+  if (tier === 'rule') {
+    return {
+      label: 'Rule 规则',
+      cls: 'bg-amber-500/15 border-amber-400/40 text-amber-200',
+    };
+  }
+  if (tier === 'skill') {
+    return {
+      label: 'Skill 技能',
+      cls: 'bg-violet-500/15 border-violet-400/40 text-violet-200',
+    };
+  }
+  return {
+    label: 'Memory 记忆',
+    cls: 'bg-sky-500/15 border-sky-400/40 text-sky-200',
+  };
+}
+
+function matchTypeBadge(matchType?: string) {
+  if (!matchType) return null;
+  const label =
+    matchType === 'fts+like' ? 'FTS+CJK' : matchType === 'like' ? 'CJK 模糊' : 'FTS5';
+  return (
+    <span className="px-1.5 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/30 text-emerald-300 text-[9.5px] font-mono-num">
+      {label}
+    </span>
+  );
+}
+
+function parsePinTargets(config: EdgeMirrorConfig): MirrorPinTarget[] {
+  if (Array.isArray(config.pinnedTargets) && config.pinnedTargets.length > 0) {
+    return config.pinnedTargets;
+  }
+  const items: MirrorPinTarget[] = [];
+  for (const id of config.pinnedAssetIds ?? []) {
+    if (id.trim()) items.push({ assetId: id.trim() });
+  }
+  for (const entry of config.pinnedBranches ?? []) {
+    const idx = entry.indexOf(':');
+    if (idx > 0) {
+      items.push({
+        assetId: entry.slice(0, idx).trim(),
+        branchName: entry.slice(idx + 1).trim(),
+      });
+    } else if (entry.trim()) {
+      items.push({ assetId: entry.trim() });
+    }
+  }
+  return items;
+}
+
+function defaultMirrorConfig(): EdgeMirrorConfig {
+  return {
+    nodeId: '',
+    nodeName: 'local-workstation',
+    mode: 'standalone',
+    enabled: false,
+    remoteUrl: '',
+    remoteToken: '',
+    remoteTokenSet: false,
+    remoteTokenMask: '',
+    syncIntervalMins: 15,
+    maxCacheBytes: 20 * 1024 * 1024 * 1024,
+    autoHydrateOnDemand: true,
+    syncSkills: true,
+    syncThumbnails: true,
+    syncGlbPreviews: true,
+    pinnedAssetIds: [],
+    pinnedBranches: [],
+    uploadMode: 'placeholder_first',
+    syncMode: 'manual',
+    skillSyncTargets: DEFAULT_CLI_TARGETS.slice(0, 4).map((t) => ({
+      client: t.key,
+      dir: t.dir,
+      enabled: t.key === 'antigravity',
+    })),
+    pinnedTargets: [],
+  };
+}
+
+function CopyButton({
+  text,
+  label = '复制',
+  onCopied,
+  testId,
+}: {
+  text: string;
+  label?: string;
+  onCopied?: () => void;
+  testId?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopied(true);
+      onCopied?.();
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={() => void handleCopy()}
+      className="h-6 px-2 rounded-md bg-[#1A2232] hover:bg-[#243047] border border-[#2F3D57] text-[10.5px] font-medium text-[#C8D8F5] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+    >
+      {copied ? (
+        <>
+          <Check className="w-3 h-3 text-emerald-400" />
+          <span className="text-emerald-300">已复制</span>
+        </>
+      ) : (
+        <>
+          <Copy className="w-3 h-3" />
+          <span>{label}</span>
+        </>
+      )}
+    </button>
+  );
+}
+
+export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsCollabViewProps) {
+  const [subTab, setSubTab] = useState<CollabSubTab>(initialTab);
+
+  // ---------- Tab 1: Skill Hub ----------
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillsError, setSkillsError] = useState<string | null>(null);
+  const [skillQuery, setSkillQuery] = useState('');
+  const [skillScope, setSkillScope] = useState('');
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<SkillDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [activeFilePath, setActiveFilePath] = useState<string>('SKILL.md');
+  const [activeFileContent, setActiveFileContent] = useState<string>('');
+  const [fileLoading, setFileLoading] = useState(false);
+  const [cliTarget, setCliTarget] = useState<SkillCliTarget>('antigravity');
+  const [customCliDir, setCustomCliDir] = useState('./my-skills');
+
+  const [editorMode, setEditorMode] = useState<'none' | 'create' | 'edit'>('none');
+  const [editSlug, setEditSlug] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editScope, setEditScope] = useState('global');
+  const [editChangelog, setEditChangelog] = useState('');
+  const [editSkillMd, setEditSkillMd] = useState('');
+  const [savingSkill, setSavingSkill] = useState(false);
+
+  // ---------- Tab 2: Lessons (Auto-Skill) ----------
+  const [lessons, setLessons] = useState<SkillLesson[]>([]);
+  const [candidates, setCandidates] = useState<SkillLessonCandidate[]>([]);
+  const [budget, setBudget] = useState<SkillBudgetSummary | null>(null);
+  const [lessonsLoading, setLessonsLoading] = useState(false);
+  const [lessonsError, setLessonsError] = useState<string | null>(null);
+  const [lessonQuery, setLessonQuery] = useState('');
+  const [lessonTierFilter, setLessonTierFilter] = useState<SkillLessonTier | ''>('');
+  const [showBudgetDetails, setShowBudgetDetails] = useState(false);
+
+  const [recTitle, setRecTitle] = useState('');
+  const [recProblem, setRecProblem] = useState('');
+  const [recSolution, setRecSolution] = useState('');
+  const [recErrorSig, setRecErrorSig] = useState('');
+  const [recTags, setRecTags] = useState('');
+  const [recScope, setRecScope] = useState('global');
+  const [recTier, setRecTier] = useState<SkillLessonTier>('memory');
+  const [recordingLesson, setRecordingLesson] = useState(false);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+
+  // ---------- Tab 3: URL MCP ----------
+  const [mcpTokenPreview, setMcpTokenPreview] = useState(() => getActiveAuthToken() || '');
+  const [mcpProbing, setMcpProbing] = useState(false);
+  const [mcpProbeError, setMcpProbeError] = useState<string | null>(null);
+  const [mcpLiveTools, setMcpLiveTools] = useState<McpToolDescriptor[] | null>(null);
+  const [mcpSessionId, setMcpSessionId] = useState<string | null>(null);
+
+  // ---------- Tab 4: Multi-site Mirror & Placeholders ----------
+  const [mirrorConfig, setMirrorConfig] = useState<EdgeMirrorConfig>(defaultMirrorConfig);
+  const [mirrorStatus, setMirrorStatus] = useState<EdgeMirrorStatus | null>(null);
+  const [placeholders, setPlaceholders] = useState<PlaceholderCommitSummary[]>([]);
+  const [mirrorLoading, setMirrorLoading] = useState(false);
+  const [mirrorError, setMirrorError] = useState<string | null>(null);
+  const [savingMirror, setSavingMirror] = useState(false);
+  const [syncingMirror, setSyncingMirror] = useState(false);
+  const [evictingMirror, setEvictingMirror] = useState(false);
+  const [lastEvictResult, setLastEvictResult] = useState<MirrorEvictResult | null>(null);
+  const [cancelingCommitId, setCancelingCommitId] = useState<string | null>(null);
+  const [tokenInput, setTokenInput] = useState('');
+  const [clearToken, setClearToken] = useState(false);
+  const [uploadMode, setUploadMode] = useState<MirrorUploadMode>('placeholder_first');
+  const [syncMode, setSyncMode] = useState<MirrorSyncMode>('manual');
+  const [maxCacheGb, setMaxCacheGb] = useState('20');
+  const [pinTargets, setPinTargets] = useState<MirrorPinTarget[]>([]);
+  const [newPinAssetId, setNewPinAssetId] = useState('');
+  const [newPinBranch, setNewPinBranch] = useState('');
+  const [skillSyncTargets, setSkillSyncTargets] = useState<SkillSyncTarget[]>(
+    DEFAULT_CLI_TARGETS.slice(0, 4).map((t) => ({
+      client: t.key,
+      dir: t.dir,
+      enabled: t.key === 'antigravity',
+    })),
+  );
+
+  const notify = useCallback(
+    (kind: 'success' | 'error' | 'info', title: string, detail?: string) => {
+      onNotify?.(kind, title, detail);
+    },
+    [onNotify],
+  );
+
+  // ---------- Skill Hub Loaders ----------
+  const loadSkills = useCallback(async (q = skillQuery, scope = skillScope) => {
+    setSkillsLoading(true);
+    setSkillsError(null);
+    try {
+      const res = await collabApi.listSkills({ q, scope: scope || undefined });
+      setSkills(res.skills);
+      setSelectedSlug((prev) => {
+        if (prev && res.skills.some((s) => s.slug === prev)) return prev;
+        return res.skills[0]?.slug ?? null;
+      });
+    } catch (err) {
+      setSkillsError(errMessage(err));
+    } finally {
+      setSkillsLoading(false);
+    }
+  }, [skillQuery, skillScope]);
+
+  const loadSkillDetail = useCallback(async (slug: string) => {
+    setDetailLoading(true);
+    try {
+      const detail = await collabApi.getSkill(slug);
+      setSelectedDetail(detail);
+      setActiveFilePath('SKILL.md');
+      setActiveFileContent(detail.skillMd);
+    } catch (err) {
+      notify('error', `加载技能 ${slug} 失败`, errMessage(err));
+    } finally {
+      setDetailLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (subTab === 'skills') {
+      void loadSkills();
+    }
+  }, [subTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (subTab === 'skills' && selectedSlug && editorMode === 'none') {
+      void loadSkillDetail(selectedSlug);
+    }
+  }, [subTab, selectedSlug, editorMode, loadSkillDetail]);
+
+  const handleOpenSkillFile = async (relPath: string) => {
+    if (!selectedDetail) return;
+    setActiveFilePath(relPath);
+    if (relPath === 'SKILL.md') {
+      setActiveFileContent(selectedDetail.skillMd);
+      return;
+    }
+    setFileLoading(true);
+    try {
+      const res = await collabApi.readSkillFile(selectedDetail.skill.slug, relPath);
+      setActiveFileContent(res.content);
+    } catch (err) {
+      setActiveFileContent(`// 无法读取文件：${errMessage(err)}`);
+    } finally {
+      setFileLoading(false);
+    }
+  };
+
+  const handleStartCreateSkill = () => {
+    setEditorMode('create');
+    setEditSlug('');
+    setEditName('');
+    setEditDescription('');
+    setEditScope('global');
+    setEditChangelog('初始版本');
+    setEditSkillMd('---\nname: 新技能\ndescription: 简要描述适用场景\ntags: []\n---\n\n# 技能说明\n\n在此编写工作流程与约束。\n');
+  };
+
+  const handleStartEditSkill = () => {
+    if (!selectedDetail) return;
+    setEditorMode('edit');
+    setEditSlug(selectedDetail.skill.slug);
+    setEditName(selectedDetail.skill.name);
+    setEditDescription(selectedDetail.skill.description);
+    setEditScope(selectedDetail.skill.scope);
+    setEditChangelog('');
+    setEditSkillMd(selectedDetail.skillMd);
+  };
+
+  const handleSaveSkill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const slug = editSlug.trim().toLowerCase();
+    if (!slug) {
+      notify('error', '请填写技能 slug（小写字母、数字和连字符）');
+      return;
+    }
+    setSavingSkill(true);
+    try {
+      const saved = await collabApi.upsertSkill(slug, {
+        scope: editScope.trim() || 'global',
+        name: editName.trim() || undefined,
+        description: editDescription.trim() || undefined,
+        changelog: editChangelog.trim() || (editorMode === 'create' ? '创建技能' : '更新 SKILL.md'),
+        expectedRevisionNo:
+          editorMode === 'edit' && selectedDetail
+            ? selectedDetail.skill.currentRevisionNo
+            : undefined,
+        skillMd: editSkillMd,
+      });
+      setEditorMode('none');
+      setSelectedSlug(saved.skill.slug);
+      setSelectedDetail(saved);
+      setActiveFilePath('SKILL.md');
+      setActiveFileContent(saved.skillMd);
+      notify('success', `技能 ${saved.skill.slug} 已保存`, `修订 r${saved.skill.currentRevisionNo}`);
+      await loadSkills();
+    } catch (err) {
+      notify('error', '保存技能失败', errMessage(err));
+    } finally {
+      setSavingSkill(false);
+    }
+  };
+
+  const handleDeleteSkill = async (slug: string) => {
+    try {
+      await collabApi.deleteSkill(slug);
+      notify('success', `已软删除技能 ${slug}`);
+      setSelectedDetail(null);
+      setSelectedSlug(null);
+      await loadSkills();
+    } catch (err) {
+      notify('error', '删除技能失败', errMessage(err));
+    }
+  };
+
+  // ---------- Lessons Loaders ----------
+  const loadLessonsTab = useCallback(async (q = lessonQuery, tier = lessonTierFilter) => {
+    setLessonsLoading(true);
+    setLessonsError(null);
+    try {
+      const [lessonRes, candRes, budgetRes] = await Promise.all([
+        collabApi.searchLessons({ q, tier }),
+        collabApi.listLessonCandidates({ status: 'pending' }),
+        collabApi.getSkillBudget(),
+      ]);
+      setLessons(lessonRes.lessons);
+      setCandidates(candRes.candidates);
+      setBudget(budgetRes);
+    } catch (err) {
+      setLessonsError(errMessage(err));
+    } finally {
+      setLessonsLoading(false);
+    }
+  }, [lessonQuery, lessonTierFilter]);
+
+  useEffect(() => {
+    if (subTab === 'lessons') {
+      void loadLessonsTab();
+    }
+  }, [subTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleRecordLesson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!recTitle.trim() || !recProblem.trim() || !recSolution.trim()) {
+      notify('error', '请填写标题、问题描述和解决方案');
+      return;
+    }
+    setRecordingLesson(true);
+    try {
+      const tags = recTags
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await collabApi.recordLesson({
+        title: recTitle.trim(),
+        problem: recProblem.trim(),
+        solution: recSolution.trim(),
+        errorSignature: recErrorSig.trim() || undefined,
+        tags: tags.length > 0 ? tags : undefined,
+        scope: recScope.trim() || 'global',
+        tier: recTier,
+      });
+      setRecTitle('');
+      setRecProblem('');
+      setRecSolution('');
+      setRecErrorSig('');
+      setRecTags('');
+      if (res.writtenDirectly) {
+        notify('success', '经验已写入 memory 知识库');
+      } else {
+        notify('info', '已提交至待审核候选队列', 'rule / skill 层级需人工批准后入库');
+      }
+      await loadLessonsTab();
+    } catch (err) {
+      notify('error', '记录经验失败', errMessage(err));
+    } finally {
+      setRecordingLesson(false);
+    }
+  };
+
+  const handleReviewCandidate = async (
+    candidate: SkillLessonCandidate,
+    action: 'approve' | 'reject',
+    targetTier?: SkillLessonTier,
+  ) => {
+    setReviewingId(candidate.id);
+    try {
+      await collabApi.reviewLessonCandidate(candidate.id, {
+        action,
+        targetTier: action === 'approve' ? targetTier ?? candidate.recommendedTier : undefined,
+      });
+      notify(
+        'success',
+        action === 'approve' ? `已批准入库：${candidate.title}` : `已忽略候选：${candidate.title}`,
+      );
+      await loadLessonsTab();
+    } catch (err) {
+      notify('error', '审核操作失败', errMessage(err));
+    } finally {
+      setReviewingId(null);
+    }
+  };
+
+  // ---------- MCP Live Probe ----------
+  const mcpEndpoint = `${getCollabBaseOrigin()}/mcp`;
+  const mcpApiAlias = `${getCollabBaseOrigin()}/api/mcp`;
+  const tokenDisplay = mcpTokenPreview.trim() || '<YOUR_VAULT_TOKEN>';
+  const mcpToolsToShow = mcpLiveTools ?? FROZEN_MCP_TOOLS;
+
+  const mcpConfigs = useMemo(() => {
+    const authHeader = `Bearer ${tokenDisplay}`;
+    const antigravityJson = JSON.stringify(
+      {
+        mcpServers: {
+          'model-vault': {
+            url: mcpEndpoint,
+            headers: {
+              Authorization: authHeader,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+    const claudeDesktopJson = JSON.stringify(
+      {
+        mcpServers: {
+          'model-vault': {
+            type: 'http',
+            url: mcpEndpoint,
+            headers: {
+              Authorization: authHeader,
+              'X-Vault-Token': tokenDisplay,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+    const claudeCli = `claude mcp add --transport http model-vault "${mcpEndpoint}" --header "Authorization: ${authHeader}"`;
+    const cursorJson = JSON.stringify(
+      {
+        mcpServers: {
+          'model-vault': {
+            url: mcpEndpoint,
+            headers: {
+              Authorization: authHeader,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+    const codexToml = `[mcp_servers.model_vault]\nurl = "${mcpEndpoint}"\nbearer_token_env_var = "MODEL_VAULT_API_TOKEN"`;
+    const genericCurl = `curl -sS -X POST "${mcpEndpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Authorization: ${authHeader}" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`;
+    return {
+      antigravityJson,
+      claudeDesktopJson,
+      claudeCli,
+      cursorJson,
+      codexToml,
+      genericCurl,
+    };
+  }, [mcpEndpoint, tokenDisplay]);
+
+  const handleProbeMcp = async () => {
+    setMcpProbing(true);
+    setMcpProbeError(null);
+    try {
+      const res = await collabApi.listMcpTools();
+      setMcpLiveTools(res.tools);
+      setMcpSessionId(res.sessionId);
+      notify('success', `MCP 连接成功，共发现 ${res.tools.length} 个工具`);
+    } catch (err) {
+      setMcpProbeError(errMessage(err));
+    } finally {
+      setMcpProbing(false);
+    }
+  };
+
+  // ---------- Mirror Loaders ----------
+  const applyConfigToForm = (cfg: EdgeMirrorConfig) => {
+    const normalizedUploadMode = normalizeMirrorUploadMode(cfg.uploadMode);
+    setMirrorConfig({ ...cfg, uploadMode: normalizedUploadMode });
+    setUploadMode(normalizedUploadMode);
+    const resolvedSyncMode: MirrorSyncMode =
+      cfg.syncMode ?? (cfg.syncIntervalMins > 0 ? 'scheduled' : 'manual');
+    setSyncMode(resolvedSyncMode);
+    setMaxCacheGb(String(Math.max(1, Math.round((cfg.maxCacheBytes || 20 * 1024 ** 3) / 1024 ** 3))));
+    setPinTargets(parsePinTargets(cfg));
+    if (Array.isArray(cfg.skillSyncTargets) && cfg.skillSyncTargets.length > 0) {
+      setSkillSyncTargets(cfg.skillSyncTargets);
+    }
+    setTokenInput('');
+    setClearToken(false);
+  };
+
+  const loadMirrorTab = useCallback(async () => {
+    setMirrorLoading(true);
+    setMirrorError(null);
+    try {
+      const [cfg, status, ph] = await Promise.all([
+        collabApi.getMirrorConfig(),
+        collabApi.getMirrorStatus(),
+        collabApi.listPlaceholders(),
+      ]);
+      applyConfigToForm(cfg);
+      setMirrorStatus(status);
+      setPlaceholders(ph);
+    } catch (err) {
+      setMirrorError(errMessage(err));
+    } finally {
+      setMirrorLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subTab === 'mirror') {
+      void loadMirrorTab();
+    }
+  }, [subTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleAddPinTarget = () => {
+    const assetId = newPinAssetId.trim();
+    if (!assetId) return;
+    const branchName = newPinBranch.trim() || undefined;
+    setPinTargets((prev) => {
+      if (prev.some((p) => p.assetId === assetId && (p.branchName || '') === (branchName || ''))) {
+        return prev;
+      }
+      return [...prev, { assetId, branchName }];
+    });
+    setNewPinAssetId('');
+    setNewPinBranch('');
+  };
+
+  const handleSaveMirrorConfig = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setSavingMirror(true);
+    try {
+      const gbNum = Number(maxCacheGb);
+      const maxCacheBytes =
+        Number.isFinite(gbNum) && gbNum > 0
+          ? Math.round(gbNum * 1024 * 1024 * 1024)
+          : mirrorConfig.maxCacheBytes;
+      const pinnedAssetIds = Array.from(
+        new Set(pinTargets.filter((p) => !p.branchName).map((p) => p.assetId)),
+      );
+      const pinnedBranches = Array.from(
+        new Set(
+          pinTargets
+            .filter((p) => Boolean(p.branchName))
+            .map((p) => `${p.assetId}:${p.branchName}`),
+        ),
+      );
+      const intervalMins =
+        syncMode === 'scheduled' ? mirrorConfig.syncIntervalMins || 15 : 0;
+
+      const payload: Partial<EdgeMirrorConfig> = {
+        nodeId: mirrorConfig.nodeId || undefined,
+        nodeName: mirrorConfig.nodeName.trim() || 'vault-node',
+        mode: mirrorConfig.mode,
+        enabled: mirrorConfig.enabled,
+        remoteUrl: mirrorConfig.remoteUrl.trim(),
+        ...(tokenInput.trim() ? { remoteToken: tokenInput.trim() } : {}),
+        ...(clearToken ? { clearRemoteToken: true } : {}),
+        syncIntervalMins: intervalMins,
+        maxCacheBytes,
+        autoHydrateOnDemand: mirrorConfig.autoHydrateOnDemand,
+        syncSkills: mirrorConfig.syncSkills,
+        syncThumbnails: mirrorConfig.syncThumbnails,
+        syncGlbPreviews: mirrorConfig.syncGlbPreviews,
+        pinnedAssetIds,
+        pinnedBranches,
+        uploadMode,
+        syncMode,
+        skillSyncTargets,
+        pinnedTargets: pinTargets,
+      };
+      const updated = await collabApi.saveMirrorConfig(payload);
+      applyConfigToForm(updated);
+      notify('success', '镜像与同步配置已保存');
+      const status = await collabApi.getMirrorStatus();
+      setMirrorStatus(status);
+    } catch (err) {
+      notify('error', '保存镜像配置失败', errMessage(err));
+    } finally {
+      setSavingMirror(false);
+    }
+  };
+
+  const handleTriggerSync = async (kind: 'both' | 'skills') => {
+    setSyncingMirror(true);
+    try {
+      const res = await collabApi.triggerMirrorSync(
+        kind === 'skills'
+          ? { direction: 'both', includeSkills: true, hydratePinned: false }
+          : { direction: 'both', includeSkills: mirrorConfig.syncSkills, hydratePinned: true },
+      );
+      notify(
+        'success',
+        kind === 'skills' ? '技能同步已完成' : '双向同步已完成',
+        res.message ||
+          `拉取提交 ${res.pulledCommits ?? 0} · 推送提交 ${res.pushedCommits ?? 0} · 技能 ↑${res.pushedSkills ?? 0}/↓${res.pulledSkills ?? 0}`,
+      );
+      await loadMirrorTab();
+    } catch (err) {
+      notify('error', '触发同步失败', errMessage(err));
+    } finally {
+      setSyncingMirror(false);
+    }
+  };
+
+  const handleEvictCache = async (dryRun: boolean) => {
+    setEvictingMirror(true);
+    try {
+      const res = await collabApi.evictMirrorCache({ dryRun });
+      setLastEvictResult(res);
+      notify(
+        dryRun ? 'info' : 'success',
+        dryRun ? '缓存清理预览完成' : '未固定缓存已释放',
+        `对象 ${res.evictedBlobs} · 分块 ${res.evictedChunks} · 释放 ${formatBytes(res.freedBytes)}`,
+      );
+      if (!dryRun) {
+        await loadMirrorTab();
+      }
+    } catch (err) {
+      notify('error', '释放缓存失败', errMessage(err));
+    } finally {
+      setEvictingMirror(false);
+    }
+  };
+
+  const handleCancelPlaceholder = async (commitId: string) => {
+    setCancelingCommitId(commitId);
+    try {
+      await collabApi.cancelPlaceholder(commitId);
+      notify('success', '已取消占位提交');
+      const [ph, status] = await Promise.all([
+        collabApi.listPlaceholders(),
+        collabApi.getMirrorStatus(),
+      ]);
+      setPlaceholders(ph);
+      setMirrorStatus(status);
+    } catch (err) {
+      notify('error', '取消占位失败', errMessage(err));
+    } finally {
+      setCancelingCommitId(null);
+    }
+  };
+
+  const cliCommand = useMemo(() => {
+    const dirArg =
+      cliTarget === 'custom' && customCliDir.trim()
+        ? ` --dir "${customCliDir.trim()}"`
+        : '';
+    const slugArg = selectedDetail ? ` --slug ${selectedDetail.skill.slug}` : '';
+    return `python mvault.py skills pull --target ${cliTarget}${dirArg}${slugArg}`;
+  }, [cliTarget, customCliDir, selectedDetail]);
+
+  const budgetPercent = budget
+    ? Math.min(100, Math.round((budget.totalEstimatedTokens / Math.max(1, budget.aggregateTokenLimit)) * 100))
+    : 0;
+  const cachePercent =
+    mirrorStatus && mirrorStatus.maxCacheBytes > 0
+      ? Math.min(100, Math.round((mirrorStatus.cacheBytes / mirrorStatus.maxCacheBytes) * 100))
+      : 0;
+
+  return (
+    <div
+      data-testid="skills-collab-view"
+      className="flex-1 min-h-0 flex flex-col bg-[#0F1115] text-[#ECEEF2] overflow-hidden"
+    >
+      {/* Sub-navigation bar */}
+      <div className="shrink-0 px-5 py-3 border-b border-[#222834] bg-[#14171D] flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-[#1D2840] border border-[#3B82F6]/35 flex items-center justify-center">
+            <Sparkles className="w-4 h-4 text-[#6EA8FF]" />
+          </div>
+          <div>
+            <h1 className="text-[14.5px] font-semibold tracking-tight text-[#F3F6FB]">
+              技能与协作中心
+            </h1>
+            <p className="text-[11px] text-[#7E8799]">
+              NAS SQL 技能库 · Auto-Skill 经验沉淀 · URL MCP 接入 · 多地边缘镜像
+            </p>
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="技能与协作子视图"
+          className="flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#242B38]"
+        >
+          {(
+            [
+              { key: 'skills', label: '技能库', icon: BookOpen },
+              { key: 'lessons', label: '经验库', icon: Sparkles },
+              { key: 'mcp', label: 'URL MCP 接入', icon: Link2 },
+              { key: 'mirror', label: '多地镜像与定时同步', icon: CloudCog },
+            ] as const
+          ).map(({ key, label, icon: Icon }) => {
+            const active = subTab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSubTab(key)}
+                className={`px-3 py-1.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                  active
+                    ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+                    : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{label}</span>
+                {key === 'lessons' && candidates.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-mono-num">
+                    {candidates.length}
+                  </span>
+                )}
+                {key === 'mirror' && placeholders.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-sky-500/25 text-sky-200 text-[10px] font-mono-num">
+                    {placeholders.length}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+        {/* ==================== SUBTAB 1: SKILLS HUB ==================== */}
+        {subTab === 'skills' && (
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-hidden">
+            {/* Left List */}
+            <div className="border-r border-[#222834] flex flex-col min-h-0 bg-[#12151B]">
+              <div className="p-3 border-b border-[#202632] space-y-2">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void loadSkills(skillQuery, skillScope);
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <div className="relative flex-1">
+                    <Search className="w-3.5 h-3.5 text-[#727B8E] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={skillQuery}
+                      onChange={(e) => setSkillQuery(e.target.value)}
+                      placeholder="FTS5 / 中文搜索技能…"
+                      aria-label="搜索技能"
+                      className="w-full h-8 pl-8 pr-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="h-8 px-2.5 rounded-lg bg-[#1F293B] hover:bg-[#28354C] border border-[#32425E] text-[11.5px] font-medium text-[#CFE0FF] cursor-pointer"
+                  >
+                    搜索
+                  </button>
+                </form>
+
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={skillScope}
+                    aria-label="作用域筛选"
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSkillScope(next);
+                      void loadSkills(skillQuery, next);
+                    }}
+                    className="flex-1 h-7 px-2 rounded-lg bg-[#0E1116] border border-[#262D3B] text-[11.5px] text-[#CBD5E8] focus:outline-none focus:border-[#4F8CFF]"
+                  >
+                    <option value="">全部作用域</option>
+                    <option value="global">global（全局）</option>
+                    <option value="blender-workspace">blender-workspace</option>
+                    <option value="project">project</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void loadSkills(skillQuery, skillScope)}
+                    title="刷新技能列表"
+                    className="h-7 w-7 rounded-lg bg-[#171C26] hover:bg-[#222938] border border-[#2A3346] flex items-center justify-center text-[#9BA5B8] hover:text-white cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${skillsLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStartCreateSkill}
+                    className="h-7 px-2.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-[11.5px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>新建</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
+                {skillsError && (
+                  <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-400/35 text-[11.5px] text-rose-200">
+                    {skillsError}
+                  </div>
+                )}
+                {skillsLoading && skills.length === 0 ? (
+                  <div className="py-10 flex flex-col items-center gap-2 text-[#7D869A] text-[12px]">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#5E9BFF]" />
+                    <span>正在加载技能库…</span>
+                  </div>
+                ) : skills.length === 0 ? (
+                  <div className="py-10 text-center text-[12px] text-[#788296]">
+                    暂无匹配的技能，点击「新建」或通过 CLI 推送。
+                  </div>
+                ) : (
+                  skills.map((skill) => {
+                    const active = selectedSlug === skill.slug && editorMode === 'none';
+                    return (
+                      <button
+                        key={skill.slug}
+                        type="button"
+                        onClick={() => {
+                          setEditorMode('none');
+                          setSelectedSlug(skill.slug);
+                        }}
+                        className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                          active
+                            ? 'bg-[#1B2436] border-[#4F8CFF]/60'
+                            : 'bg-[#101319] border-[#212734] hover:border-[#323C52] hover:bg-[#151A23]'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-semibold text-[#F0F4FA] truncate">
+                              {skill.name || skill.slug}
+                            </div>
+                            <div className="text-[10.5px] font-mono-num text-[#7E8AA0] truncate">
+                              {skill.slug}
+                            </div>
+                          </div>
+                          <span className="px-1.5 py-0.2 rounded bg-[#182234] border border-[#2D3D5A] text-[10px] font-mono-num text-[#9AC0FF] shrink-0">
+                            r{skill.currentRevisionNo}
+                          </span>
+                        </div>
+                        {skill.description && (
+                          <p className="text-[11px] text-[#9BA6BC] mt-1 line-clamp-2 leading-snug">
+                            {skill.description}
+                          </p>
+                        )}
+                        <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px] font-mono-num text-[#747F94]">
+                          <span>
+                            {skill.scope} · {skill.fileCount} 文件 · {formatBytes(skill.totalBytes)}
+                          </span>
+                          <span className="flex items-center gap-1">
+                            {matchTypeBadge(skill.matchType)}
+                            <span>{formatRelativeTime(skill.updatedAt)}</span>
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* Right Detail / Editor Pane */}
+            <div className="min-h-0 overflow-y-auto p-5 space-y-4">
+              {editorMode !== 'none' ? (
+                <form
+                  onSubmit={(e) => void handleSaveSkill(e)}
+                  className="max-w-4xl space-y-3 rounded-xl bg-[#14171D] border border-[#262E3E] p-4"
+                >
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-[14px] font-semibold text-white">
+                      {editorMode === 'create' ? '新建技能' : `编辑技能：${editSlug}`}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setEditorMode('none')}
+                      className="p-1 rounded hover:bg-[#232A38] text-[#8E98AD] hover:text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>Slug 标识</span>
+                      <input
+                        type="text"
+                        value={editSlug}
+                        disabled={editorMode === 'edit'}
+                        onChange={(e) => setEditSlug(e.target.value)}
+                        placeholder="e.g. blender-hair-qa"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-60 font-mono-num"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>显示名称</span>
+                      <input
+                        type="text"
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        placeholder="技能标题"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>作用域 Scope</span>
+                      <input
+                        type="text"
+                        value={editScope}
+                        onChange={(e) => setEditScope(e.target.value)}
+                        placeholder="global / blender-workspace"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>描述</span>
+                      <input
+                        type="text"
+                        value={editDescription}
+                        onChange={(e) => setEditDescription(e.target.value)}
+                        placeholder="一句话描述触发条件与用途"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>修订备注 Changelog</span>
+                      <input
+                        type="text"
+                        value={editChangelog}
+                        onChange={(e) => setEditChangelog(e.target.value)}
+                        placeholder="本次变更说明"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>SKILL.md 正文</span>
+                    <textarea
+                      value={editSkillMd}
+                      onChange={(e) => setEditSkillMd(e.target.value)}
+                      rows={16}
+                      className="w-full p-3 rounded-lg bg-[#0D1015] border border-[#283040] text-[12px] font-mono-num text-[#E2E8F4] leading-relaxed focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                  </label>
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditorMode('none')}
+                      className="h-8 px-3 rounded-lg bg-[#1A202D] text-[12px] text-[#B4BECE] hover:text-white cursor-pointer"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingSkill}
+                      className="h-8 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {savingSkill ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      <span>保存修订</span>
+                    </button>
+                  </div>
+                </form>
+              ) : detailLoading ? (
+                <div className="py-16 flex flex-col items-center gap-2 text-[#7D869A] text-[12px]">
+                  <Loader2 className="w-5 h-5 animate-spin text-[#5E9BFF]" />
+                  <span>正在加载技能详情…</span>
+                </div>
+              ) : !selectedDetail ? (
+                <div className="py-16 text-center text-[12.5px] text-[#788296]">
+                  从左侧选择一个技能查看 SKILL.md、文件树、修订历史与 CLI 同步命令。
+                </div>
+              ) : (
+                <div className="space-y-4 max-w-5xl">
+                  {/* Skill Header */}
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 className="text-[16px] font-semibold text-white">
+                          {selectedDetail.skill.name || selectedDetail.skill.slug}
+                        </h2>
+                        <span className="px-2 py-0.5 rounded bg-[#182234] border border-[#2D3D5A] text-[10.5px] font-mono-num text-[#9AC0FF]">
+                          r{selectedDetail.skill.currentRevisionNo}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#181E28] border border-[#2B3344] text-[10.5px] font-mono-num text-[#B5C1D6]">
+                          {selectedDetail.skill.scope}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono-num text-[#7E899E]">
+                        {selectedDetail.skill.slug} · {shortHash(selectedDetail.skill.contentHash, 10)} ·{' '}
+                        {selectedDetail.skill.fileCount} 文件 · {formatBytes(selectedDetail.skill.totalBytes)}
+                      </div>
+                      {selectedDetail.skill.description && (
+                        <p className="text-[12px] text-[#C5CEE0] pt-0.5">
+                          {selectedDetail.skill.description}
+                        </p>
+                      )}
+                      {selectedDetail.skill.tags.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {selectedDetail.skill.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="px-1.5 py-0.5 rounded bg-violet-500/12 border border-violet-400/30 text-violet-200 text-[10px]"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleStartEditSkill}
+                        className="h-8 px-3 rounded-lg bg-[#1C2536] hover:bg-[#253149] border border-[#30415E] text-[12px] font-medium text-[#D0E0FF] cursor-pointer"
+                      >
+                        编辑 SKILL.md
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSkill(selectedDetail.skill.slug)}
+                        className="h-8 px-2.5 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-400/35 text-[12px] text-rose-200 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>删除</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* CLI Multi-Client Pull Command */}
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold text-[#C8D4EA] flex items-center gap-1.5">
+                        <FolderOpen className="w-3.5 h-3.5 text-[#5E9BFF]" />
+                        <span>多客户端 CLI 同步命令</span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {DEFAULT_CLI_TARGETS.map((t) => (
+                          <button
+                            key={t.key}
+                            type="button"
+                            onClick={() => setCliTarget(t.key)}
+                            className={`px-2 py-0.5 rounded text-[10.5px] border transition cursor-pointer ${
+                              cliTarget === t.key
+                                ? 'bg-[#253046] border-[#4F8CFF]/50 text-[#9CC0FF]'
+                                : 'bg-[#0F1218] border-[#262E3D] text-[#8F99AD] hover:text-white'
+                            }`}
+                          >
+                            {t.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {cliTarget === 'custom' && (
+                      <input
+                        type="text"
+                        value={customCliDir}
+                        onChange={(e) => setCustomCliDir(e.target.value)}
+                        placeholder="输入自定义目标目录"
+                        className="w-full h-7 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[11px] font-mono-num text-[#DCE3F0]"
+                      />
+                    )}
+                    <div className="flex items-center gap-2 bg-[#0D1015] border border-[#222938] rounded-lg px-3 py-2">
+                      <code className="flex-1 min-w-0 text-[11.5px] font-mono-num text-[#9FD0FF] truncate">
+                        {cliCommand}
+                      </code>
+                      <CopyButton text={cliCommand} label="复制命令" />
+                    </div>
+                  </div>
+
+                  {/* File Tree + Content Viewer */}
+                  <div className="grid grid-cols-1 xl:grid-cols-[240px_1fr] gap-3">
+                    <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-2.5 space-y-1">
+                      <div className="px-1.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#727C92]">
+                        文件清单 ({selectedDetail.files.length})
+                      </div>
+                      {selectedDetail.files.map((f) => {
+                        const isActive = activeFilePath === f.relPath;
+                        const isMd = f.relPath.toLowerCase().endsWith('.md');
+                        return (
+                          <button
+                            key={f.relPath}
+                            type="button"
+                            onClick={() => void handleOpenSkillFile(f.relPath)}
+                            className={`w-full text-left px-2 py-1.5 rounded-lg flex items-center justify-between gap-1.5 text-[11.5px] transition cursor-pointer ${
+                              isActive
+                                ? 'bg-[#22304A] text-[#A8C9FF]'
+                                : 'text-[#BCC7DC] hover:bg-[#1A202D]'
+                            }`}
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {isMd ? (
+                                <FileText className="w-3.5 h-3.5 shrink-0 text-[#6FA8FF]" />
+                              ) : (
+                                <FileCode2 className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                              )}
+                              <span className="truncate font-mono-num">{f.relPath}</span>
+                            </span>
+                            <span className="text-[9.5px] font-mono-num text-[#6F7B90] shrink-0">
+                              {formatBytes(f.rawSize)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="rounded-xl bg-[#0D1015] border border-[#242B38] overflow-hidden flex flex-col">
+                      <div className="px-3 py-2 bg-[#14171D] border-b border-[#222834] flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] font-mono-num text-[#DCE4F2] truncate">
+                          {activeFilePath}
+                        </span>
+                        <CopyButton text={activeFileContent} label="复制内容" />
+                      </div>
+                      {fileLoading ? (
+                        <div className="p-8 flex items-center justify-center gap-2 text-[12px] text-[#7D879B]">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#5E9BFF]" />
+                          <span>读取文件中…</span>
+                        </div>
+                      ) : (
+                        <pre className="p-3.5 text-[11.5px] font-mono-num text-[#D5DFEF] whitespace-pre-wrap break-words leading-relaxed max-h-[420px] overflow-y-auto">
+                          {activeFileContent || '（空文件）'}
+                        </pre>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Revision History */}
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-2">
+                    <div className="text-[11.5px] font-semibold text-[#C8D4EA] flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-[#5E9BFF]" />
+                      <span>修订历史 ({selectedDetail.revisions.length})</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {selectedDetail.revisions.map((rev) => (
+                        <div
+                          key={rev.id}
+                          className="px-3 py-2 rounded-lg bg-[#0F1218] border border-[#212836] flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="px-1.5 py-0.2 rounded bg-[#182234] text-[#9AC0FF] font-mono-num text-[10.5px]">
+                              r{rev.revisionNo}
+                            </span>
+                            <span className="text-[#DCE3F0] truncate">
+                              {rev.changelog || '（无变更备注）'}
+                            </span>
+                          </div>
+                          <div className="text-[10.5px] font-mono-num text-[#778296] shrink-0">
+                            {rev.sourceNode ? `${rev.sourceNode} · ` : ''}
+                            {rev.fileCount} 文件 · {formatBytes(rev.totalBytes)} ·{' '}
+                            {formatRelativeTime(rev.createdAt)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== SUBTAB 2: LESSONS (AUTO-SKILL) ==================== */}
+        {subTab === 'lessons' && (
+          <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+            <div className="max-w-6xl mx-auto space-y-4">
+              {/* Token Budget Bar */}
+              {budget && (
+                <div
+                  data-testid="lesson-budget-card"
+                  className={`rounded-xl border p-4 space-y-2.5 ${
+                    budget.overBudget
+                      ? 'bg-rose-500/10 border-rose-400/45'
+                      : budget.warn
+                        ? 'bg-amber-500/10 border-amber-400/40'
+                        : 'bg-[#14171D] border-[#242B38]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {budget.overBudget || budget.warn ? (
+                        <AlertTriangle
+                          className={`w-4 h-4 ${budget.overBudget ? 'text-rose-300' : 'text-amber-300'}`}
+                        />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      )}
+                      <span className="text-[12.5px] font-semibold text-white">
+                        CJK Token 预算监控
+                      </span>
+                      <span className="text-[11px] font-mono-num text-[#8A96AC]">
+                        单文件上限 {Math.round(budget.fileByteLimit / 1000)} KB · 总量上限{' '}
+                        {budget.aggregateTokenLimit.toLocaleString()} tokens
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12px] font-mono-num text-[#DCE4F2]">
+                        {budget.totalEstimatedTokens.toLocaleString()} /{' '}
+                        {budget.aggregateTokenLimit.toLocaleString()} tokens ({budgetPercent}%)
+                      </span>
+                      {budget.items.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowBudgetDetails((v) => !v)}
+                          className="text-[11px] text-[#8CB8FF] hover:underline cursor-pointer"
+                        >
+                          {showBudgetDetails ? '收起明细' : '查看明细'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-2.5 rounded-full bg-[#0D1015] border border-[#222938] overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        budget.overBudget
+                          ? 'bg-rose-500'
+                          : budget.warn
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400'
+                      }`}
+                      style={{ width: `${budgetPercent}%` }}
+                    />
+                  </div>
+                  {showBudgetDetails && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5 pt-1">
+                      {budget.items.map((item) => (
+                        <div
+                          key={`${item.kind}-${item.slug}`}
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                            item.overFileLimit
+                              ? 'bg-rose-500/12 border-rose-400/40 text-rose-200'
+                              : 'bg-[#0F1218] border-[#222938] text-[#C5CFE0]'
+                          }`}
+                        >
+                          <span className="truncate">{item.title || item.slug}</span>
+                          <span className="font-mono-num shrink-0 text-[10px]">
+                            {item.estimatedTokens.toLocaleString()}t · {formatBytes(item.bytes)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {lessonsError && (
+                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-400/35 text-[12px] text-rose-200">
+                  {lessonsError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-4">
+                <div className="space-y-4">
+                  {/* Pending Candidates Queue */}
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-[13px] font-semibold text-white flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-amber-300" />
+                        <span>待审核候选 ({candidates.length})</span>
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => void loadLessonsTab()}
+                        className="h-7 px-2 rounded-lg bg-[#1A202D] hover:bg-[#232C3E] text-[11px] text-[#AEB9CE] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${lessonsLoading ? 'animate-spin' : ''}`} />
+                        <span>刷新</span>
+                      </button>
+                    </div>
+                    {candidates.length === 0 ? (
+                      <div className="text-[12px] text-[#788296] py-2">
+                        暂无待审核的 rule / skill 候选经验。
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {candidates.map((cand) => {
+                          const badge = tierBadge(cand.recommendedTier);
+                          const busy = reviewingId === cand.id;
+                          return (
+                            <div
+                              key={cand.id}
+                              data-testid={`lesson-candidate-${cand.id}`}
+                              className="p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-2"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="space-y-0.5 min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[12.5px] font-semibold text-white">
+                                      {cand.title}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded border text-[9.5px] font-medium ${badge.cls}`}
+                                    >
+                                      建议 {badge.label}
+                                    </span>
+                                    <span className="text-[10px] font-mono-num text-[#808BA2]">
+                                      出现 {cand.occurrenceCount} 次 · 置信{' '}
+                                      {Math.round(cand.confidence * 100)}%
+                                    </span>
+                                  </div>
+                                  <p className="text-[11.5px] text-[#B6C2D8]">
+                                    问题：{cand.problemSummary}
+                                  </p>
+                                  <p className="text-[11.5px] text-emerald-200/90">
+                                    方案：{cand.resolutionSummary}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void handleReviewCandidate(
+                                        cand,
+                                        'approve',
+                                        cand.recommendedTier,
+                                      )
+                                    }
+                                    className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {busy ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <CheckCircle2 className="w-3 h-3" />
+                                    )}
+                                    <span>批准入库</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleReviewCandidate(cand, 'reject')}
+                                    className="h-7 px-2.5 rounded-lg bg-[#1C222E] hover:bg-rose-500/20 border border-[#2D3648] hover:border-rose-400/40 text-[11px] text-[#B6C2D8] hover:text-rose-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <XCircle className="w-3 h-3" />
+                                    <span>忽略</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Hybrid Search & Active Lessons */}
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void loadLessonsTab(lessonQuery, lessonTierFilter);
+                      }}
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      <div className="relative flex-1 min-w-[200px]">
+                        <Search className="w-3.5 h-3.5 text-[#727B8E] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={lessonQuery}
+                          onChange={(e) => setLessonQuery(e.target.value)}
+                          placeholder="混合检索经验、报错签名、中文关键词…"
+                          aria-label="搜索经验"
+                          className="w-full h-8 pl-8 pr-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
+                        />
+                      </div>
+                      <select
+                        value={lessonTierFilter}
+                        aria-label="经验层级筛选"
+                        onChange={(e) => {
+                          const next = e.target.value as SkillLessonTier | '';
+                          setLessonTierFilter(next);
+                          void loadLessonsTab(lessonQuery, next);
+                        }}
+                        className="h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-[#CBD5E8]"
+                      >
+                        <option value="">全部层级</option>
+                        <option value="memory">memory</option>
+                        <option value="rule">rule</option>
+                        <option value="skill">skill</option>
+                      </select>
+                      <button
+                        type="submit"
+                        className="h-8 px-3 rounded-lg bg-[#202B3F] hover:bg-[#2A3852] border border-[#344666] text-[12px] font-medium text-[#CFE0FF] cursor-pointer"
+                      >
+                        检索
+                      </button>
+                    </form>
+
+                    {lessons.length === 0 ? (
+                      <div className="py-6 text-center text-[12px] text-[#788296]">
+                        暂无匹配经验。
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {lessons.map((lesson) => {
+                          const badge = tierBadge(lesson.tier);
+                          return (
+                            <div
+                              key={lesson.id}
+                              className="p-3 rounded-xl bg-[#0F1218] border border-[#212836] space-y-1.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[12.5px] font-semibold text-white">
+                                    {lesson.title}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded border text-[9.5px] ${badge.cls}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                  {matchTypeBadge(lesson.matchType)}
+                                </div>
+                                <span className="text-[10px] font-mono-num text-[#778296]">
+                                  命中 {lesson.hitCount} · {lesson.scope}
+                                </span>
+                              </div>
+                              <p className="text-[11.5px] text-[#AEBAD0]">问题：{lesson.problem}</p>
+                              {lesson.errorSignature && (
+                                <code className="block px-2 py-1 rounded bg-[#141821] text-[10.5px] font-mono-num text-amber-200/90 break-all">
+                                  {lesson.errorSignature}
+                                </code>
+                              )}
+                              <p className="text-[11.5px] text-emerald-200/90">
+                                方案：{lesson.solution}
+                              </p>
+                              {lesson.tags.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {lesson.tags.map((t) => (
+                                    <span
+                                      key={t}
+                                      className="px-1.5 py-0.2 rounded bg-[#182030] text-[#98ACD0] text-[9.5px]"
+                                    >
+                                      #{t}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Record Lesson Form */}
+                <form
+                  onSubmit={(e) => void handleRecordLesson(e)}
+                  className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3 h-fit"
+                >
+                  <h2 className="text-[13px] font-semibold text-white flex items-center gap-1.5">
+                    <Plus className="w-4 h-4 text-[#5E9BFF]" />
+                    <span>记录经验</span>
+                  </h2>
+                  <p className="text-[11px] text-[#808BA2] leading-snug">
+                    后端自动脱敏敏感密钥；<code className="text-sky-300">memory</code> 直入库，
+                    <code className="text-amber-300">rule</code> /{' '}
+                    <code className="text-violet-300">skill</code> 进入待审核队列。
+                  </p>
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>标题</span>
+                    <input
+                      type="text"
+                      value={recTitle}
+                      onChange={(e) => setRecTitle(e.target.value)}
+                      placeholder="例：PMX 刚体 J 点错位排查"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>层级 Tier</span>
+                      <select
+                        value={recTier}
+                        aria-label="经验层级"
+                        onChange={(e) => setRecTier(e.target.value as SkillLessonTier)}
+                        className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      >
+                        <option value="memory">memory（直入库）</option>
+                        <option value="rule">rule（待审核）</option>
+                        <option value="skill">skill（待审核）</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>作用域 Scope</span>
+                      <input
+                        type="text"
+                        value={recScope}
+                        onChange={(e) => setRecScope(e.target.value)}
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
+                      />
+                    </label>
+                  </div>
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>问题描述</span>
+                    <textarea
+                      value={recProblem}
+                      onChange={(e) => setRecProblem(e.target.value)}
+                      rows={3}
+                      placeholder="什么情况下触发、现象是什么"
+                      className="w-full p-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>报错签名（可选）</span>
+                    <input
+                      type="text"
+                      value={recErrorSig}
+                      onChange={(e) => setRecErrorSig(e.target.value)}
+                      placeholder="错误码或关键日志片段"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>解决方案</span>
+                    <textarea
+                      value={recSolution}
+                      onChange={(e) => setRecSolution(e.target.value)}
+                      rows={3}
+                      placeholder="已验证有效的修复步骤"
+                      className="w-full p-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>标签（逗号分隔）</span>
+                    <input
+                      type="text"
+                      value={recTags}
+                      onChange={(e) => setRecTags(e.target.value)}
+                      placeholder="pmx, physics, blender"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={recordingLesson}
+                    className="w-full h-8.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {recordingLesson ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    <span>提交经验</span>
+                  </button>
+                </form>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== SUBTAB 3: URL MCP ACCESS ==================== */}
+        {subTab === 'mcp' && (
+          <div className="flex-1 min-h-0 overflow-y-auto p-5">
+            <div className="max-w-5xl mx-auto space-y-4">
+              {/* Live Endpoint & Auth Card */}
+              <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-[14px] font-semibold text-white flex items-center gap-2">
+                      <Link2 className="w-4 h-4 text-[#5E9BFF]" />
+                      <span>Streamable HTTP URL MCP 接入</span>
+                    </h2>
+                    <p className="text-[11.5px] text-[#808BA2] mt-0.5">
+                      零本地进程即可让各 AI 客户端直接通过 HTTPS / 局域网 URL 访问技能库与模型库。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleProbeMcp()}
+                    disabled={mcpProbing}
+                    className="h-8 px-3 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {mcpProbing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>探测 /mcp 工具目录</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div className="p-2.5 rounded-lg bg-[#0D1015] border border-[#222938] space-y-1">
+                    <div className="text-[10px] text-[#7D879B]">标准端点（推荐）</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <code
+                        data-testid="mcp-endpoint-url"
+                        className="text-[12px] font-mono-num text-[#9FD0FF] truncate"
+                      >
+                        {mcpEndpoint}
+                      </code>
+                      <CopyButton text={mcpEndpoint} />
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#0D1015] border border-[#222938] space-y-1">
+                    <div className="text-[10px] text-[#7D879B]">兼容别名（/api 反代场景）</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="text-[12px] font-mono-num text-[#B5C6E4] truncate">
+                        {mcpApiAlias}
+                      </code>
+                      <CopyButton text={mcpApiAlias} />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <label className="flex-1 min-w-[240px] space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>配置模板 Token 占位（仅在本地浏览器生成配置，不会上传）</span>
+                    <input
+                      type="password"
+                      value={mcpTokenPreview}
+                      onChange={(e) => setMcpTokenPreview(e.target.value)}
+                      placeholder="留空则显示 <YOUR_VAULT_TOKEN>"
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] font-mono-num text-white"
+                    />
+                  </label>
+                  <div className="text-[11px] text-[#8A96AC] pt-4">
+                    支持 <code className="text-[#CBD6EC]">Authorization: Bearer</code> ·{' '}
+                    <code className="text-[#CBD6EC]">X-Vault-Token</code> ·{' '}
+                    <code className="text-[#CBD6EC]">?token=</code>
+                  </div>
+                </div>
+
+                {mcpProbeError && (
+                  <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-400/35 text-[11.5px] text-rose-200">
+                    探测失败：{mcpProbeError}
+                  </div>
+                )}
+                {mcpLiveTools && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/12 border border-emerald-400/35 text-[11.5px] text-emerald-200">
+                    已连接真实 MCP 服务：返回 {mcpLiveTools.length} 个工具
+                    {mcpSessionId ? ` · Session ${shortHash(mcpSessionId, 8)}` : ''}
+                  </div>
+                )}
+              </div>
+
+              {/* Client Config Snippets */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {[
+                  { id: 'antigravity', title: 'Antigravity', code: mcpConfigs.antigravityJson },
+                  { id: 'claude-json', title: 'Claude Desktop / Claude Code (JSON)', code: mcpConfigs.claudeDesktopJson },
+                  { id: 'claude-cli', title: 'Claude Code CLI 一键添加', code: mcpConfigs.claudeCli },
+                  { id: 'cursor', title: 'Cursor', code: mcpConfigs.cursorJson },
+                  { id: 'codex', title: 'Codex (TOML)', code: mcpConfigs.codexToml },
+                  { id: 'generic', title: '通用 Streamable HTTP MCP 客户端 (curl)', code: mcpConfigs.genericCurl },
+                ].map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl bg-[#14171D] border border-[#242B38] overflow-hidden flex flex-col"
+                  >
+                    <div className="px-3 py-2 border-b border-[#212734] flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold text-[#E4ECF8]">{item.title}</span>
+                      <CopyButton
+                        text={item.code}
+                        testId={`copy-mcp-${item.id}`}
+                        onCopied={() => notify('success', `已复制 ${item.title} 配置`)}
+                      />
+                    </div>
+                    <pre className="p-3 text-[11px] font-mono-num text-[#BBD0F5] bg-[#0D1015] overflow-x-auto leading-relaxed flex-1">
+                      {item.code}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+
+              {/* Exposed Resources & Tools */}
+              <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-[13px] font-semibold text-white">
+                    暴露的 MCP 工具 ({mcpToolsToShow.length}) 与 Resources
+                  </h3>
+                  <span className="px-2 py-0.5 rounded bg-violet-500/15 border border-violet-400/35 text-violet-200 text-[10.5px] font-mono-num">
+                    skill://&lt;slug&gt;/SKILL.md
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {mcpToolsToShow.map((tool) => (
+                    <div
+                      key={tool.name}
+                      className="p-2.5 rounded-lg bg-[#0F1218] border border-[#212836] space-y-0.5"
+                    >
+                      <div className="text-[11.5px] font-mono-num font-semibold text-[#9CC0FF]">
+                        {tool.name}
+                      </div>
+                      <div className="text-[11px] text-[#8E9AB0] leading-snug">
+                        {tool.description}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== SUBTAB 4: EDGE MIRROR & SCHEDULED SYNC ==================== */}
+        {subTab === 'mirror' && (
+          <div className="flex-1 min-h-0 overflow-y-auto p-5">
+            <div className="max-w-6xl mx-auto space-y-4">
+              {mirrorError && (
+                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-400/35 text-[12px] text-rose-200">
+                  {mirrorError}
+                </div>
+              )}
+
+              {/* Status Cards */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-1">
+                  <div className="text-[11px] text-[#7F899E]">当前节点状态</div>
+                  <div className="text-[14px] font-semibold text-white flex items-center gap-1.5">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        mirrorStatus?.running
+                          ? 'bg-sky-400 animate-pulse'
+                          : mirrorStatus?.enabled
+                            ? 'bg-emerald-400'
+                            : 'bg-slate-500'
+                      }`}
+                    />
+                    <span className="truncate">
+                      {mirrorStatus?.nodeName || mirrorConfig.nodeName || '未命名节点'}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] font-mono-num text-[#7E899E]">
+                    {mirrorStatus?.lastSyncAt
+                      ? `上次同步 ${formatRelativeTime(mirrorStatus.lastSyncAt)}`
+                      : '尚未同步'}
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-1">
+                  <div className="text-[11px] text-[#7F899E]">待上传占位提交</div>
+                  <div className="text-[20px] font-mono-num font-semibold text-amber-300">
+                    {mirrorStatus?.pendingPlaceholders ?? placeholders.length}
+                  </div>
+                  <div className="text-[10.5px] text-[#7E899E]">占位快照保护中</div>
+                </div>
+
+                <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-1">
+                  <div className="text-[11px] text-[#7F899E]">远端元数据（Stub）</div>
+                  <div className="text-[20px] font-mono-num font-semibold text-violet-300">
+                    {mirrorStatus?.remoteStubs ?? 0}
+                  </div>
+                  <div className="text-[10.5px] text-[#7E899E]">
+                    已固定 {mirrorStatus?.pinnedCount ?? pinTargets.length} 项
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-[#7F899E]">
+                    <span>缓存占用</span>
+                    <span className="font-mono-num">{cachePercent}%</span>
+                  </div>
+                  <div className="text-[13px] font-mono-num font-semibold text-white">
+                    {formatBytes(mirrorStatus?.cacheBytes ?? 0)} /{' '}
+                    {formatBytes(mirrorStatus?.maxCacheBytes ?? mirrorConfig.maxCacheBytes)}
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[#0D1015] overflow-hidden">
+                    <div
+                      className={`h-full ${
+                        cachePercent >= 90 ? 'bg-rose-400' : cachePercent >= 75 ? 'bg-amber-400' : 'bg-[#4F8CFF]'
+                      }`}
+                      style={{ width: `${cachePercent}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Quick Sync Action Bar */}
+              <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncingMirror}
+                    onClick={() => void handleTriggerSync('both')}
+                    className="h-8.5 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingMirror ? 'animate-spin' : ''}`} />
+                    <span>立即双向同步</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingMirror}
+                    onClick={() => void handleTriggerSync('skills')}
+                    className="h-8.5 px-3 rounded-lg bg-[#1D283D] hover:bg-[#273652] border border-[#324669] disabled:opacity-50 text-[12px] font-medium text-[#CFE0FF] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>仅同步技能</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={evictingMirror}
+                    onClick={() => void handleEvictCache(true)}
+                    className="h-8.5 px-3 rounded-lg bg-[#1A202D] hover:bg-[#232B3D] border border-[#2F394D] text-[12px] text-[#C8D4EA] cursor-pointer"
+                  >
+                    Dry-Run 预览
+                  </button>
+                  <button
+                    type="button"
+                    disabled={evictingMirror}
+                    onClick={() => void handleEvictCache(false)}
+                    className="h-8.5 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 disabled:opacity-50 text-[12px] font-medium text-amber-200 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <HardDrive className="w-3.5 h-3.5" />
+                    <span>释放未固定缓存</span>
+                  </button>
+                </div>
+              </div>
+
+              {lastEvictResult && (
+                <div className="p-3 rounded-xl bg-[#10151E] border border-[#2B374C] text-[11.5px] font-mono-num text-[#BBD0F5]">
+                  {lastEvictResult.dryRun ? '[预览] ' : '[已执行] '}
+                  清理对象 {lastEvictResult.evictedBlobs} · 分块 {lastEvictResult.evictedChunks} · 降级为元数据{' '}
+                  {lastEvictResult.demotedCommits} 个提交 · 释放 {formatBytes(lastEvictResult.freedBytes)} · 剩余{' '}
+                  {formatBytes(lastEvictResult.remainingCacheBytes)}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 xl:grid-cols-[1.2fr_1fr] gap-4">
+                {/* Config Form */}
+                <form
+                  onSubmit={(e) => void handleSaveMirrorConfig(e)}
+                  className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-[13px] font-semibold text-white flex items-center gap-1.5">
+                      <Database className="w-4 h-4 text-[#5E9BFF]" />
+                      <span>节点与同步策略配置</span>
+                    </h2>
+                    <label className="flex items-center gap-2 text-[12px] text-[#DCE4F2] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={mirrorConfig.enabled}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({ ...prev, enabled: e.target.checked }))
+                        }
+                        className="accent-[#4F8CFF]"
+                      />
+                      <span>启用镜像同步</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>节点名称 (nodeName)</span>
+                      <input
+                        type="text"
+                        value={mirrorConfig.nodeName}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({ ...prev, nodeName: e.target.value }))
+                        }
+                        placeholder="例：studio-win / home-nas"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>节点角色 (mode)</span>
+                      <select
+                        value={mirrorConfig.mode}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({
+                            ...prev,
+                            mode: e.target.value as EdgeMirrorMode,
+                          }))
+                        }
+                        className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      >
+                        <option value="standalone">standalone（独立节点）</option>
+                        <option value="primary">primary（主 NAS）</option>
+                        <option value="edge_mirror">edge_mirror（边缘镜像）</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>远端 NAS URL</span>
+                      <input
+                        type="text"
+                        value={mirrorConfig.remoteUrl}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({ ...prev, remoteUrl: e.target.value }))
+                        }
+                        placeholder="http://192.168.31.77:17420"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>
+                        远端 Token{' '}
+                        {mirrorConfig.remoteTokenSet && !clearToken && (
+                          <span className="text-emerald-300 font-mono-num">
+                            （已保存 {mirrorConfig.remoteTokenMask || '****'}）
+                          </span>
+                        )}
+                      </span>
+                      <input
+                        type="password"
+                        value={tokenInput}
+                        disabled={clearToken}
+                        onChange={(e) => setTokenInput(e.target.value)}
+                        placeholder="留空则保持现有 Token 不变"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-50"
+                      />
+                    </label>
+                  </div>
+
+                  {mirrorConfig.remoteTokenSet && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#9BA6BC] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearToken}
+                        onChange={(e) => setClearToken(e.target.checked)}
+                        className="accent-rose-400"
+                      />
+                      <span>清除已保存的远端 Token</span>
+                    </label>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>上传模式</span>
+                      <select
+                        value={uploadMode}
+                        onChange={(e) => setUploadMode(e.target.value as MirrorUploadMode)}
+                        className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      >
+                        <option value="placeholder_first">先在 NAS 建占位快照再后台同步</option>
+                        <option value="direct">直接同步</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>缓存上限 (GB)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={maxCacheGb}
+                        onChange={(e) => setMaxCacheGb(e.target.value)}
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>同步方式</span>
+                      <select
+                        value={syncMode}
+                        onChange={(e) => setSyncMode(e.target.value as MirrorSyncMode)}
+                        className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
+                      >
+                        <option value="manual">按需手动</option>
+                        <option value="scheduled">定时同步</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>定时间隔</span>
+                      <select
+                        value={
+                          SYNC_INTERVAL_OPTIONS.includes(
+                            mirrorConfig.syncIntervalMins as (typeof SYNC_INTERVAL_OPTIONS)[number],
+                          )
+                            ? mirrorConfig.syncIntervalMins
+                            : 15
+                        }
+                        disabled={syncMode !== 'scheduled'}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({
+                            ...prev,
+                            syncIntervalMins: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-50"
+                      >
+                        {SYNC_INTERVAL_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            每 {m} 分钟
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 text-[11.5px] text-[#CBD6EC]">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={mirrorConfig.autoHydrateOnDemand}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({
+                            ...prev,
+                            autoHydrateOnDemand: e.target.checked,
+                          }))
+                        }
+                        className="accent-[#4F8CFF]"
+                      />
+                      <span>下载/预览时自动按需拉取本体</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={mirrorConfig.syncSkills}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({ ...prev, syncSkills: e.target.checked }))
+                        }
+                        className="accent-[#4F8CFF]"
+                      />
+                      <span>自动同步技能库</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={mirrorConfig.syncThumbnails}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({
+                            ...prev,
+                            syncThumbnails: e.target.checked,
+                          }))
+                        }
+                        className="accent-[#4F8CFF]"
+                      />
+                      <span>同步缩略图</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={mirrorConfig.syncGlbPreviews}
+                        onChange={(e) =>
+                          setMirrorConfig((prev) => ({
+                            ...prev,
+                            syncGlbPreviews: e.target.checked,
+                          }))
+                        }
+                        className="accent-[#4F8CFF]"
+                      />
+                      <span>同步 GLB 预览</span>
+                    </label>
+                  </div>
+
+                  {mirrorConfig.syncSkills && (
+                    <div className="p-2.5 rounded-lg bg-[#0F1218] border border-[#222938] space-y-1.5">
+                      <div className="text-[11px] font-medium text-[#B7C4DC]">
+                        目标 AI 技能目录
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {skillSyncTargets.map((t, idx) => (
+                          <label
+                            key={t.client}
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#151A24] border border-[#273144] text-[11px] text-[#CFD8EA] cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={t.enabled}
+                              onChange={() =>
+                                setSkillSyncTargets((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, enabled: !item.enabled } : item,
+                                  ),
+                                )
+                              }
+                              className="accent-[#4F8CFF]"
+                            />
+                            <span className="font-mono-num">{t.client}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Pinned Targets */}
+                  <div className="p-2.5 rounded-lg bg-[#0F1218] border border-[#222938] space-y-2">
+                    <div className="text-[11px] font-medium text-[#B7C4DC] flex items-center gap-1.5">
+                      <Pin className="w-3.5 h-3.5 text-amber-300" />
+                      <span>固定清单（pinnedTargets，LRU 永不淘汰）</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <input
+                        type="text"
+                        value={newPinAssetId}
+                        onChange={(e) => setNewPinAssetId(e.target.value)}
+                        placeholder="资产 ID（如 asset-taiho）"
+                        className="flex-1 min-w-[140px] h-7 px-2 rounded bg-[#141821] border border-[#283142] text-[11px] text-white font-mono-num"
+                      />
+                      <input
+                        type="text"
+                        value={newPinBranch}
+                        onChange={(e) => setNewPinBranch(e.target.value)}
+                        placeholder="分支（可选，如 main）"
+                        className="w-36 h-7 px-2 rounded bg-[#141821] border border-[#283142] text-[11px] text-white font-mono-num"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddPinTarget}
+                        className="h-7 px-2.5 rounded bg-[#202C42] hover:bg-[#2A3A57] text-[11px] text-[#CFE0FF] cursor-pointer"
+                      >
+                        添加固定
+                      </button>
+                    </div>
+                    {pinTargets.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {pinTargets.map((p, idx) => (
+                          <span
+                            key={`${p.assetId}-${p.branchName ?? ''}-${idx}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/12 border border-amber-400/35 text-[10.5px] font-mono-num text-amber-200"
+                          >
+                            <span>
+                              {p.assetId}
+                              {p.branchName ? `:${p.branchName}` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPinTargets((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="hover:text-white cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={savingMirror}
+                      className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {savingMirror ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      <span>保存镜像配置</span>
+                    </button>
+                  </div>
+                </form>
+
+                {/* Right Column: Placeholder Upload Queue & Recent Logs */}
+                <div className="space-y-4">
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-[13px] font-semibold text-white">
+                        占位上传队列 ({placeholders.length})
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => void loadMirrorTab()}
+                        className="h-7 px-2 rounded-lg bg-[#1A202D] hover:bg-[#232C3E] text-[11px] text-[#AEB9CE] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${mirrorLoading ? 'animate-spin' : ''}`} />
+                        <span>刷新</span>
+                      </button>
+                    </div>
+                    {placeholders.length === 0 ? (
+                      <div className="text-[12px] text-[#788296] py-3">
+                        当前无待上传占位提交。
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {placeholders.map((ph) => {
+                          const pct =
+                            ph.totalBytes > 0
+                              ? Math.min(100, Math.round((ph.uploadedBytes / ph.totalBytes) * 100))
+                              : ph.totalFiles > 0
+                                ? Math.min(100, Math.round((ph.uploadedFiles / ph.totalFiles) * 100))
+                                : 0;
+                          return (
+                            <div
+                              key={ph.commitId}
+                              data-testid={`placeholder-item-${ph.commitId}`}
+                              className="p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-1.5"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-[12px] font-semibold text-white truncate">
+                                    {ph.characterName} / {ph.variantName} · {ph.versionLabel}
+                                  </div>
+                                  <div className="text-[10.5px] font-mono-num text-[#8792A8]">
+                                    {ph.branchName} · 来源 {ph.originNodeName || ph.originNodeId}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={cancelingCommitId === ph.commitId}
+                                  onClick={() => void handleCancelPlaceholder(ph.commitId)}
+                                  className="h-6 px-2 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[10.5px] text-rose-200 cursor-pointer shrink-0"
+                                >
+                                  取消占位
+                                </button>
+                              </div>
+                              <div className="flex items-center justify-between text-[10.5px] font-mono-num text-amber-200">
+                                <span>
+                                  {ph.syncState === 'uploading' ? `上传中 ${pct}%` : '待上传占位'} (
+                                  {ph.uploadedFiles}/{ph.totalFiles})
+                                </span>
+                                <span>
+                                  {formatBytes(ph.uploadedBytes)} / {formatBytes(ph.totalBytes)}
+                                </span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-[#191F2C] overflow-hidden">
+                                <div
+                                  className={`h-full ${
+                                    ph.syncState === 'uploading'
+                                      ? 'bg-sky-400 animate-pulse'
+                                      : 'bg-amber-400'
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2">
+                    <h2 className="text-[13px] font-semibold text-white">最近同步日志</h2>
+                    {!mirrorStatus?.recentLog?.length ? (
+                      <div className="text-[12px] text-[#788296] py-2">暂无同步日志。</div>
+                    ) : (
+                      <div className="max-h-[260px] overflow-y-auto space-y-1.5">
+                        {mirrorStatus.recentLog.map((entry, idx) => (
+                          <div
+                            key={`${entry.timestamp}-${idx}`}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0F1218] border border-[#202735] text-[11px] flex items-start gap-2"
+                          >
+                            <span
+                              className={`shrink-0 font-mono-num text-[10px] ${
+                                entry.level === 'error'
+                                  ? 'text-rose-300'
+                                  : entry.level === 'warn'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-300'
+                              }`}
+                            >
+                              {entry.level.toUpperCase()}
+                            </span>
+                            <span className="flex-1 min-w-0 text-[#CBD5E8] break-words">
+                              {entry.message}
+                            </span>
+                            <span className="text-[10px] font-mono-num text-[#6E788E] shrink-0">
+                              {formatRelativeTime(entry.timestamp)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default SkillsCollabView;

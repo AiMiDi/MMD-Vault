@@ -3,7 +3,9 @@ pub mod auth;
 pub mod cas;
 pub mod db;
 pub mod error;
+pub mod mirror_core;
 pub mod models;
+pub mod skills_hub;
 pub mod storage_v2;
 pub mod v2_engine;
 pub mod versioning;
@@ -22,7 +24,9 @@ pub use auth::{
 pub use cas::{CasStore, StoredBlobInfo, StoredChunkInfo};
 pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
+pub use mirror_core::*;
 pub use models::*;
+pub use skills_hub::*;
 pub use storage_v2::{
     commit_staged_m3_file, compute_storage_stats_db_part, delete_history_versions,
     delete_history_versions_with_pins, finalize_storage_stats_disk_usage,
@@ -1097,6 +1101,14 @@ impl VaultEngine {
             file_count: vf_records.len() as u64,
             pmx_stats: payload.pmx_stats.clone(),
             created_at,
+            sync_state: CommitSyncState::Complete,
+            origin_node_id: String::new(),
+            origin_node_name: String::new(),
+            uploaded_files: vf_records.len() as u64,
+            total_files: vf_records.len() as u64,
+            uploaded_bytes: total_raw_size,
+            total_bytes: total_raw_size,
+            sync_updated_at: String::new(),
         };
 
         let conn = self.db.connection();
@@ -1160,6 +1172,222 @@ impl VaultEngine {
                 }
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Skill & Lesson Hub
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_skill_revision(
+        &self,
+        input: UpsertSkillRevisionInput,
+    ) -> VaultResult<SkillPushResult> {
+        skills_hub::upsert_skill_revision(&self.db, &self.cas, input)
+    }
+
+    pub fn get_skill_detail(&self, slug: &str, include_deleted: bool) -> VaultResult<SkillDetail> {
+        skills_hub::get_skill_detail(&self.db, &self.cas, slug, include_deleted)
+    }
+
+    pub fn read_skill_file_bytes(
+        &self,
+        slug: &str,
+        rel_path: &str,
+    ) -> VaultResult<(SkillRevisionFileRecord, Vec<u8>)> {
+        skills_hub::read_skill_file_bytes(&self.db, &self.cas, slug, rel_path)
+    }
+
+    pub fn list_skills(
+        &self,
+        query: Option<&str>,
+        scope: Option<&str>,
+        include_deleted: bool,
+    ) -> VaultResult<Vec<SkillSummary>> {
+        self.db.list_skills(query, scope, include_deleted)
+    }
+
+    pub fn search_skills(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        include_deleted: bool,
+    ) -> VaultResult<Vec<SkillSummary>> {
+        self.db.search_skills(query, scope, include_deleted)
+    }
+
+    pub fn soft_delete_skill(&self, slug: &str, actor_node: &str) -> VaultResult<String> {
+        self.db.soft_delete_skill(slug, actor_node)
+    }
+
+    pub fn get_skills_manifest(&self, scope: Option<&str>) -> VaultResult<SkillManifestResponse> {
+        self.db.get_skills_manifest(scope)
+    }
+
+    pub fn record_lesson(&self, input: RecordLessonInput) -> VaultResult<RecordLessonResult> {
+        self.db.record_lesson(input)
+    }
+
+    pub fn list_skill_lessons(
+        &self,
+        query: Option<&str>,
+        scope: Option<&str>,
+        tier: Option<LessonTier>,
+        status: Option<LessonStatus>,
+        include_global: bool,
+        limit: usize,
+    ) -> VaultResult<Vec<SkillLessonRecord>> {
+        self.db
+            .list_skill_lessons(query, scope, tier, status, include_global, limit)
+    }
+
+    pub fn search_skill_lessons(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        tier: Option<LessonTier>,
+        status: Option<LessonStatus>,
+        include_global: bool,
+        limit: usize,
+    ) -> VaultResult<Vec<SkillLessonRecord>> {
+        self.db
+            .search_skill_lessons(query, scope, tier, status, include_global, limit)
+    }
+
+    pub fn list_lesson_candidates(
+        &self,
+        scope: Option<&str>,
+        status: Option<LessonCandidateStatus>,
+    ) -> VaultResult<Vec<SkillLessonCandidateRecord>> {
+        self.db.list_lesson_candidates(scope, status)
+    }
+
+    pub fn review_lesson_candidate(
+        &self,
+        candidate_id: &str,
+        input: ReviewLessonCandidateInput,
+    ) -> VaultResult<ReviewLessonCandidateResult> {
+        self.db.review_lesson_candidate(candidate_id, input)
+    }
+
+    pub fn list_skill_audit_logs(&self, limit: usize) -> VaultResult<Vec<SkillAuditLogRecord>> {
+        self.db.list_skill_audit_logs(limit)
+    }
+
+    pub fn compute_skill_budget(&self, scope: Option<&str>) -> VaultResult<SkillBudgetSummary> {
+        self.db.compute_skill_budget(scope)
+    }
+
+    // -------------------------------------------------------------------------
+    // Placeholder Commits & Multi-Site Edge Mirror
+    // -------------------------------------------------------------------------
+
+    pub fn get_edge_mirror_config(&self) -> VaultResult<EdgeMirrorConfig> {
+        self.db.get_edge_mirror_config()
+    }
+
+    pub fn save_edge_mirror_config(
+        &self,
+        config: &EdgeMirrorConfig,
+    ) -> VaultResult<EdgeMirrorConfig> {
+        self.db.save_edge_mirror_config(config)
+    }
+
+    pub fn get_edge_mirror_state(&self) -> VaultResult<EdgeMirrorState> {
+        self.db.get_edge_mirror_state()
+    }
+
+    pub fn save_edge_mirror_state(&self, state: &EdgeMirrorState) -> VaultResult<EdgeMirrorState> {
+        self.db.save_edge_mirror_state(state)
+    }
+
+    pub fn create_placeholder_commit(
+        &self,
+        input: CreatePlaceholderCommitInput,
+    ) -> VaultResult<CreatePlaceholderCommitResult> {
+        self.db.create_placeholder_commit(&self.cas, input)
+    }
+
+    pub fn update_placeholder_progress(
+        &self,
+        commit_id: &str,
+        update: PlaceholderProgressUpdate,
+    ) -> VaultResult<PlaceholderProgressResult> {
+        self.db.update_placeholder_progress(commit_id, update)
+    }
+
+    pub fn cancel_placeholder_commit(
+        &self,
+        commit_id: &str,
+    ) -> VaultResult<CancelPlaceholderResult> {
+        self.db.cancel_placeholder_commit(commit_id)
+    }
+
+    pub fn promote_placeholder_commit(&self, commit_id: &str) -> VaultResult<Version> {
+        self.db.promote_placeholder_commit(commit_id)
+    }
+
+    pub fn list_placeholder_commits(&self) -> VaultResult<Vec<PlaceholderCommitSummary>> {
+        self.db.list_placeholder_commits()
+    }
+
+    pub fn list_pending_commit_files(
+        &self,
+        commit_id: &str,
+    ) -> VaultResult<Vec<PendingCommitFileRecord>> {
+        self.db.list_pending_commit_files(commit_id)
+    }
+
+    pub fn create_or_update_remote_stub_commit(
+        &self,
+        input: RemoteStubCommitInput,
+    ) -> VaultResult<Version> {
+        self.db.create_or_update_remote_stub_commit(input)
+    }
+
+    pub fn promote_remote_stub_commit(&self, commit_id: &str) -> VaultResult<Version> {
+        self.db.promote_remote_stub_commit(commit_id)
+    }
+
+    pub fn demote_commit_to_remote_stub(
+        &self,
+        commit_id: &str,
+        origin_node_id: &str,
+        origin_node_name: &str,
+    ) -> VaultResult<Version> {
+        self.db
+            .demote_commit_to_remote_stub(commit_id, origin_node_id, origin_node_name)
+    }
+
+    pub fn touch_blob_lru(&self, blake3_hash: &str, pinned: Option<bool>) -> VaultResult<()> {
+        self.db.touch_blob_lru(blake3_hash, pinned)
+    }
+
+    pub fn delete_blob_lru(&self, blake3_hash: &str) -> VaultResult<()> {
+        self.db.delete_blob_lru(blake3_hash)
+    }
+
+    pub fn delete_blob_record_if_unreferenced(&self, blake3_hash: &str) -> VaultResult<bool> {
+        self.db.delete_blob_record_if_unreferenced(blake3_hash)
+    }
+
+    pub fn list_evictable_blobs_lru(
+        &self,
+        local_node_id: &str,
+        pinned_asset_ids: &[String],
+        pinned_branches: &[String],
+    ) -> VaultResult<Vec<BlobLruEntry>> {
+        self.db
+            .list_evictable_blobs_lru(local_node_id, pinned_asset_ids, pinned_branches)
+    }
+
+    pub fn get_catalog_delta_since(
+        &self,
+        since: Option<&str>,
+        server_node_id: &str,
+        server_node_name: &str,
+    ) -> VaultResult<CatalogDeltaSummary> {
+        self.db
+            .get_catalog_delta_since(since, server_node_id, server_node_name)
     }
 }
 

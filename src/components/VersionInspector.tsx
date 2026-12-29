@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CloudDownload,
   CloudOff,
   CloudUpload,
   Copy,
@@ -118,6 +119,8 @@ interface VersionInspectorProps {
   onOpenSnapshotForShadow?: (composition: BranchCompositionSummary) => void;
   onJumpToShadowAsset?: (shadow: DependentBranchSummary) => void;
   onPreviewShadow?: (shadow: DependentBranchSummary) => void;
+  onHydrateCommit?: (commitId: string) => Promise<void> | void;
+  hydratingCommitId?: string | null;
 }
 
 const FILE_GROUP_ORDER: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd', 'thumbnail', 'other'];
@@ -201,6 +204,8 @@ export function VersionInspector({
   onOpenSnapshotForShadow,
   onJumpToShadowAsset,
   onPreviewShadow,
+  onHydrateCommit,
+  hydratingCommitId = null,
 }: VersionInspectorProps) {
   const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [compareMode, setCompareMode] = useState(false);
@@ -1022,6 +1027,88 @@ export function VersionInspector({
     </div>
   );
 
+  const syncStatusBanner = selectedCommit?.syncState === 'placeholder' ? (
+    <div
+      data-testid="inspector-sync-banner-placeholder"
+      title={
+        selectedCommit.originNodeName || selectedCommit.originNodeId
+          ? `来源节点：${selectedCommit.originNodeName || selectedCommit.originNodeId}`
+          : undefined
+      }
+      className="px-2.5 py-2 rounded-lg bg-amber-500/12 border border-amber-400/40 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2"
+    >
+      <span>
+        待上传占位 ({selectedCommit.uploadedFiles ?? 0}/
+        {selectedCommit.totalFiles ?? selectedCommit.fileCount})
+        {selectedCommit.originNodeName ? ` · 来源 ${selectedCommit.originNodeName}` : ''}
+      </span>
+      <span className="text-[10px] text-amber-300/85">等待发起端完成上传</span>
+    </div>
+  ) : selectedCommit?.syncState === 'uploading' ? (() => {
+    const pct =
+      selectedCommit.totalBytes && selectedCommit.totalBytes > 0
+        ? Math.min(
+            100,
+            Math.round(((selectedCommit.uploadedBytes ?? 0) / selectedCommit.totalBytes) * 100),
+          )
+        : selectedCommit.totalFiles && selectedCommit.totalFiles > 0
+          ? Math.min(
+              100,
+              Math.round(
+                ((selectedCommit.uploadedFiles ?? 0) / selectedCommit.totalFiles) * 100,
+              ),
+            )
+          : 0;
+    return (
+      <div
+        data-testid="inspector-sync-banner-uploading"
+        className="px-2.5 py-2 rounded-lg bg-sky-500/12 border border-sky-400/40 text-[11px] text-sky-200 space-y-1 animate-pulse"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span>
+            上传中 {pct}% ({selectedCommit.uploadedFiles ?? 0}/
+            {selectedCommit.totalFiles ?? selectedCommit.fileCount})
+          </span>
+          {selectedCommit.totalBytes && selectedCommit.totalBytes > 0 && (
+            <span className="font-mono-num text-[10px]">
+              {formatBytes(selectedCommit.uploadedBytes ?? 0)} /{' '}
+              {formatBytes(selectedCommit.totalBytes)}
+            </span>
+          )}
+        </div>
+        <div className="h-1 rounded-full bg-sky-950/80 overflow-hidden">
+          <div className="h-full bg-sky-400" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    );
+  })() : selectedCommit?.syncState === 'remote_stub' ? (
+    <div
+      data-testid="inspector-sync-banner-remote-stub"
+      className="px-2.5 py-2 rounded-lg bg-violet-500/14 border border-violet-400/45 text-[11px] text-violet-200 flex flex-wrap items-center justify-between gap-2"
+    >
+      <span>
+        远端元数据（未拉取本体）
+        {selectedCommit.originNodeName ? ` · 来源 ${selectedCommit.originNodeName}` : ''}
+      </span>
+      {onHydrateCommit && (
+        <button
+          type="button"
+          data-testid="inspector-hydrate-btn"
+          disabled={hydratingCommitId === selectedCommit.id}
+          onClick={() => void onHydrateCommit(selectedCommit.id)}
+          className="h-6 px-2.5 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-[10.5px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+        >
+          {hydratingCommitId === selectedCommit.id ? (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          ) : (
+            <CloudDownload className="w-3 h-3" />
+          )}
+          <span>按需拉取本体 (Hydrate)</span>
+        </button>
+      )}
+    </div>
+  ) : null;
+
   const selectedVersionSummarySection = selectedCommit ? (
     <div
       data-testid="inspector-selected-version-card"
@@ -1057,6 +1144,8 @@ export function VersionInspector({
       <p className="text-[12px] text-[#CED7E8] leading-relaxed whitespace-pre-wrap break-words">
         {selectedCommit.message || '（无版本备注）'}
       </p>
+
+      {syncStatusBanner}
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num text-[#8A96AC] pt-1 border-t border-[#1D2433]">
         <span>{selectedCommit.fileCount} 文件</span>
@@ -1447,6 +1536,8 @@ export function VersionInspector({
           onDeleteRef={onDeleteRef}
           onCopyCommitRef={(commit) => void handleCopyCommitAiRef(commit)}
           onJumpToShadowAsset={onJumpToShadowAsset}
+          onHydrateCommit={onHydrateCommit ? (id) => void onHydrateCommit(id) : undefined}
+          hydratingCommitId={hydratingCommitId}
           copiedCommitId={copiedCommitId}
         />
       )}
@@ -1830,6 +1921,7 @@ export function VersionInspector({
             {categoriesSection}
             {workDirSection}
             {branchControlsSection}
+            {syncStatusBanner}
             {partsComposeSection}
           </div>
 

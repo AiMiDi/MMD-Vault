@@ -82,7 +82,8 @@ impl Predicate for VaultCompressionPredicate {
                 || mime.starts_with("audio/")
                 || matches!(
                     mime.as_str(),
-                    "application/octet-stream"
+                    "text/event-stream"
+                        | "application/octet-stream"
                         | "application/zip"
                         | "application/zstd"
                         | "application/x-zstd"
@@ -178,7 +179,8 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([axum::http::HeaderName::from_static("mcp-session-id")]);
 
     // Blob / chunk / thumbnail upload routes allow arbitrarily large payloads
     let blob_routes = Router::new()
@@ -461,6 +463,9 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             post(handle_v2_restore_reference_version),
         )
         .merge(blob_routes)
+        .merge(crate::v2_skills::skill_routes())
+        .merge(crate::mcp_http::mcp_routes())
+        .merge(crate::v2_mirror::mirror_routes())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             vault_auth_middleware,
@@ -489,11 +494,13 @@ pub async fn serve_http_api(
 ) -> Result<(), String> {
     let addr = parse_bind_socket_addr(host, port)?;
 
+    let mirror_state = Arc::clone(&state);
     let router = build_router(state, static_dir);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("Failed to bind HTTP API on {addr}: {e}"))?;
 
+    crate::v2_mirror::spawn_edge_mirror_scheduler(mirror_state);
     tracing::info!("Model Manager HTTP API listening on http://{addr}");
     axum::serve(
         listener,
@@ -501,6 +508,41 @@ pub async fn serve_http_api(
     )
     .await
     .map_err(|e| format!("HTTP server error: {e}"))
+}
+
+async fn maybe_auto_hydrate_remote_stub(
+    state: &Arc<AppState>,
+    err: &ApiError,
+) -> Result<bool, ApiError> {
+    if err.error_code != Some("REMOTE_STUB_NOT_HYDRATED") {
+        return Ok(false);
+    }
+    let Some(commit_id) = err
+        .extra
+        .as_ref()
+        .and_then(|m| m.get("commitId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Ok(false);
+    };
+
+    let st_cfg = Arc::clone(state);
+    let should_hydrate = run_blocking(move || {
+        let engine = st_cfg.lock_engine()?;
+        let cfg = engine.get_edge_mirror_config()?;
+        Ok(cfg.auto_hydrate_on_demand && !cfg.remote_url.trim().is_empty())
+    })
+    .await?;
+
+    if !should_hydrate {
+        return Ok(false);
+    }
+
+    let _ = crate::v2_mirror::hydrate_commit_from_remote(state, &commit_id).await?;
+    Ok(true)
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
@@ -688,22 +730,35 @@ async fn handle_blob_raw(
 ) -> Result<Response, ApiError> {
     let hash_lower = hash.trim().to_ascii_lowercase();
     let etag = format!("\"{hash_lower}\"");
-    let (reader, total_len, mime) = run_blocking(move || {
-        let handle = state.open_blob_handle(&hash_lower)?;
-        let mime = if handle.raw_size > 0 {
-            let end = (handle.raw_size - 1).min(31);
-            handle
-                .read_range(0, end)
-                .map(|head| sniff_content_type(&head))
-                .unwrap_or("application/octet-stream")
-        } else {
-            "application/octet-stream"
-        };
-        let total = handle.raw_size;
-        let reader = handle.open_stream_reader().map_err(ApiError::from)?;
-        Ok((reader, total, mime))
-    })
-    .await?;
+    let open_blob = |st: Arc<AppState>, h: String| async move {
+        run_blocking(move || {
+            let handle = st.open_blob_handle(&h)?;
+            let mime = if handle.raw_size > 0 {
+                let end = (handle.raw_size - 1).min(31);
+                handle
+                    .read_range(0, end)
+                    .map(|head| sniff_content_type(&head))
+                    .unwrap_or("application/octet-stream")
+            } else {
+                "application/octet-stream"
+            };
+            let total = handle.raw_size;
+            let reader = handle.open_stream_reader().map_err(ApiError::from)?;
+            Ok((reader, total, mime))
+        })
+        .await
+    };
+
+    let (reader, total_len, mime) = match open_blob(Arc::clone(&state), hash_lower.clone()).await {
+        Ok(res) => res,
+        Err(err) => {
+            if maybe_auto_hydrate_remote_stub(&state, &err).await? {
+                open_blob(Arc::clone(&state), hash_lower.clone()).await?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     let body = body_from_blocking_reader(reader);
     Ok((
         [
@@ -1047,8 +1102,22 @@ async fn handle_v2_commit_file_content(
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
 
-    let (vf, handle) =
-        run_blocking(move || state.open_commit_file_v2(&commit_id, &file_id)).await?;
+    let (vf, handle) = {
+        let st1 = Arc::clone(&state);
+        let c1 = commit_id.clone();
+        let f1 = file_id.clone();
+        match run_blocking(move || st1.open_commit_file_v2(&c1, &f1)).await {
+            Ok(res) => res,
+            Err(err) => {
+                if maybe_auto_hydrate_remote_stub(&state, &err).await? {
+                    let st2 = Arc::clone(&state);
+                    run_blocking(move || st2.open_commit_file_v2(&commit_id, &file_id)).await?
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
     let total_len = handle.raw_size;
     let file_name = std::path::Path::new(&vf.rel_path)
         .file_name()
@@ -1159,8 +1228,24 @@ async fn handle_v2_download_plan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DownloadPlanRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let res = run_blocking(move || state.create_download_plan_v2(req)).await?;
-    Ok(Json(res))
+    let max_attempts = req.items.len().saturating_add(2).clamp(2, 16);
+    let mut attempts = 0usize;
+    loop {
+        let st = Arc::clone(&state);
+        let req_clone = req.clone();
+        match run_blocking(move || st.create_download_plan_v2(req_clone)).await {
+            Ok(res) => return Ok(Json(res)),
+            Err(err) => {
+                attempts += 1;
+                if attempts < max_attempts
+                    && maybe_auto_hydrate_remote_stub(&state, &err).await?
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 async fn handle_v2_execute_download(

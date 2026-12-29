@@ -414,6 +414,14 @@ pub struct CapabilitiesV2Response {
     pub supports_exact_pmx_restore: bool,
     #[serde(default)]
     pub supports_composition_sync: bool,
+    #[serde(default)]
+    pub supports_skill_hub: bool,
+    #[serde(default)]
+    pub supports_remote_mcp: bool,
+    #[serde(default)]
+    pub supports_placeholder_commits: bool,
+    #[serde(default)]
+    pub supports_edge_mirror: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,

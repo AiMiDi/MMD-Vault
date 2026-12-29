@@ -271,6 +271,46 @@ pub struct CharacterNode {
     pub skins: Vec<SkinNode>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitSyncState {
+    #[default]
+    Complete,
+    Placeholder,
+    Uploading,
+    RemoteStub,
+}
+
+impl CommitSyncState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CommitSyncState::Complete => "complete",
+            CommitSyncState::Placeholder => "placeholder",
+            CommitSyncState::Uploading => "uploading",
+            CommitSyncState::RemoteStub => "remote_stub",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "placeholder" => CommitSyncState::Placeholder,
+            "uploading" => CommitSyncState::Uploading,
+            "remote_stub" => CommitSyncState::RemoteStub,
+            _ => CommitSyncState::Complete,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        *self == CommitSyncState::Complete
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, CommitSyncState::Placeholder | CommitSyncState::Uploading)
+    }
+}
+
+pub type SyncState = CommitSyncState;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Version {
@@ -289,6 +329,22 @@ pub struct Version {
     pub file_count: u64,
     pub pmx_stats: Option<PmxQuickStats>,
     pub created_at: String,
+    #[serde(default)]
+    pub sync_state: CommitSyncState,
+    #[serde(default)]
+    pub origin_node_id: String,
+    #[serde(default)]
+    pub origin_node_name: String,
+    #[serde(default)]
+    pub uploaded_files: u64,
+    #[serde(default)]
+    pub total_files: u64,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub sync_updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -872,6 +928,22 @@ pub struct CommitGraphNode {
     pub tag_pins: Vec<String>,
     pub availability: String,
     pub created_at: String,
+    #[serde(default)]
+    pub sync_state: CommitSyncState,
+    #[serde(default)]
+    pub origin_node_id: String,
+    #[serde(default)]
+    pub origin_node_name: String,
+    #[serde(default)]
+    pub uploaded_files: u64,
+    #[serde(default)]
+    pub total_files: u64,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub sync_updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

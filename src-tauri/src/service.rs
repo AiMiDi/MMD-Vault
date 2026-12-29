@@ -45,10 +45,11 @@ use crate::v2_branch_compose::{
     PreviewBranchSyncRequest, PropagateBranchSyncRequest, UpsertBranchCompositionResponse,
 };
 use crate::v2_downloads::{
-    build_download_plan, build_restore_plan, execute_download_plan_with_handles,
-    execute_safe_restore, DownloadAndRestoreRegistry, DownloadPlanRequest, DownloadPlanResponse,
-    ExecuteDownloadRequest, ExecuteDownloadResponse, ExecuteRestoreV2Request,
-    ExecuteRestoreV2Response, ReadyDownloadArtifact, RestorePlanRequest, RestorePlanResponse,
+    build_download_plan, build_restore_plan, ensure_commit_materialized,
+    execute_download_plan_with_handles, execute_safe_restore, DownloadAndRestoreRegistry,
+    DownloadPlanRequest, DownloadPlanResponse, ExecuteDownloadRequest, ExecuteDownloadResponse,
+    ExecuteRestoreV2Request, ExecuteRestoreV2Response, ReadyDownloadArtifact, RestorePlanRequest,
+    RestorePlanResponse,
 };
 use crate::v2_jobs::JobCancelRegistry;
 use crate::v2_m4l::{
@@ -110,7 +111,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use vault_core::{
@@ -230,6 +231,19 @@ impl ApiError {
             message: msg.into(),
             error_code: Some("CONFLICT"),
             extra: None,
+        }
+    }
+
+    pub fn conflict_code(
+        code: &'static str,
+        msg: impl Into<String>,
+        extra: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+            error_code: Some(code),
+            extra,
         }
     }
 
@@ -468,6 +482,7 @@ pub struct AppState {
     v2_registry: DownloadAndRestoreRegistry,
     workspace_plans: WorkspacePlanRegistry,
     job_cancel: JobCancelRegistry,
+    pub(crate) mirror_runtime: Arc<crate::v2_mirror::EdgeMirrorRuntime>,
 }
 
 impl AppState {
@@ -577,6 +592,7 @@ impl AppState {
             v2_registry: DownloadAndRestoreRegistry::default(),
             workspace_plans: WorkspacePlanRegistry::default(),
             job_cancel: JobCancelRegistry::default(),
+            mirror_runtime: Arc::new(crate::v2_mirror::EdgeMirrorRuntime::new()),
         })
     }
 
@@ -1005,19 +1021,19 @@ impl AppState {
         Ok((revoked, status))
     }
 
-    fn acquire_storage_read(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {
+    pub(crate) fn acquire_storage_read(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {
         self.storage_io_gate
             .read()
             .map_err(|_| ApiError::internal("Storage IO gate RwLock poisoned"))
     }
 
-    fn acquire_storage_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>, ApiError> {
+    pub(crate) fn acquire_storage_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>, ApiError> {
         self.storage_io_gate
             .write()
             .map_err(|_| ApiError::internal("Storage IO gate RwLock poisoned"))
     }
 
-    fn pin_cas_hashes<I, S>(&self, hashes: I)
+    pub(crate) fn pin_cas_hashes<I, S>(&self, hashes: I)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -1035,7 +1051,15 @@ impl AppState {
         }
     }
 
-    fn unpin_cas_hashes<I, S>(&self, hashes: I)
+    pub(crate) fn pin_upload_hashes<I, S>(&self, hashes: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.pin_cas_hashes(hashes);
+    }
+
+    pub(crate) fn unpin_cas_hashes<I, S>(&self, hashes: I)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -2018,7 +2042,21 @@ impl AppState {
 
     pub fn open_blob_handle(&self, hash: &str) -> Result<ArchivedFileHandle, ApiError> {
         let engine = self.lock_engine()?;
-        Ok(engine.open_archived_file(hash)?)
+        match engine.open_archived_file(hash) {
+            Ok(handle) => {
+                let _ = engine.db().touch_blob_lru(hash, None);
+                Ok(handle)
+            }
+            Err(VaultError::BlobMissing { hash: missing, .. }) => {
+                if let Ok(Some((ver, _pcf))) = engine.db().find_pending_commit_for_blob(&missing) {
+                    if let Err(conflict_err) = ensure_commit_materialized(&ver) {
+                        return Err(conflict_err);
+                    }
+                }
+                Err(ApiError::not_found(format!("Blob not found: {missing}")))
+            }
+            Err(other) => Err(ApiError::from(other)),
+        }
     }
 
     pub fn read_raw_file(&self, candidate_path: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
@@ -2526,6 +2564,10 @@ impl AppState {
             supports_assembly_recipes: true,
             supports_exact_pmx_restore: true,
             supports_composition_sync: true,
+            supports_skill_hub: true,
+            supports_remote_mcp: true,
+            supports_placeholder_commits: true,
+            supports_edge_mirror: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),
@@ -2818,7 +2860,8 @@ impl AppState {
         file_id: &str,
     ) -> Result<(VersionFile, ArchivedFileHandle), ApiError> {
         let engine = self.lock_engine()?;
-        let _ = engine.db().get_version(commit_id)?;
+        let ver = engine.db().get_version(commit_id)?;
+        ensure_commit_materialized(&ver)?;
         let files = engine.db().list_version_files(commit_id)?;
         let vf = files
             .into_iter()
@@ -2829,6 +2872,7 @@ impl AppState {
                 ))
             })?;
         let handle = engine.open_archived_file(&vf.blake3_hash)?;
+        let _ = engine.db().touch_blob_lru(&vf.blake3_hash, None);
         Ok((vf, handle))
     }
 
@@ -2852,10 +2896,17 @@ impl AppState {
         // Phase 1: Pre-open CAS handles under a brief lock (0 file payload streaming!)
         let (handles, vault_root) = {
             let engine = self.lock_engine()?;
+            let mut checked_commits = HashSet::new();
             let mut map = HashMap::with_capacity(frozen.response.entries.len());
             for entry in &frozen.response.entries {
+                if checked_commits.insert(entry.commit_id.clone()) {
+                    if let Ok(ver) = engine.db().get_version(&entry.commit_id) {
+                        ensure_commit_materialized(&ver)?;
+                    }
+                }
                 if !map.contains_key(&entry.blake3_hash) {
                     if let Ok(h) = engine.open_archived_file(&entry.blake3_hash) {
+                        let _ = engine.db().touch_blob_lru(&entry.blake3_hash, None);
                         map.insert(entry.blake3_hash.clone(), h);
                     }
                 }
@@ -5428,13 +5479,59 @@ impl AppState {
         Ok(dto)
     }
 
-    fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {
+    pub fn apply_startup_mirror_overrides(
+        &self,
+        node_name: Option<String>,
+        remote_url: Option<String>,
+        remote_token: Option<String>,
+        sync_interval_mins: Option<u32>,
+    ) -> Result<(), ApiError> {
+        if node_name.is_none()
+            && remote_url.is_none()
+            && remote_token.is_none()
+            && sync_interval_mins.is_none()
+        {
+            return Ok(());
+        }
+        let engine = self.lock_engine()?;
+        let mut cfg = engine.get_edge_mirror_config()?;
+        let mut changed = false;
+        if let Some(nn) = node_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            cfg.node_name = nn;
+            changed = true;
+        }
+        if let Some(url) = remote_url.map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()) {
+            cfg.remote_url = url;
+            cfg.enabled = true;
+            if cfg.mode == vault_core::EdgeMirrorMode::Standalone {
+                cfg.mode = vault_core::EdgeMirrorMode::EdgeMirror;
+            }
+            changed = true;
+        }
+        if let Some(tok) = remote_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            cfg.remote_token = tok;
+            changed = true;
+        }
+        if let Some(mins) = sync_interval_mins {
+            cfg.sync_interval_mins = mins;
+            if mins > 0 {
+                cfg.enabled = true;
+            }
+            changed = true;
+        }
+        if changed {
+            engine.save_edge_mirror_config(&cfg)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock_engine(&self) -> Result<std::sync::MutexGuard<'_, VaultEngine>, ApiError> {
         self.engine
             .lock()
             .map_err(|_| ApiError::internal("VaultEngine mutex poisoned"))
     }
 
-    fn lock_settings(&self) -> Result<std::sync::MutexGuard<'_, AppSettings>, ApiError> {
+    pub(crate) fn lock_settings(&self) -> Result<std::sync::MutexGuard<'_, AppSettings>, ApiError> {
         self.settings
             .lock()
             .map_err(|_| ApiError::internal("Settings mutex poisoned"))

@@ -47,6 +47,7 @@ import type {
   CommitManifestFile,
   CommitManifestResponse,
   CommitPreviewSourcesResponse,
+  CommitSyncState,
   CompatibilityPreviewRequest,
   CompatibilityPreviewResponse,
   CreateAdaptationRequest,
@@ -256,6 +257,10 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supportsAssemblyRecipes: false,
   supportsExactPmxRestore: false,
   supportsCompositionSync: false,
+  supportsSkillHub: false,
+  supportsRemoteMcp: false,
+  supportsPlaceholderCommits: false,
+  supportsEdgeMirror: false,
 };
 
 export type DataSourceMode = 'local' | 'nas';
@@ -362,7 +367,7 @@ export function getStoredWebApiToken(): string {
   }
 }
 
-function getActiveAuthToken(): string {
+export function getActiveAuthToken(): string {
   if (isUsingRemoteNasSource()) {
     return runtimeRemoteToken || getStoredWebApiToken();
   }
@@ -816,10 +821,20 @@ function normalizeLibrary(raw: Record<string, unknown>): LibraryTreeResponse {
   return { characters, stats };
 }
 
+function normalizeCommitSyncState(raw: unknown): CommitSyncState {
+  const value = String(raw ?? 'complete').toLowerCase();
+  if (value === 'placeholder' || value === 'uploading' || value === 'remote_stub') {
+    return value;
+  }
+  return 'complete';
+}
+
 function normalizeVersion(raw: Record<string, unknown>): VersionRecord {
   const sourceRaw = String(raw.sourceType ?? 'snapshot').toLowerCase();
   const sourceType =
     sourceRaw === 'savepoints' || sourceRaw === 'import' ? sourceRaw : 'snapshot';
+  const syncState =
+    raw.syncState !== undefined ? normalizeCommitSyncState(raw.syncState) : undefined;
   return {
     id: String(raw.id ?? ''),
     variantId: String(raw.variantId ?? ''),
@@ -835,6 +850,14 @@ function normalizeVersion(raw: Record<string, unknown>): VersionRecord {
     totalStoredSize: Number(raw.totalStoredSize ?? 0),
     fileCount: Number(raw.fileCount ?? 0),
     pmxStats: normalizePmxStats(raw.pmxStats ?? raw.pmxStatsJson),
+    syncState,
+    originNodeId: raw.originNodeId ? String(raw.originNodeId) : undefined,
+    originNodeName: raw.originNodeName ? String(raw.originNodeName) : undefined,
+    uploadedFiles: raw.uploadedFiles !== undefined ? Number(raw.uploadedFiles) : undefined,
+    totalFiles: raw.totalFiles !== undefined ? Number(raw.totalFiles) : undefined,
+    uploadedBytes: raw.uploadedBytes !== undefined ? Number(raw.uploadedBytes) : undefined,
+    totalBytes: raw.totalBytes !== undefined ? Number(raw.totalBytes) : undefined,
+    syncUpdatedAt: raw.syncUpdatedAt ? String(raw.syncUpdatedAt) : undefined,
     createdAt: String(raw.createdAt ?? new Date().toISOString()),
   };
 }
@@ -1645,6 +1668,10 @@ export const vaultApi = {
         supportsAssemblyRecipes: Boolean(data.supportsAssemblyRecipes ?? false),
         supportsExactPmxRestore: Boolean(data.supportsExactPmxRestore ?? false),
         supportsCompositionSync: Boolean(data.supportsCompositionSync ?? false),
+        supportsSkillHub: Boolean(data.supportsSkillHub ?? false),
+        supportsRemoteMcp: Boolean(data.supportsRemoteMcp ?? false),
+        supportsPlaceholderCommits: Boolean(data.supportsPlaceholderCommits ?? false),
+        supportsEdgeMirror: Boolean(data.supportsEdgeMirror ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -1768,6 +1795,19 @@ export const vaultApi = {
             availability,
             branches: Array.from(new Set([...(branchesByCommit.get(id) ?? []), ...explicitBranches])),
             tags: Array.from(new Set([...(tagsByCommit.get(id) ?? []), ...explicitTags])),
+            syncState:
+              co.syncState !== undefined
+                ? normalizeCommitSyncState(co.syncState)
+                : availRaw === 'placeholder' || availRaw === 'uploading' || availRaw === 'remote_stub'
+                  ? normalizeCommitSyncState(availRaw)
+                  : undefined,
+            originNodeId: co.originNodeId ? String(co.originNodeId) : undefined,
+            originNodeName: co.originNodeName ? String(co.originNodeName) : undefined,
+            uploadedFiles: co.uploadedFiles !== undefined ? Number(co.uploadedFiles) : undefined,
+            totalFiles: co.totalFiles !== undefined ? Number(co.totalFiles) : undefined,
+            uploadedBytes: co.uploadedBytes !== undefined ? Number(co.uploadedBytes) : undefined,
+            totalBytes: co.totalBytes !== undefined ? Number(co.totalBytes) : undefined,
+            syncUpdatedAt: co.syncUpdatedAt ? String(co.syncUpdatedAt) : undefined,
             createdAt: String(co.createdAt ?? new Date().toISOString()),
           };
         })

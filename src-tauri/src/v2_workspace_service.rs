@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use vault_core::{
-    BindOrFetchInput, CompressionKind, CreateShelfInput, FileRole, OutboxRecord,
+    BindOrFetchInput, CommitSyncState, CompressionKind, CreateShelfInput, FileRole, OutboxRecord,
     PlanWorkspaceActionInput, RefKind, RemoteVerificationContext, ShelfRecord, SourceType,
     VaultEngine, Version, VersionFile, WorkspaceActionPlanResponse, WorkspaceCopyStatusResponse,
     WorkspaceRecord, WorkspaceRenameInput, WorkspaceSubmitInput,
@@ -1500,6 +1500,12 @@ pub fn check_sync_finalize_idempotent(
                     if let Some(existing_vid) =
                         engine.db().get_idempotent_commit(clean, &resolved_aid)?
                     {
+                        if let Ok(existing_ver) = engine.db().get_version(&existing_vid) {
+                            if existing_ver.sync_state != CommitSyncState::Complete {
+                                // Incomplete placeholder / uploading / remote_stub MUST promote, not short-circuit.
+                                return Ok(None);
+                            }
+                        }
                         maybe_self_heal_asset_kind(
                             engine,
                             &resolved_aid,
@@ -1520,6 +1526,10 @@ pub fn check_sync_finalize_idempotent(
         }
     }
     if let Ok(existing_ver) = engine.db().get_version(&req.commit_id) {
+        if existing_ver.sync_state != CommitSyncState::Complete {
+            // Incomplete placeholder / uploading / remote_stub MUST promote, not short-circuit.
+            return Ok(None);
+        }
         let asset_id = engine
             .db()
             .resolve_asset_ids(&existing_ver.variant_id)
@@ -1720,32 +1730,46 @@ pub fn handle_sync_finalize_preverified(
         ensure_synced_asset(engine, &req)?
     };
 
-    // Idempotency check (by key OR by commit_id!)
+    // Check existing commit state (idempotent replay ONLY when already Complete; promote otherwise!)
+    let mut promoting_existing_state: Option<CommitSyncState> = None;
     if let Some(ref key) = req.idempotency_key {
         let clean = key.trim();
         if !clean.is_empty() {
             if let Some(existing_vid) = engine.db().get_idempotent_commit(clean, &asset_id)? {
-                let existing_files = engine.db().list_version_files(&existing_vid)?;
-                return Ok(SyncFinalizeResponse {
-                    asset_id,
-                    commit_id: existing_vid,
-                    branch_name: req.branch_name,
-                    idempotent_replay: true,
-                    manifest_verified: true,
-                    file_count: existing_files.len() as u64,
-                });
+                if let Ok(existing_ver) = engine.db().get_version(&existing_vid) {
+                    if existing_ver.sync_state == CommitSyncState::Complete {
+                        maybe_self_heal_asset_kind(
+                            engine,
+                            &asset_id,
+                            req.asset_kind.as_deref(),
+                        );
+                        let existing_files = engine.db().list_version_files(&existing_vid)?;
+                        return Ok(SyncFinalizeResponse {
+                            asset_id,
+                            commit_id: existing_vid,
+                            branch_name: req.branch_name,
+                            idempotent_replay: true,
+                            manifest_verified: true,
+                            file_count: existing_files.len() as u64,
+                        });
+                    }
+                }
             }
         }
     }
     if let Ok(existing_ver) = engine.db().get_version(&req.commit_id) {
-        return Ok(SyncFinalizeResponse {
-            asset_id,
-            commit_id: existing_ver.id,
-            branch_name: existing_ver.branch_name,
-            idempotent_replay: true,
-            manifest_verified: true,
-            file_count: existing_ver.file_count,
-        });
+        if existing_ver.sync_state == CommitSyncState::Complete {
+            maybe_self_heal_asset_kind(engine, &asset_id, req.asset_kind.as_deref());
+            return Ok(SyncFinalizeResponse {
+                asset_id,
+                commit_id: existing_ver.id,
+                branch_name: existing_ver.branch_name,
+                idempotent_replay: true,
+                manifest_verified: true,
+                file_count: existing_ver.file_count,
+            });
+        }
+        promoting_existing_state = Some(existing_ver.sync_state);
     }
 
     // Check expectedHeadId concurrency BEFORE mutating anything!
@@ -1760,7 +1784,9 @@ pub fn handle_sync_finalize_preverified(
         } else {
             Some(exp_raw.trim().to_string())
         };
-        if exp_norm != actual_head {
+        let head_is_self = promoting_existing_state.is_some()
+            && actual_head.as_deref() == Some(req.commit_id.as_str());
+        if !head_is_self && exp_norm != actual_head {
             return Err(ApiError::from(vault_core::VaultError::HeadMoved {
                 expected_head_id: exp_norm,
                 actual_head_id: actual_head,
@@ -1802,6 +1828,8 @@ pub fn handle_sync_finalize_preverified(
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     let total_raw_size: u64 = req.files.iter().map(|f| f.raw_size).sum();
     let parent_single = req.parent_commit_ids.first().cloned();
+    let file_count_u64 = req.files.len() as u64;
+    let now_sync = Utc::now().to_rfc3339();
     let version = Version {
         id: req.commit_id.clone(),
         variant_id: variant_id.clone(),
@@ -1815,9 +1843,17 @@ pub fn handle_sync_finalize_preverified(
         thumbnail_path: req.thumbnail_path.clone(),
         total_raw_size,
         total_stored_size: 0,
-        file_count: req.files.len() as u64,
+        file_count: file_count_u64,
         pmx_stats: req.pmx_stats.clone(),
         created_at: now,
+        sync_state: CommitSyncState::Complete,
+        origin_node_id: String::new(),
+        origin_node_name: String::new(),
+        uploaded_files: file_count_u64,
+        total_files: file_count_u64,
+        uploaded_bytes: total_raw_size,
+        total_bytes: total_raw_size,
+        sync_updated_at: now_sync.clone(),
     };
 
     engine.db().begin_immediate()?;
@@ -1856,14 +1892,29 @@ pub fn handle_sync_finalize_preverified(
             }
         }
 
-        engine.db().insert_version(&version)?;
-        if !req.parent_commit_ids.is_empty() {
+        if promoting_existing_state.is_none() {
+            engine.db().insert_version(&version)?;
+            if !req.parent_commit_ids.is_empty() {
+                engine
+                    .db()
+                    .insert_commit_parents(&version.id, &req.parent_commit_ids)?;
+            }
+        }
+        let existing_rel_set: HashSet<String> = if promoting_existing_state.is_some() {
             engine
                 .db()
-                .insert_commit_parents(&version.id, &req.parent_commit_ids)?;
-        }
+                .list_version_files(&version.id)?
+                .into_iter()
+                .map(|vf| vf.rel_path)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for f in &req.files {
             let norm_rel = vault_core::normalize_rel_path(&f.rel_path)?;
+            if existing_rel_set.contains(&norm_rel) {
+                continue;
+            }
             let fh = f.file_hash.trim().to_ascii_lowercase();
             engine.db().increment_blob_ref_count(&fh)?;
             let vf = VersionFile {
@@ -1917,6 +1968,11 @@ pub fn handle_sync_finalize_preverified(
     match tx_res {
         Ok(()) => {
             engine.db().commit_tx()?;
+            if promoting_existing_state.is_some() {
+                // Completes promotion: clears pending_commit_files, sets sync_state='complete',
+                // updates exact totals from the newly inserted version_files, and recomputes ref counts.
+                engine.promote_placeholder_commit(&version.id)?;
+            }
             Ok(SyncFinalizeResponse {
                 asset_id,
                 commit_id: version.id,

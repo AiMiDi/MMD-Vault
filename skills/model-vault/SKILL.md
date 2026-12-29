@@ -25,6 +25,7 @@ description: 管理本地与极空间 ARM64 NAS（http://192.168.31.77:17420）�
 | 分支图、可扩展槽位、装配配方（`exact_restore`/`free_compose`）、一致性验收与 PMX 导出影子 | [branches-shadows-parts.md](references/branches-shadows-parts.md) | `graph` / `branch` / `tag` / `part-slots` / `parts-*` / `part-bind` / `outfit-*` / `verify-assembly` / `branch-bind` / `branch-sync` / `branch-propagate` / `export_shadow` / NAS 组合元数据同步 |
 | 跨设备 `.blend` CAS `.glb` 3D 预览侧车与无头 NAS 预览 | [preview-3d-glb.md](references/preview-3d-glb.md) | `preview-sources` / `generate-preview-glb` / `--generate-glb-preview` / 桌面端生成参数 / 无头 NAS 回源与自动同步 |
 | 参考图库、版本回滚、AI 引用与完整 54 工具 MCP 清单 | [reference-library-mcp.md](references/reference-library-mcp.md) | `refs` / `ref-*` / 两步多模态读图 / `mmd-vault://` 解析 / 54 个 MCP 工具速查与客户端配置 |
+| SQL 技能库、经验库、URL MCP 与多地边缘镜像 | [skills-mcp-mirror.md](references/skills-mcp-mirror.md) | `skills` 多客户端同步 / `lessons` / `mirror` / `placeholders` / `https://vault.990722337.xyz/mcp` |
 
 ## 高频 CLI 速查（`scripts/mvault.py`）
 

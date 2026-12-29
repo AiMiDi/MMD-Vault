@@ -3,6 +3,7 @@ pub mod auth_http;
 pub mod defaults;
 pub mod http_server;
 pub mod image_meta;
+pub mod mcp_http;
 pub mod python_bridge;
 pub mod security;
 pub mod service;
@@ -14,9 +15,11 @@ pub mod v2_downloads;
 pub mod v2_jobs;
 pub mod v2_m4l;
 pub mod v2_media;
+pub mod v2_mirror;
 pub mod v2_parts;
 pub mod v2_preview3d;
 pub mod v2_references;
+pub mod v2_skills;
 pub mod v2_streaming;
 pub mod v2_workspace_service;
 
@@ -8325,5 +8328,1611 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{pmx_verify}");
         assert_eq!(pmx_verify["engine"], "pmx-consistency-v1");
         assert_eq!(pmx_verify["passed"], true);
+    }
+
+    #[tokio::test]
+    async fn skill_and_lesson_hub_http_api_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "server",
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = http_server::build_router(state, None);
+
+        // 1. Push skill bundle (SKILL.md + references/guide.md + binary file)
+        let skill_md = "---\nname: PMX Rigging Helper\ndescription: 角色物理刚体与骨骼绑定排查指南\ntags: [pmx, rigging, 物理刚体]\n---\n# PMX Rigging Helper\nUse this workflow for skirt rigidbody and bone checks.\n";
+        let guide_md = "# Detailed Guide\nInspect J-point offsets and damping before exporting.\n";
+        let binary_payload: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0xFE, 0xFF, 0x42];
+        let binary_b64 = crate::v2_skills::encode_base64(&binary_payload);
+
+        let (st, push_res) = json_request(
+            &app,
+            "POST",
+            "/api/v2/skills/sync/push",
+            Some(json!({
+                "sourceNode": "pc-workstation",
+                "skills": [{
+                    "slug": "pmx-rigging-helper",
+                    "scope": "blender-workspace",
+                    "changelog": "initial bundle",
+                    "files": [
+                        { "relPath": "SKILL.md", "contentText": skill_md },
+                        { "relPath": "references/guide.md", "contentText": guide_md },
+                        { "relPath": "assets/icon.bin", "contentBase64": binary_b64, "mimeType": "application/octet-stream", "isText": false }
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "skill push failed: {push_res}");
+        let res0 = &push_res["results"][0];
+        assert_eq!(res0["slug"], "pmx-rigging-helper");
+        assert_eq!(res0["status"], "pushed");
+        assert_eq!(res0["revisionNo"], 1);
+        assert_eq!(res0["fileCount"], 3);
+
+        // 2. Verify FTS5 English search and CJK search on GET /api/v2/skills
+        let (st, en_list) =
+            json_request(&app, "GET", "/api/v2/skills?q=rigidbody&scope=blender-workspace", None)
+                .await;
+        assert_eq!(st, StatusCode::OK, "{en_list}");
+        assert_eq!(en_list["total"], 1);
+        assert_eq!(en_list["skills"][0]["slug"], "pmx-rigging-helper");
+
+        let (st, cjk_list) = json_request(
+            &app,
+            "GET",
+            "/api/v2/skills?q=%E7%89%A9%E7%90%86%E5%88%9A%E4%BD%93&scope=blender-workspace",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cjk_list}");
+        assert_eq!(cjk_list["total"], 1);
+        assert_eq!(cjk_list["skills"][0]["slug"], "pmx-rigging-helper");
+
+        // 3. Verify GET /api/v2/skills/:slug
+        let (st, detail) =
+            json_request(&app, "GET", "/api/v2/skills/pmx-rigging-helper", None).await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["skill"]["slug"], "pmx-rigging-helper");
+        assert_eq!(detail["skill"]["currentRevisionNo"], 1);
+        assert!(detail["skillMd"].as_str().unwrap().contains("skirt rigidbody"));
+        assert_eq!(detail["files"].as_array().unwrap().len(), 3);
+        let bin_hash = detail["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["relPath"] == "assets/icon.bin")
+            .unwrap()["blake3Hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 4. Verify GET /api/v2/skills/:slug/file?path=... for text & binary files
+        let guide_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/skills/pmx-rigging-helper/file?path=references/guide.md")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guide_resp.status(), StatusCode::OK);
+        assert_eq!(
+            guide_resp.headers().get("x-skill-revision-no").unwrap(),
+            "1"
+        );
+        let guide_bytes = guide_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(guide_bytes.as_ref(), guide_md.as_bytes());
+
+        let bin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/skills/pmx-rigging-helper/file?path=assets/icon.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bin_resp.status(), StatusCode::OK);
+        let got_bin = bin_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(got_bin.as_ref(), binary_payload.as_slice());
+
+        // 5. Path traversal rejected with 400
+        let (st, trav_err) = json_request(
+            &app,
+            "GET",
+            "/api/v2/skills/pmx-rigging-helper/file?path=../outside.txt",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "traversal must return 400: {trav_err}");
+
+        // 6. expectedRevisionNo mismatch returns 409 SKILL_CONFLICT
+        let (st, conflict_res) = json_request(
+            &app,
+            "POST",
+            "/api/v2/skills/sync/push",
+            Some(json!({
+                "skills": [{
+                    "slug": "pmx-rigging-helper",
+                    "scope": "blender-workspace",
+                    "expectedRevisionNo": 99,
+                    "files": [
+                        { "relPath": "SKILL.md", "contentText": "# Changed\n" }
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "expected 409 conflict: {conflict_res}");
+        assert_eq!(conflict_res["errorCode"], "SKILL_CONFLICT");
+        assert_eq!(conflict_res["currentRevisionNo"], 1);
+
+        // 7. POST /api/v2/skill-lessons: memory (active immediately) vs rule (pending candidate -> approve -> searchable with hitCount)
+        let (st, mem_res) = json_request(
+            &app,
+            "POST",
+            "/api/v2/skill-lessons",
+            Some(json!({
+                "title": "Skirt collider bounce",
+                "problem": "Skirt rigid body explodes when mass=0 with Bearer sk-secret1234567890abcdef",
+                "solution": "Set angular damping to 0.85 and verify J-point limits",
+                "tags": ["pmx", "physics"],
+                "scope": "blender-workspace",
+                "tier": "memory"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "memory lesson failed: {mem_res}");
+        assert_eq!(mem_res["writtenDirectly"], true);
+        assert!(mem_res["lesson"]["id"].is_string());
+        assert!(
+            !mem_res["lesson"]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("sk-secret1234567890abcdef"),
+            "secret must be redacted in stored lesson"
+        );
+
+        let (st, rule_res) = json_request(
+            &app,
+            "POST",
+            "/api/v2/skill-lessons",
+            Some(json!({
+                "title": "PMX 头发贴图色彩规范",
+                "problem": "导出 PMX 后头发出现明显色块断层",
+                "solution": "按发束整理 UV 并关闭错误的高光法线叠加",
+                "errorSignature": "HAIR_BANDING_ARTIFACT",
+                "tags": ["pmx", "头发"],
+                "scope": "blender-workspace",
+                "tier": "rule"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rule candidate failed: {rule_res}");
+        assert_eq!(rule_res["writtenDirectly"], false);
+        assert!(rule_res["lesson"].is_null());
+        let cand_id = rule_res["candidate"]["id"].as_str().unwrap().to_string();
+        assert_eq!(rule_res["candidate"]["status"], "pending");
+
+        let (st, cands) = json_request(
+            &app,
+            "GET",
+            "/api/v2/skill-lessons/candidates?scope=blender-workspace&status=pending",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cands}");
+        assert_eq!(cands["total"], 1);
+        assert_eq!(cands["candidates"][0]["id"], cand_id);
+
+        let (st, rev_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v2/skill-lessons/candidates/{cand_id}/review"),
+            Some(json!({
+                "action": "approve",
+                "targetTier": "rule",
+                "note": "verified in production",
+                "actorNode": "pc-workstation"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "approve candidate failed: {rev_res}");
+        assert_eq!(rev_res["candidate"]["status"], "approved_rule");
+        let promoted_id = rev_res["lesson"]["id"].as_str().unwrap().to_string();
+
+        // Search promoted rule lesson twice and verify hitCount increments
+        let (st, search1) = json_request(
+            &app,
+            "GET",
+            "/api/v2/skill-lessons?q=HAIR_BANDING_ARTIFACT&scope=blender-workspace",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{search1}");
+        assert_eq!(search1["total"], 1);
+        assert_eq!(search1["lessons"][0]["id"], promoted_id);
+        let hits1 = search1["lessons"][0]["hitCount"].as_u64().unwrap();
+        assert!(hits1 >= 1, "hitCount should increment on search: {search1}");
+
+        let (st, search2) = json_request(
+            &app,
+            "GET",
+            "/api/v2/skill-lessons?q=HAIR_BANDING_ARTIFACT&scope=blender-workspace",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{search2}");
+        let hits2 = search2["lessons"][0]["hitCount"].as_u64().unwrap();
+        assert_eq!(hits2, hits1 + 1, "hitCount must increment on second search");
+
+        // 8. GET /api/v2/skill-lessons/budget
+        let (st, budget) = json_request(
+            &app,
+            "GET",
+            "/api/v2/skill-lessons/budget?scope=blender-workspace",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{budget}");
+        assert_eq!(budget["fileByteLimit"], 24_000);
+        assert_eq!(budget["aggregateTokenLimit"], 20_000);
+        assert!(budget["totalEstimatedTokens"].as_u64().unwrap() > 0);
+        assert!(!budget["items"].as_array().unwrap().is_empty());
+
+        // 9. GC MUST protect skill blobs!
+        let (st, gc_res) = json_request(
+            &app,
+            "POST",
+            "/api/v2/vault/gc",
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "GC failed: {gc_res}");
+        assert_eq!(gc_res["removedBlobs"], 0, "GC must not remove skill blobs: {gc_res}");
+
+        let blob_after_gc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{bin_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_after_gc.status(), StatusCode::OK);
+        assert_eq!(
+            blob_after_gc.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            binary_payload.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_streamable_http_mcp_auth_cors_tools_resources_prompts() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let token = "mcp-secret-token-2026";
+
+        let state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                Some(token.to_string()),
+                "docker",
+                true,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = http_server::build_router(state, None);
+
+        // Verify capabilities advertise all 4 new flags (public endpoint)
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK, "{caps}");
+        assert_eq!(caps["supportsSkillHub"], true);
+        assert_eq!(caps["supportsRemoteMcp"], true);
+        assert_eq!(caps["supportsPlaceholderCommits"], true);
+        assert_eq!(caps["supportsEdgeMirror"], true);
+
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "integration-test", "version": "1.0.0" }
+            }
+        });
+
+        // 1. Both /mcp and /api/mcp MUST enforce 401 without token
+        for ep in ["/mcp", "/api/mcp"] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(ep)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&init_payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "{ep} must reject unauthenticated requests"
+            );
+        }
+
+        // 2. Verify auth via Bearer, X-Vault-Token, and ?token= on /mcp & /api/mcp
+        let init_bearer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("origin", "http://localhost:5173")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&init_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_bearer.status(), StatusCode::OK);
+        let session_id = init_bearer
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("initialize must return Mcp-Session-Id header")
+            .to_string();
+        assert!(!session_id.is_empty());
+
+        let expose_hdr = init_bearer
+            .headers()
+            .get("access-control-expose-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(
+            expose_hdr.contains("mcp-session-id"),
+            "CORS must expose mcp-session-id, got '{expose_hdr}'"
+        );
+        let init_body: Value = serde_json::from_slice(
+            &init_bearer.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(init_body["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_body["result"]["serverInfo"]["name"], "model-vault-mcp");
+
+        // X-Vault-Token on /api/mcp
+        let xvt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp")
+                    .header("x-vault-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "ping"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(xvt_resp.status(), StatusCode::OK);
+
+        // ?token= query auth on /mcp
+        let qtok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/mcp?token={token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "ping"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qtok_resp.status(), StatusCode::OK);
+
+        // 3. notifications/initialized returns 202 Accepted
+        let notif_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("mcp-session-id", &session_id)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/initialized"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+
+        let mcp_call = |rpc_body: Value| {
+            let router = app.clone();
+            let sid = session_id.clone();
+            async move {
+                let resp = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/mcp")
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("mcp-session-id", sid)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&rpc_body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, val)
+            }
+        };
+
+        // 4. tools/list returns all 20 frozen tools
+        let (st, tools_list) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let tools = tools_list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 20, "expected exactly 20 MCP tools, got {}", tools.len());
+
+        // Seed a skill via tools/call skills_upsert so resources/prompts/skills_* have data
+        let (st, upsert_res) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_upsert",
+                "arguments": {
+                    "slug": "mcp-test-skill",
+                    "scope": "global",
+                    "skillMd": "---\nname: MCP Test Skill\ndescription: Native HTTP MCP verification skill\n---\n# MCP Test Skill\nFollow these steps carefully.\n",
+                    "changelog": "seed from mcp"
+                }
+            }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{upsert_res}");
+        assert_ne!(upsert_res["result"]["isError"], true, "{upsert_res}");
+
+        // 5. tools/call: skills_list, skills_get, record_lesson, search_lessons, vault_health, mirror_status
+        let (st, sl) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "skills_list", "arguments": { "query": "verification" } }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sl}");
+        assert_eq!(sl["result"]["structuredContent"]["total"], 1);
+
+        let (st, sg) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "skills_get", "arguments": { "slug": "mcp-test-skill" } }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sg}");
+        assert_eq!(
+            sg["result"]["structuredContent"]["skill"]["slug"],
+            "mcp-test-skill"
+        );
+
+        let (st, rl) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "record_lesson",
+                "arguments": {
+                    "title": "MCP Keepalive Lesson",
+                    "problem": "SSE stream disconnects behind proxy",
+                    "solution": "Emit periodic SSE comment pings every 25s",
+                    "tier": "memory"
+                }
+            }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rl}");
+        assert_eq!(rl["result"]["structuredContent"]["writtenDirectly"], true);
+
+        let (st, srch) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "search_lessons", "arguments": { "query": "Keepalive" } }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{srch}");
+        assert_eq!(srch["result"]["structuredContent"]["total"], 1);
+
+        let (st, vh) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": "vault_health", "arguments": {} }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{vh}");
+        assert_eq!(vh["result"]["structuredContent"]["ok"], true);
+
+        let (st, ms) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": { "name": "mirror_status", "arguments": {} }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ms}");
+        assert!(ms["result"]["structuredContent"]["nodeId"].is_string());
+
+        // 6. resources/list + resources/read (skill://<slug>/SKILL.md)
+        let (st, rlist) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "resources/list",
+            "params": {}
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rlist}");
+        let resources = rlist["result"]["resources"].as_array().unwrap();
+        assert!(resources
+            .iter()
+            .any(|r| r["uri"] == "skill://mcp-test-skill/SKILL.md"));
+
+        let (st, rread) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "resources/read",
+            "params": { "uri": "skill://mcp-test-skill/SKILL.md" }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rread}");
+        assert!(rread["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Follow these steps carefully."));
+
+        // 7. prompts/get (use_skill)
+        let (st, pget) = mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "prompts/get",
+            "params": {
+                "name": "use_skill",
+                "arguments": { "slug": "mcp-test-skill" }
+            }
+        }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pget}");
+        assert!(pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MCP Test Skill"));
+
+        // 8. DELETE /mcp returns 204 No Content
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/mcp")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("mcp-session-id", &session_id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn placeholder_commits_and_edge_mirror_sync_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let b_token = "primary-nas-token-2026";
+
+        // Start ephemeral Primary NAS server B (with API token auth)
+        let b_vault = tmp.path().join("b_vault");
+        let b_work = tmp.path().join("b_work");
+        fs::create_dir_all(&b_work).unwrap();
+        let b_state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&b_vault),
+                Some(&b_work),
+                Some(b_token.to_string()),
+                "docker",
+                true,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let b_router = http_server::build_router(Arc::clone(&b_state), None);
+        let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_url = format!("http://{}", b_listener.local_addr().unwrap());
+        let b_handle = tokio::spawn(async move {
+            let _ = axum::serve(b_listener, b_router).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // ---------------------------------------------------------------------
+        // Part 1: Explicit Placeholder -> 409 COMMIT_INCOMPLETE -> GC protection -> Finalize -> Download
+        // ---------------------------------------------------------------------
+        let pmx_bytes = build_synthetic_pmx("TEX/skirt.png", 1.5, false);
+        let tex_bytes = minimal_png_bytes(256, 256);
+        let pmx_hash = vault_core::CasStore::hash_bytes(&pmx_bytes);
+        let tex_hash = vault_core::CasStore::hash_bytes(&tex_bytes);
+        let ph_commit_id = uuid::Uuid::new_v4().to_string();
+
+        let ph_resp = client
+            .post(format!("{b_url}/api/v2/sync/placeholder"))
+            .header("x-vault-token", b_token)
+            .json(&json!({
+                "commitId": ph_commit_id,
+                "characterName": "MirrorChar",
+                "skinName": "DefaultSkin",
+                "variantName": "PlaceholderModel",
+                "variantWorkDir": "MirrorChar_PMX",
+                "branchName": "main",
+                "parentCommitIds": [],
+                "versionLabel": "v1.0",
+                "message": "placeholder test commit",
+                "isRelease": false,
+                "originNodeId": "node-a-pc",
+                "originNodeName": "Studio-PC-A",
+                "advanceBranchRef": true,
+                "files": [
+                    { "relPath": "Model.pmx", "blake3Hash": pmx_hash, "rawSize": pmx_bytes.len(), "role": "pmx", "layout": "whole_blob" },
+                    { "relPath": "TEX/skirt.png", "blake3Hash": tex_hash, "rawSize": tex_bytes.len(), "role": "texture", "layout": "whole_blob" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ph_resp.status(), reqwest::StatusCode::OK);
+        let ph_json: Value = ph_resp.json().await.unwrap();
+        assert_eq!(ph_json["syncState"], "placeholder");
+        let b_asset_id = ph_json["assetId"].as_str().unwrap().to_string();
+
+        // Placeholder is visible in GET /api/v2/sync/placeholders
+        let ph_list: Value = client
+            .get(format!("{b_url}/api/v2/sync/placeholders"))
+            .header("x-vault-token", b_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ph_list["placeholders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["commitId"] == ph_commit_id && p["syncState"] == "placeholder"));
+
+        // Download plan on placeholder commit MUST return 409 COMMIT_INCOMPLETE
+        let dl_plan_bad = client
+            .post(format!("{b_url}/api/v2/downloads/plan"))
+            .header("x-vault-token", b_token)
+            .json(&json!({
+                "items": [{ "assetId": b_asset_id, "commitId": ph_commit_id }],
+                "scope": "full_project",
+                "format": "zip"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_plan_bad.status(), reqwest::StatusCode::CONFLICT);
+        let dl_plan_bad_json: Value = dl_plan_bad.json().await.unwrap();
+        assert_eq!(dl_plan_bad_json["errorCode"], "COMMIT_INCOMPLETE");
+
+        // Blob read on unuploaded placeholder blob MUST return 409 COMMIT_INCOMPLETE
+        let blob_bad = client
+            .get(format!("{b_url}/api/blobs/{pmx_hash}"))
+            .header("x-vault-token", b_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blob_bad.status(), reqwest::StatusCode::CONFLICT);
+        let blob_bad_json: Value = blob_bad.json().await.unwrap();
+        assert_eq!(blob_bad_json["errorCode"], "COMMIT_INCOMPLETE");
+
+        // Upload ONE partial blob (pmx) and update placeholder progress -> uploading
+        let put_pmx = client
+            .put(format!("{b_url}/api/blobs/{pmx_hash}"))
+            .header("x-vault-token", b_token)
+            .body(pmx_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_pmx.status(), reqwest::StatusCode::OK);
+
+        let prog_resp = client
+            .post(format!("{b_url}/api/v2/sync/placeholder/{ph_commit_id}/progress"))
+            .header("x-vault-token", b_token)
+            .json(&json!({
+                "uploadedFiles": 1,
+                "uploadedBytes": pmx_bytes.len(),
+                "uploadedPaths": ["Model.pmx"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prog_resp.status(), reqwest::StatusCode::OK);
+        let prog_json: Value = prog_resp.json().await.unwrap();
+        assert_eq!(prog_json["syncState"], "uploading");
+
+        // Run GC on B -> MUST protect placeholder commit & partial uploaded blob!
+        let gc_b: Value = client
+            .post(format!("{b_url}/api/v2/vault/gc"))
+            .header("x-vault-token", b_token)
+            .json(&json!({ "dryRun": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gc_b["removedBlobs"], 0, "GC must protect placeholder partial blobs: {gc_b}");
+
+        // Upload second blob (texture) and finalize atomically -> promotes to complete
+        let put_tex = client
+            .put(format!("{b_url}/api/blobs/{tex_hash}"))
+            .header("x-vault-token", b_token)
+            .body(tex_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_tex.status(), reqwest::StatusCode::OK);
+
+        let fin_resp = client
+            .post(format!("{b_url}/api/v2/sync/finalize"))
+            .header("x-vault-token", b_token)
+            .json(&json!({
+                "assetId": b_asset_id,
+                "branchName": "main",
+                "commitId": ph_commit_id,
+                "parentCommitIds": [],
+                "versionLabel": "v1.0",
+                "message": "placeholder test commit",
+                "isRelease": false,
+                "characterName": "MirrorChar",
+                "skinName": "DefaultSkin",
+                "variantName": "PlaceholderModel",
+                "variantWorkDir": "MirrorChar_PMX",
+                "files": [
+                    { "relPath": "Model.pmx", "role": "pmx", "fileHash": pmx_hash, "rawSize": pmx_bytes.len(), "layoutKind": "whole_blob" },
+                    { "relPath": "TEX/skirt.png", "role": "texture", "fileHash": tex_hash, "rawSize": tex_bytes.len(), "layoutKind": "whole_blob" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fin_resp.status(), reqwest::StatusCode::CREATED);
+
+        // Verify commit is now complete and downloadable on B
+        let dl_plan_ok = client
+            .post(format!("{b_url}/api/v2/downloads/plan"))
+            .header("x-vault-token", b_token)
+            .json(&json!({
+                "items": [{ "assetId": b_asset_id, "commitId": ph_commit_id }],
+                "scope": "full_project",
+                "format": "zip"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_plan_ok.status(), reqwest::StatusCode::OK);
+        let dl_plan_ok_json: Value = dl_plan_ok.json().await.unwrap();
+        assert_eq!(dl_plan_ok_json["canExecute"], true);
+
+        // Also test Server A pushing a second version with uploadMode = "placeholder_then_sync"
+        let a_vault = tmp.path().join("a_vault");
+        let a_work = tmp.path().join("a_work");
+        let a_model_dir = a_work.join("NodeA_Model_PMX");
+        fs::create_dir_all(&a_model_dir).unwrap();
+        let a_pmx = build_synthetic_pmx("face.png", 2.0, true);
+        let a_tex = minimal_png_bytes(128, 128);
+        fs::write(a_model_dir.join("NodeA.pmx"), &a_pmx).unwrap();
+        fs::write(a_model_dir.join("face.png"), &a_tex).unwrap();
+
+        let a_state = Arc::new(AppState::initialize(Some(&a_vault), Some(&a_work)).unwrap());
+        let a_app = http_server::build_router(Arc::clone(&a_state), None);
+
+        let (st, _) = json_request(
+            &a_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "nodeName": "Node-A-PC",
+                "uploadMode": "placeholder_then_sync"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = json_request(&a_app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, a_lib) = json_request(&a_app, "GET", "/api/library", None).await;
+        let a_var_id = a_lib["characters"][0]["skins"][0]["variants"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, a_ver) = json_request(
+            &a_app,
+            "POST",
+            &format!("/api/variants/{a_var_id}/versions"),
+            Some(json!({ "message": "from node A", "branchName": "main", "isRelease": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let a_commit_id = a_ver["id"].as_str().unwrap().to_string();
+
+        let (st, a_push) = json_request(
+            &a_app,
+            "POST",
+            "/api/sync/push",
+            Some(json!({
+                "versionId": a_commit_id,
+                "remoteUrl": b_url,
+                "apiToken": b_token
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "Node A push failed: {a_push}");
+        assert_eq!(a_push["uploadedBlobs"], 2);
+
+        // Seed a skill on Primary Server B so Edge Mirror C pulls it too
+        let b_skill_resp = client
+            .post(format!("{b_url}/api/v2/skills/sync/push"))
+            .header("x-vault-token", b_token)
+            .json(&json!({
+                "sourceNode": "primary-nas-b",
+                "skills": [{
+                    "slug": "nas-shared-skill",
+                    "scope": "global",
+                    "files": [
+                        { "relPath": "SKILL.md", "contentText": "---\nname: NAS Shared Skill\ndescription: Synced to edge mirrors\n---\n# NAS Shared Skill\n" }
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_skill_resp.status(), reqwest::StatusCode::OK);
+
+        // ---------------------------------------------------------------------
+        // Part 2: Edge Mirror Node C <-> Primary Server B
+        // ---------------------------------------------------------------------
+        let c_vault = tmp.path().join("c_vault");
+        let c_work = tmp.path().join("c_work");
+        fs::create_dir_all(&c_work).unwrap();
+        let c_state = Arc::new(AppState::initialize(Some(&c_vault), Some(&c_work)).unwrap());
+        let c_app = http_server::build_router(Arc::clone(&c_state), None);
+
+        // Configure C as edge_mirror pointing to B
+        let (st, cfg_put) = json_request(
+            &c_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "nodeName": "Edge-Node-C",
+                "mode": "edge_mirror",
+                "enabled": true,
+                "remoteUrl": b_url,
+                "remoteToken": b_token,
+                "syncIntervalMins": 0,
+                "maxCacheBytes": 1073741824u64,
+                "autoHydrateOnDemand": false,
+                "syncSkills": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mirror config put failed: {cfg_put}");
+        assert_eq!(cfg_put["remoteToken"], "");
+        assert_eq!(cfg_put["remoteTokenSet"], true);
+        assert_eq!(cfg_put["remoteTokenMask"], "****2026");
+
+        // Blank PUT preserves stored token
+        let (st, cfg_preserve) = json_request(
+            &c_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "nodeName": "Edge-Node-C-Renamed",
+                "remoteToken": ""
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cfg_preserve}");
+        assert_eq!(cfg_preserve["remoteToken"], "");
+        assert_eq!(cfg_preserve["remoteTokenSet"], true);
+        assert_eq!(cfg_preserve["remoteTokenMask"], "****2026");
+
+        // GET /api/v2/mirror/config masks remoteToken
+        let (st, cfg_get) = json_request(&c_app, "GET", "/api/v2/mirror/config", None).await;
+        assert_eq!(st, StatusCode::OK, "{cfg_get}");
+        assert_eq!(cfg_get["remoteToken"], "");
+        assert_eq!(cfg_get["remoteTokenSet"], true);
+        assert_eq!(cfg_get["remoteTokenMask"], "****2026");
+
+        // Pull metadata + remote_stub commits + skills from B
+        let (st, sync_res) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({
+                "direction": "pull",
+                "includeSkills": true,
+                "hydratePinned": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mirror pull failed: {sync_res}");
+        assert!(sync_res["pulledCommits"].as_u64().unwrap() >= 2, "{sync_res}");
+        assert_eq!(sync_res["pulledSkills"], 1, "{sync_res}");
+
+        // Verify C received the skill from B
+        let (st, c_skills) = json_request(&c_app, "GET", "/api/v2/skills", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(c_skills["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["slug"] == "nas-shared-skill"));
+
+        // Verify C's asset graph shows ph_commit_id as remote_stub
+        let (_, c_assets) = json_request(&c_app, "GET", "/api/v2/assets", None).await;
+        let c_mirror_asset = c_assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "PlaceholderModel" || a["id"] == b_asset_id)
+            .expect("edge mirror C must have synced asset from B");
+        let c_asset_id = c_mirror_asset["id"].as_str().unwrap().to_string();
+
+        let (st, c_graph) = json_request(
+            &c_app,
+            "GET",
+            &format!("/api/v2/assets/{c_asset_id}/graph"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{c_graph}");
+        let stub_node = c_graph["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == ph_commit_id)
+            .expect("ph_commit_id must appear in C graph");
+        assert_eq!(stub_node["syncState"], "remote_stub");
+
+        // Downloading remote_stub on C MUST return 409 REMOTE_STUB_NOT_HYDRATED
+        let (st, c_dl_err) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/downloads/plan",
+            Some(json!({
+                "items": [{ "assetId": c_asset_id, "commitId": ph_commit_id }],
+                "scope": "full_project",
+                "format": "zip"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{c_dl_err}");
+        assert_eq!(c_dl_err["errorCode"], "REMOTE_STUB_NOT_HYDRATED");
+
+        // Blob read on unhydrated remote_stub returns 409 REMOTE_STUB_NOT_HYDRATED
+        let (st, c_blob_err) =
+            json_request(&c_app, "GET", &format!("/api/blobs/{pmx_hash}"), None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{c_blob_err}");
+        assert_eq!(c_blob_err["errorCode"], "REMOTE_STUB_NOT_HYDRATED");
+
+        // Hydrate ph_commit_id on C via POST /api/v2/mirror/hydrate/:commit_id
+        let (st, hyd_res) = json_request(
+            &c_app,
+            "POST",
+            &format!("/api/v2/mirror/hydrate/{ph_commit_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "hydrate failed: {hyd_res}");
+        assert_eq!(hyd_res["syncState"], "complete");
+        assert_eq!(hyd_res["hydratedFiles"], 2);
+
+        // Now blob read & download plan succeed on C with exact bytes!
+        let c_pmx_resp = c_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{pmx_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_pmx_resp.status(), StatusCode::OK);
+        assert_eq!(
+            c_pmx_resp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            pmx_bytes.as_slice()
+        );
+
+        // Create a local-origin commit on C so we can prove eviction protects local & skill blobs
+        let c_local_dir = c_work.join("LocalOnly_C_PMX");
+        fs::create_dir_all(&c_local_dir).unwrap();
+        let c_local_bytes = build_synthetic_pmx("local_c.png", 0.9, false);
+        let c_local_hash = vault_core::CasStore::hash_bytes(&c_local_bytes);
+        fs::write(c_local_dir.join("LocalC.pmx"), &c_local_bytes).unwrap();
+        let (st, _) = json_request(&c_app, "POST", "/api/scan", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, c_lib) = json_request(&c_app, "GET", "/api/library", None).await;
+        let c_local_var = c_lib["characters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|ch| ch["skins"].as_array().unwrap().iter())
+            .flat_map(|sk| sk["variants"].as_array().unwrap().iter())
+            .find(|v| v["workDir"].as_str().unwrap_or("").contains("LocalOnly_C_PMX"))
+            .expect("local variant on C must exist")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, _) = json_request(
+            &c_app,
+            "POST",
+            &format!("/api/variants/{c_local_var}/versions"),
+            Some(json!({ "message": "local C commit", "branchName": "main", "isRelease": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Evict unpinned remote cached blobs on C (targetBytes = 0)
+        let (st, evict_res) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/evict",
+            Some(json!({ "targetBytes": 0, "dryRun": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "evict failed: {evict_res}");
+        assert!(evict_res["evictedBlobs"].as_u64().unwrap() >= 2, "{evict_res}");
+        assert!(evict_res["demotedCommits"].as_u64().unwrap() >= 1, "{evict_res}");
+
+        // Remote commit is demoted back to remote_stub -> 409 REMOTE_STUB_NOT_HYDRATED
+        let (st, after_evict_err) =
+            json_request(&c_app, "GET", &format!("/api/blobs/{pmx_hash}"), None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{after_evict_err}");
+        assert_eq!(after_evict_err["errorCode"], "REMOTE_STUB_NOT_HYDRATED");
+
+        // Local-origin blob and synced skill remain safe & readable!
+        let c_local_blob = c_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{c_local_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_local_blob.status(), StatusCode::OK);
+        let (st, c_skill_after) =
+            json_request(&c_app, "GET", "/api/v2/skills/nas-shared-skill", None).await;
+        assert_eq!(st, StatusCode::OK, "{c_skill_after}");
+
+        // Enable autoHydrateOnDemand -> accessing demoted blob transparently re-hydrates and serves 200 OK!
+        let (st, _) = json_request(
+            &c_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({ "autoHydrateOnDemand": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let auto_hyd_resp = c_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/blobs/{pmx_hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_hyd_resp.status(), StatusCode::OK);
+        assert_eq!(
+            auto_hyd_resp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            pmx_bytes.as_slice()
+        );
+
+        b_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn review_regressions_mirror_prefs_bidirectional_skills_delta_evict_and_url_guard() {
+        let tmp = TempDir::new().unwrap();
+        let primary_token = "primary-review-token-2026";
+
+        // Start ephemeral Primary NAS server (B)
+        let b_vault = tmp.path().join("primary_vault");
+        let b_work = tmp.path().join("primary_work");
+        fs::create_dir_all(&b_work).unwrap();
+        let b_state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&b_vault),
+                Some(&b_work),
+                Some(primary_token.to_string()),
+                "docker",
+                true,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let b_router = http_server::build_router(Arc::clone(&b_state), None);
+        let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_url = format!("http://{}", b_listener.local_addr().unwrap());
+        let b_handle = tokio::spawn(async move {
+            let _ = axum::serve(b_listener, b_router).await;
+        });
+
+        // Start Edge Mirror node (C)
+        let c_vault = tmp.path().join("edge_vault");
+        let c_work = tmp.path().join("edge_work");
+        fs::create_dir_all(&c_work).unwrap();
+        let c_state = Arc::new(AppState::initialize(Some(&c_vault), Some(&c_work)).unwrap());
+        let c_app = http_server::build_router(Arc::clone(&c_state), None);
+        let client = reqwest::Client::new();
+
+        // (e) Invalid remoteUrl schemes MUST return 400 INVALID_REMOTE_URL
+        for bad_url in [
+            "ftp://192.168.1.10/vault",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://",
+        ] {
+            let (st, err_body) = json_request(
+                &c_app,
+                "PUT",
+                "/api/v2/mirror/config",
+                Some(json!({ "remoteUrl": bad_url })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "bad url {bad_url}: {err_body}");
+            assert_eq!(err_body["errorCode"], "INVALID_REMOTE_URL", "{err_body}");
+        }
+
+        // Configure Edge Mirror C validly + set edge_mirror_prefs fields (pinnedCharacters + uploadMode)
+        let (st, _) = json_request(
+            &c_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "nodeName": "Edge-Review-C",
+                "mode": "edge_mirror",
+                "enabled": true,
+                "remoteUrl": b_url,
+                "remoteToken": primary_token,
+                "syncIntervalMins": 0,
+                "maxCacheBytes": 1073741824u64,
+                "autoHydrateOnDemand": false,
+                "syncSkills": true,
+                "uploadMode": "placeholder_first",
+                "pinnedCharacters": ["PinnedHero"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // (a) PUT /api/settings MUST NOT leak or clobber edge_mirror_prefs!
+        let (st, mut settings_json) = json_request(&c_app, "GET", "/api/settings", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            settings_json
+                .get("extra")
+                .and_then(|e| e.get("edge_mirror_prefs"))
+                .is_none(),
+            "edge_mirror_prefs must not leak into AppSettings.extra: {settings_json}"
+        );
+        settings_json["extra"] = json!({ "edge_mirror_prefs": "{\"pinnedCharacters\":[]}" });
+        let (st, _) = json_request(&c_app, "PUT", "/api/settings", Some(settings_json)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, mirror_cfg_after) = json_request(&c_app, "GET", "/api/v2/mirror/config", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mirror_cfg_after["uploadMode"], "placeholder_first");
+        assert_eq!(mirror_cfg_after["pinnedCharacters"], json!(["PinnedHero"]));
+
+        // (b) Bidirectional mirror sync: Primary skill r1 -> Edge pulls r1 -> Primary updates to r2 ->
+        // Edge runs direction="both" -> Primary MUST stay at r2 (NOT overwritten by stale Edge r1!) and Edge gets r2!
+        let push_r1 = client
+            .post(format!("{b_url}/api/v2/skills/sync/push"))
+            .header("x-vault-token", primary_token)
+            .json(&json!({
+                "sourceNode": "primary-b",
+                "skills": [{
+                    "slug": "bidir-skill",
+                    "scope": "global",
+                    "files": [
+                        { "relPath": "SKILL.md", "contentText": "---\nname: Bidir Skill\ndescription: v1\n---\n# Version 1\n" }
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push_r1.status(), reqwest::StatusCode::OK);
+
+        // Edge C pulls r1
+        let (st, sync1) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({ "direction": "both", "includeSkills": true, "hydratePinned": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sync1}");
+        assert_eq!(sync1["pulledSkills"], 1);
+        assert_eq!(sync1["pushedSkills"], 0);
+
+        // Primary updates skill to r2
+        let push_r2 = client
+            .post(format!("{b_url}/api/v2/skills/sync/push"))
+            .header("x-vault-token", primary_token)
+            .json(&json!({
+                "sourceNode": "primary-b",
+                "skills": [{
+                    "slug": "bidir-skill",
+                    "scope": "global",
+                    "expectedRevisionNo": 1,
+                    "files": [
+                        { "relPath": "SKILL.md", "contentText": "---\nname: Bidir Skill\ndescription: v2\n---\n# Version 2 Authoritative\n" }
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push_r2.status(), reqwest::StatusCode::OK);
+
+        // Edge (still on r1) runs bidirectional sync -> MUST NOT push stale r1; MUST pull r2!
+        let (st, sync2) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({ "direction": "both", "includeSkills": true, "hydratePinned": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sync2}");
+        assert_eq!(sync2["pushedSkills"], 0, "stale Edge r1 must not push over Primary r2: {sync2}");
+        assert_eq!(sync2["pulledSkills"], 1, "Edge must pull Primary r2: {sync2}");
+
+        // Verify Primary is STILL at r2 (not reverted to r3!) and Edge now has Version 2 Authoritative
+        let primary_skill_after: Value = client
+            .get(format!("{b_url}/api/v2/skills/bidir-skill"))
+            .header("x-vault-token", primary_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(primary_skill_after["skill"]["currentRevisionNo"], 2);
+        assert!(primary_skill_after["skillMd"]
+            .as_str()
+            .unwrap()
+            .contains("Version 2 Authoritative"));
+
+        let (st, edge_skill_after) =
+            json_request(&c_app, "GET", "/api/v2/skills/bidir-skill", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(edge_skill_after["skillMd"]
+            .as_str()
+            .unwrap()
+            .contains("Version 2 Authoritative"));
+
+        // (c) Incremental catalog-delta?since= preserves ancestor character/asset & authoritative branch ref!
+        // Create 2 characters on Primary B: PinnedHero (v1.0) and EvictableChar (v1.0)
+        let create_remote_commit = |char_name: &str, var_name: &str, label: &str, asset_id_opt: Option<&str>, parent_opt: Option<&str>, pmx_data: &[u8]| {
+            let cli = client.clone();
+            let base = b_url.clone();
+            let tok = primary_token.to_string();
+            let ch = char_name.to_string();
+            let vn = var_name.to_string();
+            let lbl = label.to_string();
+            let aid_o = asset_id_opt.map(ToOwned::to_owned);
+            let par_o = parent_opt.map(ToOwned::to_owned);
+            let bytes = pmx_data.to_vec();
+            async move {
+                let h = vault_core::CasStore::hash_bytes(&bytes);
+                let cid = uuid::Uuid::new_v4().to_string();
+                let put_r = cli
+                    .put(format!("{base}/api/blobs/{h}"))
+                    .header("x-vault-token", &tok)
+                    .body(bytes.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(put_r.status(), reqwest::StatusCode::OK);
+                let mut payload = json!({
+                    "branchName": "main",
+                    "commitId": cid,
+                    "parentCommitIds": par_o.into_iter().collect::<Vec<_>>(),
+                    "versionLabel": lbl,
+                    "message": format!("{ch} {lbl}"),
+                    "isRelease": false,
+                    "characterName": ch,
+                    "skinName": "Default",
+                    "variantName": vn,
+                    "variantWorkDir": format!("{ch}_{vn}_PMX"),
+                    "files": [{
+                        "relPath": "Model.pmx",
+                        "role": "pmx",
+                        "fileHash": h,
+                        "rawSize": bytes.len(),
+                        "layoutKind": "whole_blob"
+                    }]
+                });
+                if let Some(aid) = aid_o {
+                    payload["assetId"] = json!(aid);
+                }
+                let fin_r = cli
+                    .post(format!("{base}/api/v2/sync/finalize"))
+                    .header("x-vault-token", &tok)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(fin_r.status(), reqwest::StatusCode::CREATED);
+                let fin_j: Value = fin_r.json().await.unwrap();
+                (cid, fin_j["assetId"].as_str().unwrap().to_string(), h)
+            }
+        };
+
+        let pinned_v1_bytes = build_synthetic_pmx("pinned_v1.png", 1.1, false);
+        let (pinned_c1, pinned_aid, pinned_h1) = create_remote_commit(
+            "PinnedHero",
+            "MainPMX",
+            "v1.0",
+            None,
+            None,
+            &pinned_v1_bytes,
+        )
+        .await;
+        let evict_v1_bytes = build_synthetic_pmx("evict_v1.png", 1.2, false);
+        let (evict_c1, evict_aid, evict_h1) = create_remote_commit(
+            "EvictableChar",
+            "TempPMX",
+            "v1.0",
+            None,
+            None,
+            &evict_v1_bytes,
+        )
+        .await;
+
+        // First pull on Edge C (sets last_catalog_delta_at cursor and hydrates PinnedHero!)
+        let (st, pull1) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({ "direction": "pull", "includeSkills": false, "hydratePinned": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pull1}");
+        assert!(pull1["pulledCommits"].as_u64().unwrap() >= 2, "{pull1}");
+        assert_eq!(pull1["hydratedCommits"], 1, "PinnedHero v1 should auto-hydrate: {pull1}");
+
+        // Now add v1.1 on existing PinnedHero variant WITHOUT touching characters.updated_at
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let pinned_v2_bytes = build_synthetic_pmx("pinned_v2.png", 2.2, true);
+        let (pinned_c2, _, pinned_h2) = create_remote_commit(
+            "PinnedHero",
+            "MainPMX",
+            "v1.1",
+            Some(&pinned_aid),
+            Some(&pinned_c1),
+            &pinned_v2_bytes,
+        )
+        .await;
+
+        // Second incremental pull (uses ?since= cursor!): MUST preserve PinnedHero ancestor (NO "未分类") and advance main ref to pinned_c2!
+        let (st, pull2) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/sync",
+            Some(json!({ "direction": "pull", "includeSkills": false, "hydratePinned": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pull2}");
+        assert!(pull2["pulledCommits"].as_u64().unwrap() >= 1, "{pull2}");
+
+        let (_, c_lib_after) = json_request(&c_app, "GET", "/api/library", None).await;
+        let char_names: Vec<String> = c_lib_after["characters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        assert!(
+            !char_names.iter().any(|n| n == "未分类"),
+            "incremental catalog-delta must not corrupt hierarchy into 未分类: {char_names:?}"
+        );
+        assert!(char_names.iter().any(|n| n == "PinnedHero"));
+
+        // Resolve Edge C's local asset IDs for PinnedHero (MainPMX) and EvictableChar (TempPMX)
+        let (_, c_assets_after) = json_request(&c_app, "GET", "/api/v2/assets", None).await;
+        let c_pinned_aid = c_assets_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "MainPMX")
+            .expect("MainPMX asset must exist on Edge C")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c_evict_aid = c_assets_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "TempPMX")
+            .expect("TempPMX asset must exist on Edge C")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Verify authoritative branch ref on Edge C points to pinned_c2
+        let (st, pinned_graph) = json_request(
+            &c_app,
+            "GET",
+            &format!("/api/v2/assets/{c_pinned_aid}/graph"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pinned_graph}");
+        let main_ref = pinned_graph["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == "branch" && r["name"] == "main")
+            .expect("main branch ref must exist on Edge C");
+        assert_eq!(
+            main_ref["targetVersionId"], pinned_c2,
+            "authoritative branch ref must point to v1.1 ({pinned_c2}): {pinned_graph}"
+        );
+
+        // (d) Hydrate EvictableChar too, then run mirror evict(targetBytes=0):
+        // EvictableChar MUST be evicted & demoted, while PinnedHero (pinned via pinnedCharacters) MUST stay complete!
+        let (st, hyd_evict) = json_request(
+            &c_app,
+            "POST",
+            &format!("/api/v2/mirror/hydrate/{evict_c1}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{hyd_evict}");
+        assert_eq!(hyd_evict["syncState"], "complete");
+
+        let (st, evict_res) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/mirror/evict",
+            Some(json!({ "targetBytes": 0, "dryRun": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{evict_res}");
+        assert_eq!(evict_res["evictedBlobs"], 1, "only EvictableChar blob should be evicted: {evict_res}");
+        assert_eq!(evict_res["demotedCommits"], 1, "{evict_res}");
+
+        // EvictableChar blob is now demoted -> 409 REMOTE_STUB_NOT_HYDRATED
+        let (st, ev_err) =
+            json_request(&c_app, "GET", &format!("/api/blobs/{evict_h1}"), None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{ev_err}");
+        assert_eq!(ev_err["errorCode"], "REMOTE_STUB_NOT_HYDRATED");
+
+        // PinnedHero v1 & v1.1 blobs MUST still be 200 OK (protected by pinnedCharacters!)
+        for (h, expected) in [(&pinned_h1, &pinned_v1_bytes), (&pinned_h2, &pinned_v2_bytes)] {
+            let resp = c_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/blobs/{h}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "pinned character blob {h} must survive evict");
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+                expected.as_slice()
+            );
+        }
+
+        // (f) Bonus: enable autoHydrateOnDemand -> POST /api/v2/downloads/plan on demoted EvictableChar auto-hydrates transparently!
+        let (st, _) = json_request(
+            &c_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({ "autoHydrateOnDemand": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, auto_plan) = json_request(
+            &c_app,
+            "POST",
+            "/api/v2/downloads/plan",
+            Some(json!({
+                "items": [{ "assetId": c_evict_aid, "commitId": evict_c1 }],
+                "scope": "full_project",
+                "format": "zip"
+            })),
+        )
+        .await;
+        let _ = evict_aid;
+        assert_eq!(st, StatusCode::OK, "downloads/plan should auto-hydrate remote_stub: {auto_plan}");
+        assert_eq!(auto_plan["canExecute"], true);
+
+        b_handle.abort();
     }
 }

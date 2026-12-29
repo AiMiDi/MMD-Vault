@@ -509,4 +509,150 @@ describe('BranchGraph continuous DAG & ModelGrid double-click lightbox', () => {
       globalThis.ResizeObserver = originalResizeObserver;
     }
   });
+
+  it('renders placeholder, uploading, and remote_stub badges and fires hydrate callback', async () => {
+    const user = userEvent.setup();
+    const onHydrateCommit = vi.fn();
+
+    const syncCommits: GraphCommitNode[] = [
+      {
+        ...MULTI_BRANCH_COMMITS[2],
+        id: 'c-placeholder',
+        versionLabel: 'v2-ph',
+        syncState: 'placeholder',
+        originNodeName: 'studio-win',
+        uploadedFiles: 2,
+        totalFiles: 5,
+        branches: ['main'],
+        tags: [],
+      },
+      {
+        ...MULTI_BRANCH_COMMITS[2],
+        id: 'c-uploading',
+        versionLabel: 'v3-up',
+        parents: ['c-placeholder'],
+        syncState: 'uploading',
+        originNodeName: 'laptop',
+        uploadedFiles: 3,
+        totalFiles: 4,
+        uploadedBytes: 750,
+        totalBytes: 1000,
+        branches: [],
+        tags: [],
+      },
+      {
+        ...MULTI_BRANCH_COMMITS[2],
+        id: 'c-stub',
+        versionLabel: 'v4-stub',
+        parents: ['c-uploading'],
+        syncState: 'remote_stub',
+        originNodeName: 'home-nas',
+        branches: [],
+        tags: [],
+      },
+    ];
+
+    render(
+      <BranchGraph
+        commits={syncCommits}
+        refs={[]}
+        selectedCommitId="c-stub"
+        activeVersionId="c-placeholder"
+        compareMode={false}
+        compareSelection={[]}
+        v2Enabled={true}
+        onSelectCommit={vi.fn()}
+        onToggleCompareSelection={vi.fn()}
+        onCreateBranchFromCommit={vi.fn()}
+        onHydrateCommit={onHydrateCommit}
+      />,
+    );
+
+    const phBadge = screen.getByTestId('commit-sync-badge-c-placeholder');
+    expect(phBadge).toHaveTextContent('待上传占位 (2/5)');
+    expect(phBadge).toHaveAttribute('title', '来源节点：studio-win');
+
+    const upBadge = screen.getByTestId('commit-sync-badge-c-uploading');
+    expect(upBadge).toHaveTextContent('上传中 75%');
+
+    const stubBadge = screen.getByTestId('commit-sync-badge-c-stub');
+    expect(stubBadge).toHaveTextContent('远端元数据（未拉取本体）');
+
+    await user.click(screen.getByTestId('commit-hydrate-btn-c-stub'));
+    expect(onHydrateCommit).toHaveBeenCalledWith('c-stub');
+  });
+
+  it('renders VersionInspector hydrate banner for selected remote_stub commit', async () => {
+    const user = userEvent.setup();
+    const onHydrateCommit = vi.fn();
+
+    const stubCommit: GraphCommitNode = {
+      ...MULTI_BRANCH_COMMITS[2],
+      id: 'c-stub-insp',
+      versionLabel: 'v9-remote',
+      syncState: 'remote_stub',
+      originNodeName: 'nas-primary',
+      branches: ['main'],
+      tags: [],
+    };
+    const stubGraph: AssetGraphResponse = {
+      asset: {
+        id: 'asset-taiho',
+        kind: 'model',
+        name: '大凤素体主线',
+        legacyVariantId: 'var-taiho',
+        origin: 'nas_mirror',
+        status: 'active',
+        workspaceId: null,
+        createdAt: '2026-12-24T10:00:00Z',
+        updatedAt: '2026-12-24T12:00:00Z',
+      },
+      refs: [],
+      commits: [stubCommit],
+    };
+    const stubDetail: VariantDetailResponse = {
+      variant: SAMPLE_VARIANT_WITH_PREVIEWS,
+      versions: [],
+      currentFiles: [],
+      workingFiles: [],
+      savePoints: [],
+    };
+
+    render(
+      <VersionInspector
+        variant={SAMPLE_VARIANT_WITH_PREVIEWS}
+        detail={stubDetail}
+        graph={stubGraph}
+        v2Enabled={true}
+        loading={false}
+        selectedVersionId="c-stub-insp"
+        onSelectVersion={vi.fn()}
+        compareSelection={[]}
+        onToggleCompareSelection={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onOpenCompare={vi.fn()}
+        onOpenRestore={vi.fn()}
+        onOpenCreateBranch={vi.fn()}
+        onOpenDownload={vi.fn()}
+        onOpenMerge={vi.fn()}
+        onToggleRelease={vi.fn()}
+        onImportSavePoints={vi.fn()}
+        importingSavePoints={false}
+        nasConfigured={false}
+        pushingToNas={false}
+        onPushToNas={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onCopyPath={vi.fn()}
+        onHydrateCommit={onHydrateCommit}
+      />,
+    );
+
+    const banner = screen.getByTestId('inspector-sync-banner-remote-stub');
+    expect(banner).toHaveTextContent('远端元数据（未拉取本体）');
+    expect(banner).toHaveTextContent('nas-primary');
+
+    await user.click(screen.getByTestId('inspector-hydrate-btn'));
+    expect(onHydrateCommit).toHaveBeenCalledWith('c-stub-insp');
+  });
 });

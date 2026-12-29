@@ -262,6 +262,48 @@ async fn probe_remote_supports_chunked_write(
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone)]
+struct PlaceholderProgressCtx {
+    commit_id: String,
+    last_report: Instant,
+    total_files: u64,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydrateCommitResult {
+    pub commit_id: String,
+    pub hydrated_files: u64,
+    pub downloaded_blobs: u64,
+    pub downloaded_chunks: u64,
+    pub downloaded_bytes: u64,
+    pub sync_state: String,
+}
+
+fn should_use_placeholder_upload(state: &AppState) -> (bool, String, String) {
+    let Ok(engine) = state.lock_engine() else {
+        return (false, String::new(), String::new());
+    };
+    let cfg = engine.get_edge_mirror_config().unwrap_or_default();
+    let prefs_mode = engine
+        .db()
+        .get_setting("edge_mirror_prefs")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("uploadMode")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+        });
+    let enabled = matches!(
+        prefs_mode.as_deref(),
+        Some("placeholder_then_sync") | Some("placeholder_first")
+    );
+    (enabled, cfg.node_id, cfg.node_name)
+}
+
 async fn upload_items_concurrently(
     state: Arc<AppState>,
     client: reqwest::Client,
@@ -270,6 +312,7 @@ async fn upload_items_concurrently(
     items: Vec<UploadWorkItem>,
     job_id: Option<String>,
     telemetry: &mut PushTelemetry,
+    placeholder_ctx: Option<&mut PlaceholderProgressCtx>,
 ) -> Result<(u64, u64, bool), ApiError> {
     if items.is_empty() {
         return Ok((0, 0, false));
@@ -406,6 +449,7 @@ async fn upload_items_concurrently(
         });
     }
 
+    let mut placeholder_ctx = placeholder_ctx;
     while let Some(res) = join_set.join_next().await {
         if let Some(ref jid) = job_id {
             if state.is_job_cancelled(jid) {
@@ -436,6 +480,40 @@ async fn upload_items_concurrently(
                 );
                 report_push_progress(&state, job_id.as_deref(), progress, "uploading", msg, telemetry)
                     .await;
+
+                if let Some(ref mut pctx) = placeholder_ctx {
+                    let is_last = telemetry.uploaded_items >= telemetry.total_items;
+                    if is_last || pctx.last_report.elapsed() >= Duration::from_secs(2) {
+                        pctx.last_report = Instant::now();
+                        let approx_files = if telemetry.total_items > 0 {
+                            ((telemetry.uploaded_items as f64 / telemetry.total_items as f64)
+                                * pctx.total_files as f64)
+                                .round() as u64
+                        } else {
+                            pctx.total_files
+                        };
+                        let approx_bytes = telemetry
+                            .uploaded_bytes
+                            .saturating_add(telemetry.saved_bytes)
+                            .min(pctx.total_bytes);
+                        let _ = apply_auth(
+                            client
+                                .post(format!(
+                                    "{base_url}/api/v2/sync/placeholder/{}/progress",
+                                    pctx.commit_id
+                                ))
+                                .timeout(Duration::from_secs(8))
+                                .json(&serde_json::json!({
+                                    "uploadedFiles": approx_files.min(pctx.total_files),
+                                    "uploadedBytes": approx_bytes,
+                                    "statusNote": telemetry.current_item,
+                                })),
+                            token.as_deref(),
+                        )
+                        .send()
+                        .await;
+                    }
+                }
             }
             Err(err) => {
                 if err.message == "CANCELLED" {
@@ -642,30 +720,6 @@ async fn execute_push_version_to_nas(
         )
         .await;
 
-        let (uploaded_items, uploaded_bytes, cancelled) = upload_items_concurrently(
-            Arc::clone(&state),
-            client.clone(),
-            base_url.clone(),
-            token.clone(),
-            work_items,
-            job_id.clone(),
-            &mut telemetry,
-        )
-        .await?;
-
-        if cancelled {
-            if let Some(ref jid) = job_id {
-                let st_c = Arc::clone(&state);
-                let jid_c = jid.clone();
-                let payload = telemetry.to_json(None);
-                let _ = tokio::task::spawn_blocking(move || {
-                    st_c.mark_nas_push_job_cancelled(&jid_c, "用户已取消 NAS 推送任务", Some(payload))
-                })
-                .await;
-            }
-            return Err(ApiError::conflict("用户已取消 NAS 推送任务"));
-        }
-
         // Preserve parent ancestry only for parent commits already present on remote NAS (avoids 422 on out-of-order single-version push)
         let mut remote_existing_parents = Vec::new();
         for pid in &v2_bundle.parent_commit_ids {
@@ -688,6 +742,116 @@ async fn execute_push_version_to_nas(
                 "parentCommitIds".to_string(),
                 serde_json::json!(remote_existing_parents),
             );
+        }
+
+        // Optional placeholder-first registration so remote NAS shows snapshot immediately before chunks finish
+        let st_ph_cfg = Arc::clone(&state);
+        let (use_placeholder, origin_node_id, origin_node_name) =
+            tokio::task::spawn_blocking(move || should_use_placeholder_upload(&st_ph_cfg))
+                .await
+                .unwrap_or((false, String::new(), String::new()));
+
+        let mut placeholder_ctx: Option<PlaceholderProgressCtx> = None;
+        if use_placeholder {
+            let ph_files: Vec<serde_json::Value> = v2_bundle
+                .finalize_payload
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|f| {
+                            serde_json::json!({
+                                "relPath": f.get("relPath").cloned().unwrap_or(serde_json::Value::String(String::new())),
+                                "blake3Hash": f.get("fileHash").cloned().unwrap_or(serde_json::Value::String(String::new())),
+                                "rawSize": f.get("rawSize").cloned().unwrap_or(serde_json::json!(0)),
+                                "role": f.get("role").cloned().unwrap_or(serde_json::json!("other")),
+                                "layout": f.get("layoutKind").cloned().unwrap_or(serde_json::json!("whole_blob")),
+                                "chunks": f.get("chunks").cloned().unwrap_or(serde_json::json!([])),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let total_ph_bytes: u64 = ph_files
+                .iter()
+                .filter_map(|f| f.get("rawSize").and_then(|v| v.as_u64()))
+                .sum();
+            let ph_body = serde_json::json!({
+                "commitId": bundle.version.id,
+                "assetId": v2_bundle.asset_id,
+                "characterName": bundle.character.name,
+                "skinName": bundle.skin.name,
+                "variantName": bundle.variant.name,
+                "variantWorkDir": bundle.variant.work_dir,
+                "assetKind": bundle.asset_kind,
+                "variantTags": bundle.variant.tags,
+                "branchName": v2_bundle.branch_name,
+                "parentCommitIds": remote_existing_parents,
+                "versionLabel": bundle.version.version_label,
+                "message": bundle.version.message,
+                "isRelease": bundle.version.is_release,
+                "thumbnailPath": bundle.version.thumbnail_path.clone().or_else(|| bundle.variant.thumbnail_path.clone()),
+                "pmxStats": bundle.version.pmx_stats,
+                "originNodeId": origin_node_id,
+                "originNodeName": origin_node_name,
+                "advanceBranchRef": true,
+                "files": ph_files,
+            });
+            match apply_auth(
+                client
+                    .post(format!("{base_url}/api/v2/sync/placeholder"))
+                    .timeout(Duration::from_secs(15))
+                    .json(&ph_body),
+                token.as_deref(),
+            )
+            .send()
+            .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    placeholder_ctx = Some(PlaceholderProgressCtx {
+                        commit_id: bundle.version.id.clone(),
+                        last_report: Instant::now(),
+                        total_files: v2_bundle.total_files,
+                        total_bytes: total_ph_bytes,
+                    });
+                }
+                Ok(r) => {
+                    let code = r.status().as_u16();
+                    if !matches!(code, 404 | 405 | 501) {
+                        tracing::warn!(
+                            "Non-fatal: NAS POST /api/v2/sync/placeholder returned HTTP {code}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Non-fatal: NAS placeholder register failed: {e}");
+                }
+            }
+        }
+
+        let (uploaded_items, uploaded_bytes, cancelled) = upload_items_concurrently(
+            Arc::clone(&state),
+            client.clone(),
+            base_url.clone(),
+            token.clone(),
+            work_items,
+            job_id.clone(),
+            &mut telemetry,
+            placeholder_ctx.as_mut(),
+        )
+        .await?;
+
+        if cancelled {
+            if let Some(ref jid) = job_id {
+                let st_c = Arc::clone(&state);
+                let jid_c = jid.clone();
+                let payload = telemetry.to_json(None);
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_c.mark_nas_push_job_cancelled(&jid_c, "用户已取消 NAS 推送任务", Some(payload))
+                })
+                .await;
+            }
+            return Err(ApiError::conflict("用户已取消 NAS 推送任务"));
         }
 
         telemetry.phase = "finalizing";
@@ -881,6 +1045,7 @@ async fn execute_push_version_to_nas(
         work_items,
         job_id.clone(),
         &mut telemetry,
+        None,
     )
     .await?;
 
@@ -1663,6 +1828,313 @@ async fn sync_pull_compositions(
             e.message
         );
     }
+}
+
+/// Chunk-aware on-demand hydration of a `remote_stub` commit from a remote primary vault.
+/// Downloads missing chunks via `GET /api/v2/chunks/:hash` and whole blobs via `GET /api/blobs/:hash`
+/// into local CAS with BLAKE3 verification, registers `blobs`/`chunks`/`file_chunks`, promotes
+/// the commit to `complete`, and updates `blob_access_lru`.
+pub async fn hydrate_single_commit_from_remote(
+    state: &Arc<AppState>,
+    remote_url: &str,
+    remote_token: Option<&str>,
+    commit_id: &str,
+) -> Result<HydrateCommitResult, ApiError> {
+    let base_url = remote_url.trim().trim_end_matches('/').to_string();
+    if base_url.is_empty() {
+        return Err(ApiError::bad_request(
+            "未配置远端镜像主节点地址 (remoteUrl)，无法拉取提交本体。",
+        ));
+    }
+    let cid = commit_id.trim().to_string();
+    if cid.is_empty() {
+        return Err(ApiError::bad_request("commitId 不能为空"));
+    }
+    let tok_owned = remote_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let st_init = Arc::clone(state);
+    let cid_init = cid.clone();
+    let (already_complete, file_count_done, pending_files) =
+        tokio::task::spawn_blocking(move || {
+            let engine = st_init.lock_engine()?;
+            let ver = engine.db().get_version(&cid_init)?;
+            if ver.sync_state == vault_core::CommitSyncState::Complete {
+                return Ok::<_, ApiError>((true, ver.file_count, Vec::new()));
+            }
+            let pending = engine.list_pending_commit_files(&cid_init)?;
+            Ok((false, ver.file_count, pending))
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    if already_complete {
+        return Ok(HydrateCommitResult {
+            commit_id: cid,
+            hydrated_files: file_count_done,
+            downloaded_blobs: 0,
+            downloaded_chunks: 0,
+            downloaded_bytes: 0,
+            sync_state: "complete".to_string(),
+        });
+    }
+
+    let client = build_http_client()?;
+
+    let mut missing_chunks: HashSet<String> = HashSet::new();
+    let mut missing_blobs: HashSet<String> = HashSet::new();
+    let mut chunk_sizes: HashMap<String, u64> = HashMap::new();
+    let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+    let mut all_blob_hashes: Vec<String> = Vec::new();
+    let cas = state.cas_snapshot()?;
+
+    for pf in &pending_files {
+        let bh = pf.blake3_hash.trim().to_ascii_lowercase();
+        if !bh.is_empty() {
+            all_blob_hashes.push(bh.clone());
+            blob_sizes.entry(bh.clone()).or_insert(pf.raw_size);
+        }
+        match pf.layout {
+            vault_core::LayoutKind::Chunked if !pf.chunks.is_empty() => {
+                for c in &pf.chunks {
+                    let ch = c.chunk_hash.trim().to_ascii_lowercase();
+                    chunk_sizes.entry(ch.clone()).or_insert(c.raw_size);
+                    if cas.locate_existing_chunk(&ch).ok().flatten().is_none() {
+                        missing_chunks.insert(ch);
+                    }
+                }
+            }
+            _ => {
+                if !bh.is_empty() && cas.locate_existing_blob(&bh).ok().flatten().is_none() {
+                    missing_blobs.insert(bh);
+                }
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
+    let mut downloaded_chunks: u64 = 0;
+    let mut downloaded_blobs: u64 = 0;
+    let mut downloaded_bytes: u64 = 0;
+
+    if !missing_chunks.is_empty() {
+        let mut js: JoinSet<Result<u64, ApiError>> = JoinSet::new();
+        for ch in missing_chunks {
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("Hydrate semaphore closed"))?;
+            let cli = client.clone();
+            let url_base = base_url.clone();
+            let tok = tok_owned.clone();
+            let st_put = Arc::clone(state);
+            let raw_hint = chunk_sizes.get(&ch).copied().unwrap_or(0);
+            js.spawn(async move {
+                let _permit = permit;
+                let resp = apply_auth(
+                    cli.get(format!("{url_base}/api/v2/chunks/{ch}")),
+                    tok.as_deref(),
+                )
+                .send()
+                .await
+                .map_err(|e| ApiError::internal(format!("Hydrate chunk {ch} failed: {e}")))?;
+                if !resp.status().is_success() {
+                    let code = resp.status().as_u16();
+                    return Err(ApiError::internal(format!(
+                        "Remote GET /api/v2/chunks/{ch} failed (HTTP {code})"
+                    )));
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::internal(format!("Read chunk {ch} failed: {e}")))?;
+                let sz = if raw_hint > 0 { raw_hint } else { bytes.len() as u64 };
+                let ch_clone = ch.clone();
+                tokio::task::spawn_blocking(move || {
+                    st_put.put_verified_chunk_v2(&ch_clone, &bytes, true)
+                })
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))??;
+                Ok(sz)
+            });
+        }
+        while let Some(res) = js.join_next().await {
+            let sz = res.map_err(|e| ApiError::internal(e.to_string()))??;
+            downloaded_chunks += 1;
+            downloaded_bytes += sz;
+        }
+    }
+
+    if !missing_blobs.is_empty() {
+        struct HydrateTempFileGuard(std::path::PathBuf);
+        impl Drop for HydrateTempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let staging_dir = cas.staging_dir();
+        let mut js: JoinSet<Result<u64, ApiError>> = JoinSet::new();
+        for bh in missing_blobs {
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("Hydrate semaphore closed"))?;
+            let cli = client.clone();
+            let url_base = base_url.clone();
+            let tok = tok_owned.clone();
+            let st_put = Arc::clone(state);
+            let raw_hint = blob_sizes.get(&bh).copied().unwrap_or(0);
+            let stg_dir = staging_dir.clone();
+            js.spawn(async move {
+                let _permit = permit;
+                let mut resp = apply_auth(
+                    cli.get(format!("{url_base}/api/blobs/{bh}")),
+                    tok.as_deref(),
+                )
+                .send()
+                .await
+                .map_err(|e| ApiError::internal(format!("Hydrate blob {bh} failed: {e}")))?;
+                if !resp.status().is_success() {
+                    let code = resp.status().as_u16();
+                    return Err(ApiError::internal(format!(
+                        "Remote GET /api/blobs/{bh} failed (HTTP {code})"
+                    )));
+                }
+
+                // Stream whole-blob response directly into cas.staging_dir() via bounded channel
+                // (~256 KiB peak RAM even for multi-GB .blend files on 1 GiB ARM64 NAS).
+                let tmp_path = stg_dir.join(format!(
+                    ".tmp-hydrate-blob-{}.part",
+                    uuid::Uuid::new_v4()
+                ));
+                let tmp_guard = Arc::new(HydrateTempFileGuard(tmp_path.clone()));
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
+                let writer_path = tmp_path.clone();
+                let writer_guard = Arc::clone(&tmp_guard);
+                let writer_task = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+                    use std::io::Write;
+                    let _guard = writer_guard;
+                    if let Some(parent) = writer_path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| ApiError::internal(e.to_string()))?;
+                    }
+                    let file = std::fs::File::create(&writer_path).map_err(|e| {
+                        ApiError::internal(format!("Create hydrate temp file failed: {e}"))
+                    })?;
+                    let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+                    while let Some(chunk) = rx.blocking_recv() {
+                        writer.write_all(&chunk).map_err(|e| {
+                            ApiError::internal(format!("Write hydrate temp file failed: {e}"))
+                        })?;
+                    }
+                    writer.flush().map_err(|e| {
+                        ApiError::internal(format!("Flush hydrate temp file failed: {e}"))
+                    })?;
+                    Ok(())
+                });
+
+                let mut downloaded_len: u64 = 0;
+                let mut stream_err: Option<ApiError> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            downloaded_len = downloaded_len.saturating_add(chunk.len() as u64);
+                            if !chunk.is_empty() && tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            stream_err = Some(ApiError::internal(format!(
+                                "Stream hydrate blob {bh} failed: {err}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+                drop(tx);
+                let writer_res = writer_task
+                    .await
+                    .map_err(|e| ApiError::internal(format!("Hydrate writer join error: {e}")))?;
+                if let Some(err) = stream_err {
+                    return Err(err);
+                }
+                writer_res?;
+
+                let sz = if raw_hint > 0 { raw_hint } else { downloaded_len };
+                let bh_clone = bh.clone();
+                let put_path = tmp_path.clone();
+                let _keep_guard = tmp_guard;
+                tokio::task::spawn_blocking(move || {
+                    st_put.put_verified_blob_file_with_codec(&bh_clone, &put_path, false, None)
+                })
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))??;
+                Ok(sz)
+            });
+        }
+        while let Some(res) = js.join_next().await {
+            let sz = res.map_err(|e| ApiError::internal(e.to_string()))??;
+            downloaded_blobs += 1;
+            downloaded_bytes += sz;
+        }
+    }
+
+    let st_fin = Arc::clone(state);
+    let cid_fin = cid.clone();
+    let promoted = tokio::task::spawn_blocking(move || {
+        let engine = st_fin.lock_engine()?;
+        let cas_local = engine.cas();
+        for pf in &pending_files {
+            match pf.layout {
+                vault_core::LayoutKind::Chunked if !pf.chunks.is_empty() => {
+                    let mut rows = Vec::with_capacity(pf.chunks.len());
+                    for c in &pf.chunks {
+                        let ch = c.chunk_hash.trim().to_ascii_lowercase();
+                        let (_p, codec, stored_sz) = cas_local
+                            .locate_existing_chunk(&ch)?
+                            .ok_or_else(|| {
+                                ApiError::missing_dependency(vec![format!("chunk:{ch}")])
+                            })?;
+                        rows.push((c.ordinal, c.offset, ch, c.raw_size, stored_sz, codec));
+                    }
+                    engine.db().record_chunked_file_layout(
+                        &pf.blake3_hash,
+                        pf.raw_size,
+                        "fastcdc-v1",
+                        &rows,
+                    )?;
+                }
+                _ => {
+                    let bh = pf.blake3_hash.trim().to_ascii_lowercase();
+                    if let Some((_p, comp, stored_sz)) = cas_local.locate_existing_blob(&bh)? {
+                        let _ = engine
+                            .db()
+                            .ensure_blob_present(&bh, pf.raw_size, stored_sz, comp);
+                    }
+                }
+            }
+        }
+        let ver = engine.promote_remote_stub_commit(&cid_fin)?;
+        for bh in &all_blob_hashes {
+            let _ = engine.db().touch_blob_lru(bh, None);
+        }
+        Ok::<_, ApiError>(ver)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    Ok(HydrateCommitResult {
+        commit_id: promoted.id,
+        hydrated_files: promoted.file_count,
+        downloaded_blobs,
+        downloaded_chunks,
+        downloaded_bytes,
+        sync_state: promoted.sync_state.as_str().to_string(),
+    })
 }
 
 #[cfg(test)]

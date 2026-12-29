@@ -179,6 +179,27 @@ pub fn resolve_bootstrap_auth_credentials() -> Option<(String, String)> {
     Some((username, password))
 }
 
+/// Resolves optional edge-mirror node display name from `MODEL_VAULT_NODE_NAME`.
+pub fn resolve_node_name() -> Option<String> {
+    env_first_non_empty(&["MODEL_VAULT_NODE_NAME"])
+}
+
+/// Resolves optional edge-mirror remote URL from `MODEL_VAULT_MIRROR_REMOTE_URL`.
+pub fn resolve_mirror_remote_url() -> Option<String> {
+    env_first_non_empty(&["MODEL_VAULT_MIRROR_REMOTE_URL"])
+}
+
+/// Resolves optional edge-mirror remote token from `MODEL_VAULT_MIRROR_REMOTE_TOKEN`.
+pub fn resolve_mirror_remote_token() -> Option<String> {
+    env_first_non_empty(&["MODEL_VAULT_MIRROR_REMOTE_TOKEN"])
+}
+
+/// Resolves optional edge-mirror scheduled sync interval (minutes) from `MODEL_VAULT_MIRROR_SYNC_INTERVAL_MINS`.
+pub fn resolve_mirror_sync_interval_mins() -> Option<u32> {
+    env_first_non_empty(&["MODEL_VAULT_MIRROR_SYNC_INTERVAL_MINS"])
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
 /// Locates the `python` sidecar package directory (`python/model_vault_worker`) relative to env/CWD/exe.
 pub fn discover_python_worker_dir() -> Option<PathBuf> {
     if let Some(env_dir) = env_first_non_empty(&["MODEL_VAULT_PYTHON_DIR"]) {

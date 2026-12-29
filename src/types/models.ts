@@ -44,6 +44,8 @@ export interface VaultStats {
 
 export type AssetAvailability = 'archived' | 'scanned_only' | 'source_offline';
 
+export type CommitSyncState = 'complete' | 'placeholder' | 'uploading' | 'remote_stub';
+
 export interface VariantSummary {
   id: string;
   assetId?: string;
@@ -114,6 +116,14 @@ export interface VersionRecord {
   totalStoredSize: number;
   fileCount: number;
   pmxStats: PmxQuickStats | null;
+  syncState?: CommitSyncState;
+  originNodeId?: string;
+  originNodeName?: string;
+  uploadedFiles?: number;
+  totalFiles?: number;
+  uploadedBytes?: number;
+  totalBytes?: number;
+  syncUpdatedAt?: string;
   createdAt: string;
 }
 
@@ -352,6 +362,10 @@ export interface CapabilitiesV2 {
   supportsAssemblyRecipes?: boolean;
   supportsExactPmxRestore?: boolean;
   supportsCompositionSync?: boolean;
+  supportsSkillHub?: boolean;
+  supportsRemoteMcp?: boolean;
+  supportsPlaceholderCommits?: boolean;
+  supportsEdgeMirror?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;
@@ -409,6 +423,14 @@ export interface GraphCommitNode {
   availability: AssetAvailability;
   branches: string[];
   tags: string[];
+  syncState?: CommitSyncState;
+  originNodeId?: string;
+  originNodeName?: string;
+  uploadedFiles?: number;
+  totalFiles?: number;
+  uploadedBytes?: number;
+  totalBytes?: number;
+  syncUpdatedAt?: string;
   createdAt: string;
 }
 
