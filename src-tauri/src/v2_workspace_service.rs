@@ -1,4 +1,5 @@
 use crate::service::{ApiError, AppState};
+use crate::sync_client::{apply_remote_auth, RemoteAuthHeaders};
 use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -652,14 +653,9 @@ fn build_http_client() -> Result<Client, ApiError> {
 
 fn apply_token(
     req: reqwest::RequestBuilder,
-    token: &str,
+    auth: &RemoteAuthHeaders,
 ) -> reqwest::RequestBuilder {
-    let t = token.trim();
-    if t.is_empty() {
-        req
-    } else {
-        req.header("x-vault-token", t)
-    }
+    apply_remote_auth(req, auth)
 }
 
 /// Probes remote NAS to determine reachability, current remote branch head, and whether the exact
@@ -667,7 +663,7 @@ fn apply_token(
 /// AND retained by a branch/tag ref on NAS!).
 pub async fn probe_remote_verification_context(
     remote_url: &str,
-    api_token: &str,
+    auth: &RemoteAuthHeaders,
     asset_id: &str,
     branch_name: &str,
     base_commit_id: Option<&str>,
@@ -698,7 +694,7 @@ pub async fn probe_remote_verification_context(
     // 1. Probe health
     let health_res = apply_token(
         client.get(format!("{base_url}/api/health")),
-        api_token,
+        auth,
     )
     .send()
     .await;
@@ -720,7 +716,7 @@ pub async fn probe_remote_verification_context(
     let mut commit_retained_on_nas = false;
     if let Ok(resp) = apply_token(
         client.get(format!("{base_url}/api/v2/assets/{asset_id}/graph")),
-        api_token,
+        auth,
     )
     .send()
     .await
@@ -765,7 +761,7 @@ pub async fn probe_remote_verification_context(
         Some(cid) => {
             match apply_token(
                 client.get(format!("{base_url}/api/v2/commits/{cid}/manifest")),
-                api_token,
+                auth,
             )
             .send()
             .await
@@ -846,10 +842,16 @@ pub async fn probe_workspace_remote_contexts(
         .unwrap_or(&settings.remote_vault_url)
         .trim()
         .trim_end_matches('/');
-    let api_token = api_token_override
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .unwrap_or(&settings.remote_api_token);
+    let (_, _, mirror_cf_id, mirror_cf_secret) =
+        crate::v2_mirror::load_mirror_remote_auth(state);
+    let mut auth =
+        RemoteAuthHeaders::from_settings(&settings, api_token_override, None, None);
+    if auth.cf_access_client_id.is_none() {
+        auth.cf_access_client_id = mirror_cf_id;
+    }
+    if auth.cf_access_client_secret.is_none() {
+        auth.cf_access_client_secret = mirror_cf_secret;
+    }
 
     if remote_url.is_empty() {
         return (false, true, HashMap::new());
@@ -859,7 +861,7 @@ pub async fn probe_workspace_remote_contexts(
     let reachable = match build_http_client() {
         Ok(client) => match apply_token(
             client.get(format!("{remote_url}/api/health")),
-            api_token,
+            &auth,
         )
         .send()
         .await
@@ -890,7 +892,7 @@ pub async fn probe_workspace_remote_contexts(
     for wc in copies {
         let ctx = probe_remote_verification_context(
             remote_url,
-            api_token,
+            &auth,
             &wc.asset_id,
             &wc.branch_name,
             wc.base_commit_id.as_deref(),
@@ -912,7 +914,7 @@ pub async fn drain_outbox_to_remote(
     remote_url_override: Option<String>,
     api_token_override: Option<String>,
 ) -> Result<OutboxSyncHttpResponse, ApiError> {
-    let (remote_url, api_token, copy_ids) = {
+    let (remote_url, auth, copy_ids) = {
         let settings = state.get_settings()?;
         let url = remote_url_override
             .as_deref()
@@ -922,14 +924,14 @@ pub async fn drain_outbox_to_remote(
             .trim()
             .trim_end_matches('/')
             .to_string();
-        let tok = api_token_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.remote_api_token)
-            .to_string();
+        let auth = RemoteAuthHeaders::from_state_with_overrides(
+            &state,
+            api_token_override.as_deref(),
+            None,
+            None,
+        )?;
         let cids = state.list_copy_ids_for_outbox(&copy_id_or_ws)?;
-        (url, tok, cids)
+        (url, auth, cids)
     };
 
     if remote_url.is_empty() {
@@ -986,7 +988,7 @@ pub async fn drain_outbox_to_remote(
             });
             let prep_resp = match apply_token(
                 client.post(format!("{remote_url}/api/v2/sync/prepare")),
-                &api_token,
+                &auth,
             )
             .json(&prep_req)
             .send()
@@ -1051,7 +1053,7 @@ pub async fn drain_outbox_to_remote(
                 let len = raw_chunk.len() as u64;
                 match apply_token(
                     client.put(format!("{remote_url}/api/v2/chunks/{chash}")),
-                    &api_token,
+                    &auth,
                 )
                 .body(raw_chunk)
                 .send()
@@ -1100,7 +1102,7 @@ pub async fn drain_outbox_to_remote(
                 let len = raw_bytes.len() as u64;
                 match apply_token(
                     client.put(format!("{remote_url}/api/blobs/{fhash}")),
-                    &api_token,
+                    &auth,
                 )
                 .body(raw_bytes)
                 .send()
@@ -1143,7 +1145,7 @@ pub async fn drain_outbox_to_remote(
             // 4. Finalize commit atomically on NAS with expectedHeadId & idempotencyKey!
             let fin_resp = match apply_token(
                 client.post(format!("{remote_url}/api/v2/sync/finalize")),
-                &api_token,
+                &auth,
             )
             .json(&bundle.finalize_payload)
             .send()

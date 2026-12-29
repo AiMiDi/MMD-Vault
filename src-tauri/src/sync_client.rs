@@ -24,11 +24,138 @@ fn build_http_client() -> Result<reqwest::Client, ApiError> {
         .map_err(|e| ApiError::internal(format!("Failed to build HTTP client: {e}")))
 }
 
+/// Shared authentication headers for remote NAS vault-server requests (including optional
+/// Cloudflare Access Service Token headers).
+#[derive(Debug, Clone, Default)]
+pub struct RemoteAuthHeaders {
+    pub api_token: Option<String>,
+    pub cf_access_client_id: Option<String>,
+    pub cf_access_client_secret: Option<String>,
+}
+
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn clean_secret_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("****"))
+        .map(ToOwned::to_owned)
+}
+
+impl RemoteAuthHeaders {
+    pub fn with_token_only(api_token: Option<&str>) -> Self {
+        Self {
+            api_token: clean_opt(api_token),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+        }
+    }
+
+    pub fn from_settings(
+        settings: &vault_core::AppSettings,
+        api_token_override: Option<&str>,
+        cf_id_override: Option<&str>,
+        cf_secret_override: Option<&str>,
+    ) -> Self {
+        let api_token = clean_opt(api_token_override)
+            .or_else(|| clean_opt(Some(&settings.remote_api_token)));
+        let cf_access_client_id = clean_opt(cf_id_override).or_else(|| {
+            settings
+                .extra
+                .get("cfAccessClientId")
+                .and_then(|s| clean_opt(Some(s)))
+        });
+        let cf_access_client_secret = clean_secret_opt(cf_secret_override).or_else(|| {
+            settings
+                .extra
+                .get("cfAccessClientSecret")
+                .and_then(|s| clean_secret_opt(Some(s)))
+        });
+        Self {
+            api_token,
+            cf_access_client_id,
+            cf_access_client_secret,
+        }
+    }
+
+    pub fn from_state_with_overrides(
+        state: &AppState,
+        api_token_override: Option<&str>,
+        cf_id_override: Option<&str>,
+        cf_secret_override: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let settings = state.get_settings()?;
+        let (_, _, mirror_cf_id, mirror_cf_secret) =
+            crate::v2_mirror::load_mirror_remote_auth(state);
+        let api_token = clean_opt(api_token_override)
+            .or_else(|| clean_opt(Some(&settings.remote_api_token)));
+        let cf_access_client_id = clean_opt(cf_id_override)
+            .or_else(|| {
+                settings
+                    .extra
+                    .get("cfAccessClientId")
+                    .and_then(|s| clean_opt(Some(s)))
+            })
+            .or(mirror_cf_id);
+        let cf_access_client_secret = clean_secret_opt(cf_secret_override)
+            .or_else(|| {
+                settings
+                    .extra
+                    .get("cfAccessClientSecret")
+                    .and_then(|s| clean_secret_opt(Some(s)))
+            })
+            .or(mirror_cf_secret);
+        Ok(Self {
+            api_token,
+            cf_access_client_id,
+            cf_access_client_secret,
+        })
+    }
+}
+
+pub fn apply_remote_auth(
+    mut req: reqwest::RequestBuilder,
+    auth: &RemoteAuthHeaders,
+) -> reqwest::RequestBuilder {
+    if let Some(tok) = auth
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req = req
+            .header("X-Vault-Token", tok)
+            .header("Authorization", format!("Bearer {tok}"));
+    }
+    if let Some(id) = auth
+        .cf_access_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req = req.header("CF-Access-Client-Id", id);
+    }
+    if let Some(secret) = auth
+        .cf_access_client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req = req.header("CF-Access-Client-Secret", secret);
+    }
+    req
+}
+
 fn resolve_remote_endpoint(
     state: &AppState,
     url_override: Option<&str>,
     token_override: Option<&str>,
-) -> Result<(String, Option<String>), ApiError> {
+    cf_id_override: Option<&str>,
+    cf_secret_override: Option<&str>,
+) -> Result<(String, RemoteAuthHeaders), ApiError> {
     let settings = state.get_settings()?;
     let raw_url = url_override
         .map(str::trim)
@@ -40,28 +167,25 @@ fn resolve_remote_endpoint(
         ));
     }
     let base_url = raw_url.trim_end_matches('/').to_string();
-    let token = token_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            let saved = settings.remote_api_token.trim();
-            if saved.is_empty() {
-                None
-            } else {
-                Some(saved.to_string())
-            }
-        });
-    Ok((base_url, token))
+    let (_, _, mirror_cf_id, mirror_cf_secret) =
+        crate::v2_mirror::load_mirror_remote_auth(state);
+    let mut auth = RemoteAuthHeaders::from_settings(
+        &settings,
+        token_override,
+        cf_id_override,
+        cf_secret_override,
+    );
+    if auth.cf_access_client_id.is_none() {
+        auth.cf_access_client_id = mirror_cf_id;
+    }
+    if auth.cf_access_client_secret.is_none() {
+        auth.cf_access_client_secret = mirror_cf_secret;
+    }
+    Ok((base_url, auth))
 }
 
-fn apply_auth(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
-    if let Some(tok) = token {
-        req.header("X-Vault-Token", tok)
-            .header("Authorization", format!("Bearer {tok}"))
-    } else {
-        req
-    }
+fn apply_auth(req: reqwest::RequestBuilder, auth: &RemoteAuthHeaders) -> reqwest::RequestBuilder {
+    apply_remote_auth(req, auth)
 }
 
 /// Tests connectivity and optional API token auth against a remote NAS vault-server.
@@ -69,10 +193,12 @@ pub async fn test_nas_connection(
     state: Arc<AppState>,
     req: SyncTestRequest,
 ) -> Result<SyncTestResponse, ApiError> {
-    let (base_url, token) = match resolve_remote_endpoint(
+    let (base_url, auth) = match resolve_remote_endpoint(
         &state,
         req.remote_url.as_deref(),
         req.api_token.as_deref(),
+        req.cf_access_client_id.as_deref(),
+        req.cf_access_client_secret.as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -88,8 +214,11 @@ pub async fn test_nas_connection(
     let client = build_http_client()?;
     let started = Instant::now();
 
-    // 1. Check /api/health
-    let health_resp = match client.get(format!("{base_url}/api/health")).send().await {
+    // 1. Check /api/health (includes optional Cloudflare Access headers)
+    let health_resp = match apply_auth(client.get(format!("{base_url}/api/health")), &auth)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             return Ok(SyncTestResponse {
@@ -115,7 +244,7 @@ pub async fn test_nas_connection(
     // 2. Call authenticated /api/library to verify API token and fetch NAS vault stats
     let lib_resp = match apply_auth(
         client.get(format!("{base_url}/api/library")),
-        token.as_deref(),
+        &auth,
     )
     .send()
     .await
@@ -238,13 +367,13 @@ async fn report_push_progress(
 async fn probe_remote_supports_chunked_write(
     client: &reqwest::Client,
     base_url: &str,
-    token: Option<&str>,
+    auth: &RemoteAuthHeaders,
 ) -> bool {
     let Ok(resp) = apply_auth(
         client
             .get(format!("{base_url}/api/v2/capabilities"))
             .timeout(Duration::from_secs(5)),
-        token,
+        auth,
     )
     .send()
     .await
@@ -308,7 +437,7 @@ async fn upload_items_concurrently(
     state: Arc<AppState>,
     client: reqwest::Client,
     base_url: String,
-    token: Option<String>,
+    auth: RemoteAuthHeaders,
     items: Vec<UploadWorkItem>,
     job_id: Option<String>,
     telemetry: &mut PushTelemetry,
@@ -336,7 +465,7 @@ async fn upload_items_concurrently(
         let st = Arc::clone(&state);
         let cli = client.clone();
         let url_base = base_url.clone();
-        let tok = token.clone();
+        let task_auth = auth.clone();
         let jid_for_task = job_id.clone();
 
         join_set.spawn(async move {
@@ -377,7 +506,7 @@ async fn upload_items_concurrently(
                             .header("X-Vault-Codec", "zstd")
                             .header("X-Vault-Raw-Size", raw_size.to_string());
                     }
-                    let resp = apply_auth(req_builder.body(payload), tok.as_deref())
+                    let resp = apply_auth(req_builder.body(payload), &task_auth)
                         .send()
                         .await
                         .map_err(|e| {
@@ -429,7 +558,7 @@ async fn upload_items_concurrently(
                             .header("X-Vault-Codec", "zstd")
                             .header("X-Vault-Raw-Size", reported_len.to_string());
                     }
-                    let resp = apply_auth(req_builder.body(payload), tok.as_deref())
+                    let resp = apply_auth(req_builder.body(payload), &task_auth)
                         .send()
                         .await
                         .map_err(|e| {
@@ -508,7 +637,7 @@ async fn upload_items_concurrently(
                                     "uploadedBytes": approx_bytes,
                                     "statusNote": telemetry.current_item,
                                 })),
-                            token.as_deref(),
+                            &auth,
                         )
                         .send()
                         .await;
@@ -534,10 +663,12 @@ async fn execute_push_version_to_nas(
     req: SyncPushRequest,
     job_id: Option<String>,
 ) -> Result<SyncPushResponse, ApiError> {
-    let (base_url, token) = resolve_remote_endpoint(
+    let (base_url, auth) = resolve_remote_endpoint(
         &state,
         req.remote_url.as_deref(),
         req.api_token.as_deref(),
+        None,
+        None,
     )?;
 
     let version_id = req.version_id.clone();
@@ -548,7 +679,7 @@ async fn execute_push_version_to_nas(
 
     let client = build_http_client()?;
     let supports_chunked_write =
-        probe_remote_supports_chunked_write(&client, &base_url, token.as_deref()).await;
+        probe_remote_supports_chunked_write(&client, &base_url, &auth).await;
 
     if supports_chunked_write {
         // M3 Chunked Push path: sync/prepare -> 4-way concurrent chunk/blob upload (X-Vault-Codec: zstd) -> sync/finalize!
@@ -591,7 +722,7 @@ async fn execute_push_version_to_nas(
                     "branchName": v2_bundle.branch_name,
                     "files": v2_bundle.prepare_files,
                 })),
-            token.as_deref(),
+            &auth,
         )
         .send()
         .await
@@ -727,7 +858,7 @@ async fn execute_push_version_to_nas(
                 client
                     .get(format!("{base_url}/api/v2/commits/{pid}/manifest"))
                     .timeout(Duration::from_secs(5)),
-                token.as_deref(),
+                &auth,
             )
             .send()
             .await
@@ -802,7 +933,7 @@ async fn execute_push_version_to_nas(
                     .post(format!("{base_url}/api/v2/sync/placeholder"))
                     .timeout(Duration::from_secs(15))
                     .json(&ph_body),
-                token.as_deref(),
+                &auth,
             )
             .send()
             .await
@@ -833,7 +964,7 @@ async fn execute_push_version_to_nas(
             Arc::clone(&state),
             client.clone(),
             base_url.clone(),
-            token.clone(),
+            auth.clone(),
             work_items,
             job_id.clone(),
             &mut telemetry,
@@ -869,7 +1000,7 @@ async fn execute_push_version_to_nas(
             client
                 .post(format!("{base_url}/api/v2/sync/finalize"))
                 .json(&v2_bundle.finalize_payload),
-            token.as_deref(),
+            &auth,
         )
         .send()
         .await
@@ -894,14 +1025,14 @@ async fn execute_push_version_to_nas(
             });
 
         // Non-fatal: sync CAS-backed .blend GLB preview sidecars after version commit
-        sync_push_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &bundle.version.id).await;
+        sync_push_blend_preview_glbs(&state, &client, &base_url, &auth, &bundle.version.id).await;
 
         // Non-fatal: sync branch compositions, assembly slots & dependencies for this asset/commit
         sync_push_compositions(
             &state,
             &client,
             &base_url,
-            token.as_deref(),
+            &auth,
             &bundle.variant.id,
             &bundle.version.id,
             remote_asset_id.as_deref(),
@@ -972,7 +1103,7 @@ async fn execute_push_version_to_nas(
             .json(&BlobCheckRequest {
                 hashes: unique_hashes,
             }),
-        token.as_deref(),
+        &auth,
     )
     .send()
     .await
@@ -1041,7 +1172,7 @@ async fn execute_push_version_to_nas(
         Arc::clone(&state),
         client.clone(),
         base_url.clone(),
-        token.clone(),
+        auth.clone(),
         work_items,
         job_id.clone(),
         &mut telemetry,
@@ -1112,7 +1243,7 @@ async fn execute_push_version_to_nas(
         client
             .post(format!("{base_url}/api/sync/receive-version"))
             .json(&payload),
-        token.as_deref(),
+        &auth,
     )
     .send()
     .await
@@ -1132,14 +1263,14 @@ async fn execute_push_version_to_nas(
         .map_err(|e| ApiError::internal(format!("Invalid receive-version response: {e}")))?;
 
     // Non-fatal: sync CAS-backed .blend GLB preview sidecars after version commit
-    sync_push_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &bundle.version.id).await;
+    sync_push_blend_preview_glbs(&state, &client, &base_url, &auth, &bundle.version.id).await;
 
     // Non-fatal: sync branch compositions, assembly slots & dependencies for this asset/commit
     sync_push_compositions(
         &state,
         &client,
         &base_url,
-        token.as_deref(),
+        &auth,
         &bundle.variant.id,
         &bundle.version.id,
         Some(recv_result.variant_id.as_str()),
@@ -1192,6 +1323,8 @@ pub async fn start_push_version_to_nas_async(
         &state,
         req.remote_url.as_deref(),
         req.api_token.as_deref(),
+        None,
+        None,
     )?;
     let vid = req.version_id.clone();
     let st_check = Arc::clone(&state);
@@ -1231,10 +1364,12 @@ pub async fn pull_version_from_nas(
     state: Arc<AppState>,
     req: SyncPullRequest,
 ) -> Result<SyncPullResponse, ApiError> {
-    let (base_url, token) = resolve_remote_endpoint(
+    let (base_url, auth) = resolve_remote_endpoint(
         &state,
         req.remote_url.as_deref(),
         req.api_token.as_deref(),
+        None,
+        None,
     )?;
 
     let client = build_http_client()?;
@@ -1242,7 +1377,7 @@ pub async fn pull_version_from_nas(
     // Step 1: Fetch full version bundle from NAS
     let bundle_resp = apply_auth(
         client.get(format!("{base_url}/api/versions/{}", req.remote_version_id)),
-        token.as_deref(),
+        &auth,
     )
     .send()
     .await
@@ -1287,7 +1422,7 @@ pub async fn pull_version_from_nas(
     for missing_hash in local_check.missing {
         let blob_resp = apply_auth(
             client.get(format!("{base_url}/api/blobs/{missing_hash}")),
-            token.as_deref(),
+            &auth,
         )
         .send()
         .await
@@ -1368,14 +1503,14 @@ pub async fn pull_version_from_nas(
         .map_err(|e| ApiError::internal(e.to_string()))??;
 
     // Step 4b (non-fatal): pull CAS-backed GLB preview sidecars for any `.blend` files in this version
-    sync_pull_blend_preview_glbs(&state, &client, &base_url, token.as_deref(), &blend_hashes).await;
+    sync_pull_blend_preview_glbs(&state, &client, &base_url, &auth, &blend_hashes).await;
 
     // Step 4c (non-fatal): pull branch compositions, assembly slots & dependencies
     sync_pull_compositions(
         &state,
         &client,
         &base_url,
-        token.as_deref(),
+        &auth,
         &bundle.variant.id,
         &bundle.version.id,
     )
@@ -1422,7 +1557,7 @@ async fn sync_push_blend_preview_glbs(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     base_url: &str,
-    token: Option<&str>,
+    auth: &RemoteAuthHeaders,
     version_id: &str,
 ) {
     let st = Arc::clone(state);
@@ -1448,7 +1583,7 @@ async fn sync_push_blend_preview_glbs(
             client
                 .get(format!("{base_url}/api/v2/previews/glb/{}", rec.source_blake3_hash))
                 .timeout(Duration::from_secs(15)),
-            token,
+            auth,
         )
         .send()
         .await;
@@ -1495,7 +1630,7 @@ async fn sync_push_blend_preview_glbs(
         if !rec.generator.trim().is_empty() {
             req_builder = req_builder.header("X-Vault-Generator", rec.generator.trim());
         }
-        match apply_auth(req_builder.body(glb_bytes), token).send().await {
+        match apply_auth(req_builder.body(glb_bytes), auth).send().await {
             Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
                 tracing::warn!(
@@ -1518,7 +1653,7 @@ async fn sync_pull_blend_preview_glbs(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     base_url: &str,
-    token: Option<&str>,
+    auth: &RemoteAuthHeaders,
     blend_hashes: &[String],
 ) {
     for source_hash in blend_hashes {
@@ -1526,7 +1661,7 @@ async fn sync_pull_blend_preview_glbs(
             client
                 .get(format!("{base_url}/api/v2/previews/glb/{source_hash}"))
                 .timeout(Duration::from_secs(15)),
-            token,
+            auth,
         )
         .send()
         .await
@@ -1583,7 +1718,7 @@ async fn sync_pull_blend_preview_glbs(
                 client
                     .get(format!("{base_url}/api/blobs/{glb_hash}"))
                     .timeout(Duration::from_secs(120)),
-                token,
+                auth,
             )
             .send()
             .await
@@ -1679,7 +1814,7 @@ async fn sync_push_compositions(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     base_url: &str,
-    token: Option<&str>,
+    auth: &RemoteAuthHeaders,
     local_asset_id: &str,
     version_id: &str,
     remote_asset_id_hint: Option<&str>,
@@ -1731,7 +1866,7 @@ async fn sync_push_compositions(
             .post(format!("{base_url}/api/v2/sync/compositions"))
             .timeout(Duration::from_secs(30))
             .json(&payload),
-        token,
+        auth,
     )
     .send()
     .await
@@ -1761,12 +1896,12 @@ async fn sync_pull_compositions(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     base_url: &str,
-    token: Option<&str>,
+    auth: &RemoteAuthHeaders,
     remote_asset_id: &str,
     version_id: &str,
 ) {
     let url = format!("{base_url}/api/v2/sync/compositions/{remote_asset_id}?commitId={version_id}");
-    let resp = match apply_auth(client.get(url).timeout(Duration::from_secs(30)), token)
+    let resp = match apply_auth(client.get(url).timeout(Duration::from_secs(30)), auth)
         .send()
         .await
     {
@@ -1840,6 +1975,16 @@ pub async fn hydrate_single_commit_from_remote(
     remote_token: Option<&str>,
     commit_id: &str,
 ) -> Result<HydrateCommitResult, ApiError> {
+    let auth = RemoteAuthHeaders::from_state_with_overrides(state, remote_token, None, None)?;
+    hydrate_single_commit_from_remote_with_auth(state, remote_url, &auth, commit_id).await
+}
+
+pub async fn hydrate_single_commit_from_remote_with_auth(
+    state: &Arc<AppState>,
+    remote_url: &str,
+    auth: &RemoteAuthHeaders,
+    commit_id: &str,
+) -> Result<HydrateCommitResult, ApiError> {
     let base_url = remote_url.trim().trim_end_matches('/').to_string();
     if base_url.is_empty() {
         return Err(ApiError::bad_request(
@@ -1850,10 +1995,7 @@ pub async fn hydrate_single_commit_from_remote(
     if cid.is_empty() {
         return Err(ApiError::bad_request("commitId 不能为空"));
     }
-    let tok_owned = remote_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let auth_owned = auth.clone();
 
     let st_init = Arc::clone(state);
     let cid_init = cid.clone();
@@ -1928,14 +2070,14 @@ pub async fn hydrate_single_commit_from_remote(
                 .map_err(|_| ApiError::internal("Hydrate semaphore closed"))?;
             let cli = client.clone();
             let url_base = base_url.clone();
-            let tok = tok_owned.clone();
+            let task_auth = auth_owned.clone();
             let st_put = Arc::clone(state);
             let raw_hint = chunk_sizes.get(&ch).copied().unwrap_or(0);
             js.spawn(async move {
                 let _permit = permit;
                 let resp = apply_auth(
                     cli.get(format!("{url_base}/api/v2/chunks/{ch}")),
-                    tok.as_deref(),
+                    &task_auth,
                 )
                 .send()
                 .await
@@ -1984,7 +2126,7 @@ pub async fn hydrate_single_commit_from_remote(
                 .map_err(|_| ApiError::internal("Hydrate semaphore closed"))?;
             let cli = client.clone();
             let url_base = base_url.clone();
-            let tok = tok_owned.clone();
+            let task_auth = auth_owned.clone();
             let st_put = Arc::clone(state);
             let raw_hint = blob_sizes.get(&bh).copied().unwrap_or(0);
             let stg_dir = staging_dir.clone();
@@ -1992,7 +2134,7 @@ pub async fn hydrate_single_commit_from_remote(
                 let _permit = permit;
                 let mut resp = apply_auth(
                     cli.get(format!("{url_base}/api/blobs/{bh}")),
-                    tok.as_deref(),
+                    &task_auth,
                 )
                 .send()
                 .await

@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   KeyRound,
+  Link2,
   Loader2,
   LogOut,
   RefreshCw,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { ModalShell } from './ModalShell';
 import { copyTextToClipboard } from '../../utils/aiRef';
+import { encodeRemoteConnectCode } from '../../utils/remoteConnect';
 import type {
   AuthChangePasswordRequest,
   AuthRotateApiTokenResponse,
@@ -52,6 +54,7 @@ export function AccountSecurityModal({
   const [loggingOut, setLoggingOut] = useState(false);
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [copiedConnectCode, setCopiedConnectCode] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -62,6 +65,7 @@ export function AccountSecurityModal({
       setPasswordError('');
       setFreshToken(null);
       setCopiedToken(false);
+      setCopiedConnectCode(false);
     }
   }, [open, status?.username]);
 
@@ -122,6 +126,24 @@ export function AccountSecurityModal({
     if (ok) {
       setCopiedToken(true);
       window.setTimeout(() => setCopiedToken(false), 2000);
+    }
+  };
+
+  const handleCopyConnectCode = async () => {
+    if (!freshToken) return;
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://127.0.0.1:17420';
+    try {
+      const code = encodeRemoteConnectCode({ url: origin, token: freshToken });
+      const ok = await copyTextToClipboard(code);
+      if (ok) {
+        setCopiedConnectCode(true);
+        window.setTimeout(() => setCopiedConnectCode(false), 2000);
+      }
+    } catch {
+      // ignore invalid origin
     }
   };
 
@@ -356,6 +378,19 @@ export function AccountSecurityModal({
                 >
                   {copiedToken ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedToken ? '已复制' : '复制'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="security-copy-connect-code-btn"
+                  onClick={() => void handleCopyConnectCode()}
+                  className="h-8 px-2.5 rounded-lg bg-[#203252] hover:bg-[#294068] border border-[#4F8CFF]/50 text-[11.5px] text-[#C6DCFF] flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  {copiedConnectCode ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-300" />
+                  ) : (
+                    <Link2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedConnectCode ? '已复制连接码' : '复制远程连接码'}</span>
                 </button>
               </div>
             </div>

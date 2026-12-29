@@ -261,6 +261,8 @@ export const V1_FALLBACK_CAPABILITIES: CapabilitiesV2 = {
   supportsRemoteMcp: false,
   supportsPlaceholderCommits: false,
   supportsEdgeMirror: false,
+  supportsClientReleases: false,
+  supportsNetSpeedtest: false,
 };
 
 export type DataSourceMode = 'local' | 'nas';
@@ -268,6 +270,8 @@ export type DataSourceMode = 'local' | 'nas';
 const DATA_SOURCE_STORAGE_KEY = 'mmd_vault_data_source';
 const REMOTE_URL_STORAGE_KEY = 'mmd_vault_remote_url';
 const REMOTE_TOKEN_STORAGE_KEY = 'mmd_vault_remote_token';
+const REMOTE_CF_ID_STORAGE_KEY = 'mmd_vault_remote_cf_client_id';
+const REMOTE_CF_SECRET_STORAGE_KEY = 'mmd_vault_remote_cf_client_secret';
 
 let runtimeDataSource: DataSourceMode = (() => {
   if (typeof window === 'undefined') return 'local';
@@ -296,6 +300,24 @@ let runtimeRemoteToken = (() => {
   }
 })();
 
+let runtimeRemoteCfClientId = (() => {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(REMOTE_CF_ID_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+})();
+
+let runtimeRemoteCfClientSecret = (() => {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(REMOTE_CF_SECRET_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+})();
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
 }
@@ -315,9 +337,20 @@ export function setActiveDataSource(mode: DataSourceMode): void {
   }
 }
 
-export function setRemoteSourceConfig(url: string, token = ''): void {
+export function setRemoteSourceConfig(
+  url: string,
+  token = '',
+  cfAccessClientId?: string,
+  cfAccessClientSecret?: string,
+): void {
   runtimeRemoteUrl = url.trim().replace(/\/+$/, '');
   runtimeRemoteToken = token.trim();
+  if (cfAccessClientId !== undefined) {
+    runtimeRemoteCfClientId = cfAccessClientId.trim();
+  }
+  if (cfAccessClientSecret !== undefined) {
+    runtimeRemoteCfClientSecret = cfAccessClientSecret.trim();
+  }
   if (typeof window !== 'undefined') {
     try {
       if (runtimeRemoteUrl) {
@@ -330,14 +363,50 @@ export function setRemoteSourceConfig(url: string, token = ''): void {
       } else {
         window.localStorage.removeItem(REMOTE_TOKEN_STORAGE_KEY);
       }
+      if (cfAccessClientId !== undefined) {
+        if (runtimeRemoteCfClientId) {
+          window.localStorage.setItem(REMOTE_CF_ID_STORAGE_KEY, runtimeRemoteCfClientId);
+        } else {
+          window.localStorage.removeItem(REMOTE_CF_ID_STORAGE_KEY);
+        }
+      }
+      if (cfAccessClientSecret !== undefined) {
+        if (runtimeRemoteCfClientSecret) {
+          window.localStorage.setItem(REMOTE_CF_SECRET_STORAGE_KEY, runtimeRemoteCfClientSecret);
+        } else {
+          window.localStorage.removeItem(REMOTE_CF_SECRET_STORAGE_KEY);
+        }
+      }
     } catch {
       // ignore storage errors
     }
   }
 }
 
-export function getRemoteSourceConfig(): { url: string; token: string } {
-  return { url: runtimeRemoteUrl, token: runtimeRemoteToken };
+export function getRemoteSourceConfig(): {
+  url: string;
+  token: string;
+  cfAccessClientId: string;
+  cfAccessClientSecret: string;
+} {
+  return {
+    url: runtimeRemoteUrl,
+    token: runtimeRemoteToken,
+    cfAccessClientId: runtimeRemoteCfClientId,
+    cfAccessClientSecret: runtimeRemoteCfClientSecret,
+  };
+}
+
+export function getActiveCfAccessHeaders(): Record<string, string> {
+  if (!isUsingRemoteNasSource()) return {};
+  const headers: Record<string, string> = {};
+  if (runtimeRemoteCfClientId) {
+    headers['CF-Access-Client-Id'] = runtimeRemoteCfClientId;
+  }
+  if (runtimeRemoteCfClientSecret) {
+    headers['CF-Access-Client-Secret'] = runtimeRemoteCfClientSecret;
+  }
+  return headers;
 }
 
 export function isUsingRemoteNasSource(): boolean {
@@ -463,7 +532,7 @@ export async function fetchBlobArrayBuffer(
   }
 
   const token = getActiveAuthToken();
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...getActiveCfAccessHeaders() };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
     headers['X-Vault-Token'] = token;
@@ -508,12 +577,13 @@ async function callBackend<T>(
   }
 
   const url = `${getApiBaseUrl()}${httpPath}`;
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...getActiveCfAccessHeaders() };
   if (httpBody !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
   const webToken = getActiveAuthToken();
   if (webToken) {
+    headers['Authorization'] = `Bearer ${webToken}`;
     headers['X-Vault-Token'] = webToken;
   }
   let response: Response;
@@ -1175,6 +1245,58 @@ export const vaultApi = {
     }
   },
 
+  async updateLocalSettingsDirect(partial: Partial<AppSettings>): Promise<AppSettings | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      const current = await this.getLocalSettingsDirect();
+      const base: AppSettings = current ?? {
+        workspaceRoot: '',
+        vaultRoot: '',
+        blenderPath: '',
+        pmxEditorPath: '',
+        mdPath: '',
+        pythonPath: '',
+        autoSafetyBackup: true,
+        autoGenerateThumbnails: true,
+        remoteVaultUrl: '',
+        remoteApiToken: '',
+        autoPushToNas: false,
+        extra: {},
+      };
+      const merged: AppSettings = {
+        ...base,
+        ...partial,
+        extra: {
+          ...(base.extra ?? {}),
+          ...(partial.extra ?? {}),
+        },
+      };
+      const data = await window.__TAURI_INTERNALS__!.invoke<Record<string, unknown>>(
+        'update_settings',
+        { settings: merged },
+      );
+      return {
+        workspaceRoot: String(data?.workspaceRoot ?? merged.workspaceRoot),
+        vaultRoot: String(data?.vaultRoot ?? merged.vaultRoot),
+        blenderPath: String(data?.blenderPath ?? merged.blenderPath),
+        pmxEditorPath: String(data?.pmxEditorPath ?? merged.pmxEditorPath),
+        mdPath: String(data?.mdPath ?? merged.mdPath),
+        pythonPath: String(data?.pythonPath ?? merged.pythonPath),
+        autoSafetyBackup: data?.autoSafetyBackup !== false,
+        autoGenerateThumbnails: data?.autoGenerateThumbnails !== false,
+        remoteVaultUrl: String(data?.remoteVaultUrl ?? merged.remoteVaultUrl ?? ''),
+        remoteApiToken: String(data?.remoteApiToken ?? merged.remoteApiToken ?? ''),
+        autoPushToNas: Boolean(data?.autoPushToNas ?? merged.autoPushToNas ?? false),
+        extra:
+          data?.extra && typeof data.extra === 'object'
+            ? (data.extra as Record<string, string>)
+            : merged.extra ?? {},
+      };
+    } catch {
+      return null;
+    }
+  },
+
   async getSettings(): Promise<AppSettings> {
     const data = await callBackend<Record<string, unknown>>(
       'get_settings',
@@ -1409,10 +1531,19 @@ export const vaultApi = {
     };
   },
 
-  async testNasConnection(remoteUrl: string, apiToken?: string): Promise<NasTestResponse> {
+  async testNasConnection(
+    remoteUrl: string,
+    apiToken?: string,
+    cfAccessClientId?: string,
+    cfAccessClientSecret?: string,
+  ): Promise<NasTestResponse> {
     const body = {
       remoteUrl: remoteUrl.trim(),
       ...(apiToken?.trim() ? { apiToken: apiToken.trim() } : {}),
+      ...(cfAccessClientId?.trim() ? { cfAccessClientId: cfAccessClientId.trim() } : {}),
+      ...(cfAccessClientSecret?.trim()
+        ? { cfAccessClientSecret: cfAccessClientSecret.trim() }
+        : {}),
     };
     const data = await callBackend<Record<string, unknown>>(
       'test_nas_connection',
@@ -1503,9 +1634,11 @@ export const vaultApi = {
     const url = `${getApiBaseUrl()}/api/variants/${encodeURIComponent(variantId)}/thumbnail?slot=${slot}`;
     const headers: Record<string, string> = {
       'Content-Type': file.type || 'image/png',
+      ...getActiveCfAccessHeaders(),
     };
     const webToken = getActiveAuthToken();
     if (webToken) {
+      headers['Authorization'] = `Bearer ${webToken}`;
       headers['X-Vault-Token'] = webToken;
     }
     let response: Response;
@@ -1672,6 +1805,8 @@ export const vaultApi = {
         supportsRemoteMcp: Boolean(data.supportsRemoteMcp ?? false),
         supportsPlaceholderCommits: Boolean(data.supportsPlaceholderCommits ?? false),
         supportsEdgeMirror: Boolean(data.supportsEdgeMirror ?? false),
+        supportsClientReleases: Boolean(data.supportsClientReleases ?? false),
+        supportsNetSpeedtest: Boolean(data.supportsNetSpeedtest ?? false),
         canLaunchDesktopApps:
           typeof data.canLaunchDesktopApps === 'boolean'
             ? data.canLaunchDesktopApps
@@ -3682,9 +3817,11 @@ export const vaultApi = {
     const url = `${getApiBaseUrl()}/api/v2/references/${encodeURIComponent(assetId)}/images?${qs.toString()}`;
     const headers: Record<string, string> = {
       'Content-Type': file.type || 'image/png',
+      ...getActiveCfAccessHeaders(),
     };
     const authToken = getActiveAuthToken();
     if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
       headers['X-Vault-Token'] = authToken;
     }
     let response: Response;

@@ -266,6 +266,12 @@ export interface EdgeMirrorConfig {
   remoteTokenSet?: boolean;
   remoteTokenMask?: string;
   clearRemoteToken?: boolean;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+  hasCfAccessSecret?: boolean;
+  cfAccessClientSecretMask?: string;
+  cfAccessConfigured?: boolean;
+  clearCfAccessSecret?: boolean;
   syncIntervalMins: number;
   maxCacheBytes: number;
   autoHydrateOnDemand: boolean;
@@ -360,4 +366,85 @@ export interface McpToolDescriptor {
   name: string;
   description: string;
   inputSchema?: Record<string, unknown>;
+}
+
+// =============================================================================
+// Client Releases & NAS Latency / Bandwidth Speedtest
+// =============================================================================
+
+export interface ClientReleaseLocalFile {
+  fileName: string;
+  sizeBytes: number;
+  updatedAt?: string | null;
+  downloadUrl: string;
+  platform?: string;
+  kind?: string;
+  sha256?: string | null;
+}
+
+export interface ClientReleaseGithubAsset {
+  name: string;
+  sizeBytes: number;
+  downloadUrl: string;
+  contentType?: string | null;
+  downloadCount?: number | null;
+}
+
+export interface ClientReleaseGithubInfo {
+  tagName: string;
+  name: string;
+  publishedAt?: string | null;
+  htmlUrl: string;
+  body?: string | null;
+  prerelease?: boolean;
+  assets: ClientReleaseGithubAsset[];
+}
+
+export interface ClientReleasesResponse {
+  serverVersion: string;
+  repo: string;
+  githubReleasesPageUrl: string;
+  recommendedDownloadUrl?: string | null;
+  recommendedSource?: string | null;
+  localReleasesDir?: string | null;
+  localFiles: ClientReleaseLocalFile[];
+  githubRelease?: ClientReleaseGithubInfo | null;
+  githubError?: string | null;
+  cachedAt?: string | null;
+}
+
+export type NasSpeedtestNetworkTier = 'lan' | 'good' | 'remote_slow';
+
+export interface NasSpeedtestRequest {
+  remoteUrl?: string;
+  apiToken?: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+  probeCount?: number;
+  downloadBytes?: number;
+  uploadBytes?: number;
+}
+
+export interface NasSpeedtestResult {
+  ok: boolean;
+  targetUrl: string;
+  latencySupported?: boolean;
+  bandwidthSupported?: boolean;
+  minMs: number;
+  avgMs: number;
+  maxMs: number;
+  jitterMs: number;
+  samplesMs: number[];
+  downloadBytes?: number | null;
+  downloadElapsedMs?: number | null;
+  downloadMbps?: number | null;
+  downloadMbytesPerSec?: number | null;
+  uploadBytes?: number | null;
+  uploadElapsedMs?: number | null;
+  uploadMbps?: number | null;
+  uploadMbytesPerSec?: number | null;
+  networkTier: NasSpeedtestNetworkTier;
+  recommendedUploadMode: MirrorUploadMode;
+  note?: string | null;
+  error?: string | null;
 }

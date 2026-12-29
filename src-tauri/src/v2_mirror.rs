@@ -1,5 +1,8 @@
 use crate::service::{ApiError, AppState};
-use crate::sync_client::{hydrate_single_commit_from_remote, push_version_to_nas};
+use crate::sync_client::{
+    apply_remote_auth, hydrate_single_commit_from_remote_with_auth, push_version_to_nas,
+    RemoteAuthHeaders,
+};
 use crate::api_types::SyncPushRequest;
 use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, post};
@@ -95,10 +98,103 @@ struct EdgeMirrorPrefs {
     skill_sync_targets: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_targets: Vec<serde_json::Value>,
+    /// Optional Cloudflare Access Service Token headers (fallback: `AppSettings.extra`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cf_access_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cf_access_client_secret: Option<String>,
     /// Per-remote-URL last-synced skill baseline (`normalized_remote_url -> slug -> baseline`)
     /// so bidirectional sync never overwrites newer Primary NAS skills with stale Edge copies.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     synced_skill_baselines: HashMap<String, HashMap<String, SyncedSkillBaseline>>,
+}
+
+/// Reads the mirror remote URL, token, and Cloudflare Access Service Token values
+/// (falling back to `AppSettings.extra` only when absent in `EdgeMirrorPrefs`).
+pub(crate) fn load_mirror_remote_auth(
+    state: &AppState,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    let settings_extra = state.get_settings().ok().map(|s| s.extra);
+    let Ok(engine) = state.lock_engine() else {
+        return (String::new(), None, None, None);
+    };
+    let cfg = engine.get_edge_mirror_config().unwrap_or_default();
+    let prefs = load_mirror_prefs(&engine);
+    let remote_token = {
+        let t = cfg.remote_token.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
+    };
+    let cf_id = prefs
+        .cf_access_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            settings_extra
+                .as_ref()
+                .and_then(|m| m.get("cfAccessClientId"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let cf_secret = prefs
+        .cf_access_client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("****"))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            settings_extra
+                .as_ref()
+                .and_then(|m| m.get("cfAccessClientSecret"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.starts_with("****"))
+                .map(ToOwned::to_owned)
+        });
+    (cfg.remote_url, remote_token, cf_id, cf_secret)
+}
+
+fn resolve_mirror_auth_headers(
+    cfg: &EdgeMirrorConfig,
+    prefs: &EdgeMirrorPrefs,
+    settings_extra: Option<&HashMap<String, String>>,
+) -> RemoteAuthHeaders {
+    let api_token = {
+        let t = cfg.remote_token.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
+    };
+    let cf_access_client_id = prefs
+        .cf_access_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            settings_extra
+                .and_then(|m| m.get("cfAccessClientId"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let cf_access_client_secret = prefs
+        .cf_access_client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("****"))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            settings_extra
+                .and_then(|m| m.get("cfAccessClientSecret"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.starts_with("****"))
+                .map(ToOwned::to_owned)
+        });
+    RemoteAuthHeaders {
+        api_token,
+        cf_access_client_id,
+        cf_access_client_secret,
+    }
 }
 
 fn normalize_remote_key(url: &str) -> String {
@@ -288,8 +384,39 @@ fn mask_token(tok: &str) -> String {
     format!("****{tail}")
 }
 
-fn serialize_masked_config(cfg: &EdgeMirrorConfig, prefs: &EdgeMirrorPrefs) -> serde_json::Value {
+fn serialize_masked_config(
+    cfg: &EdgeMirrorConfig,
+    prefs: &EdgeMirrorPrefs,
+    settings_extra: Option<&HashMap<String, String>>,
+) -> serde_json::Value {
     let has_token = !cfg.remote_token.trim().is_empty();
+    let effective_cf_id = prefs
+        .cf_access_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            settings_extra
+                .and_then(|m| m.get("cfAccessClientId"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let effective_cf_secret = prefs
+        .cf_access_client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("****"))
+        .or_else(|| {
+            settings_extra
+                .and_then(|m| m.get("cfAccessClientSecret"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.starts_with("****"))
+        })
+        .unwrap_or("");
+    let has_cf_secret = !effective_cf_secret.is_empty();
+    let cf_configured = !effective_cf_id.is_empty() && has_cf_secret;
+
     let mut obj = serde_json::json!({
         "nodeId": cfg.node_id,
         "nodeName": cfg.node_name,
@@ -300,6 +427,11 @@ fn serialize_masked_config(cfg: &EdgeMirrorConfig, prefs: &EdgeMirrorPrefs) -> s
         "remoteTokenSet": has_token,
         "hasRemoteToken": has_token,
         "remoteTokenMask": mask_token(&cfg.remote_token),
+        "cfAccessClientId": effective_cf_id,
+        "cfAccessClientSecret": "",
+        "hasCfAccessSecret": has_cf_secret,
+        "cfAccessClientSecretMask": mask_token(effective_cf_secret),
+        "cfAccessConfigured": cf_configured,
         "syncIntervalMins": cfg.sync_interval_mins,
         "maxCacheBytes": cfg.max_cache_bytes,
         "autoHydrateOnDemand": cfg.auto_hydrate_on_demand,
@@ -353,6 +485,10 @@ pub struct MirrorConfigUpdateRequest {
     pub remote_token: Option<String>,
     #[serde(default)]
     pub clear_remote_token: bool,
+    pub cf_access_client_id: Option<String>,
+    pub cf_access_client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_cf_access_secret: bool,
     pub sync_interval_mins: Option<u32>,
     pub max_cache_bytes: Option<u64>,
     pub auto_hydrate_on_demand: Option<bool>,
@@ -542,10 +678,11 @@ async fn handle_get_mirror_config(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let res = run_blocking(move || {
+        let settings_extra = state.get_settings().ok().map(|s| s.extra);
         let engine = state.lock_engine()?;
         let cfg = engine.get_edge_mirror_config()?;
         let prefs = load_mirror_prefs(&engine);
-        Ok(serialize_masked_config(&cfg, &prefs))
+        Ok(serialize_masked_config(&cfg, &prefs, settings_extra.as_ref()))
     })
     .await?;
     Ok(Json(res))
@@ -556,6 +693,7 @@ async fn handle_put_mirror_config(
     Json(req): Json<MirrorConfigUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let res = run_blocking(move || {
+        let settings_extra = state.get_settings().ok().map(|s| s.extra);
         let engine = state.lock_engine()?;
         let mut cfg = engine.get_edge_mirror_config()?;
         let mut prefs = load_mirror_prefs(&engine);
@@ -579,6 +717,22 @@ async fn handle_put_mirror_config(
             // Never overwrite an existing token with blank or masked placeholder text
             if !trimmed.is_empty() && !trimmed.starts_with("****") {
                 cfg.remote_token = trimmed.to_string();
+            }
+        }
+        if let Some(cf_id) = req.cf_access_client_id {
+            let trimmed = cf_id.trim();
+            prefs.cf_access_client_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if req.clear_cf_access_secret {
+            prefs.cf_access_client_secret = None;
+        } else if let Some(cf_sec) = req.cf_access_client_secret {
+            let trimmed = cf_sec.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("****") {
+                prefs.cf_access_client_secret = Some(trimmed.to_string());
             }
         }
         if let Some(mins) = req.sync_interval_mins {
@@ -623,7 +777,7 @@ async fn handle_put_mirror_config(
 
         let saved = engine.save_edge_mirror_config(&cfg)?;
         save_mirror_prefs(&engine, &prefs);
-        Ok(serialize_masked_config(&saved, &prefs))
+        Ok(serialize_masked_config(&saved, &prefs, settings_extra.as_ref()))
     })
     .await?;
     Ok(Json(res))
@@ -726,15 +880,9 @@ fn build_mirror_http_client() -> Result<reqwest::Client, ApiError> {
 
 fn apply_mirror_auth(
     req: reqwest::RequestBuilder,
-    token: &str,
+    auth: &RemoteAuthHeaders,
 ) -> reqwest::RequestBuilder {
-    let t = token.trim();
-    if t.is_empty() {
-        req
-    } else {
-        req.header("X-Vault-Token", t)
-            .header("Authorization", format!("Bearer {t}"))
-    }
+    apply_remote_auth(req, auth)
 }
 
 pub async fn trigger_mirror_sync_json(
@@ -807,15 +955,18 @@ async fn execute_mirror_sync_inner(
     let do_pull = dir == "both" || dir == "pull";
 
     let st_cfg = Arc::clone(&state);
-    let (cfg, prev_state, prefs) = run_blocking(move || {
+    let (cfg, prev_state, prefs, settings_extra) = run_blocking(move || {
+        let extra = st_cfg.get_settings().ok().map(|s| s.extra);
         let engine = st_cfg.lock_engine()?;
         Ok((
             engine.get_edge_mirror_config()?,
             engine.get_edge_mirror_state()?,
             load_mirror_prefs(&engine),
+            extra,
         ))
     })
     .await?;
+    let auth = resolve_mirror_auth_headers(&cfg, &prefs, settings_extra.as_ref());
 
     let remote_url = cfg.remote_url.trim().trim_end_matches('/').to_string();
     if remote_url.is_empty() {
@@ -844,7 +995,7 @@ async fn execute_mirror_sync_inner(
     // Fetch fresh remote skill manifest BEFORE deciding pushes so stale Edge skills NEVER overwrite newer Primary NAS skills.
     let mut remote_skill_manifest_opt: Option<Vec<vault_core::SkillManifestEntry>> =
         if include_skills && do_push {
-            fetch_remote_skill_manifest(&client, &remote_url, &cfg.remote_token, &mut logs).await
+            fetch_remote_skill_manifest(&client, &remote_url, &auth, &mut logs).await
         } else {
             None
         };
@@ -871,7 +1022,7 @@ async fn execute_mirror_sync_inner(
         // Ask remote catalog delta to skip commits already complete remotely
         let remote_complete_ids: HashSet<String> = match apply_mirror_auth(
             client.get(format!("{remote_url}/api/v2/sync/catalog-delta?includeThumbnails=false&includeGlbPreviews=false")),
-            &cfg.remote_token,
+            &auth,
         )
         .send()
         .await
@@ -927,7 +1078,7 @@ async fn execute_mirror_sync_inner(
                     &state,
                     &client,
                     &remote_url,
-                    &cfg.remote_token,
+                    &auth,
                     &cfg.node_name,
                     remote_manifest,
                     &mut skill_baselines,
@@ -955,7 +1106,7 @@ async fn execute_mirror_sync_inner(
         }
         let delta_resp = apply_mirror_auth(
             client.get(format!("{remote_url}/api/v2/sync/catalog-delta?{qs}")),
-            &cfg.remote_token,
+            &auth,
         )
         .send()
         .await
@@ -1281,7 +1432,7 @@ async fn execute_mirror_sync_inner(
                 &state,
                 &client,
                 &remote_url,
-                &cfg.remote_token,
+                &auth,
                 preview_glbs,
             )
             .await;
@@ -1293,7 +1444,7 @@ async fn execute_mirror_sync_inner(
         if include_skills {
             let remote_manifest_for_pull = match remote_skill_manifest_opt.take() {
                 Some(m) if !m.is_empty() => m,
-                _ => fetch_remote_skill_manifest(&client, &remote_url, &cfg.remote_token, &mut logs)
+                _ => fetch_remote_skill_manifest(&client, &remote_url, &auth, &mut logs)
                     .await
                     .unwrap_or_default(),
             };
@@ -1302,7 +1453,7 @@ async fn execute_mirror_sync_inner(
                     &state,
                     &client,
                     &remote_url,
-                    &cfg.remote_token,
+                    &auth,
                     &cfg.node_name,
                     remote_manifest_for_pull,
                     !do_push,
@@ -1350,14 +1501,10 @@ async fn execute_mirror_sync_inner(
             for cid in stubs_to_hydrate {
                 let commit_lock = state.mirror_runtime.commit_hydrate_lock(&cid);
                 let _commit_guard = commit_lock.lock().await;
-                match hydrate_single_commit_from_remote(
+                match hydrate_single_commit_from_remote_with_auth(
                     &state,
                     &remote_url,
-                    if cfg.remote_token.trim().is_empty() {
-                        None
-                    } else {
-                        Some(cfg.remote_token.as_str())
-                    },
+                    &auth,
                     &cid,
                 )
                 .await
@@ -1431,12 +1578,12 @@ async fn handle_trigger_mirror_sync(
 async fn fetch_remote_skill_manifest(
     client: &reqwest::Client,
     remote_url: &str,
-    remote_token: &str,
+    auth: &RemoteAuthHeaders,
     logs: &mut Vec<(String, String)>,
 ) -> Option<Vec<vault_core::SkillManifestEntry>> {
     match apply_mirror_auth(
         client.get(format!("{remote_url}/api/v2/skills/manifest")),
-        remote_token,
+        auth,
     )
     .send()
     .await
@@ -1467,7 +1614,7 @@ async fn sync_push_skills_nonfatal(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     remote_url: &str,
-    remote_token: &str,
+    auth: &RemoteAuthHeaders,
     node_name: &str,
     remote_manifest: &[vault_core::SkillManifestEntry],
     baselines: &mut HashMap<String, SyncedSkillBaseline>,
@@ -1619,7 +1766,7 @@ async fn sync_push_skills_nonfatal(
                     "force": false,
                     "skills": [skill_item],
                 })),
-            remote_token,
+            auth,
         )
         .send()
         .await
@@ -1692,7 +1839,7 @@ async fn sync_pull_skills_nonfatal(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     remote_url: &str,
-    remote_token: &str,
+    auth: &RemoteAuthHeaders,
     node_name: &str,
     remote_manifest: Vec<vault_core::SkillManifestEntry>,
     pull_only_mode: bool,
@@ -1759,7 +1906,7 @@ async fn sync_pull_skills_nonfatal(
             let qpath = urlencoded(&f.rel_path);
             let resp = match apply_mirror_auth(
                 client.get(format!("{remote_url}/api/v2/skills/{}/file?path={qpath}", entry.slug)),
-                remote_token,
+                auth,
             )
             .send()
             .await
@@ -1838,7 +1985,7 @@ async fn pull_preview_glbs_nonfatal(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     remote_url: &str,
-    remote_token: &str,
+    auth: &RemoteAuthHeaders,
     preview_glbs: Vec<vault_core::BlobPreviewGlbRecord>,
 ) {
     let cas = match state.cas_snapshot() {
@@ -1853,7 +2000,7 @@ async fn pull_preview_glbs_nonfatal(
         if cas.locate_existing_blob(&glb_hash).ok().flatten().is_none() {
             let Ok(resp) = apply_mirror_auth(
                 client.get(format!("{remote_url}/api/blobs/{glb_hash}")),
-                remote_token,
+                auth,
             )
             .send()
             .await
@@ -1899,18 +2046,17 @@ pub async fn hydrate_commit_from_remote(
     let _commit_guard = commit_lock.lock().await;
 
     let st_cfg = Arc::clone(state);
-    let cfg = run_blocking(move || {
+    let (cfg, auth) = run_blocking(move || {
+        let extra = st_cfg.get_settings().ok().map(|s| s.extra);
         let engine = st_cfg.lock_engine()?;
-        Ok(engine.get_edge_mirror_config()?)
+        let cfg = engine.get_edge_mirror_config()?;
+        let prefs = load_mirror_prefs(&engine);
+        let auth = resolve_mirror_auth_headers(&cfg, &prefs, extra.as_ref());
+        Ok((cfg, auth))
     })
     .await?;
 
-    let token = if cfg.remote_token.trim().is_empty() {
-        None
-    } else {
-        Some(cfg.remote_token.as_str())
-    };
-    let res = hydrate_single_commit_from_remote(state, &cfg.remote_url, token, commit_id).await?;
+    let res = hydrate_single_commit_from_remote_with_auth(state, &cfg.remote_url, &auth, commit_id).await?;
     serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
 }
 

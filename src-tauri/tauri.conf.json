@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MMD Vault Manager",
+  "mainBinaryName": "mmd-vault-manager",
   "version": "0.1.0",
   "identifier": "com.blender.model-manager",
   "build": {
@@ -28,11 +29,14 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../python/model_vault_worker/*.py": "python/model_vault_worker/"
+    }
   }
 }

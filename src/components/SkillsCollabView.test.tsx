@@ -1,8 +1,14 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SkillsCollabView } from './SkillsCollabView';
-import { collabApi, formatCommitSyncError, normalizeMirrorUploadMode } from '../api/collabApi';
+import {
+  collabApi,
+  formatCommitSyncError,
+  isBinarySkillFile,
+  isImageSkillFile,
+  normalizeMirrorUploadMode,
+} from '../api/collabApi';
 import { ApiHttpError } from '../api/vaultApi';
 import type {
   EdgeMirrorConfig,
@@ -22,6 +28,7 @@ vi.mock('../api/collabApi', async () => {
       listSkills: vi.fn(),
       getSkill: vi.fn(),
       readSkillFile: vi.fn(),
+      readSkillFileBlob: vi.fn(),
       upsertSkill: vi.fn(),
       deleteSkill: vi.fn(),
       getSkillsManifest: vi.fn(),
@@ -38,6 +45,8 @@ vi.mock('../api/collabApi', async () => {
       triggerMirrorSync: vi.fn(),
       hydrateCommit: vi.fn(),
       evictMirrorCache: vi.fn(),
+      getClientReleases: vi.fn(),
+      runNasSpeedtest: vi.fn(),
       listMcpTools: vi.fn(),
     },
   };
@@ -81,6 +90,30 @@ const SAMPLE_DETAIL: SkillDetail = {
       rawSize: 3000,
       mimeType: 'text/markdown',
       isText: true,
+      isExecutable: false,
+    },
+    {
+      relPath: 'assets/branch-early-edges.png',
+      blake3Hash: 'h3pnghash123456',
+      rawSize: 48120,
+      mimeType: 'image/png',
+      isText: false,
+      isExecutable: false,
+    },
+    {
+      relPath: 'assets/diagram.svg',
+      blake3Hash: 'h4svghash',
+      rawSize: 2048,
+      mimeType: 'image/svg+xml',
+      isText: true,
+      isExecutable: false,
+    },
+    {
+      relPath: 'knowledge/rig_kb.sqlite3',
+      blake3Hash: 'h5sqliteblake3hash987654',
+      rawSize: 131072,
+      mimeType: 'application/octet-stream',
+      isText: false,
       isExecutable: false,
     },
   ],
@@ -205,8 +238,23 @@ const SAMPLE_MIRROR_STATUS: EdgeMirrorStatus = {
 };
 
 describe('SkillsCollabView', () => {
+  const createObjectUrlMock = vi.fn();
+  const revokeObjectUrlMock = vi.fn();
+
   beforeEach(() => {
     vi.clearAllMocks();
+    let seq = 0;
+    createObjectUrlMock.mockImplementation(() => `blob:mock-url-${++seq}`);
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectUrlMock,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjectUrlMock,
+    });
     mockedApi.listSkills.mockResolvedValue({ skills: [SAMPLE_SKILL], total: 1 });
     mockedApi.getSkill.mockResolvedValue(SAMPLE_DETAIL);
     mockedApi.readSkillFile.mockResolvedValue({
@@ -214,6 +262,10 @@ describe('SkillsCollabView', () => {
       contentType: 'text/markdown',
       etag: '"h2"',
       revisionNo: 2,
+    });
+    mockedApi.readSkillFileBlob.mockResolvedValue({
+      blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+      contentType: 'image/png',
     });
     mockedApi.searchLessons.mockResolvedValue({ lessons: [SAMPLE_LESSON], total: 1 });
     mockedApi.listLessonCandidates.mockResolvedValue({ candidates: [SAMPLE_CANDIDATE], total: 1 });
@@ -365,5 +417,274 @@ describe('SkillsCollabView', () => {
     });
     expect(formatCommitSyncError(incompleteErr)).toContain('2/5');
     expect(formatCommitSyncError(incompleteErr)).toContain('studio-win');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('classifies image and binary skill files accurately', () => {
+    expect(isImageSkillFile({ relPath: 'assets/branch-early-edges.PNG' })).toBe(true);
+    expect(isImageSkillFile({ relPath: 'assets/icon', mimeType: 'image/webp; charset=binary' })).toBe(true);
+    expect(isImageSkillFile({ relPath: 'assets/diagram.svg', mimeType: 'text/plain' })).toBe(true);
+    expect(isImageSkillFile({ relPath: 'knowledge/rig_kb.sqlite3', mimeType: 'application/octet-stream' })).toBe(false);
+
+    expect(isBinarySkillFile({ relPath: 'assets/branch-early-edges.png', isText: false })).toBe(false);
+    expect(isBinarySkillFile({ relPath: 'knowledge/rig_kb.sqlite3', isText: false })).toBe(true);
+    expect(isBinarySkillFile({ relPath: 'models/char.GLB', isText: true })).toBe(true);
+    expect(isBinarySkillFile({ relPath: 'references/checklist.md', isText: true })).toBe(false);
+  });
+
+  it('renders image preview via blob URL, revokes on switch/unmount, and opens lightbox', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<SkillsCollabView />);
+
+    expect(await screen.findByText('头发验收')).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: /assets\/branch-early-edges\.png/ }));
+
+    expect(mockedApi.readSkillFileBlob).toHaveBeenCalledWith(
+      'blender-hair-qa',
+      'assets/branch-early-edges.png',
+    );
+    expect(mockedApi.readSkillFile).not.toHaveBeenCalled();
+
+    const img = await screen.findByRole('img', { name: 'assets/branch-early-edges.png' });
+    expect(img).toHaveAttribute('src', 'blob:mock-url-1');
+    expect(screen.queryByRole('button', { name: '复制内容' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看大图' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '下载文件' })).toBeInTheDocument();
+
+    Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 720 });
+    fireEvent.load(img);
+    expect(await screen.findByTestId('skill-image-dimensions')).toHaveTextContent('1280 × 720 px');
+
+    // Double-click opens ModelPreviewLightbox
+    await user.dblClick(img);
+    expect(await screen.findByTestId('model-preview-lightbox')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭大图预览' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('model-preview-lightbox')).not.toBeInTheDocument();
+    });
+
+    // Button click also opens ModelPreviewLightbox
+    await user.click(screen.getByRole('button', { name: '查看大图' }));
+    expect(await screen.findByTestId('model-preview-lightbox')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭大图预览' }));
+
+    // Switching to another file revokes the previous object URL
+    await user.click(screen.getByRole('button', { name: /references\/checklist\.md/ }));
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:mock-url-1');
+    expect(await screen.findByText(/检查发根贴合/)).toBeInTheDocument();
+
+    // Opening image again and unmounting revokes the new object URL
+    await user.click(screen.getByRole('button', { name: /assets\/branch-early-edges\.png/ }));
+    const img2 = await screen.findByRole('img', { name: 'assets/branch-early-edges.png' });
+    expect(img2).toHaveAttribute('src', 'blob:mock-url-2');
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:mock-url-2');
+  });
+
+  it('renders binary summary card with download button instead of raw text for sqlite3', async () => {
+    const user = userEvent.setup();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    mockedApi.readSkillFileBlob.mockResolvedValueOnce({
+      blob: new Blob([new Uint8Array([83, 81, 76, 105, 116, 101])], {
+        type: 'application/octet-stream',
+      }),
+      contentType: 'application/octet-stream',
+    });
+
+    render(<SkillsCollabView />);
+
+    await user.click(await screen.findByRole('button', { name: /knowledge\/rig_kb\.sqlite3/ }));
+
+    expect(mockedApi.readSkillFile).not.toHaveBeenCalled();
+    expect(mockedApi.readSkillFileBlob).not.toHaveBeenCalled();
+
+    const card = await screen.findByTestId('skill-binary-card');
+    expect(card).toHaveTextContent('rig_kb.sqlite3');
+    expect(card).toHaveTextContent('application/octet-stream');
+    expect(card).toHaveTextContent('128 KB');
+    expect(card).toHaveTextContent('h5sqliteblake3hash987654');
+
+    const downloadButtons = screen.getAllByRole('button', { name: '下载文件' });
+    await user.click(downloadButtons[downloadButtons.length - 1]);
+    await waitFor(() => {
+      expect(mockedApi.readSkillFileBlob).toHaveBeenCalledWith(
+        'blender-hair-qa',
+        'knowledge/rig_kb.sqlite3',
+      );
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('supports preview/source toggle for svg files', async () => {
+    const user = userEvent.setup();
+    mockedApi.readSkillFileBlob.mockResolvedValueOnce({
+      blob: new Blob(['<svg xmlns="http://www.w3.org/2000/svg"></svg>'], {
+        type: 'image/svg+xml',
+      }),
+      contentType: 'image/svg+xml',
+    });
+    mockedApi.readSkillFile.mockResolvedValueOnce({
+      content: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5" /></svg>',
+      contentType: 'image/svg+xml',
+      etag: '"h4"',
+      revisionNo: 2,
+    });
+
+    render(<SkillsCollabView />);
+
+    await user.click(await screen.findByRole('button', { name: /assets\/diagram\.svg/ }));
+    expect(await screen.findByRole('img', { name: 'assets/diagram.svg' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '图片预览' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '源码' })).toBeInTheDocument();
+    expect(mockedApi.readSkillFile).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '源码' }));
+    await waitFor(() => {
+      expect(mockedApi.readSkillFile).toHaveBeenCalledWith('blender-hair-qa', 'assets/diagram.svg');
+    });
+    expect(await screen.findByText(/<circle r="5" \/>/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制内容' })).toBeInTheDocument();
+  });
+
+  it('keeps svg image preview intact when source fetch fails', async () => {
+    const user = userEvent.setup();
+    mockedApi.readSkillFileBlob.mockResolvedValueOnce({
+      blob: new Blob(['<svg xmlns="http://www.w3.org/2000/svg"></svg>'], {
+        type: 'application/octet-stream',
+      }),
+      contentType: 'application/octet-stream',
+    });
+    mockedApi.readSkillFile.mockRejectedValueOnce(new Error('source read failed'));
+
+    render(<SkillsCollabView />);
+
+    await user.click(await screen.findByRole('button', { name: /assets\/diagram\.svg/ }));
+    expect(await screen.findByRole('img', { name: 'assets/diagram.svg' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '源码' }));
+    expect(await screen.findByText(/无法加载源码：source read failed/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '图片预览' }));
+    expect(await screen.findByRole('img', { name: 'assets/diagram.svg' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '下载文件' })).toBeEnabled();
+  });
+
+  it('clears stuck fileLoading when entering edit mode and revokes blob URL when deleting the last skill', async () => {
+    const user = userEvent.setup();
+    let resolvePendingFile!: (val: { blob: Blob; contentType: string }) => void;
+    mockedApi.readSkillFileBlob.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingFile = resolve;
+        }),
+    );
+
+    render(<SkillsCollabView />);
+
+    await user.click(await screen.findByRole('button', { name: /assets\/branch-early-edges\.png/ }));
+    expect(await screen.findByText('读取文件中…')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '编辑 SKILL.md' }));
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByText('读取文件中…')).not.toBeInTheDocument();
+
+    // Resolve stale in-flight request — must not create an orphaned object URL
+    resolvePendingFile({
+      blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }),
+      contentType: 'image/png',
+    });
+
+    // Now open image normally and delete the last remaining skill
+    mockedApi.readSkillFileBlob.mockResolvedValueOnce({
+      blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+      contentType: 'image/png',
+    });
+    mockedApi.deleteSkill.mockResolvedValueOnce({
+      deleted: true,
+      slug: 'blender-hair-qa',
+      deletedAt: '2026-12-29T00:00:00Z',
+    });
+    mockedApi.listSkills.mockResolvedValueOnce({ skills: [], total: 0 });
+
+    await user.click(await screen.findByRole('button', { name: /assets\/branch-early-edges\.png/ }));
+    expect(await screen.findByRole('img', { name: 'assets/branch-early-edges.png' })).toHaveAttribute(
+      'src',
+      'blob:mock-url-1',
+    );
+    await user.click(screen.getByRole('button', { name: '删除' }));
+    await waitFor(() => {
+      expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:mock-url-1');
+    });
+  });
+
+  it('keeps lightbox zoom intact when parent re-renders', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<SkillsCollabView />);
+
+    await user.click(await screen.findByRole('button', { name: /assets\/branch-early-edges\.png/ }));
+    const img = await screen.findByRole('img', { name: 'assets/branch-early-edges.png' });
+    await user.dblClick(img);
+    expect(await screen.findByTestId('model-preview-lightbox')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '放大' }));
+    expect(screen.getByRole('button', { name: '复位缩放' })).toHaveTextContent('125%');
+
+    rerender(<SkillsCollabView onNotify={() => {}} />);
+    expect(screen.getByRole('button', { name: '复位缩放' })).toHaveTextContent('125%');
+  });
+
+  it('runs NAS speedtest in mirror tab, displays metrics, applies recommended mode, and opens client download', async () => {
+    const user = userEvent.setup();
+    const onOpenClientDownload = vi.fn();
+    mockedApi.runNasSpeedtest.mockResolvedValue({
+      ok: true,
+      targetUrl: 'http://192.168.31.77:17420',
+      latencySupported: true,
+      bandwidthSupported: true,
+      minMs: 1.2,
+      avgMs: 2.5,
+      maxMs: 4.1,
+      jitterMs: 0.7,
+      samplesMs: [1.2, 2.0, 2.5, 2.7, 4.1],
+      downloadBytes: 4194304,
+      downloadElapsedMs: 36,
+      downloadMbps: 932.1,
+      downloadMbytesPerSec: 111.1,
+      uploadBytes: 2097152,
+      uploadElapsedMs: 21,
+      uploadMbps: 798.9,
+      uploadMbytesPerSec: 95.2,
+      networkTier: 'lan',
+      recommendedUploadMode: 'direct',
+    });
+
+    render(
+      <SkillsCollabView
+        initialTab="mirror"
+        onOpenClientDownload={onOpenClientDownload}
+      />,
+    );
+
+    await screen.findByTestId('mirror-speedtest-card');
+    expect(screen.getByTestId('mirror-cf-id-input')).toBeInTheDocument();
+    expect(screen.getByTestId('mirror-cf-secret-input')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('mirror-client-download-btn'));
+    expect(onOpenClientDownload).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByTestId('mirror-run-speedtest-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('speedtest-result-card')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('speedtest-tier-badge')).toHaveTextContent('局域网极速');
+    expect(screen.getByText(/111\.10 MB\/s/)).toBeInTheDocument();
+    expect(screen.getByText(/95\.20 MB\/s/)).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('speedtest-apply-recommended-btn'));
+    expect(screen.getByTestId('speedtest-apply-recommended-btn')).toHaveTextContent('已使用推荐模式');
   });
 });

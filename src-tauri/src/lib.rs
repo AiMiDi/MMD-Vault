@@ -16,9 +16,11 @@ pub mod v2_jobs;
 pub mod v2_m4l;
 pub mod v2_media;
 pub mod v2_mirror;
+pub mod v2_nettest;
 pub mod v2_parts;
 pub mod v2_preview3d;
 pub mod v2_references;
+pub mod v2_releases;
 pub mod v2_skills;
 pub mod v2_streaming;
 pub mod v2_workspace_service;
@@ -111,6 +113,7 @@ pub fn run_tauri_desktop(
             tauri_commands::verify_vault,
             tauri_commands::generate_thumbnails,
             tauri_commands::test_nas_connection,
+            tauri_commands::run_nas_speedtest_v2,
             tauri_commands::push_version_to_nas,
             tauri_commands::start_push_version_to_nas,
             tauri_commands::pull_version_from_nas,
@@ -9934,5 +9937,338 @@ mod tests {
         assert_eq!(auto_plan["canExecute"], true);
 
         b_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn client_releases_local_listing_streaming_and_traversal_guard() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let ws = tmp.path().join("models");
+        let rel_dir = vault_root.join("releases");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&rel_dir).unwrap();
+
+        let setup_bytes: Vec<u8> = (0..128_000usize).map(|i| (i % 251) as u8).collect();
+        fs::write(rel_dir.join("MMD-Vault-Manager_0.1.0_x64-setup.exe"), &setup_bytes).unwrap();
+        fs::write(rel_dir.join("SHA256SUMS.txt"), b"abc123  MMD-Vault-Manager_0.1.0_x64-setup.exe\n").unwrap();
+        // Skipped files/dirs: dotfile, disallowed extension, subdirectory
+        fs::write(rel_dir.join(".hidden.exe"), b"hidden").unwrap();
+        fs::write(rel_dir.join("script.bat"), b"echo no").unwrap();
+        fs::create_dir_all(rel_dir.join("nested.exe")).unwrap();
+        fs::write(vault_root.join("secret.exe"), b"OUTSIDE").unwrap();
+
+        let state = Arc::new(AppState::initialize(Some(&vault_root), Some(&ws)).unwrap());
+        let app = http_server::build_router(state, None);
+
+        // 1. Capabilities flag
+        let (st, caps) = json_request(&app, "GET", "/api/v2/capabilities", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(caps["supportsClientReleases"], true);
+        assert_eq!(caps["supportsNetSpeedtest"], true);
+
+        // 2. Listing endpoint (HTTP 200 even if GitHub unreachable)
+        let (st, list) = json_request(&app, "GET", "/api/v2/client-releases", None).await;
+        assert_eq!(st, StatusCode::OK, "client-releases failed: {list}");
+        let local_files = list["localFiles"].as_array().unwrap();
+        assert_eq!(local_files.len(), 2, "unexpected local files: {local_files:?}");
+        assert_eq!(local_files[0]["fileName"], "MMD-Vault-Manager_0.1.0_x64-setup.exe");
+        assert_eq!(local_files[0]["kind"], "installer_nsis");
+        assert_eq!(local_files[0]["platform"], "windows");
+        assert_eq!(local_files[0]["sizeBytes"], setup_bytes.len() as u64);
+        assert_eq!(local_files[1]["fileName"], "SHA256SUMS.txt");
+        assert_eq!(local_files[1]["kind"], "checksum");
+        assert_eq!(list["recommendedSource"], "local");
+        assert_eq!(
+            list["recommendedDownloadUrl"],
+            "/api/v2/client-releases/local/MMD-Vault-Manager_0.1.0_x64-setup.exe"
+        );
+
+        // 3. Streaming download exact bytes + attachment headers
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/client-releases/local/MMD-Vault-Manager_0.1.0_x64-setup.exe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/octet-stream"
+        );
+        let disp = resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disp.starts_with("attachment"), "expected attachment disposition: {disp}");
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body_bytes.as_ref(), setup_bytes.as_slice());
+
+        // 4. Path-traversal & invalid extension rejections
+        for bad_uri in [
+            "/api/v2/client-releases/local/..",
+            "/api/v2/client-releases/local/..%2Fsecret.exe",
+            "/api/v2/client-releases/local/..%5Csecret.exe",
+            "/api/v2/client-releases/local/.hidden.exe",
+            "/api/v2/client-releases/local/script.bat",
+            "/api/v2/client-releases/local/nested.exe",
+            "/api/v2/client-releases/local/missing.exe",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                r.status() == StatusCode::BAD_REQUEST || r.status() == StatusCode::NOT_FOUND,
+                "expected 400/404 for {bad_uri}, got {}",
+                r.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nettest_download_upload_and_end_to_end_speedtest_with_cf_access_headers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Remote NAS server wrapped with a middleware that verifies CF Access headers were forwarded!
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        fs::create_dir_all(&nas_ws).unwrap();
+        let nas_token = "speedtest-token-2026";
+        let expected_cf_id = "cf-id-abc.access";
+        let expected_cf_secret = "cf-secret-xyz-9999";
+
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&nas_vault),
+                Some(&nas_ws),
+                Some(nas_token.to_string()),
+                "docker",
+            )
+            .unwrap(),
+        );
+        let nas_router = http_server::build_router(Arc::clone(&nas_state), None);
+
+        // Direct test of GET /api/v2/net/download-test & POST /api/v2/net/upload-test on router
+        let dl_resp = nas_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/net/download-test?bytes=262144")
+                    .header("X-Vault-Token", nas_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            dl_resp.headers().get("content-type").unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            dl_resp.headers().get("cache-control").unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            dl_resp.headers().get("content-length").unwrap(),
+            "262144"
+        );
+        let dl_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(dl_bytes.len(), 262_144);
+
+        let ul_payload = vec![0x5Au8; 131_072];
+        let ul_resp = nas_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/net/upload-test")
+                    .header("X-Vault-Token", nas_token)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(Body::from(ul_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ul_resp.status(), StatusCode::OK);
+        let ul_json: Value = serde_json::from_slice(
+            &ul_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ul_json["receivedBytes"], 131_072);
+        assert!(ul_json["mbps"].as_f64().unwrap() >= 0.0);
+
+        // Over 16 MiB Content-Length MUST return 413 PAYLOAD_TOO_LARGE
+        let too_big = nas_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/net/upload-test")
+                    .header("X-Vault-Token", nas_token)
+                    .header("Content-Length", (16 * 1024 * 1024 + 1).to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Wrap remote NAS router with CF Access header gate to prove edge client forwards headers on ALL calls
+        let cf_hits = Arc::new(AtomicUsize::new(0));
+        let cf_hits_mw = Arc::clone(&cf_hits);
+        let gated_router = nas_router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let hits = Arc::clone(&cf_hits_mw);
+                async move {
+                    let id_ok = req
+                        .headers()
+                        .get("cf-access-client-id")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(expected_cf_id);
+                    let sec_ok = req
+                        .headers()
+                        .get("cf-access-client-secret")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(expected_cf_secret);
+                    if !id_ok || !sec_ok {
+                        return axum::http::Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .body(Body::from("missing cf access headers"))
+                            .unwrap();
+                    }
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    next.run(req).await
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_url = format!("http://{}", listener.local_addr().unwrap());
+        let nas_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, gated_router).await;
+        });
+
+        // 2. Edge / Desktop server testing mirror config CF Access masking, preservation, and end-to-end speedtest
+        let edge_vault = tmp.path().join("edge_vault");
+        let edge_ws = tmp.path().join("edge_ws");
+        fs::create_dir_all(&edge_ws).unwrap();
+        let edge_state = Arc::new(AppState::initialize(Some(&edge_vault), Some(&edge_ws)).unwrap());
+        let edge_app = http_server::build_router(Arc::clone(&edge_state), None);
+
+        // Save mirror config with CF Access credentials -> secret masked in response
+        let (st, m_saved) = json_request(
+            &edge_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "remoteUrl": nas_url,
+                "remoteToken": nas_token,
+                "cfAccessClientId": expected_cf_id,
+                "cfAccessClientSecret": expected_cf_secret,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{m_saved}");
+        assert_eq!(m_saved["cfAccessClientId"], expected_cf_id);
+        assert_eq!(m_saved["cfAccessClientSecret"], "");
+        assert_eq!(m_saved["hasCfAccessSecret"], true);
+        assert_eq!(m_saved["cfAccessConfigured"], true);
+        assert_eq!(m_saved["cfAccessClientSecretMask"], "****9999");
+
+        // Blank PUT MUST preserve existing CF Access secret
+        let (st, m_preserved) = json_request(
+            &edge_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "cfAccessClientSecret": "",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{m_preserved}");
+        assert_eq!(m_preserved["hasCfAccessSecret"], true);
+        assert_eq!(m_preserved["cfAccessConfigured"], true);
+
+        // Test /api/sync/test forwards CF Access headers from mirror fallback
+        let (st, sync_test) = json_request(
+            &edge_app,
+            "POST",
+            "/api/sync/test",
+            Some(json!({
+                "remoteUrl": nas_url,
+                "apiToken": nas_token,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sync_test}");
+        assert_eq!(sync_test["ok"], true, "sync/test should pass CF Access gate: {sync_test}");
+
+        // End-to-end POST /api/v2/mirror/speedtest using saved mirror config + CF Access headers
+        let hits_before = cf_hits.load(Ordering::Relaxed);
+        let (st, speed) = json_request(
+            &edge_app,
+            "POST",
+            "/api/v2/mirror/speedtest",
+            Some(json!({
+                "probeCount": 3,
+                "downloadBytes": 262144,
+                "uploadBytes": 131072,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "speedtest failed: {speed}");
+        assert_eq!(speed["ok"], true, "{speed}");
+        assert_eq!(speed["probeCount"], 3);
+        assert_eq!(speed["failedProbes"], 0);
+        assert_eq!(speed["samplesMs"].as_array().unwrap().len(), 3);
+        assert!(speed["minMs"].as_f64().unwrap() >= 0.0);
+        assert!(speed["avgMs"].as_f64().unwrap() >= speed["minMs"].as_f64().unwrap());
+        assert!(speed["maxMs"].as_f64().unwrap() >= speed["avgMs"].as_f64().unwrap());
+        assert!(speed["jitterMs"].as_f64().unwrap() >= 0.0);
+        assert_eq!(speed["bandwidthSupported"], true);
+        assert_eq!(speed["download"]["bytes"], 262_144);
+        assert_eq!(speed["upload"]["bytes"], 131_072);
+        assert!(
+            matches!(
+                speed["networkTier"].as_str(),
+                Some("lan" | "good" | "remote_slow")
+            ),
+            "invalid networkTier: {speed}"
+        );
+        assert!(
+            matches!(
+                speed["recommendedUploadMode"].as_str(),
+                Some("direct" | "placeholder_first")
+            ),
+            "invalid recommendedUploadMode: {speed}"
+        );
+        // 3 health probes + 1 download + 1 upload = 5 requests all carrying CF Access headers!
+        assert_eq!(cf_hits.load(Ordering::Relaxed) - hits_before, 5);
+
+        // clearCfAccessSecret: true clears the stored mirror secret
+        let (st, m_cleared) = json_request(
+            &edge_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "clearCfAccessSecret": true,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{m_cleared}");
+        assert_eq!(m_cleared["hasCfAccessSecret"], false);
+        assert_eq!(m_cleared["cfAccessConfigured"], false);
+
+        nas_handle.abort();
     }
 }

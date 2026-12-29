@@ -1,5 +1,6 @@
 [package]
 name = "model-manager"
+default-run = "mmd-vault-manager"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

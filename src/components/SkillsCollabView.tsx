@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -8,13 +8,18 @@ import {
   CloudCog,
   Copy,
   Database,
+  Download,
   FileCode2,
   FileText,
   FolderOpen,
+  Gauge,
   HardDrive,
   History,
+  Image as ImageIcon,
   Link2,
   Loader2,
+  Maximize2,
+  MonitorDown,
   Pin,
   Plus,
   RefreshCw,
@@ -25,7 +30,16 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { collabApi, getCollabBaseOrigin, normalizeMirrorUploadMode } from '../api/collabApi';
+import {
+  collabApi,
+  getCollabBaseOrigin,
+  isBinarySkillFile,
+  isImageSkillFile,
+  normalizeMirrorUploadMode,
+  runBrowserDirectSpeedtest,
+} from '../api/collabApi';
+import { ModelPreviewLightbox } from './ModelPreviewLightbox';
+import { NasSpeedtestResultCard } from './NasSpeedtestResultCard';
 import { ApiHttpError, getActiveAuthToken } from '../api/vaultApi';
 import type {
   EdgeMirrorConfig,
@@ -36,6 +50,7 @@ import type {
   MirrorPinTarget,
   MirrorSyncMode,
   MirrorUploadMode,
+  NasSpeedtestResult,
   PlaceholderCommitSummary,
   SkillBudgetSummary,
   SkillCliTarget,
@@ -54,6 +69,7 @@ export type CollabSubTab = 'skills' | 'lessons' | 'mcp' | 'mirror';
 export interface SkillsCollabViewProps {
   initialTab?: CollabSubTab;
   onNotify?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
+  onOpenClientDownload?: () => void;
 }
 
 const DEFAULT_CLI_TARGETS: Array<{ key: SkillCliTarget; label: string; dir: string }> = [
@@ -93,6 +109,39 @@ function errMessage(err: unknown): string {
   if (err instanceof ApiHttpError) return err.message;
   if (err instanceof Error) return err.message;
   return '操作失败，请稍后重试';
+}
+
+const CHECKERBOARD_STYLE: CSSProperties = {
+  backgroundColor: '#12151C',
+  backgroundImage:
+    'linear-gradient(45deg, #1B202B 25%, transparent 25%), linear-gradient(-45deg, #1B202B 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1B202B 75%), linear-gradient(-45deg, transparent 75%, #1B202B 75%)',
+  backgroundSize: '20px 20px',
+  backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
+};
+
+function isSvgSkillFile(relPath: string, mimeType?: string): boolean {
+  const mime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/svg+xml') return true;
+  return relPath.split('?')[0].split('#')[0].toLowerCase().endsWith('.svg');
+}
+
+function getBasename(relPath: string): string {
+  const idx = Math.max(relPath.lastIndexOf('/'), relPath.lastIndexOf('\\'));
+  return idx >= 0 ? relPath.slice(idx + 1) : relPath;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 10000);
 }
 
 function tierBadge(tier: SkillLessonTier) {
@@ -220,7 +269,11 @@ function CopyButton({
   );
 }
 
-export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsCollabViewProps) {
+export function SkillsCollabView({
+  initialTab = 'skills',
+  onNotify,
+  onOpenClientDownload,
+}: SkillsCollabViewProps) {
   const [subTab, setSubTab] = useState<CollabSubTab>(initialTab);
 
   // ---------- Tab 1: Skill Hub ----------
@@ -235,6 +288,20 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
   const [activeFilePath, setActiveFilePath] = useState<string>('SKILL.md');
   const [activeFileContent, setActiveFileContent] = useState<string>('');
   const [fileLoading, setFileLoading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileBlobUrl, setFileBlobUrl] = useState<string | null>(null);
+  const [fileBlobMime, setFileBlobMime] = useState<string>('');
+  const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(
+    null,
+  );
+  const [imageDecodeFailed, setImageDecodeFailed] = useState(false);
+  const [svgViewMode, setSvgViewMode] = useState<'preview' | 'source'>('preview');
+  const [svgSourceLoaded, setSvgSourceLoaded] = useState(false);
+  const [svgSourceError, setSvgSourceError] = useState<string | null>(null);
+  const [fileDownloading, setFileDownloading] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const fileBlobUrlRef = useRef<string | null>(null);
+  const fileReqSeqRef = useRef(0);
   const [cliTarget, setCliTarget] = useState<SkillCliTarget>('antigravity');
   const [customCliDir, setCustomCliDir] = useState('./my-skills');
 
@@ -287,6 +354,13 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
   const [cancelingCommitId, setCancelingCommitId] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
   const [clearToken, setClearToken] = useState(false);
+  const [cfClientIdInput, setCfClientIdInput] = useState('');
+  const [cfSecretInput, setCfSecretInput] = useState('');
+  const [clearCfSecret, setClearCfSecret] = useState(false);
+  const [speedtestingMirror, setSpeedtestingMirror] = useState(false);
+  const [mirrorSpeedtestResult, setMirrorSpeedtestResult] = useState<NasSpeedtestResult | null>(
+    null,
+  );
   const [uploadMode, setUploadMode] = useState<MirrorUploadMode>('placeholder_first');
   const [syncMode, setSyncMode] = useState<MirrorSyncMode>('manual');
   const [maxCacheGb, setMaxCacheGb] = useState('20');
@@ -301,12 +375,46 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
     })),
   );
 
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
   const notify = useCallback(
     (kind: 'success' | 'error' | 'info', title: string, detail?: string) => {
-      onNotify?.(kind, title, detail);
+      onNotifyRef.current?.(kind, title, detail);
     },
-    [onNotify],
+    [],
   );
+
+  const revokeActiveBlobUrl = useCallback(() => {
+    if (fileBlobUrlRef.current) {
+      URL.revokeObjectURL(fileBlobUrlRef.current);
+      fileBlobUrlRef.current = null;
+    }
+    setFileBlobUrl(null);
+    setFileBlobMime('');
+    setImageDimensions(null);
+    setImageDecodeFailed(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      fileReqSeqRef.current += 1;
+      if (fileBlobUrlRef.current) {
+        URL.revokeObjectURL(fileBlobUrlRef.current);
+        fileBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (subTab !== 'skills' || editorMode !== 'none') {
+      fileReqSeqRef.current += 1;
+      setFileLoading(false);
+      setSvgSourceError(null);
+      revokeActiveBlobUrl();
+      setLightboxOpen(false);
+    }
+  }, [subTab, editorMode, revokeActiveBlobUrl]);
 
   // ---------- Skill Hub Loaders ----------
   const loadSkills = useCallback(async (q = skillQuery, scope = skillScope) => {
@@ -327,6 +435,14 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
   }, [skillQuery, skillScope]);
 
   const loadSkillDetail = useCallback(async (slug: string) => {
+    fileReqSeqRef.current += 1;
+    setFileLoading(false);
+    revokeActiveBlobUrl();
+    setFileError(null);
+    setSvgViewMode('preview');
+    setSvgSourceLoaded(false);
+    setSvgSourceError(null);
+    setLightboxOpen(false);
     setDetailLoading(true);
     try {
       const detail = await collabApi.getSkill(slug);
@@ -338,7 +454,7 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
     } finally {
       setDetailLoading(false);
     }
-  }, [notify]);
+  }, [notify, revokeActiveBlobUrl]);
 
   useEffect(() => {
     if (subTab === 'skills') {
@@ -352,21 +468,183 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
     }
   }, [subTab, selectedSlug, editorMode, loadSkillDetail]);
 
+  const activeFileEntry = useMemo(() => {
+    if (!selectedDetail) return null;
+    return selectedDetail.files.find((f) => f.relPath === activeFilePath) ?? null;
+  }, [selectedDetail, activeFilePath]);
+
+  const isActiveImage = useMemo(
+    () =>
+      isImageSkillFile({
+        relPath: activeFilePath,
+        mimeType: activeFileEntry?.mimeType,
+      }),
+    [activeFilePath, activeFileEntry?.mimeType],
+  );
+
+  const isActiveSvg = useMemo(
+    () => isSvgSkillFile(activeFilePath, fileBlobMime || activeFileEntry?.mimeType),
+    [activeFilePath, fileBlobMime, activeFileEntry?.mimeType],
+  );
+
+  const isActiveBinary = useMemo(
+    () =>
+      isBinarySkillFile({
+        relPath: activeFilePath,
+        mimeType: activeFileEntry?.mimeType,
+        isText: activeFileEntry?.isText,
+      }),
+    [activeFilePath, activeFileEntry?.mimeType, activeFileEntry?.isText],
+  );
+
+  const lightboxImages = useMemo(
+    () => (fileBlobUrl ? [fileBlobUrl] : []),
+    [fileBlobUrl],
+  );
+
   const handleOpenSkillFile = async (relPath: string) => {
     if (!selectedDetail) return;
+    const reqId = ++fileReqSeqRef.current;
+    const slug = selectedDetail.skill.slug;
+    const entry = selectedDetail.files.find((f) => f.relPath === relPath);
+
+    revokeActiveBlobUrl();
+    setLightboxOpen(false);
+    setFileError(null);
+    setSvgViewMode('preview');
+    setSvgSourceLoaded(false);
+    setSvgSourceError(null);
     setActiveFilePath(relPath);
+
     if (relPath === 'SKILL.md') {
+      setFileLoading(false);
       setActiveFileContent(selectedDetail.skillMd);
       return;
     }
+
+    const fileMeta = { relPath, mimeType: entry?.mimeType, isText: entry?.isText };
+
+    if (isBinarySkillFile(fileMeta)) {
+      setFileLoading(false);
+      setActiveFileContent('');
+      return;
+    }
+
+    if (isImageSkillFile(fileMeta)) {
+      setActiveFileContent('');
+      setFileLoading(true);
+      try {
+        const res = await collabApi.readSkillFileBlob(slug, relPath);
+        if (reqId !== fileReqSeqRef.current) return;
+        const rawResMime = (res.contentType || '').split(';')[0].trim();
+        const rawEntryMime = (entry?.mimeType || '').split(';')[0].trim();
+        const responseMime =
+          rawResMime && rawResMime !== 'application/octet-stream'
+            ? rawResMime
+            : rawEntryMime && rawEntryMime !== 'application/octet-stream'
+              ? rawEntryMime
+              : rawResMime;
+        const desiredMime = isSvgSkillFile(relPath, responseMime)
+          ? 'image/svg+xml'
+          : responseMime && responseMime !== 'application/octet-stream'
+            ? responseMime
+            : res.blob.type || 'image/*';
+        const displayBlob =
+          res.blob.type && res.blob.type === desiredMime
+            ? res.blob
+            : desiredMime && desiredMime !== 'image/*'
+              ? new Blob([res.blob], { type: desiredMime })
+              : res.blob;
+        const url = URL.createObjectURL(displayBlob);
+        if (reqId !== fileReqSeqRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        fileBlobUrlRef.current = url;
+        setFileBlobUrl(url);
+        setFileBlobMime(displayBlob.type || responseMime || entry?.mimeType || '');
+      } catch (err) {
+        if (reqId !== fileReqSeqRef.current) return;
+        setFileError(errMessage(err));
+      } finally {
+        if (reqId === fileReqSeqRef.current) {
+          setFileLoading(false);
+        }
+      }
+      return;
+    }
+
     setFileLoading(true);
     try {
-      const res = await collabApi.readSkillFile(selectedDetail.skill.slug, relPath);
+      const res = await collabApi.readSkillFile(slug, relPath);
+      if (reqId !== fileReqSeqRef.current) return;
       setActiveFileContent(res.content);
     } catch (err) {
+      if (reqId !== fileReqSeqRef.current) return;
+      setFileError(errMessage(err));
       setActiveFileContent(`// 无法读取文件：${errMessage(err)}`);
     } finally {
-      setFileLoading(false);
+      if (reqId === fileReqSeqRef.current) {
+        setFileLoading(false);
+      }
+    }
+  };
+
+  const handleToggleSvgMode = async (mode: 'preview' | 'source') => {
+    setSvgViewMode(mode);
+    if (mode !== 'source' || svgSourceLoaded || !selectedDetail) return;
+    const reqId = fileReqSeqRef.current;
+    const slug = selectedDetail.skill.slug;
+    const relPath = activeFilePath;
+    setFileLoading(true);
+    setSvgSourceError(null);
+    try {
+      const res = await collabApi.readSkillFile(slug, relPath);
+      if (reqId !== fileReqSeqRef.current) return;
+      setActiveFileContent(res.content);
+      setSvgSourceLoaded(true);
+    } catch (err) {
+      if (reqId !== fileReqSeqRef.current) return;
+      setSvgSourceError(errMessage(err));
+    } finally {
+      if (reqId === fileReqSeqRef.current) {
+        setFileLoading(false);
+      }
+    }
+  };
+
+  const handleDownloadActiveFile = async () => {
+    if (!selectedDetail) return;
+    const slug = selectedDetail.skill.slug;
+    const relPath = activeFilePath;
+    const filename = getBasename(relPath);
+
+    if (isActiveImage && fileBlobUrl && !fileError) {
+      const link = document.createElement('a');
+      link.href = fileBlobUrl;
+      link.download = filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return;
+    }
+
+    if (!isActiveImage && !isActiveBinary) {
+      if (fileError) return;
+      const mime = activeFileEntry?.mimeType || 'text/plain;charset=utf-8';
+      triggerBlobDownload(new Blob([activeFileContent], { type: mime }), filename);
+      return;
+    }
+
+    setFileDownloading(true);
+    try {
+      const res = await collabApi.readSkillFileBlob(slug, relPath);
+      triggerBlobDownload(res.blob, filename);
+    } catch (err) {
+      notify('error', `下载文件 ${filename} 失败`, errMessage(err));
+    } finally {
+      setFileDownloading(false);
     }
   };
 
@@ -428,6 +706,12 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
   const handleDeleteSkill = async (slug: string) => {
     try {
       await collabApi.deleteSkill(slug);
+      fileReqSeqRef.current += 1;
+      setFileLoading(false);
+      setFileError(null);
+      setSvgSourceError(null);
+      setLightboxOpen(false);
+      revokeActiveBlobUrl();
       notify('success', `已软删除技能 ${slug}`);
       setSelectedDetail(null);
       setSelectedSlug(null);
@@ -620,6 +904,9 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
     }
     setTokenInput('');
     setClearToken(false);
+    setCfClientIdInput(cfg.cfAccessClientId ?? '');
+    setCfSecretInput('');
+    setClearCfSecret(false);
   };
 
   const loadMirrorTab = useCallback(async () => {
@@ -691,6 +978,9 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
         remoteUrl: mirrorConfig.remoteUrl.trim(),
         ...(tokenInput.trim() ? { remoteToken: tokenInput.trim() } : {}),
         ...(clearToken ? { clearRemoteToken: true } : {}),
+        cfAccessClientId: cfClientIdInput.trim(),
+        ...(cfSecretInput.trim() ? { cfAccessClientSecret: cfSecretInput.trim() } : {}),
+        ...(clearCfSecret ? { clearCfAccessSecret: true } : {}),
         syncIntervalMins: intervalMins,
         maxCacheBytes,
         autoHydrateOnDemand: mirrorConfig.autoHydrateOnDemand,
@@ -714,6 +1004,76 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
     } finally {
       setSavingMirror(false);
     }
+  };
+
+  const handleRunMirrorSpeedtest = async () => {
+    if (speedtestingMirror) return;
+    setSpeedtestingMirror(true);
+    setMirrorSpeedtestResult(null);
+    const trimmedRemote = mirrorConfig.remoteUrl.trim();
+    const useEdgeBackend = Boolean(trimmedRemote) && mirrorConfig.mode !== 'primary';
+    try {
+      let res: NasSpeedtestResult;
+      if (useEdgeBackend) {
+        try {
+          res = await collabApi.runNasSpeedtest({
+            remoteUrl: trimmedRemote,
+            ...(tokenInput.trim() ? { apiToken: tokenInput.trim() } : {}),
+            ...(cfClientIdInput.trim() ? { cfAccessClientId: cfClientIdInput.trim() } : {}),
+            ...(cfSecretInput.trim() ? { cfAccessClientSecret: cfSecretInput.trim() } : {}),
+          });
+        } catch {
+          res = await runBrowserDirectSpeedtest({
+            baseUrl: trimmedRemote,
+            token: tokenInput.trim() || undefined,
+            cfAccessClientId: cfClientIdInput.trim() || undefined,
+            cfAccessClientSecret: cfSecretInput.trim() || undefined,
+          });
+        }
+      } else {
+        res = await runBrowserDirectSpeedtest();
+      }
+      setMirrorSpeedtestResult(res);
+      if (res.ok) {
+        notify(
+          'success',
+          `测速完成：平均延迟 ${res.avgMs.toFixed(1)} ms`,
+          res.downloadMbytesPerSec != null && res.uploadMbytesPerSec != null
+            ? `下载 ${res.downloadMbytesPerSec.toFixed(2)} MB/s · 上传 ${res.uploadMbytesPerSec.toFixed(2)} MB/s`
+            : res.note || undefined,
+        );
+      } else {
+        notify('error', '测速失败', res.error || undefined);
+      }
+    } catch (err) {
+      const msg = errMessage(err);
+      setMirrorSpeedtestResult({
+        ok: false,
+        targetUrl: trimmedRemote || getCollabBaseOrigin(),
+        minMs: 0,
+        avgMs: 0,
+        maxMs: 0,
+        jitterMs: 0,
+        samplesMs: [],
+        networkTier: 'remote_slow',
+        recommendedUploadMode: 'placeholder_first',
+        error: msg,
+      });
+      notify('error', '测速失败', msg);
+    } finally {
+      setSpeedtestingMirror(false);
+    }
+  };
+
+  const handleApplySpeedtestRecommendation = (mode: MirrorUploadMode) => {
+    setUploadMode(mode);
+    notify(
+      'success',
+      '已采纳推荐同步模式',
+      mode === 'direct'
+        ? '已切换为「直接同步」，请点击「保存镜像配置」生效'
+        : '已切换为「先在 NAS 建占位快照再后台同步」，请点击「保存镜像配置」生效',
+    );
   };
 
   const handleTriggerSync = async (kind: 'both' | 'skills') => {
@@ -1220,6 +1580,8 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
                       {selectedDetail.files.map((f) => {
                         const isActive = activeFilePath === f.relPath;
                         const isMd = f.relPath.toLowerCase().endsWith('.md');
+                        const isImg = isImageSkillFile(f);
+                        const isBin = isBinarySkillFile(f);
                         return (
                           <button
                             key={f.relPath}
@@ -1232,7 +1594,11 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
                             }`}
                           >
                             <span className="flex items-center gap-1.5 min-w-0">
-                              {isMd ? (
+                              {isImg ? (
+                                <ImageIcon className="w-3.5 h-3.5 shrink-0 text-sky-400" />
+                              ) : isBin ? (
+                                <Database className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                              ) : isMd ? (
                                 <FileText className="w-3.5 h-3.5 shrink-0 text-[#6FA8FF]" />
                               ) : (
                                 <FileCode2 className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
@@ -1252,12 +1618,199 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
                         <span className="text-[11.5px] font-mono-num text-[#DCE4F2] truncate">
                           {activeFilePath}
                         </span>
-                        <CopyButton text={activeFileContent} label="复制内容" />
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isActiveImage && isActiveSvg && (
+                            <div
+                              role="group"
+                              aria-label="SVG 预览模式"
+                              className="flex items-center rounded-md bg-[#0F1218] border border-[#2B3549] p-0.5"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleSvgMode('preview')}
+                                className={`h-5 px-2 rounded text-[10.5px] font-medium transition cursor-pointer ${
+                                  svgViewMode === 'preview'
+                                    ? 'bg-[#253046] text-[#9CC0FF]'
+                                    : 'text-[#8F99AD] hover:text-white'
+                                }`}
+                              >
+                                图片预览
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleSvgMode('source')}
+                                className={`h-5 px-2 rounded text-[10.5px] font-medium transition cursor-pointer ${
+                                  svgViewMode === 'source'
+                                    ? 'bg-[#253046] text-[#9CC0FF]'
+                                    : 'text-[#8F99AD] hover:text-white'
+                                }`}
+                              >
+                                源码
+                              </button>
+                            </div>
+                          )}
+
+                          {isActiveImage && svgViewMode === 'preview' ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={!fileBlobUrl || fileLoading || imageDecodeFailed}
+                                onClick={() => setLightboxOpen(true)}
+                                className="h-6 px-2 rounded-md bg-[#1A2232] hover:bg-[#243047] disabled:opacity-50 border border-[#2F3D57] text-[10.5px] font-medium text-[#C8D8F5] inline-flex items-center gap-1 transition cursor-pointer"
+                              >
+                                <Maximize2 className="w-3 h-3" />
+                                <span>查看大图</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={fileLoading || fileDownloading || Boolean(fileError)}
+                                onClick={() => void handleDownloadActiveFile()}
+                                className="h-6 px-2 rounded-md bg-[#1A2232] hover:bg-[#243047] disabled:opacity-50 border border-[#2F3D57] text-[10.5px] font-medium text-[#C8D8F5] inline-flex items-center gap-1 transition cursor-pointer"
+                              >
+                                {fileDownloading ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
+                                <span>下载文件</span>
+                              </button>
+                            </>
+                          ) : isActiveBinary ? (
+                            <button
+                              type="button"
+                              disabled={fileDownloading}
+                              onClick={() => void handleDownloadActiveFile()}
+                              className="h-6 px-2 rounded-md bg-[#1A2232] hover:bg-[#243047] disabled:opacity-50 border border-[#2F3D57] text-[10.5px] font-medium text-[#C8D8F5] inline-flex items-center gap-1 transition cursor-pointer"
+                            >
+                              {fileDownloading ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Download className="w-3 h-3" />
+                              )}
+                              <span>下载文件</span>
+                            </button>
+                          ) : (
+                            <>
+                              <CopyButton text={activeFileContent} label="复制内容" />
+                              <button
+                                type="button"
+                                disabled={
+                                  fileLoading ||
+                                  fileDownloading ||
+                                  Boolean(isActiveImage ? svgSourceError : fileError)
+                                }
+                                onClick={() => void handleDownloadActiveFile()}
+                                className="h-6 px-2 rounded-md bg-[#1A2232] hover:bg-[#243047] disabled:opacity-50 border border-[#2F3D57] text-[10.5px] font-medium text-[#C8D8F5] inline-flex items-center gap-1 transition cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>下载</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
+
                       {fileLoading ? (
                         <div className="p-8 flex items-center justify-center gap-2 text-[12px] text-[#7D879B]">
                           <Loader2 className="w-4 h-4 animate-spin text-[#5E9BFF]" />
                           <span>读取文件中…</span>
+                        </div>
+                      ) : isActiveImage && svgViewMode === 'preview' ? (
+                        fileError || imageDecodeFailed ? (
+                          <div className="p-8 flex flex-col items-center justify-center gap-2 text-[12px] text-rose-200">
+                            <AlertTriangle className="w-5 h-5 text-rose-300" />
+                            <span>
+                              {fileError ? `无法加载图片：${fileError}` : '图片解码失败，请尝试下载后查看。'}
+                            </span>
+                          </div>
+                        ) : fileBlobUrl ? (
+                          <div className="flex flex-col">
+                            <div
+                              style={CHECKERBOARD_STYLE}
+                              className="p-4 flex items-center justify-center min-h-[260px] max-h-[420px] overflow-auto"
+                            >
+                              <img
+                                src={fileBlobUrl}
+                                alt={activeFilePath}
+                                onDoubleClick={() => setLightboxOpen(true)}
+                                onLoad={(e) => {
+                                  const img = e.currentTarget;
+                                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                                    setImageDimensions({
+                                      width: img.naturalWidth,
+                                      height: img.naturalHeight,
+                                    });
+                                  }
+                                }}
+                                onError={() => setImageDecodeFailed(true)}
+                                title="双击查看大图"
+                                className="max-w-full max-h-[388px] object-contain rounded shadow-lg cursor-zoom-in select-none"
+                              />
+                            </div>
+                            <div className="px-3 py-1.5 bg-[#11151C] border-t border-[#202632] flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono-num text-[#8C98AF]">
+                              <div className="flex flex-wrap items-center gap-2.5">
+                                {imageDimensions && (
+                                  <span data-testid="skill-image-dimensions" className="text-[#C8D8F5]">
+                                    {imageDimensions.width} × {imageDimensions.height} px
+                                  </span>
+                                )}
+                                {activeFileEntry && <span>{formatBytes(activeFileEntry.rawSize)}</span>}
+                                {(fileBlobMime || activeFileEntry?.mimeType) && (
+                                  <span>{fileBlobMime || activeFileEntry?.mimeType}</span>
+                                )}
+                              </div>
+                              <span className="text-[#6F7B90]">双击图片可全屏缩放查看</span>
+                            </div>
+                          </div>
+                        ) : null
+                      ) : isActiveBinary ? (
+                        <div
+                          data-testid="skill-binary-card"
+                          className="p-8 flex flex-col items-center justify-center text-center gap-4 min-h-[240px]"
+                        >
+                          <div className="w-12 h-12 rounded-xl bg-amber-500/12 border border-amber-400/35 flex items-center justify-center">
+                            <Database className="w-6 h-6 text-amber-300" />
+                          </div>
+                          <div className="space-y-1 max-w-md">
+                            <div className="text-[14px] font-semibold text-[#F0F4FA] break-all">
+                              {getBasename(activeFilePath)}
+                            </div>
+                            <p className="text-[11.5px] text-[#8E9AB0]">
+                              二进制文件不支持文本预览，请下载后使用对应工具打开。
+                            </p>
+                          </div>
+                          <div className="w-full max-w-md rounded-lg bg-[#12161E] border border-[#232A38] px-3.5 py-2.5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-left text-[11px]">
+                            <span className="text-[#78849A]">MIME 类型</span>
+                            <span className="font-mono-num text-[#DCE4F2] break-all">
+                              {activeFileEntry?.mimeType || 'application/octet-stream'}
+                            </span>
+                            <span className="text-[#78849A]">文件大小</span>
+                            <span className="font-mono-num text-[#DCE4F2]">
+                              {activeFileEntry ? formatBytes(activeFileEntry.rawSize) : '未知'}
+                            </span>
+                            <span className="text-[#78849A]">BLAKE3</span>
+                            <span className="font-mono-num text-[#9CC0FF] break-all">
+                              {activeFileEntry?.blake3Hash || '—'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={fileDownloading}
+                            onClick={() => void handleDownloadActiveFile()}
+                            className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 transition cursor-pointer"
+                          >
+                            {fileDownloading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5" />
+                            )}
+                            <span>下载文件</span>
+                          </button>
+                        </div>
+                      ) : isActiveImage && svgSourceError ? (
+                        <div className="p-8 flex flex-col items-center justify-center gap-2 text-[12px] text-rose-200">
+                          <AlertTriangle className="w-5 h-5 text-rose-300" />
+                          <span>无法加载源码：{svgSourceError}</span>
                         </div>
                       ) : (
                         <pre className="p-3.5 text-[11.5px] font-mono-num text-[#D5DFEF] whitespace-pre-wrap break-words leading-relaxed max-h-[420px] overflow-y-auto">
@@ -1950,7 +2503,61 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
                     <HardDrive className="w-3.5 h-3.5" />
                     <span>释放未固定缓存</span>
                   </button>
+                  {onOpenClientDownload && (
+                    <button
+                      type="button"
+                      data-testid="mirror-client-download-btn"
+                      onClick={onOpenClientDownload}
+                      className="h-8.5 px-3 rounded-lg bg-[#172338] hover:bg-[#20304C] border border-[#304973] text-[12px] font-medium text-[#B7D2FF] inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <MonitorDown className="w-3.5 h-3.5" />
+                      <span>下载 Windows 桌面客户端</span>
+                    </button>
+                  )}
                 </div>
+              </div>
+
+              {/* NAS Latency & Bandwidth Speedtest Card */}
+              <div
+                data-testid="mirror-speedtest-card"
+                className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Gauge className="w-4 h-4 text-[#5AB8FF]" />
+                    <div>
+                      <h2 className="text-[13px] font-semibold text-white">NAS 延迟与带宽检测</h2>
+                      <p className="text-[11px] text-[#7E899E]">
+                        {mirrorConfig.mode !== 'primary' && mirrorConfig.remoteUrl.trim()
+                          ? '通过本节点探测远端 NAS 的 RTT 抖动与上下行吞吐（零磁盘开销）'
+                          : '直接从当前浏览器探测本 NAS 节点的延迟与上下行吞吐'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="mirror-run-speedtest-btn"
+                    disabled={speedtestingMirror}
+                    onClick={() => void handleRunMirrorSpeedtest()}
+                    className="h-8 px-3.5 rounded-lg bg-[#1D324D] hover:bg-[#264266] disabled:opacity-50 border border-[#355A8A] text-[12px] font-medium text-[#B9DBFF] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {speedtestingMirror ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Gauge className="w-3.5 h-3.5 text-[#5AB8FF]" />
+                    )}
+                    <span>{speedtestingMirror ? '正在测速…' : '立即测速'}</span>
+                  </button>
+                </div>
+
+                {mirrorSpeedtestResult && (
+                  <NasSpeedtestResultCard
+                    result={mirrorSpeedtestResult}
+                    currentUploadMode={uploadMode}
+                    applyButtonLabel="采纳推荐配置"
+                    onApplyRecommended={handleApplySpeedtestRecommendation}
+                  />
+                )}
               </div>
 
               {lastEvictResult && (
@@ -2060,6 +2667,51 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
                         className="accent-rose-400"
                       />
                       <span>清除已保存的远端 Token</span>
+                    </label>
+                  )}
+
+                  {/* Optional Cloudflare Access Service Token */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>CF-Access-Client-Id（可选）</span>
+                      <input
+                        type="text"
+                        value={cfClientIdInput}
+                        onChange={(e) => setCfClientIdInput(e.target.value)}
+                        placeholder="Cloudflare Zero Trust Client ID"
+                        data-testid="mirror-cf-id-input"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                      <span>
+                        CF-Access-Client-Secret（可选）{' '}
+                        {mirrorConfig.hasCfAccessSecret && !clearCfSecret && (
+                          <span className="text-emerald-300 font-mono-num">
+                            （已保存 {mirrorConfig.cfAccessClientSecretMask || '****'}）
+                          </span>
+                        )}
+                      </span>
+                      <input
+                        type="password"
+                        value={cfSecretInput}
+                        disabled={clearCfSecret}
+                        onChange={(e) => setCfSecretInput(e.target.value)}
+                        placeholder="留空则保持现有 Secret 不变"
+                        data-testid="mirror-cf-secret-input"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-50"
+                      />
+                    </label>
+                  </div>
+                  {mirrorConfig.hasCfAccessSecret && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#9BA6BC] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearCfSecret}
+                        onChange={(e) => setClearCfSecret(e.target.checked)}
+                        className="accent-rose-400"
+                      />
+                      <span>清除已保存的 CF Access Secret</span>
                     </label>
                   )}
 
@@ -2403,6 +3055,23 @@ export function SkillsCollabView({ initialTab = 'skills', onNotify }: SkillsColl
           </div>
         )}
       </div>
+      <ModelPreviewLightbox
+        open={lightboxOpen && Boolean(fileBlobUrl)}
+        title={activeFilePath}
+        subtitle={
+          [
+            selectedDetail?.skill.name || selectedDetail?.skill.slug,
+            imageDimensions ? `${imageDimensions.width} × ${imageDimensions.height}` : null,
+            activeFileEntry ? formatBytes(activeFileEntry.rawSize) : null,
+            fileBlobMime || activeFileEntry?.mimeType || null,
+          ]
+            .filter(Boolean)
+            .join(' · ') || undefined
+        }
+        images={lightboxImages}
+        initialIndex={0}
+        onClose={() => setLightboxOpen(false)}
+      />
     </div>
   );
 }

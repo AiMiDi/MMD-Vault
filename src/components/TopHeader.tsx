@@ -6,6 +6,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   Layers,
+  MonitorDown,
   Music2,
   Plus,
   RefreshCw,
@@ -53,6 +54,7 @@ interface TopHeaderProps {
   canCreateSnapshot: boolean;
   authStatus?: AuthStatusResponse | null;
   onOpenAccountSecurity?: () => void;
+  onOpenClientDownload?: () => void;
 }
 
 const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
@@ -86,6 +88,7 @@ export function TopHeader({
   canCreateSnapshot,
   authStatus,
   onOpenAccountSecurity,
+  onOpenClientDownload,
 }: TopHeaderProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -418,6 +421,20 @@ export function TopHeader({
         <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
         <span>新建版本</span>
       </button>}
+
+      {/* Web Browser Mode: Windows Desktop Client Download Button */}
+      {!showDataSourceSwitcher && onOpenClientDownload && (
+        <button
+          type="button"
+          data-testid="header-client-download-btn"
+          onClick={onOpenClientDownload}
+          title="下载 Windows 桌面客户端并复制远程连接码"
+          className="h-8 px-2.5 rounded-lg bg-[#172133] hover:bg-[#202F49] border border-[#2F466E] text-[11.5px] font-medium text-[#A9C9FF] flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
+        >
+          <MonitorDown className="w-3.5 h-3.5 shrink-0" />
+          <span>下载客户端</span>
+        </button>
+      )}
 
       {/* Account & Public Access Security Button */}
       {onOpenAccountSecurity && authStatus && (

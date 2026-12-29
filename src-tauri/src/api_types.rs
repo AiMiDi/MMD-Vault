@@ -262,6 +262,10 @@ pub struct VersionBundleResponse {
 pub struct SyncTestRequest {
     pub remote_url: Option<String>,
     pub api_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_access_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_access_client_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +426,10 @@ pub struct CapabilitiesV2Response {
     pub supports_placeholder_commits: bool,
     #[serde(default)]
     pub supports_edge_mirror: bool,
+    #[serde(default)]
+    pub supports_client_releases: bool,
+    #[serde(default)]
+    pub supports_net_speedtest: bool,
     pub can_launch_desktop_apps: bool,
     pub mode: String,
     pub platform: String,

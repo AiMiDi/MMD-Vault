@@ -2568,6 +2568,8 @@ impl AppState {
             supports_remote_mcp: true,
             supports_placeholder_commits: true,
             supports_edge_mirror: true,
+            supports_client_releases: true,
+            supports_net_speedtest: true,
             can_launch_desktop_apps: cfg!(windows),
             mode: self.runtime_mode.clone(),
             platform: std::env::consts::OS.to_string(),

@@ -229,6 +229,8 @@ pub async fn test_nas_connection(
     state: State<'_, Arc<AppState>>,
     remote_url: Option<String>,
     api_token: Option<String>,
+    cf_access_client_id: Option<String>,
+    cf_access_client_secret: Option<String>,
 ) -> Result<SyncTestResponse, String> {
     let s = Arc::clone(state.inner());
     sync_client::test_nas_connection(
@@ -236,10 +238,23 @@ pub async fn test_nas_connection(
         SyncTestRequest {
             remote_url,
             api_token,
+            cf_access_client_id,
+            cf_access_client_secret,
         },
     )
     .await
     .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn run_nas_speedtest_v2(
+    state: State<'_, Arc<AppState>>,
+    request: Option<crate::v2_nettest::SpeedtestRequest>,
+) -> Result<crate::v2_nettest::SpeedtestResponse, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_nettest::run_nas_speedtest(s, request.unwrap_or_default())
+        .await
+        .map_err(|e| e.message)
 }
 
 #[tauri::command]
@@ -504,9 +519,15 @@ async fn resolve_tauri_remote_ctx(
     .ok()
     .flatten();
     if let Some((settings, Some(copy))) = meta {
+        let auth = crate::sync_client::RemoteAuthHeaders::from_settings(
+            &settings,
+            None,
+            None,
+            None,
+        );
         probe_remote_verification_context(
             &settings.remote_vault_url,
-            &settings.remote_api_token,
+            &auth,
             &copy.asset_id,
             &copy.branch_name,
             copy.base_commit_id.as_deref(),

@@ -3,10 +3,13 @@ import {
   ApiUnavailableError,
   AuthRequiredError,
   getActiveAuthToken,
+  getActiveCfAccessHeaders,
   getApiBaseUrl,
+  isTauriRuntime,
 } from './vaultApi';
 import type {
   CancelPlaceholderResponse,
+  ClientReleasesResponse,
   DeleteSkillResponse,
   EdgeMirrorConfig,
   EdgeMirrorStatus,
@@ -17,6 +20,9 @@ import type {
   MirrorSyncRequest,
   MirrorSyncResult,
   MirrorUploadMode,
+  NasSpeedtestNetworkTier,
+  NasSpeedtestRequest,
+  NasSpeedtestResult,
   PlaceholderCommitSummary,
   RecordLessonRequest,
   RecordLessonResponse,
@@ -34,13 +40,382 @@ import type {
 } from '../types/collab';
 
 function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const headers: Record<string, string> = {
+    ...getActiveCfAccessHeaders(),
+    ...(extra ?? {}),
+  };
   const token = getActiveAuthToken();
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
     headers['X-Vault-Token'] = token;
   }
   return headers;
+}
+
+export function resolveClientReleaseDownloadUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const base = getApiBaseUrl();
+  const full = trimmed.startsWith('/') ? `${base}${trimmed}` : `${base}/${trimmed}`;
+  const token = getActiveAuthToken();
+  if (!token) return full;
+  const sep = full.includes('?') ? '&' : '?';
+  return `${full}${sep}token=${encodeURIComponent(token)}`;
+}
+
+export function classifyNasNetwork(
+  avgMs: number,
+  downloadMbps: number | null | undefined,
+  uploadMbps: number | null | undefined,
+): { networkTier: NasSpeedtestNetworkTier; recommendedUploadMode: MirrorUploadMode } {
+  const hasDown = typeof downloadMbps === 'number' && Number.isFinite(downloadMbps);
+  const hasUp = typeof uploadMbps === 'number' && Number.isFinite(uploadMbps);
+  if (hasDown && hasUp) {
+    if (avgMs <= 25 && Math.min(downloadMbps, uploadMbps) >= 80) {
+      return { networkTier: 'lan', recommendedUploadMode: 'direct' };
+    }
+    if (avgMs <= 120 && uploadMbps >= 15) {
+      return { networkTier: 'good', recommendedUploadMode: 'placeholder_first' };
+    }
+    return { networkTier: 'remote_slow', recommendedUploadMode: 'placeholder_first' };
+  }
+  if (avgMs <= 25) {
+    return { networkTier: 'lan', recommendedUploadMode: 'direct' };
+  }
+  if (avgMs <= 120) {
+    return { networkTier: 'good', recommendedUploadMode: 'placeholder_first' };
+  }
+  return { networkTier: 'remote_slow', recommendedUploadMode: 'placeholder_first' };
+}
+
+export interface BrowserDirectSpeedtestOptions {
+  baseUrl?: string;
+  token?: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+  probeCount?: number;
+  downloadBytes?: number;
+  uploadBytes?: number;
+}
+
+const SPEEDTEST_PATTERN_CHUNK_SIZE = 64 * 1024;
+let cachedSpeedtestPatternChunk: Uint8Array | null = null;
+
+function getSpeedtestPatternChunk(): Uint8Array {
+  if (cachedSpeedtestPatternChunk) return cachedSpeedtestPatternChunk;
+  const chunk = new Uint8Array(SPEEDTEST_PATTERN_CHUNK_SIZE);
+  let state = 0x9e3779b9;
+  for (let i = 0; i < SPEEDTEST_PATTERN_CHUNK_SIZE; i += 1) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    chunk[i] = state & 0xff;
+  }
+  cachedSpeedtestPatternChunk = chunk;
+  return chunk;
+}
+
+function makeIncompressibleBytes(length: number): Uint8Array {
+  const chunk = getSpeedtestPatternChunk();
+  const buf = new Uint8Array(length);
+  for (let offset = 0; offset < length; offset += SPEEDTEST_PATTERN_CHUNK_SIZE) {
+    const remaining = length - offset;
+    buf.set(
+      remaining >= SPEEDTEST_PATTERN_CHUNK_SIZE ? chunk : chunk.subarray(0, remaining),
+      offset,
+    );
+  }
+  return buf;
+}
+
+function normalizeNasSpeedtestResult(
+  raw: Record<string, unknown> | null | undefined,
+  fallbackUrl?: string,
+): NasSpeedtestResult {
+  const dl =
+    raw?.download && typeof raw.download === 'object'
+      ? (raw.download as Record<string, unknown>)
+      : null;
+  const ul =
+    raw?.upload && typeof raw.upload === 'object'
+      ? (raw.upload as Record<string, unknown>)
+      : null;
+  const tierRaw = String(raw?.networkTier ?? 'remote_slow');
+  const networkTier: NasSpeedtestNetworkTier =
+    tierRaw === 'lan' || tierRaw === 'good' || tierRaw === 'remote_slow'
+      ? tierRaw
+      : 'remote_slow';
+  const samplesMs = Array.isArray(raw?.samplesMs)
+    ? raw.samplesMs.map((n) => Number(n)).filter((n) => Number.isFinite(n))
+    : [];
+  return {
+    ok: raw?.ok !== false,
+    targetUrl: String(raw?.remoteUrl ?? raw?.targetUrl ?? fallbackUrl ?? ''),
+    latencySupported: raw?.latencySupported !== false,
+    bandwidthSupported:
+      typeof raw?.bandwidthSupported === 'boolean'
+        ? raw.bandwidthSupported
+        : Boolean(dl || ul),
+    minMs: Number(raw?.minMs ?? 0),
+    avgMs: Number(raw?.avgMs ?? 0),
+    maxMs: Number(raw?.maxMs ?? 0),
+    jitterMs: Number(raw?.jitterMs ?? 0),
+    samplesMs,
+    downloadBytes: dl ? Number(dl.bytes ?? 0) : raw?.downloadBytes != null ? Number(raw.downloadBytes) : null,
+    downloadElapsedMs: dl ? Number(dl.elapsedMs ?? 0) : raw?.downloadElapsedMs != null ? Number(raw.downloadElapsedMs) : null,
+    downloadMbps: dl ? Number(dl.mbps ?? 0) : raw?.downloadMbps != null ? Number(raw.downloadMbps) : null,
+    downloadMbytesPerSec: dl
+      ? Number(dl.mbytesPerSec ?? 0)
+      : raw?.downloadMbytesPerSec != null
+        ? Number(raw.downloadMbytesPerSec)
+        : null,
+    uploadBytes: ul ? Number(ul.bytes ?? 0) : raw?.uploadBytes != null ? Number(raw.uploadBytes) : null,
+    uploadElapsedMs: ul ? Number(ul.elapsedMs ?? 0) : raw?.uploadElapsedMs != null ? Number(raw.uploadElapsedMs) : null,
+    uploadMbps: ul ? Number(ul.mbps ?? 0) : raw?.uploadMbps != null ? Number(raw.uploadMbps) : null,
+    uploadMbytesPerSec: ul
+      ? Number(ul.mbytesPerSec ?? 0)
+      : raw?.uploadMbytesPerSec != null
+        ? Number(raw.uploadMbytesPerSec)
+        : null,
+    networkTier,
+    recommendedUploadMode: normalizeMirrorUploadMode(raw?.recommendedUploadMode),
+    note: raw?.bandwidthNote
+      ? String(raw.bandwidthNote)
+      : raw?.note
+        ? String(raw.note)
+        : raw?.recommendationReason
+          ? String(raw.recommendationReason)
+          : null,
+    error: raw?.error ? String(raw.error) : null,
+  };
+}
+
+export async function runBrowserDirectSpeedtest(
+  opts?: BrowserDirectSpeedtestOptions,
+): Promise<NasSpeedtestResult> {
+  const rawBase = (opts?.baseUrl ?? getApiBaseUrl()).trim().replace(/\/+$/, '');
+  const targetUrl = rawBase || (typeof window !== 'undefined' ? window.location.origin : '');
+  const probeCount = Math.max(1, Math.min(10, opts?.probeCount ?? 5));
+  const downloadBytes = Math.max(64 * 1024, Math.min(16 * 1024 * 1024, opts?.downloadBytes ?? 4 * 1024 * 1024));
+  const uploadBytes = Math.max(64 * 1024, Math.min(16 * 1024 * 1024, opts?.uploadBytes ?? 2 * 1024 * 1024));
+
+  const headers: Record<string, string> = { ...getActiveCfAccessHeaders() };
+  const token = (opts?.token ?? getActiveAuthToken()).trim();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    headers['X-Vault-Token'] = token;
+  }
+  if (opts?.cfAccessClientId?.trim()) {
+    headers['CF-Access-Client-Id'] = opts.cfAccessClientId.trim();
+  }
+  if (opts?.cfAccessClientSecret?.trim()) {
+    headers['CF-Access-Client-Secret'] = opts.cfAccessClientSecret.trim();
+  }
+
+  const samplesMs: number[] = [];
+  const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+  try {
+    for (let i = 0; i < probeCount; i += 1) {
+      const t0 = nowMs();
+      const resp = await fetch(`${rawBase}/api/health?_t=${Date.now()}-${i}`, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      });
+      await resp.text().catch(() => '');
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          targetUrl,
+          latencySupported: false,
+          bandwidthSupported: false,
+          minMs: 0,
+          avgMs: 0,
+          maxMs: 0,
+          jitterMs: 0,
+          samplesMs: [],
+          networkTier: 'remote_slow',
+          recommendedUploadMode: 'placeholder_first',
+          error: `鉴权失败 (HTTP ${resp.status})，请检查 API Token 或 Cloudflare Access 配置`,
+        };
+      }
+      if (!resp.ok) {
+        throw new Error(`健康探测失败 (HTTP ${resp.status})`);
+      }
+      samplesMs.push(Math.max(0.1, Number((nowMs() - t0).toFixed(2))));
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      targetUrl,
+      latencySupported: false,
+      bandwidthSupported: false,
+      minMs: 0,
+      avgMs: 0,
+      maxMs: 0,
+      jitterMs: 0,
+      samplesMs: [],
+      networkTier: 'remote_slow',
+      recommendedUploadMode: 'placeholder_first',
+      error: err instanceof Error ? err.message : '无法连接到目标 NAS 节点',
+    };
+  }
+
+  const minMs = Number(Math.min(...samplesMs).toFixed(2));
+  const maxMs = Number(Math.max(...samplesMs).toFixed(2));
+  const avgMs = Number((samplesMs.reduce((a, b) => a + b, 0) / samplesMs.length).toFixed(2));
+  let jitterSum = 0;
+  for (let i = 1; i < samplesMs.length; i += 1) {
+    jitterSum += Math.abs(samplesMs[i] - samplesMs[i - 1]);
+  }
+  const jitterMs = samplesMs.length > 1 ? Number((jitterSum / (samplesMs.length - 1)).toFixed(2)) : 0;
+
+  let downloadElapsedMs: number | null = null;
+  let actualDownloadBytes: number | null = null;
+  let downloadMbps: number | null = null;
+  let downloadMbytesPerSec: number | null = null;
+  let uploadElapsedMs: number | null = null;
+  let actualUploadBytes: number | null = null;
+  let uploadMbps: number | null = null;
+  let uploadMbytesPerSec: number | null = null;
+  let bandwidthSupported = false;
+  let note: string | null = null;
+
+  // Download test
+  try {
+    const t0 = nowMs();
+    const dlResp = await fetch(
+      `${rawBase}/api/v2/net/download-test?bytes=${downloadBytes}&_t=${Date.now()}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      },
+    );
+    if (dlResp.status === 401 || dlResp.status === 403) {
+      return {
+        ok: false,
+        targetUrl,
+        latencySupported: true,
+        bandwidthSupported: false,
+        minMs,
+        avgMs,
+        maxMs,
+        jitterMs,
+        samplesMs,
+        networkTier: 'remote_slow',
+        recommendedUploadMode: 'placeholder_first',
+        error: `下载测速鉴权失败 (HTTP ${dlResp.status})，请检查 API Token 或 Cloudflare Access 配置`,
+      };
+    }
+    if (dlResp.status === 404 || dlResp.status === 405) {
+      note = '远端 NAS 版本较旧，暂不支持带宽测速接口，已降级为延迟探测。';
+    } else if (dlResp.ok) {
+      const buf = await dlResp.arrayBuffer();
+      const elapsed = Math.max(1, nowMs() - t0);
+      actualDownloadBytes = buf.byteLength;
+      downloadElapsedMs = Number(elapsed.toFixed(1));
+      const sec = elapsed / 1000;
+      downloadMbps = Number(((buf.byteLength * 8) / sec / 1_000_000).toFixed(2));
+      downloadMbytesPerSec = Number((buf.byteLength / (1024 * 1024) / sec).toFixed(2));
+      bandwidthSupported = true;
+    } else {
+      note = `下载测速返回 HTTP ${dlResp.status}，已跳过下载测速。`;
+    }
+  } catch (err) {
+    note = err instanceof Error ? `下载测速失败：${err.message}` : '下载测速失败';
+  }
+
+  // Upload test (skip if server already reported 404/405 on download test)
+  if (!note || !note.includes('版本较旧')) {
+    try {
+      const payload = makeIncompressibleBytes(uploadBytes);
+      const t0 = nowMs();
+      const ulResp = await fetch(`${rawBase}/api/v2/net/upload-test`, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: payload as unknown as BodyInit,
+      });
+      if (ulResp.status === 401 || ulResp.status === 403) {
+        return {
+          ok: false,
+          targetUrl,
+          latencySupported: true,
+          bandwidthSupported: false,
+          minMs,
+          avgMs,
+          maxMs,
+          jitterMs,
+          samplesMs,
+          downloadBytes: actualDownloadBytes,
+          downloadElapsedMs,
+          downloadMbps,
+          downloadMbytesPerSec,
+          networkTier: 'remote_slow',
+          recommendedUploadMode: 'placeholder_first',
+          error: `上传测速鉴权失败 (HTTP ${ulResp.status})，请检查 API Token 或 Cloudflare Access 配置`,
+        };
+      }
+      if (ulResp.status === 404 || ulResp.status === 405) {
+        note = note ?? '远端 NAS 暂不支持上传测速接口，已仅展示延迟/下载数据。';
+      } else if (ulResp.ok) {
+        const clientElapsed = Math.max(1, nowMs() - t0);
+        const json = (await ulResp.json().catch(() => null)) as Record<string, unknown> | null;
+        const recvBytes = Number(json?.receivedBytes ?? payload.byteLength);
+        const serverElapsed = Number(json?.elapsedMs ?? 0);
+        const elapsed = serverElapsed > 0 ? Math.max(serverElapsed, clientElapsed * 0.5) : clientElapsed;
+        actualUploadBytes = recvBytes;
+        uploadElapsedMs = Number(elapsed.toFixed(1));
+        const sec = elapsed / 1000;
+        uploadMbps = Number(((recvBytes * 8) / sec / 1_000_000).toFixed(2));
+        uploadMbytesPerSec = Number((recvBytes / (1024 * 1024) / sec).toFixed(2));
+        bandwidthSupported = true;
+      } else {
+        note = note ?? `上传测速返回 HTTP ${ulResp.status}，已跳过上传测速。`;
+      }
+    } catch (err) {
+      note = note ?? (err instanceof Error ? `上传测速失败：${err.message}` : '上传测速失败');
+    }
+  }
+
+  const { networkTier, recommendedUploadMode } = classifyNasNetwork(
+    avgMs,
+    downloadMbps,
+    uploadMbps,
+  );
+
+  return {
+    ok: true,
+    targetUrl,
+    latencySupported: true,
+    bandwidthSupported,
+    minMs,
+    avgMs,
+    maxMs,
+    jitterMs,
+    samplesMs,
+    downloadBytes: actualDownloadBytes,
+    downloadElapsedMs,
+    downloadMbps,
+    downloadMbytesPerSec,
+    uploadBytes: actualUploadBytes,
+    uploadElapsedMs,
+    uploadMbps,
+    uploadMbytesPerSec,
+    networkTier,
+    recommendedUploadMode,
+    note,
+    error: null,
+  };
 }
 
 async function parseErrorResponse(response: Response): Promise<never> {
@@ -118,6 +493,80 @@ function toQuery(params: Record<string, string | number | boolean | undefined>):
   }
   const qs = search.toString();
   return qs ? `?${qs}` : '';
+}
+
+const IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.svg',
+]);
+
+const KNOWN_BINARY_EXTENSIONS = new Set([
+  '.sqlite',
+  '.sqlite3',
+  '.db',
+  '.wal',
+  '.shm',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.7z',
+  '.rar',
+  '.pdf',
+  '.glb',
+  '.gltf',
+  '.pmx',
+  '.pmd',
+  '.vmd',
+  '.blend',
+  '.blend1',
+  '.fbx',
+  '.obj',
+  '.pyc',
+  '.pyo',
+  '.pyd',
+  '.so',
+  '.exe',
+  '.dll',
+  '.dylib',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.mp3',
+  '.wav',
+  '.ogg',
+  '.mp4',
+  '.webm',
+  '.mov',
+]);
+
+function getFileExtension(relPath: string): string {
+  const clean = relPath.split('?')[0].split('#')[0];
+  const base = clean.slice(Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\')) + 1);
+  const dot = base.lastIndexOf('.');
+  return dot >= 0 ? base.slice(dot).toLowerCase() : '';
+}
+
+export function isImageSkillFile(file: { relPath: string; mimeType?: string }): boolean {
+  const mime = (file.mimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  return IMAGE_EXTENSIONS.has(getFileExtension(file.relPath));
+}
+
+export function isBinarySkillFile(file: {
+  relPath: string;
+  mimeType?: string;
+  isText?: boolean;
+}): boolean {
+  if (isImageSkillFile(file)) return false;
+  if (file.isText === false) return true;
+  return KNOWN_BINARY_EXTENSIONS.has(getFileExtension(file.relPath));
 }
 
 export function getCollabBaseOrigin(): string {
@@ -215,6 +664,37 @@ export const collabApi = {
       etag: response.headers.get('etag'),
       revisionNo: revHeader ? Number(revHeader) : null,
     };
+  },
+
+  async readSkillFileBlob(
+    slug: string,
+    relPath: string,
+    revisionNo?: number,
+  ): Promise<{ blob: Blob; contentType: string }> {
+    const qs = toQuery({
+      path: relPath,
+      revisionNo: revisionNo !== undefined ? revisionNo : undefined,
+    });
+    const url = `${getApiBaseUrl()}/api/v2/skills/${encodeURIComponent(slug)}/file${qs}`;
+    const headers = buildAuthHeaders();
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      });
+    } catch (err) {
+      throw new ApiUnavailableError(
+        err instanceof Error ? err.message : '无法读取技能文件',
+      );
+    }
+    if (!response.ok) {
+      await parseErrorResponse(response);
+    }
+    const contentType = response.headers.get('content-type') || 'application/octet-stream';
+    const blob = await response.blob();
+    return { blob, contentType };
   },
 
   async upsertSkill(slug: string, payload: UpsertSkillRequest): Promise<SkillDetail> {
@@ -352,6 +832,55 @@ export const collabApi = {
 
   async evictMirrorCache(payload?: MirrorEvictRequest): Promise<MirrorEvictResult> {
     return requestJson<MirrorEvictResult>('POST', '/api/v2/mirror/evict', payload ?? {});
+  },
+
+  // ---------- Client Releases & Speedtest ----------
+  async getClientReleases(refresh = false): Promise<ClientReleasesResponse> {
+    const qs = toQuery({ refresh: refresh ? 'true' : undefined });
+    const data = await requestJson<Record<string, unknown>>('GET', `/api/v2/client-releases${qs}`);
+    const rawLocal = Array.isArray(data?.localFiles) ? data.localFiles : [];
+    const localFiles = rawLocal.map((item) => {
+      const f = (item ?? {}) as Record<string, unknown>;
+      return {
+        fileName: String(f.fileName ?? f.filename ?? ''),
+        sizeBytes: Number(f.sizeBytes ?? 0),
+        updatedAt: f.updatedAt ? String(f.updatedAt) : f.modifiedAt ? String(f.modifiedAt) : null,
+        downloadUrl: String(f.downloadUrl ?? ''),
+        platform: f.platform ? String(f.platform) : undefined,
+        kind: f.kind ? String(f.kind) : undefined,
+        sha256: f.sha256 ? String(f.sha256) : null,
+      };
+    });
+    return {
+      serverVersion: String(data?.serverVersion ?? '0.0.0'),
+      repo: String(data?.repo ?? 'AiMiDi/MMD-Vault'),
+      githubReleasesPageUrl: String(
+        data?.githubReleasesPageUrl ?? 'https://github.com/AiMiDi/MMD-Vault/releases',
+      ),
+      recommendedDownloadUrl: data?.recommendedDownloadUrl ? String(data.recommendedDownloadUrl) : null,
+      recommendedSource: data?.recommendedSource ? String(data.recommendedSource) : null,
+      localReleasesDir: data?.localReleasesDir ? String(data.localReleasesDir) : null,
+      localFiles,
+      githubRelease: (data?.githubRelease as ClientReleasesResponse['githubRelease']) ?? null,
+      githubError: data?.githubError ? String(data.githubError) : null,
+      cachedAt: data?.cachedAt ? String(data.cachedAt) : null,
+    };
+  },
+
+  async runNasSpeedtest(req?: NasSpeedtestRequest): Promise<NasSpeedtestResult> {
+    if (isTauriRuntime()) {
+      const raw = await window.__TAURI_INTERNALS__!.invoke<Record<string, unknown>>(
+        'run_nas_speedtest_v2',
+        { request: req ?? {} },
+      );
+      return normalizeNasSpeedtestResult(raw, req?.remoteUrl);
+    }
+    const raw = await requestJson<Record<string, unknown>>(
+      'POST',
+      '/api/v2/mirror/speedtest',
+      req ?? {},
+    );
+    return normalizeNasSpeedtestResult(raw, req?.remoteUrl);
   },
 
   // ---------- Live Streamable HTTP MCP Probe ----------

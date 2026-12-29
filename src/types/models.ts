@@ -366,6 +366,8 @@ export interface CapabilitiesV2 {
   supportsRemoteMcp?: boolean;
   supportsPlaceholderCommits?: boolean;
   supportsEdgeMirror?: boolean;
+  supportsClientReleases?: boolean;
+  supportsNetSpeedtest?: boolean;
   canLaunchDesktopApps?: boolean;
   mode?: string;
   platform?: string;

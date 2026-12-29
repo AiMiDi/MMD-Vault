@@ -201,6 +201,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
             "/api/v2/previews/glb/:source_hash",
             get(handle_v2_get_preview_glb).put(handle_v2_put_preview_glb),
         )
+        .merge(crate::v2_nettest::nettest_upload_routes())
         .layer(DefaultBodyLimit::disable());
 
     let api = Router::new()
@@ -466,6 +467,8 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .merge(crate::v2_skills::skill_routes())
         .merge(crate::mcp_http::mcp_routes())
         .merge(crate::v2_mirror::mirror_routes())
+        .merge(crate::v2_releases::release_routes())
+        .merge(crate::v2_nettest::nettest_routes())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             vault_auth_middleware,
@@ -1515,15 +1518,25 @@ async fn resolve_remote_ctx_for_copy(
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .unwrap_or(&settings.remote_vault_url);
-    let api_token = api_token_override
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .unwrap_or(&settings.remote_api_token);
 
     if let Some(copy) = maybe_copy {
+        let auth = crate::sync_client::RemoteAuthHeaders::from_state_with_overrides(
+            state,
+            api_token_override,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| {
+            crate::sync_client::RemoteAuthHeaders::from_settings(
+                &settings,
+                api_token_override,
+                None,
+                None,
+            )
+        });
         probe_remote_verification_context(
             remote_url,
-            api_token,
+            &auth,
             &copy.asset_id,
             &copy.branch_name,
             copy.base_commit_id.as_deref(),

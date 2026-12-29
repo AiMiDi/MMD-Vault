@@ -53,6 +53,11 @@ const AccountSecurityModal = lazy(() =>
     default: m.AccountSecurityModal,
   })),
 );
+const ClientDownloadModal = lazy(() =>
+  import('./components/modals/ClientDownloadModal').then((m) => ({
+    default: m.ClientDownloadModal,
+  })),
+);
 const SkillsCollabView = lazy(() =>
   import('./components/SkillsCollabView').then((m) => ({
     default: m.SkillsCollabView,
@@ -276,9 +281,12 @@ function buildMediaAssetOptions(
 export function App() {
   const isDesktopTauri = isTauriRuntime();
   const [dataSource, setDataSource] = useState<DataSourceMode>(() => getActiveDataSource());
-  const [localRemoteConfig, setLocalRemoteConfig] = useState<{ url: string; token: string }>(() =>
-    getRemoteSourceConfig(),
-  );
+  const [localRemoteConfig, setLocalRemoteConfig] = useState<{
+    url: string;
+    token: string;
+    cfAccessClientId: string;
+    cfAccessClientSecret: string;
+  }>(() => getRemoteSourceConfig());
 
   // Core library & connection state
   const [library, setLibrary] = useState<LibraryTreeResponse>(EMPTY_LIBRARY);
@@ -335,6 +343,7 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [accountSecurityOpen, setAccountSecurityOpen] = useState(false);
+  const [clientDownloadOpen, setClientDownloadOpen] = useState(false);
 
   const [parts, setParts] = useState<PartItem[]>([]);
   const [partsLoading, setPartsLoading] = useState(false);
@@ -592,8 +601,15 @@ export function App() {
           if (localCfg) {
             effectiveUrl = (localCfg.remoteVaultUrl ?? '').trim();
             const effectiveToken = (localCfg.remoteApiToken ?? '').trim();
-            setLocalRemoteConfig({ url: effectiveUrl, token: effectiveToken });
-            setRemoteSourceConfig(effectiveUrl, effectiveToken);
+            const effectiveCfId = (localCfg.extra?.cfAccessClientId ?? '').trim();
+            const effectiveCfSecret = (localCfg.extra?.cfAccessClientSecret ?? '').trim();
+            setLocalRemoteConfig({
+              url: effectiveUrl,
+              token: effectiveToken,
+              cfAccessClientId: effectiveCfId,
+              cfAccessClientSecret: effectiveCfSecret,
+            });
+            setRemoteSourceConfig(effectiveUrl, effectiveToken, effectiveCfId, effectiveCfSecret);
           }
           if (getActiveDataSource() === 'nas' && !effectiveUrl) {
             setActiveDataSource('local');
@@ -642,8 +658,10 @@ export function App() {
           if (isDesktopTauri && activeSource === 'local') {
             const url = (cfg.remoteVaultUrl ?? '').trim();
             const token = (cfg.remoteApiToken ?? '').trim();
-            setLocalRemoteConfig({ url, token });
-            setRemoteSourceConfig(url, token);
+            const cfAccessClientId = (cfg.extra?.cfAccessClientId ?? '').trim();
+            const cfAccessClientSecret = (cfg.extra?.cfAccessClientSecret ?? '').trim();
+            setLocalRemoteConfig({ url, token, cfAccessClientId, cfAccessClientSecret });
+            setRemoteSourceConfig(url, token, cfAccessClientId, cfAccessClientSecret);
           }
         }
         if (health) {
@@ -1429,7 +1447,12 @@ export function App() {
     ],
   );
 
-  const handleTestNasConnection = async (remoteUrl: string, apiToken?: string) => {
+  const handleTestNasConnection = async (
+    remoteUrl: string,
+    apiToken?: string,
+    cfAccessClientId?: string,
+    cfAccessClientSecret?: string,
+  ) => {
     const trimmed = remoteUrl.trim();
     if (!trimmed) return;
     if (offlineDemo) {
@@ -1443,7 +1466,12 @@ export function App() {
     }
     setTestingNas(true);
     try {
-      const res = await vaultApi.testNasConnection(trimmed, apiToken);
+      const res = await vaultApi.testNasConnection(
+        trimmed,
+        apiToken,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      );
       setNasTestResult(res);
       pushToast(
         res.ok ? 'success' : 'error',
@@ -2185,8 +2213,10 @@ export function App() {
       if (isDesktopTauri && getActiveDataSource() === 'local') {
         const url = (saved.remoteVaultUrl ?? '').trim();
         const token = (saved.remoteApiToken ?? '').trim();
-        setLocalRemoteConfig({ url, token });
-        setRemoteSourceConfig(url, token);
+        const cfAccessClientId = (saved.extra?.cfAccessClientId ?? '').trim();
+        const cfAccessClientSecret = (saved.extra?.cfAccessClientSecret ?? '').trim();
+        setLocalRemoteConfig({ url, token, cfAccessClientId, cfAccessClientSecret });
+        setRemoteSourceConfig(url, token, cfAccessClientId, cfAccessClientSecret);
       }
       setSettingsOpen(false);
       if (saved.vaultRoot !== settings.vaultRoot || saved.workspaceRoot !== settings.workspaceRoot) {
@@ -3061,6 +3091,60 @@ export function App() {
     [offlineDemo, loadParts, pushToast],
   );
 
+  const handleSaveRemoteDirect = useCallback(
+    async (remote: {
+      remoteVaultUrl: string;
+      remoteApiToken: string;
+      cfAccessClientId: string;
+      cfAccessClientSecret: string;
+    }) => {
+      const saved = await vaultApi.updateLocalSettingsDirect({
+        remoteVaultUrl: remote.remoteVaultUrl,
+        remoteApiToken: remote.remoteApiToken,
+        extra: {
+          cfAccessClientId: remote.cfAccessClientId,
+          cfAccessClientSecret: remote.cfAccessClientSecret,
+        },
+      });
+      const url = remote.remoteVaultUrl.trim();
+      const token = remote.remoteApiToken.trim();
+      const cfId = remote.cfAccessClientId.trim();
+      const cfSecret = remote.cfAccessClientSecret.trim();
+      setLocalRemoteConfig({ url, token, cfAccessClientId: cfId, cfAccessClientSecret: cfSecret });
+      setRemoteSourceConfig(url, token, cfId, cfSecret);
+      if (saved) {
+        setSettings((prev) => ({
+          ...prev,
+          remoteVaultUrl: saved.remoteVaultUrl,
+          remoteApiToken: saved.remoteApiToken,
+          extra: { ...(prev.extra ?? {}), ...(saved.extra ?? {}) },
+        }));
+      }
+      pushToast('success', '已保存远端 NAS 连接配置到本机');
+    },
+    [pushToast],
+  );
+
+  const handleApplyRecommendedUploadMode = useCallback(
+    async (mode: 'direct' | 'placeholder_first') => {
+      try {
+        await collabApi.saveMirrorConfig({ uploadMode: mode });
+        pushToast(
+          'success',
+          '已应用推荐同步模式',
+          mode === 'direct' ? '当前设为直传模式 (direct)' : '当前设为先占位快照 + 后台增量同步',
+        );
+      } catch {
+        pushToast(
+          'info',
+          '已更新本地推荐偏好',
+          '保存设置后生效；也可在「技能与协作 → 多地镜像与定时同步」中保存',
+        );
+      }
+    },
+    [pushToast],
+  );
+
   const handleChangeDataSource = useCallback(
     async (nextMode: DataSourceMode) => {
       if (!isDesktopTauri || nextMode === dataSource) return;
@@ -3073,7 +3157,12 @@ export function App() {
         void handleOpenSettings();
         return;
       }
-      setRemoteSourceConfig(localRemoteConfig.url, localRemoteConfig.token);
+      setRemoteSourceConfig(
+        localRemoteConfig.url,
+        localRemoteConfig.token,
+        localRemoteConfig.cfAccessClientId,
+        localRemoteConfig.cfAccessClientSecret,
+      );
       setActiveDataSource(nextMode);
       setDataSource(nextMode);
       // Clear cached views so every tab reloads fresh from the selected source
@@ -3105,6 +3194,8 @@ export function App() {
       dataSource,
       localRemoteConfig.url,
       localRemoteConfig.token,
+      localRemoteConfig.cfAccessClientId,
+      localRemoteConfig.cfAccessClientSecret,
       handleOpenSettings,
       loadLibraryAndSettings,
       pushToast,
@@ -4585,6 +4676,7 @@ export function App() {
         canCreateSnapshot={Boolean(selectedVariant) && inspectorOpen && activeView === 'library'}
         authStatus={!offlineDemo ? authStatus : null}
         onOpenAccountSecurity={!offlineDemo && authStatus ? () => setAccountSecurityOpen(true) : undefined}
+        onOpenClientDownload={!isDesktopTauri ? () => setClientDownloadOpen(true) : undefined}
       />
 
       {/* 2+3+4. Main Studio Workspace (资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计) */}
@@ -4728,7 +4820,10 @@ export function App() {
               </div>
             }
           >
-            <SkillsCollabView onNotify={pushToast} />
+            <SkillsCollabView
+              onNotify={pushToast}
+              onOpenClientDownload={() => setClientDownloadOpen(true)}
+            />
           </Suspense>
         ) : (
           <>
@@ -5222,6 +5317,10 @@ export function App() {
             onSave={handleSaveSettings}
             onVerifyVault={handleVerifyVault}
             onTestNas={handleTestNasConnection}
+            onApplyRecommendedUploadMode={handleApplyRecommendedUploadMode}
+            allowRemoteSaveWhenNasMode={isDesktopTauri}
+            localRemoteConfigOverride={isDesktopTauri ? localRemoteConfig : undefined}
+            onSaveRemoteDirect={isDesktopTauri ? handleSaveRemoteDirect : undefined}
           />
         )}
 
@@ -5272,6 +5371,14 @@ export function App() {
             onRevokeApiToken={handleRevokeAuthApiToken}
             onRevokeOtherSessions={handleRevokeOtherSessions}
             onLogout={handleAuthLogout}
+          />
+        )}
+
+        {clientDownloadOpen && (
+          <ClientDownloadModal
+            open={clientDownloadOpen}
+            onClose={() => setClientDownloadOpen(false)}
+            onNotify={pushToast}
           />
         )}
       </Suspense>

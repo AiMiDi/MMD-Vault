@@ -2,19 +2,26 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Database,
   Eye,
   EyeOff,
+  Gauge,
   HardDrive,
+  Link2,
   Loader2,
   PlugZap,
   RefreshCw,
   Server,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   WifiOff,
 } from 'lucide-react';
+import { collabApi, runBrowserDirectSpeedtest } from '../../api/collabApi';
+import type { MirrorUploadMode, NasSpeedtestResult } from '../../types/collab';
 import type {
   AppSettings,
   NasTestResponse,
@@ -22,6 +29,8 @@ import type {
   VaultVerifyResponse,
 } from '../../types/models';
 import { formatBytes, formatDedupPercent } from '../../utils/format';
+import { parseRemoteConnectInput } from '../../utils/remoteConnect';
+import { NasSpeedtestResultCard } from '../NasSpeedtestResultCard';
 import { ModalShell } from './ModalShell';
 
 interface SettingsModalProps {
@@ -42,7 +51,26 @@ interface SettingsModalProps {
   onReconnect?: () => Promise<void> | void;
   onSave: (settings: AppSettings) => Promise<void>;
   onVerifyVault: () => Promise<void>;
-  onTestNas: (remoteUrl: string, apiToken?: string) => Promise<void>;
+  onTestNas: (
+    remoteUrl: string,
+    apiToken?: string,
+    cfAccessClientId?: string,
+    cfAccessClientSecret?: string,
+  ) => Promise<void>;
+  onApplyRecommendedUploadMode?: (mode: MirrorUploadMode) => Promise<void> | void;
+  allowRemoteSaveWhenNasMode?: boolean;
+  localRemoteConfigOverride?: {
+    url: string;
+    token: string;
+    cfAccessClientId?: string;
+    cfAccessClientSecret?: string;
+  };
+  onSaveRemoteDirect?: (remote: {
+    remoteVaultUrl: string;
+    remoteApiToken: string;
+    cfAccessClientId: string;
+    cfAccessClientSecret: string;
+  }) => Promise<void>;
 }
 
 export function SettingsModal({
@@ -64,19 +92,167 @@ export function SettingsModal({
   onSave,
   onVerifyVault,
   onTestNas,
+  onApplyRecommendedUploadMode,
+  allowRemoteSaveWhenNasMode = false,
+  localRemoteConfigOverride,
+  onSaveRemoteDirect,
 }: SettingsModalProps) {
   const [form, setForm] = useState<AppSettings>(settings);
   const [showToken, setShowToken] = useState(false);
+  const [importInput, setImportInput] = useState('');
+  const [importFeedback, setImportFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [cfExpanded, setCfExpanded] = useState(false);
+  const [speedtesting, setSpeedtesting] = useState(false);
+  const [speedtestResult, setSpeedtestResult] = useState<NasSpeedtestResult | null>(null);
+  const [savingRemoteDirect, setSavingRemoteDirect] = useState(false);
+
+  const cfClientId = form.extra?.cfAccessClientId ?? '';
+  const cfClientSecret = form.extra?.cfAccessClientSecret ?? '';
+  const hasCfAccess = Boolean(cfClientId.trim() || cfClientSecret.trim());
+  const preferredUploadMode =
+    (form.extra?.preferredUploadMode as MirrorUploadMode | undefined) ?? undefined;
+
+  const showRemoteNasSection = !isNasServer || allowRemoteSaveWhenNasMode;
 
   const saveBlocked =
     saving || offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError);
 
   useEffect(() => {
     if (open) {
-      setForm(settings);
+      const useOverride =
+        allowRemoteSaveWhenNasMode &&
+        Boolean(localRemoteConfigOverride) &&
+        (isNasServer || !(settings.remoteVaultUrl ?? '').trim());
+      const nextExtra = {
+        ...(settings.extra ?? {}),
+        ...(useOverride
+          ? {
+              cfAccessClientId: localRemoteConfigOverride?.cfAccessClientId ?? '',
+              cfAccessClientSecret: localRemoteConfigOverride?.cfAccessClientSecret ?? '',
+            }
+          : {}),
+      };
+      setForm({
+        ...settings,
+        ...(useOverride
+          ? {
+              remoteVaultUrl: localRemoteConfigOverride?.url ?? '',
+              remoteApiToken: localRemoteConfigOverride?.token ?? '',
+            }
+          : {}),
+        extra: nextExtra,
+      });
       setShowToken(false);
+      setImportInput('');
+      setImportFeedback(null);
+      setSpeedtestResult(null);
+      const idVal = nextExtra.cfAccessClientId ?? '';
+      const secVal = nextExtra.cfAccessClientSecret ?? '';
+      setCfExpanded(Boolean(idVal.trim() || secVal.trim()));
     }
-  }, [open, settings]);
+  }, [open, settings, allowRemoteSaveWhenNasMode, isNasServer, localRemoteConfigOverride]);
+
+  const handleImportConnectCode = () => {
+    const parsed = parseRemoteConnectInput(importInput);
+    if (!parsed.ok) {
+      setImportFeedback({ kind: 'error', message: parsed.error });
+      return;
+    }
+    const { url, token, cfAccessClientId, cfAccessClientSecret } = parsed.profile;
+    setForm((prev) => ({
+      ...prev,
+      remoteVaultUrl: url,
+      ...(token !== undefined ? { remoteApiToken: token } : {}),
+      extra: {
+        ...(prev.extra ?? {}),
+        ...(cfAccessClientId !== undefined ? { cfAccessClientId } : {}),
+        ...(cfAccessClientSecret !== undefined ? { cfAccessClientSecret } : {}),
+      },
+    }));
+    if (cfAccessClientId || cfAccessClientSecret) {
+      setCfExpanded(true);
+    }
+    const parts = ['已填入 NAS 地址'];
+    if (token) parts.push('API Token');
+    if (cfAccessClientId || cfAccessClientSecret) parts.push('CF Access Headers');
+    setImportFeedback({
+      kind: 'success',
+      message: `${parts.join('、')}。点击「测试 NAS 连接」或「保存设置」生效。`,
+    });
+  };
+
+  const handleRunSpeedtest = async () => {
+    const remoteUrl = (form.remoteVaultUrl ?? '').trim();
+    if (!remoteUrl || speedtesting) return;
+    setSpeedtesting(true);
+    setSpeedtestResult(null);
+    try {
+      const payload = {
+        remoteUrl,
+        ...(form.remoteApiToken?.trim() ? { apiToken: form.remoteApiToken.trim() } : {}),
+        ...(cfClientId.trim() ? { cfAccessClientId: cfClientId.trim() } : {}),
+        ...(cfClientSecret.trim() ? { cfAccessClientSecret: cfClientSecret.trim() } : {}),
+      };
+      let res: NasSpeedtestResult;
+      try {
+        res = await collabApi.runNasSpeedtest(payload);
+      } catch {
+        res = await runBrowserDirectSpeedtest({
+          baseUrl: remoteUrl,
+          token: form.remoteApiToken?.trim() || undefined,
+          cfAccessClientId: cfClientId.trim() || undefined,
+          cfAccessClientSecret: cfClientSecret.trim() || undefined,
+        });
+      }
+      setSpeedtestResult(res);
+    } catch (err) {
+      setSpeedtestResult({
+        ok: false,
+        targetUrl: remoteUrl,
+        minMs: 0,
+        avgMs: 0,
+        maxMs: 0,
+        jitterMs: 0,
+        samplesMs: [],
+        networkTier: 'remote_slow',
+        recommendedUploadMode: 'placeholder_first',
+        error: err instanceof Error ? err.message : '测速失败',
+      });
+    } finally {
+      setSpeedtesting(false);
+    }
+  };
+
+  const handleApplyUploadMode = async (mode: MirrorUploadMode) => {
+    setForm((prev) => ({
+      ...prev,
+      extra: {
+        ...(prev.extra ?? {}),
+        preferredUploadMode: mode,
+      },
+    }));
+    if (onApplyRecommendedUploadMode) {
+      await onApplyRecommendedUploadMode(mode);
+    }
+  };
+
+  const handleSaveRemoteDirectClick = async () => {
+    if (!onSaveRemoteDirect || savingRemoteDirect) return;
+    setSavingRemoteDirect(true);
+    try {
+      await onSaveRemoteDirect({
+        remoteVaultUrl: (form.remoteVaultUrl ?? '').trim(),
+        remoteApiToken: (form.remoteApiToken ?? '').trim(),
+        cfAccessClientId: cfClientId.trim(),
+        cfAccessClientSecret: cfClientSecret.trim(),
+      });
+    } finally {
+      setSavingRemoteDirect(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -313,26 +489,51 @@ export function SettingsModal({
                 NAS 远程历史仓库 (ARM64 Docker 联动)
               </span>
             </div>
-            {!isNasServer && (
-              <button
-                type="button"
-                onClick={() =>
-                  void onTestNas(form.remoteVaultUrl ?? '', form.remoteApiToken ?? '')
-                }
-                disabled={offlineMode || testingNas || !(form.remoteVaultUrl ?? '').trim()}
-                className="h-7.5 px-3 rounded-lg bg-[#1B2538] hover:bg-[#24324D] disabled:opacity-45 disabled:cursor-not-allowed border border-[#32466B] text-[12px] font-medium text-[#B7D0FF] flex items-center gap-1.5 transition cursor-pointer"
-              >
-                {testingNas ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <PlugZap className="w-3.5 h-3.5 text-[#5E9BFF]" />
-                )}
-                <span>{testingNas ? '正在测试连接...' : '测试 NAS 连接'}</span>
-              </button>
+            {showRemoteNasSection && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onTestNas(
+                      form.remoteVaultUrl ?? '',
+                      form.remoteApiToken ?? '',
+                      cfClientId.trim() || undefined,
+                      cfClientSecret.trim() || undefined,
+                    )
+                  }
+                  disabled={
+                    (offlineMode && !allowRemoteSaveWhenNasMode) ||
+                    testingNas ||
+                    !(form.remoteVaultUrl ?? '').trim()
+                  }
+                  className="h-7.5 px-3 rounded-lg bg-[#1B2538] hover:bg-[#24324D] disabled:opacity-45 disabled:cursor-not-allowed border border-[#32466B] text-[12px] font-medium text-[#B7D0FF] flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  {testingNas ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <PlugZap className="w-3.5 h-3.5 text-[#5E9BFF]" />
+                  )}
+                  <span>{testingNas ? '正在测试连接...' : '测试 NAS 连接'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="settings-speedtest-btn"
+                  onClick={() => void handleRunSpeedtest()}
+                  disabled={speedtesting || !(form.remoteVaultUrl ?? '').trim()}
+                  className="h-7.5 px-3 rounded-lg bg-[#1A293A] hover:bg-[#23374F] disabled:opacity-45 disabled:cursor-not-allowed border border-[#315072] text-[12px] font-medium text-[#9DD3FF] flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  {speedtesting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Gauge className="w-3.5 h-3.5 text-[#5AB8FF]" />
+                  )}
+                  <span>{speedtesting ? '测速中...' : '测试延迟与带宽'}</span>
+                </button>
+              </div>
             )}
           </div>
 
-          {isNasServer ? (
+          {!showRemoteNasSection ? (
             <div
               data-testid="settings-nas-server-notice"
               className="rounded-lg bg-[#152033] border border-[#2C436B] px-3 py-2.5 text-[12px] text-[#B7D0FF] flex items-start gap-2"
@@ -344,9 +545,60 @@ export function SettingsModal({
             </div>
           ) : (
             <>
+              {isNasServer && allowRemoteSaveWhenNasMode && (
+                <div
+                  data-testid="settings-desktop-nas-mode-notice"
+                  className="rounded-lg bg-[#152033] border border-[#2C436B] px-3 py-2 text-[11.5px] text-[#B7D0FF] flex items-start gap-2"
+                >
+                  <Server className="w-4 h-4 text-[#6EA5FF] shrink-0 mt-0.5" />
+                  <span>
+                    当前正在浏览 NAS 远端库；下方配置保存在本机桌面客户端，可用于测速、导入新连接码或修改连接地址。
+                  </span>
+                </div>
+              )}
               <p className="text-[11.5px] text-[#8E99AD] leading-relaxed">
                 推荐工作流：本地工作目录高速编辑，历史版本通过 BLAKE3 增量去重同步至 NAS（未改动贴图与模型块零重复上传）。留空则保持纯本地模式。
               </p>
+
+              {/* 1-Click Remote Connect Code Import */}
+              <div className="rounded-lg bg-[#131926] border border-[#25324B] p-2.5 space-y-2">
+                <div className="text-[11.5px] font-medium text-[#C5D6F5] flex items-center gap-1.5">
+                  <Link2 className="w-3.5 h-3.5 text-[#5E9BFF]" />
+                  <span>导入连接码（支持 mmdvault://connect、JSON 或 URL）</span>
+                </div>
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={importInput}
+                    onChange={(e) => {
+                      setImportInput(e.target.value);
+                      if (importFeedback) setImportFeedback(null);
+                    }}
+                    placeholder="粘贴 mmdvault://connect?v=1&data=... 或 https://..."
+                    data-testid="settings-import-connect-input"
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#0D1119] border border-[#283349] font-mono-num text-[11.5px] text-white placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="settings-import-connect-btn"
+                    onClick={handleImportConnectCode}
+                    disabled={!importInput.trim()}
+                    className="h-8 px-3 rounded-lg bg-[#24395C] hover:bg-[#2E4873] disabled:opacity-45 text-[11.5px] font-medium text-[#CBE0FF] shrink-0 cursor-pointer"
+                  >
+                    导入连接码
+                  </button>
+                </div>
+                {importFeedback && (
+                  <div
+                    data-testid="settings-import-feedback"
+                    className={`text-[11px] ${
+                      importFeedback.kind === 'success' ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    {importFeedback.message}
+                  </div>
+                )}
+              </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
@@ -356,7 +608,7 @@ export function SettingsModal({
                   <input
                     type="text"
                     value={form.remoteVaultUrl ?? ''}
-                    disabled={offlineMode || !settingsLoaded || loadingSettings}
+                    disabled={(offlineMode && !allowRemoteSaveWhenNasMode) || (!settingsLoaded && !allowRemoteSaveWhenNasMode) || loadingSettings}
                     onChange={(e) => setForm({ ...form, remoteVaultUrl: e.target.value })}
                     placeholder="http://192.168.1.100:17420"
                     className="w-full h-9 px-3 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white disabled:opacity-50 placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
@@ -371,7 +623,7 @@ export function SettingsModal({
                     <input
                       type={showToken ? 'text' : 'password'}
                       value={form.remoteApiToken ?? ''}
-                      disabled={offlineMode || !settingsLoaded || loadingSettings}
+                      disabled={(offlineMode && !allowRemoteSaveWhenNasMode) || (!settingsLoaded && !allowRemoteSaveWhenNasMode) || loadingSettings}
                       onChange={(e) => setForm({ ...form, remoteApiToken: e.target.value })}
                       placeholder="对应 NAS 的 MODEL_VAULT_API_TOKEN"
                       className="w-full h-9 pl-3 pr-9 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[12px] text-white disabled:opacity-50 placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
@@ -387,6 +639,89 @@ export function SettingsModal({
                   </div>
                 </div>
               </div>
+
+              {/* Optional Collapsible Cloudflare Access Service Token */}
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setCfExpanded((v) => !v)}
+                  data-testid="settings-cf-access-toggle"
+                  className="text-[11.5px] text-[#9EB7E5] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {cfExpanded ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    Cloudflare Access Service Token（可选）
+                    {hasCfAccess && <span className="ml-1.5 text-emerald-300">已配置</span>}
+                  </span>
+                </button>
+                {cfExpanded && (
+                  <div className="space-y-2 pl-2.5 border-l border-[#2D3E5E]">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[#9AA9C4]">
+                          CF-Access-Client-Id
+                        </span>
+                        <input
+                          type="text"
+                          value={cfClientId}
+                          onChange={(e) =>
+                            setForm((prev) => ({
+                              ...prev,
+                              extra: { ...(prev.extra ?? {}), cfAccessClientId: e.target.value },
+                            }))
+                          }
+                          placeholder="xxxxx.access"
+                          data-testid="settings-cf-id-input"
+                          className="w-full h-8.5 px-2.5 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[11.5px] text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[#9AA9C4]">
+                          CF-Access-Client-Secret
+                        </span>
+                        <input
+                          type="password"
+                          value={cfClientSecret}
+                          onChange={(e) =>
+                            setForm((prev) => ({
+                              ...prev,
+                              extra: { ...(prev.extra ?? {}), cfAccessClientSecret: e.target.value },
+                            }))
+                          }
+                          placeholder="Service Token Secret"
+                          data-testid="settings-cf-secret-input"
+                          className="w-full h-8.5 px-2.5 rounded-lg bg-[#141923] border border-[#2A3346] font-mono-num text-[11.5px] text-white"
+                        />
+                      </label>
+                    </div>
+                    <div className="text-[11px] text-amber-200/85 flex items-start gap-1.5 leading-snug">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                      <span>
+                        使用 Cloudflare Access 时，建议优先开启「Edge 镜像缓存模式」（Rust 后端会携带 Service Token 拉取缩略图与对象块，离线及 WebView 预览均可无缝工作）。
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {onSaveRemoteDirect && allowRemoteSaveWhenNasMode && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={savingRemoteDirect}
+                    onClick={() => void handleSaveRemoteDirectClick()}
+                    data-testid="settings-save-remote-direct-btn"
+                    className="h-7.5 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-[11.5px] font-medium text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {savingRemoteDirect && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>仅保存远端 NAS 连接配置到本机</span>
+                  </button>
+                </div>
+              )}
 
               <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-[#141923] border border-[#242C3D] cursor-pointer">
                 <div>
@@ -441,6 +776,15 @@ export function SettingsModal({
                     )}
                   </div>
                 </div>
+              )}
+
+              {speedtestResult && (
+                <NasSpeedtestResultCard
+                  result={speedtestResult}
+                  currentUploadMode={preferredUploadMode}
+                  applyButtonLabel="应用推荐同步模式"
+                  onApplyRecommended={(mode) => void handleApplyUploadMode(mode)}
+                />
               )}
             </>
           )}
