@@ -238,6 +238,44 @@ fn resolve_mirror_auth_headers(
     }
 }
 
+/// Resolves the effective remote NAS base URL, unified auth headers (including
+/// `remote_api_token`, mirror token, `CF-Access-*`, and desktop `mv_session` cookie),
+/// and local node label for tool/plugin bundle synchronization.
+pub(crate) fn resolve_remote_tool_endpoint(
+    state: &AppState,
+) -> (String, RemoteAuthHeaders, String) {
+    let settings = state.get_settings().ok();
+    let (cfg, prefs) = match state.lock_engine() {
+        Ok(engine) => {
+            let cfg = engine.get_edge_mirror_config().unwrap_or_default();
+            let prefs = load_mirror_prefs(&engine);
+            (cfg, prefs)
+        }
+        Err(_) => (EdgeMirrorConfig::default(), EdgeMirrorPrefs::default()),
+    };
+    let effective_url = resolve_effective_mirror_remote_url(&cfg, settings.as_ref());
+    let auth = resolve_mirror_auth_headers(
+        state,
+        &cfg,
+        &prefs,
+        settings.as_ref(),
+        &effective_url,
+    );
+    let node_label = if !cfg.node_name.trim().is_empty() {
+        cfg.node_name.trim().to_string()
+    } else if !cfg.node_id.trim().is_empty() {
+        cfg.node_id.trim().to_string()
+    } else {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "desktop".to_string())
+    };
+    (effective_url, auth, node_label)
+}
+
 fn normalize_remote_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
@@ -3842,6 +3880,10 @@ async fn evict_mirror_cache_inner(
             .db()
             .list_all_skill_protected_blob_hashes()
             .unwrap_or_default();
+        let protected_tool_blobs = engine
+            .db()
+            .list_tool_bundle_referenced_hashes()
+            .unwrap_or_default();
         let (_, protected_pending_blobs, protected_pending_chunks) = engine
             .db()
             .list_pending_commit_protected_hashes()
@@ -3858,7 +3900,10 @@ async fn evict_mirror_cache_inner(
                 break;
             }
             let hash = entry.blake3_hash.to_ascii_lowercase();
-            if protected_skill_blobs.contains(&hash) || protected_pending_blobs.contains(&hash) {
+            if protected_skill_blobs.contains(&hash)
+                || protected_tool_blobs.contains(&hash)
+                || protected_pending_blobs.contains(&hash)
+            {
                 continue;
             }
             let refs = commits_by_blob.get(&hash).cloned().unwrap_or_default();
@@ -3920,6 +3965,7 @@ async fn evict_mirror_cache_inner(
                 for c in chunk_refs {
                     let ch = c.chunk_hash.to_ascii_lowercase();
                     if protected_skill_blobs.contains(&ch)
+                        || protected_tool_blobs.contains(&ch)
                         || protected_pending_chunks.contains(&ch)
                     {
                         continue;

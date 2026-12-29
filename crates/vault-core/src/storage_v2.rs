@@ -599,6 +599,9 @@ pub fn sweep_unreferenced_storage_with_options(
         protected_files.extend(skill_hashes);
     }
 
+    // 3b2. Tool & Plugin Bundle revision files
+    protected_files.extend(db.list_tool_bundle_referenced_hashes()?);
+
     // 3c. Pending placeholder / uploading commits and any already-uploaded blobs/chunks
     let mut pending_protected_chunks: HashSet<String> = HashSet::new();
     if let Ok((_, pending_blobs, pending_chunks)) = db.list_pending_commit_protected_hashes() {
@@ -925,6 +928,7 @@ pub fn delete_history_versions_with_pins(
     if let Ok(skill_hashes) = db.list_all_skill_protected_blob_hashes() {
         direct_protected_files.extend(skill_hashes);
     }
+    direct_protected_files.extend(db.list_tool_bundle_referenced_hashes()?);
     if let Ok((_, pending_blobs, _)) = db.list_pending_commit_protected_hashes() {
         direct_protected_files.extend(pending_blobs);
     }
@@ -1385,6 +1389,13 @@ pub fn root_tracing_gc_with_options(
     if !skill_blob_roots.is_empty() {
         retained_reasons.push(format!("技能库附件保护: {} 项", skill_blob_roots.len()));
         direct_file_roots.extend(skill_blob_roots);
+    }
+
+    // Root 7b: Tool & Plugin Bundle revision files
+    let tool_blob_roots = db.list_tool_bundle_referenced_hashes()?;
+    if !tool_blob_roots.is_empty() {
+        retained_reasons.push(format!("工具与插件包保护: {} 项", tool_blob_roots.len()));
+        direct_file_roots.extend(tool_blob_roots);
     }
 
     // Root 8: Pending placeholder / uploading commits + any existing blobs/chunks referenced in pending_commit_files

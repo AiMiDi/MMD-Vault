@@ -25,6 +25,7 @@ pub mod v2_references;
 pub mod v2_releases;
 pub mod v2_skills;
 pub mod v2_streaming;
+pub mod v2_tools;
 pub mod v2_workspace_service;
 
 #[cfg(feature = "desktop")]
@@ -215,6 +216,13 @@ pub fn run_tauri_desktop(
             tauri_commands::trigger_mirror_sync_v2,
             tauri_commands::hydrate_mirror_commit_v2,
             tauri_commands::evict_mirror_cache_v2,
+            tauri_commands::list_local_tool_bundles_v2,
+            tauri_commands::get_local_tool_bundle_v2,
+            tauri_commands::delete_local_tool_bundle_v2,
+            tauri_commands::discover_local_tool_sources_v2,
+            tauri_commands::pack_and_upload_tool_bundle_v2,
+            tauri_commands::preview_tool_bundle_align_v2,
+            tauri_commands::apply_tool_bundle_align_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -8837,7 +8845,7 @@ mod tests {
             }
         };
 
-        // 4. tools/list returns all 20 frozen tools
+        // 4. tools/list returns all 22 frozen tools (20 core + 2 read-only tool bundle tools)
         let (st, tools_list) = mcp_call(json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -8847,7 +8855,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let tools = tools_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 20, "expected exactly 20 MCP tools, got {}", tools.len());
+        assert_eq!(tools.len(), 22, "expected exactly 22 MCP tools, got {}", tools.len());
 
         // Seed a skill via tools/call skills_upsert so resources/prompts/skills_* have data
         let (st, upsert_res) = mcp_call(json!({
@@ -11367,5 +11375,811 @@ mod tests {
             mcfg["pinnedTargets"],
             json!([{ "kind": "asset", "assetId": "asset-b" }])
         );
+    }
+
+    #[tokio::test]
+    async fn tool_bundles_http_crud_streaming_errors_and_mcp() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("vault");
+        let ws = tmp.path().join("models");
+        fs::create_dir_all(&ws).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&root), Some(&ws), None, "docker").unwrap(),
+        );
+        let app = http_server::build_router(Arc::clone(&state), None);
+
+        // Seed two blobs directly into CAS + SQLite
+        let payload_a = b"pmx-plugin-dll-v1".to_vec();
+        let payload_b = b"pmx-config-xml-v1".to_vec();
+        let (hash_a, hash_b) = {
+            let cas = state.cas_snapshot().unwrap();
+            let info_a = cas.put_bytes(&payload_a, Some("a.dll")).unwrap();
+            let info_b = cas.put_bytes(&payload_b, Some("b.xml")).unwrap();
+            let eng = state.lock_engine().unwrap();
+            eng.db()
+                .ensure_blob_present(
+                    &info_a.blake3_hash,
+                    info_a.raw_size,
+                    info_a.stored_size,
+                    info_a.compression,
+                )
+                .unwrap();
+            eng.db()
+                .ensure_blob_present(
+                    &info_b.blake3_hash,
+                    info_b.raw_size,
+                    info_b.stored_size,
+                    info_b.compression,
+                )
+                .unwrap();
+            (info_a.blake3_hash, info_b.blake3_hash)
+        };
+
+        // Missing blob -> 422 UNPROCESSABLE_ENTITY
+        let missing_hash = "0".repeat(64);
+        let (st, err_missing) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/tools/pe-plugins",
+            Some(json!({
+                "name": "PE Plugins",
+                "kind": "pmxeditor_plugins",
+                "targetApp": "PmxEditor",
+                "files": [{
+                    "relPath": "_plugin/missing.dll",
+                    "blake3Hash": missing_hash,
+                    "rawSize": 4,
+                    "isExecutable": false
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err_missing}");
+
+        // Slug mismatch -> 400 BAD_REQUEST
+        let (st, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/tools/pe-plugins",
+            Some(json!({
+                "slug": "other-slug",
+                "name": "PE Plugins",
+                "kind": "pmxeditor_plugins",
+                "targetApp": "PmxEditor",
+                "files": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // PUT r1 (slug omitted in body -> populated from URL path)
+        let (st, r1) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/tools/pe-plugins",
+            Some(json!({
+                "name": "PE Plugins",
+                "kind": "pmxeditor_plugins",
+                "targetApp": "PmxEditor",
+                "targetVersion": "0.2.7.3",
+                "changelog": "initial pack",
+                "files": [
+                    { "relPath": "_plugin/a.dll", "blake3Hash": hash_a, "rawSize": payload_a.len(), "isExecutable": false },
+                    { "relPath": "pe.xml", "blake3Hash": hash_b, "rawSize": payload_b.len(), "isExecutable": false }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r1}");
+        assert_eq!(r1["bundle"]["slug"], "pe-plugins");
+        assert_eq!(r1["bundle"]["currentRevisionNo"], 1);
+        assert_eq!(r1["files"].as_array().unwrap().len(), 2);
+
+        // Optimistic lock conflict -> 409 CONFLICT
+        let (st, conflict) = json_request(
+            &app,
+            "PUT",
+            "/api/v2/tools/pe-plugins",
+            Some(json!({
+                "name": "PE Plugins",
+                "kind": "pmxeditor_plugins",
+                "targetApp": "PmxEditor",
+                "expectedRevisionNo": 99,
+                "files": [
+                    { "relPath": "_plugin/a.dll", "blake3Hash": hash_a, "rawSize": payload_a.len(), "isExecutable": false }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+
+        // GET list & detail
+        let (st, list) = json_request(&app, "GET", "/api/v2/tools?kind=pmxeditor_plugins", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["bundles"][0]["slug"], "pe-plugins");
+
+        let (st, detail) = json_request(&app, "GET", "/api/v2/tools/pe-plugins?revisionNo=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["bundle"]["currentRevisionNo"], 1);
+
+        // GET raw file stream (pinned revision -> private immutable cache) + verify bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/tools/pe-plugins/files/_plugin/a.dll?revisionNo=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=31536000, immutable")
+        );
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body_bytes[..], payload_a.as_slice());
+
+        // GET raw file stream (mutable latest revision -> private, no-cache)
+        let resp_latest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/tools/pe-plugins/files/_plugin/a.dll")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_latest.status(), StatusCode::OK);
+        assert_eq!(
+            resp_latest
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+
+        // MCP read-only tools: list_tool_bundles & get_tool_bundle
+        let (st, mcp_list) = json_request(
+            &app,
+            "POST",
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_tool_bundles", "arguments": { "kind": "pmxeditor_plugins" } }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{mcp_list}");
+        assert_ne!(mcp_list["result"]["isError"], true, "{mcp_list}");
+        assert_eq!(mcp_list["result"]["structuredContent"]["total"], 1);
+
+        let (st, mcp_get) = json_request(
+            &app,
+            "POST",
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_tool_bundle", "arguments": { "slug": "pe-plugins", "revisionNo": 1 } }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{mcp_get}");
+        assert_ne!(mcp_get["result"]["isError"], true, "{mcp_get}");
+        assert_eq!(
+            mcp_get["result"]["structuredContent"]["bundle"]["slug"],
+            "pe-plugins"
+        );
+
+        // MCP get_tool_bundle rejects invalid revisionNo (0 or non-integer) with -32602
+        for bad_rev in [json!(0), json!("latest"), json!(-1)] {
+            let (st, mcp_bad) = json_request(
+                &app,
+                "POST",
+                "/mcp",
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": { "name": "get_tool_bundle", "arguments": { "slug": "pe-plugins", "revisionNo": bad_rev } }
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{mcp_bad}");
+            assert_eq!(mcp_bad["error"]["code"], -32602, "{mcp_bad}");
+        }
+
+        // Local routes blocked on Docker runtime -> 403
+        for path in [
+            "/api/v2/tools/local/discover",
+            "/api/v2/tools/local/pack-and-upload",
+            "/api/v2/tools/local/preview-align",
+            "/api/v2/tools/local/apply-align",
+        ] {
+            let (st, body) = json_request(
+                &app,
+                "POST",
+                path,
+                Some(json!({
+                    "slug": "pe-plugins",
+                    "name": "PE",
+                    "kind": "pmxeditor_plugins",
+                    "targetApp": "PmxEditor",
+                    "sourceDir": tmp.path().to_string_lossy(),
+                    "targetDir": tmp.path().to_string_lossy()
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 on {path}, got {body}");
+        }
+
+        // DELETE -> 200 ok, then 404 on repeat
+        let (st, del) = json_request(&app, "DELETE", "/api/v2/tools/pe-plugins", None).await;
+        assert_eq!(st, StatusCode::OK, "{del}");
+        assert_eq!(del["ok"], true);
+        assert_eq!(del["slug"], "pe-plugins");
+        let (st, _) = json_request(&app, "DELETE", "/api/v2/tools/pe-plugins", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn tool_bundles_local_discovery_sorts_versions_and_counts_plugins() {
+        let tmp = TempDir::new().unwrap();
+        let pe_root = tmp.path().join("PmxEditor");
+        fs::create_dir_all(pe_root.join("_plugin").join("User")).unwrap();
+        fs::create_dir_all(pe_root.join("_data")).unwrap();
+        fs::create_dir_all(pe_root.join("PmxAgent")).unwrap();
+        fs::create_dir_all(pe_root.join("Backup")).unwrap();
+        fs::write(pe_root.join("PmxEditor_x64.exe"), b"exe").unwrap();
+        fs::write(pe_root.join("PmxEditor.config"), b"cfg").unwrap();
+        fs::write(pe_root.join("_plugin").join("User").join("A.dll"), b"dll").unwrap();
+        fs::write(pe_root.join("_plugin").join("User").join("B.cs"), b"cs").unwrap();
+        fs::write(pe_root.join("_data").join("preset.txt"), b"txt").unwrap();
+        fs::write(pe_root.join("PmxAgent").join("agent.py"), b"py").unwrap();
+        fs::write(pe_root.join("Backup").join("old.pmx"), b"skip").unwrap();
+        fs::write(pe_root.join("debug.log"), b"skip").unwrap();
+
+        let blender_root = tmp.path().join("Blender");
+        for ver in ["3.6", "5.3", "4.2"] {
+            let vdir = blender_root.join(ver);
+            fs::create_dir_all(vdir.join("scripts").join("addons").join("__pycache__")).unwrap();
+            fs::create_dir_all(vdir.join("extensions").join("user_default").join(".blender_ext")).unwrap();
+            fs::create_dir_all(vdir.join("config")).unwrap();
+            fs::write(vdir.join("scripts").join("addons").join("my_addon.py"), b"pass").unwrap();
+            fs::write(vdir.join("scripts").join("addons").join("junk.pyc"), b"pyc").unwrap();
+            fs::create_dir_all(vdir.join("extensions").join("user_default").join("blender_mmd_tool")).unwrap();
+            if ver == "5.3" {
+                fs::write(vdir.join("config").join("userpref.blend"), b"pref").unwrap();
+            }
+        }
+        fs::create_dir_all(blender_root.join("not-a-version")).unwrap();
+
+        let res = v2_tools::discover_local_tool_sources_from(
+            Some(pe_root.join("PmxEditor_x64.exe").to_string_lossy().as_ref()),
+            Some(&blender_root),
+        );
+        assert!(res.pmx_editor.detected);
+        assert!(res.pmx_editor.has_plugin_dir);
+        assert!(res.pmx_editor.has_data_dir);
+        assert!(res.pmx_editor.has_pmx_agent);
+        assert_eq!(res.pmx_editor.plugin_count, 2);
+        // full: exe + config + A.dll + B.cs + preset.txt + agent.py = 6 (Backup & debug.log skipped)
+        assert_eq!(res.pmx_editor.estimated_full_files, 6);
+        // plugins: config + A.dll + B.cs + preset.txt + agent.py = 5
+        assert_eq!(res.pmx_editor.estimated_plugin_files, 5);
+
+        let versions: Vec<&str> = res
+            .blender_versions
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["5.3", "4.2", "3.6"]);
+        let v53 = &res.blender_versions[0];
+        assert_eq!(v53.addon_items.len(), 1);
+        assert_eq!(v53.addon_items[0].rel_path, "scripts/addons/my_addon.py");
+        assert_eq!(v53.addon_items[0].kind, "addon");
+        assert_eq!(v53.extension_items.len(), 1);
+        assert_eq!(
+            v53.extension_items[0].rel_path,
+            "extensions/user_default/blender_mmd_tool"
+        );
+        assert_eq!(v53.extension_items[0].kind, "extension");
+        assert!(v53.has_userpref);
+        assert!(!v53.has_startup);
+    }
+
+    #[tokio::test]
+    async fn tool_bundles_pack_incremental_nas_push_align_backup_and_offline_fallback() {
+        let tmp = TempDir::new().unwrap();
+
+        // Start mock NAS server
+        let nas_vault = tmp.path().join("nas_vault");
+        let nas_ws = tmp.path().join("nas_ws");
+        fs::create_dir_all(&nas_ws).unwrap();
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(Some(&nas_vault), Some(&nas_ws), Some("tok-tools".to_string()), "docker")
+                .unwrap(),
+        );
+        let nas_app = http_server::build_router(Arc::clone(&nas_state), None);
+        let nas_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_addr = nas_listener.local_addr().unwrap();
+        let nas_url = format!("http://{nas_addr}");
+        let nas_task = tokio::spawn(async move {
+            let _ = axum::serve(nas_listener, nas_app).await;
+        });
+
+        // Client desktop node A pointing to mock NAS
+        let client_vault = tmp.path().join("client_vault");
+        let client_ws = tmp.path().join("client_ws");
+        fs::create_dir_all(&client_ws).unwrap();
+        let client_state = Arc::new(
+            AppState::initialize_with_options(Some(&client_vault), Some(&client_ws), None, "desktop")
+                .unwrap(),
+        );
+        let mut s = client_state.get_settings().unwrap();
+        s.remote_vault_url = nas_url.clone();
+        s.remote_api_token = "tok-tools".to_string();
+        client_state.update_settings(s).unwrap();
+
+        // Prepare synthetic Blender 5.3 source directory
+        let blender_src = tmp.path().join("blender_src");
+        fs::create_dir_all(blender_src.join("scripts").join("addons").join("keep_addon")).unwrap();
+        fs::create_dir_all(blender_src.join("scripts").join("addons").join("skip_addon")).unwrap();
+        fs::create_dir_all(blender_src.join("extensions").join("user_default").join("ext_a")).unwrap();
+        fs::create_dir_all(blender_src.join("config")).unwrap();
+        fs::write(
+            blender_src.join("scripts").join("addons").join("keep_addon").join("__init__.py"),
+            b"print('keep v1')",
+        )
+        .unwrap();
+        fs::write(
+            blender_src.join("scripts").join("addons").join("keep_addon").join("temp.log"),
+            b"ignore me",
+        )
+        .unwrap();
+        fs::write(
+            blender_src.join("scripts").join("addons").join("skip_addon").join("__init__.py"),
+            b"print('skip')",
+        )
+        .unwrap();
+        fs::write(
+            blender_src.join("extensions").join("user_default").join("ext_a").join("mod.py"),
+            b"EXT = 1",
+        )
+        .unwrap();
+        fs::write(
+            blender_src.join("config").join("userpref.blend"),
+            b"USERPREF_BIN",
+        )
+        .unwrap();
+
+        // Pack & upload v1 (selective items, no config)
+        let r1 = v2_tools::pack_and_upload_tool_bundle(
+            Arc::clone(&client_state),
+            v2_tools::PackUploadToolRequest {
+                slug: "blender-5-3-addons".to_string(),
+                name: "Blender 5.3 插件".to_string(),
+                kind: "blender_addons".to_string(),
+                target_app: "Blender".to_string(),
+                target_version: Some("5.3".to_string()),
+                description: None,
+                changelog: Some("r1".to_string()),
+                source_dir: blender_src.to_string_lossy().to_string(),
+                selected_items: Some(vec![
+                    "scripts/addons/keep_addon".to_string(),
+                    "extensions/user_default/ext_a".to_string(),
+                ]),
+                include_blender_config: Some(false),
+                push_to_nas: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r1.ok);
+        assert!(r1.remote_synced, "err={:?}", r1.remote_error);
+        assert_eq!(r1.local_bundle.bundle.current_revision_no, 1);
+        assert_eq!(r1.local_bundle.bundle.file_count, 2);
+        assert_eq!(r1.uploaded_blobs, 2);
+        assert_eq!(r1.skipped_blobs, 0);
+
+        // Traversal attempt in selectedItems must be rejected
+        let bad_sel = v2_tools::pack_and_upload_tool_bundle(
+            Arc::clone(&client_state),
+            v2_tools::PackUploadToolRequest {
+                slug: "blender-5-3-addons".to_string(),
+                name: "Bad".to_string(),
+                kind: "blender_addons".to_string(),
+                target_app: "Blender".to_string(),
+                target_version: None,
+                description: None,
+                changelog: None,
+                source_dir: blender_src.to_string_lossy().to_string(),
+                selected_items: Some(vec!["../escape".to_string()]),
+                include_blender_config: Some(false),
+                push_to_nas: Some(false),
+            },
+        )
+        .await;
+        assert!(bad_sel.is_err());
+
+        // Modify only keep_addon and upload v2 -> ext_a blob must be SKIPPED!
+        fs::write(
+            blender_src.join("scripts").join("addons").join("keep_addon").join("__init__.py"),
+            b"print('keep v2 changed')",
+        )
+        .unwrap();
+        let r2 = v2_tools::pack_and_upload_tool_bundle(
+            Arc::clone(&client_state),
+            v2_tools::PackUploadToolRequest {
+                slug: "blender-5-3-addons".to_string(),
+                name: "Blender 5.3 插件".to_string(),
+                kind: "blender_addons".to_string(),
+                target_app: "Blender".to_string(),
+                target_version: Some("5.3".to_string()),
+                description: None,
+                changelog: Some("r2".to_string()),
+                source_dir: blender_src.to_string_lossy().to_string(),
+                selected_items: Some(vec![
+                    "scripts/addons/keep_addon".to_string(),
+                    "extensions/user_default/ext_a".to_string(),
+                ]),
+                include_blender_config: Some(false),
+                push_to_nas: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r2.remote_synced, "err={:?}", r2.remote_error);
+        assert_eq!(r2.local_bundle.bundle.current_revision_no, 2);
+        assert_eq!(r2.uploaded_blobs, 1, "only changed blob should upload");
+        assert_eq!(r2.skipped_blobs, 1, "unchanged blob must be skipped");
+
+        // Fresh desktop node B (empty local vault) aligns from NAS onto target_dir
+        let node_b_vault = tmp.path().join("node_b_vault");
+        let node_b_ws = tmp.path().join("node_b_ws");
+        fs::create_dir_all(&node_b_ws).unwrap();
+        let node_b_state = Arc::new(
+            AppState::initialize_with_options(Some(&node_b_vault), Some(&node_b_ws), None, "desktop")
+                .unwrap(),
+        );
+        let mut sb = node_b_state.get_settings().unwrap();
+        sb.remote_vault_url = nas_url.clone();
+        sb.remote_api_token = "tok-tools".to_string();
+        sb.pmx_editor_path = String::new();
+        node_b_state.update_settings(sb).unwrap();
+
+        let target_dir = tmp.path().join("blender_target");
+        fs::create_dir_all(target_dir.join("scripts").join("addons").join("keep_addon")).unwrap();
+        fs::create_dir_all(target_dir.join("scripts").join("addons").join("extra_local")).unwrap();
+        fs::create_dir_all(target_dir.join("config")).unwrap();
+        fs::write(
+            target_dir.join("scripts").join("addons").join("keep_addon").join("__init__.py"),
+            b"OLD_LOCAL_VERSION",
+        )
+        .unwrap();
+        fs::write(
+            target_dir.join("scripts").join("addons").join("extra_local").join("mine.py"),
+            b"LOCAL_ONLY",
+        )
+        .unwrap();
+        fs::write(
+            target_dir.join("config").join("unrelated.txt"),
+            b"MUST_NOT_BE_FLAGGED",
+        )
+        .unwrap();
+
+        let preview = v2_tools::preview_tool_bundle_align(
+            Arc::clone(&node_b_state),
+            v2_tools::ToolAlignRequest {
+                slug: "blender-5-3-addons".to_string(),
+                revision_no: None,
+                target_dir: target_dir.to_string_lossy().to_string(),
+                source: Some("auto".to_string()),
+                exact_mirror: Some(false),
+                backup_before_overwrite: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.source_used, "nas");
+        assert_eq!(preview.revision_no, 2);
+        assert_eq!(preview.to_add_count, 1);
+        assert_eq!(preview.to_update_count, 1);
+        assert_eq!(preview.unchanged_count, 0);
+        assert_eq!(preview.local_only_count, 1);
+        assert_eq!(
+            preview.sample_local_only,
+            vec!["scripts/addons/extra_local/mine.py".to_string()]
+        );
+
+        let applied = v2_tools::apply_tool_bundle_align(
+            Arc::clone(&node_b_state),
+            v2_tools::ToolAlignRequest {
+                slug: "blender-5-3-addons".to_string(),
+                revision_no: None,
+                target_dir: target_dir.to_string_lossy().to_string(),
+                source: Some("nas".to_string()),
+                exact_mirror: Some(true),
+                backup_before_overwrite: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied.ok);
+        assert_eq!(applied.added_files, 1);
+        assert_eq!(applied.updated_files, 1);
+        assert_eq!(applied.removed_files, 1);
+        assert_eq!(applied.downloaded_blobs, 2);
+        let backup_dir = std::path::PathBuf::from(applied.backup_dir.expect("backup dir expected"));
+        assert_eq!(
+            fs::read(
+                backup_dir
+                    .join("scripts")
+                    .join("addons")
+                    .join("keep_addon")
+                    .join("__init__.py")
+            )
+            .unwrap(),
+            b"OLD_LOCAL_VERSION"
+        );
+        assert_eq!(
+            fs::read(
+                target_dir
+                    .join("scripts")
+                    .join("addons")
+                    .join("keep_addon")
+                    .join("__init__.py")
+            )
+            .unwrap(),
+            b"print('keep v2 changed')"
+        );
+        assert!(!target_dir.join("scripts").join("addons").join("extra_local").join("mine.py").exists());
+        assert!(target_dir.join("config").join("unrelated.txt").exists());
+
+        // Test pmxeditor_full auto-configures settings.pmx_editor_path when empty
+        let pe_src = tmp.path().join("pe_full_src");
+        fs::create_dir_all(&pe_src).unwrap();
+        fs::write(pe_src.join("PmxEditor_x64.exe"), b"PE_EXE_BYTES").unwrap();
+        let pe_pack = v2_tools::pack_and_upload_tool_bundle(
+            Arc::clone(&node_b_state),
+            v2_tools::PackUploadToolRequest {
+                slug: "pmxeditor-full".to_string(),
+                name: "PE Full".to_string(),
+                kind: "pmxeditor_full".to_string(),
+                target_app: "PmxEditor".to_string(),
+                target_version: None,
+                description: None,
+                changelog: None,
+                source_dir: pe_src.to_string_lossy().to_string(),
+                selected_items: None,
+                include_blender_config: None,
+                push_to_nas: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pe_pack.ok);
+        let pe_dest = tmp.path().join("pe_full_dest");
+        let pe_align = v2_tools::apply_tool_bundle_align(
+            Arc::clone(&node_b_state),
+            v2_tools::ToolAlignRequest {
+                slug: "pmxeditor-full".to_string(),
+                revision_no: None,
+                target_dir: pe_dest.to_string_lossy().to_string(),
+                source: Some("local".to_string()),
+                exact_mirror: Some(false),
+                backup_before_overwrite: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let expected_exe = pe_dest.join("PmxEditor_x64.exe").to_string_lossy().to_string();
+        assert_eq!(pe_align.auto_configured_exe_path.as_deref(), Some(expected_exe.as_str()));
+        assert_eq!(node_b_state.get_settings().unwrap().pmx_editor_path, expected_exe);
+
+        // Shut down mock NAS to verify offline fallback keeps local bundle intact
+        nas_task.abort();
+        let offline = v2_tools::pack_and_upload_tool_bundle(
+            Arc::clone(&client_state),
+            v2_tools::PackUploadToolRequest {
+                slug: "custom-offline-tool".to_string(),
+                name: "Offline Tool".to_string(),
+                kind: "custom_tool".to_string(),
+                target_app: "Custom".to_string(),
+                target_version: None,
+                description: None,
+                changelog: None,
+                source_dir: pe_src.to_string_lossy().to_string(),
+                selected_items: None,
+                include_blender_config: None,
+                push_to_nas: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(offline.ok);
+        assert!(!offline.remote_synced);
+        assert!(offline.remote_error.is_some());
+        assert_eq!(offline.local_bundle.bundle.current_revision_no, 1);
+    }
+
+    #[tokio::test]
+    async fn tool_bundles_dangerous_roots_and_tampered_remote_blob_fail_closed() {
+        for bad in [
+            r"C:\Windows\.",
+            r"C://Windows",
+            r"\\?\C:\Windows",
+            r"C:\Windows\System32",
+            r"/etc/.",
+            r"//etc",
+            r"/etc/systemd",
+            r"C:\",
+            r"/",
+            r"\\?\C:\safe",
+            r"\\server\share\dir",
+            r"C:\Users",
+            r"/home",
+            r"/tmp",
+            r"/var",
+        ] {
+            assert!(
+                v2_tools::normalize_and_check_safe_dir_str(bad, "targetDir").is_err(),
+                "expected dangerous path to be rejected: {bad}"
+            );
+        }
+        for ok_path in [
+            r"C:\Users\alice\AppData\Roaming\Blender Foundation\Blender\5.3",
+            r"C:\Program Files\PmxEditor",
+            r"/home/alice/.config/blender/5.3",
+            r"/tmp/mv-tools-ok",
+            r"/var/lib/mv-tools-ok",
+        ] {
+            assert!(
+                v2_tools::normalize_and_check_safe_dir_str(ok_path, "targetDir").is_ok(),
+                "expected valid path to be allowed: {ok_path}"
+            );
+        }
+
+        // Mock malicious NAS serving (a) wrong BLAKE3 same-size bytes and (b) oversized stream
+        let expected_content = b"LEGIT-PAYLOAD-1234";
+        let expected_hash = vault_core::CasStore::hash_bytes(expected_content);
+        let expected_len = expected_content.len() as u64;
+        let expected_hash_a = expected_hash.clone();
+        let bad_blob_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mode_clone = Arc::clone(&bad_blob_mode);
+
+        let fake_nas = axum::Router::new()
+            .route(
+                "/api/v2/tools/:slug",
+                axum::routing::get(move || {
+                    let h = expected_hash_a.clone();
+                    async move {
+                        axum::Json(json!({
+                            "bundle": {
+                                "slug": "tampered-tool",
+                                "name": "Tampered",
+                                "kind": "custom_tool",
+                                "targetApp": "Custom",
+                                "targetVersion": "",
+                                "description": "",
+                                "currentRevisionId": "r1",
+                                "currentRevisionNo": 1,
+                                "contentHash": "a".repeat(64),
+                                "fileCount": 1,
+                                "totalBytes": expected_len,
+                                "sourceNode": "evil-nas",
+                                "defaultInstallSubdir": "",
+                                "metadata": {},
+                                "createdAt": "2026-01-01T00:00:00Z",
+                                "updatedAt": "2026-01-01T00:00:00Z",
+                                "deletedAt": null
+                            },
+                            "files": [{
+                                "relPath": "tool.bin",
+                                "blake3Hash": h,
+                                "rawSize": expected_len,
+                                "isExecutable": false
+                            }],
+                            "revisions": [{
+                                "id": "r1",
+                                "bundleSlug": "tampered-tool",
+                                "revisionNo": 1,
+                                "parentRevisionId": null,
+                                "contentHash": "a".repeat(64),
+                                "changelog": "",
+                                "sourceNode": "evil-nas",
+                                "fileCount": 1,
+                                "totalBytes": expected_len,
+                                "createdAt": "2026-01-01T00:00:00Z"
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/blobs/:hash",
+                axum::routing::get(move || {
+                    let oversized = mode_clone.load(std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        if oversized {
+                            // Exceeds expected_len to trigger early abort in chunk loop
+                            vec![b'X'; 4096]
+                        } else {
+                            // Same size as expected_content, wrong BLAKE3
+                            b"EVIL!!PAYLOAD-1234".to_vec()
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, fake_nas).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let ws_dir = tmp.path().join("ws");
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("tool.bin"), b"ORIGINAL-INTACT").unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_dir), Some(&ws_dir), None, "desktop")
+                .unwrap(),
+        );
+        let mut settings = state.get_settings().unwrap();
+        settings.remote_vault_url = format!("http://{addr}");
+        state.update_settings(settings).unwrap();
+
+        // Case 1: wrong BLAKE3 same-size payload
+        let res1 = v2_tools::apply_tool_bundle_align(
+            Arc::clone(&state),
+            v2_tools::ToolAlignRequest {
+                slug: "tampered-tool".to_string(),
+                revision_no: None,
+                target_dir: target_dir.to_string_lossy().to_string(),
+                source: Some("nas".to_string()),
+                exact_mirror: Some(true),
+                backup_before_overwrite: Some(true),
+            },
+        )
+        .await;
+        assert!(res1.is_err(), "wrong BLAKE3 blob must fail closed");
+        assert_eq!(fs::read(target_dir.join("tool.bin")).unwrap(), b"ORIGINAL-INTACT");
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 1, "no backup dir should be created");
+
+        // Case 2: oversized payload aborts early before modifying target
+        bad_blob_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        let res2 = v2_tools::apply_tool_bundle_align(
+            Arc::clone(&state),
+            v2_tools::ToolAlignRequest {
+                slug: "tampered-tool".to_string(),
+                revision_no: None,
+                target_dir: target_dir.to_string_lossy().to_string(),
+                source: Some("nas".to_string()),
+                exact_mirror: Some(true),
+                backup_before_overwrite: Some(true),
+            },
+        )
+        .await;
+        assert!(res2.is_err(), "oversized blob must fail closed");
+        assert_eq!(fs::read(target_dir.join("tool.bin")).unwrap(), b"ORIGINAL-INTACT");
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 1, "no backup dir should be created");
+
+        srv.abort();
     }
 }

@@ -22,6 +22,7 @@ import type {
   EdgeMirrorConfig,
   EdgeMirrorStatus,
   LiveTransferStatus,
+  LocalToolDiscoveryResult,
   McpToolDescriptor,
   MirrorEvictRequest,
   MirrorEvictResult,
@@ -32,6 +33,8 @@ import type {
   NasSpeedtestNetworkTier,
   NasSpeedtestRequest,
   NasSpeedtestResult,
+  PackUploadToolRequest,
+  PackUploadToolResult,
   PinCacheRequest,
   PinCacheResponse,
   PlaceholderCommitSummary,
@@ -47,6 +50,11 @@ import type {
   SkillLessonTier,
   SkillListResponse,
   SkillManifestResponse,
+  ToolAlignApplyResult,
+  ToolAlignPreview,
+  ToolAlignRequest,
+  ToolBundleDetail,
+  ToolBundleSummary,
   UpsertSkillRequest,
 } from '../types/collab';
 
@@ -1054,6 +1062,143 @@ export const collabApi = {
       'POST',
       '/api/v2/mirror/detect-local-env',
       {},
+      {
+        baseUrl: getMirrorApiBaseUrl(),
+        skipRemoteAuth: false,
+      },
+    );
+  },
+
+  // ---------- PE & Blender Tool/Plugin Vault Alignment ----------
+  async listToolBundles(params?: {
+    kind?: string;
+    includeDeleted?: boolean;
+    scopeSource?: 'active' | 'local';
+  }): Promise<{ bundles: ToolBundleSummary[]; total: number }> {
+    if (params?.scopeSource === 'local' && isTauriRuntime()) {
+      const data = await window.__TAURI_INTERNALS__!.invoke<{
+        bundles?: ToolBundleSummary[];
+        total?: number;
+      }>('list_local_tool_bundles_v2', {
+        kind: params?.kind || undefined,
+        includeDeleted: params?.includeDeleted,
+      });
+      const bundles = Array.isArray(data?.bundles) ? data.bundles : [];
+      return { bundles, total: Number(data?.total ?? bundles.length) };
+    }
+    const qs = toQuery({
+      kind: params?.kind || undefined,
+      includeDeleted: params?.includeDeleted ? 'true' : undefined,
+    });
+    const data = await requestJson<{ bundles: ToolBundleSummary[]; total: number }>(
+      'GET',
+      `/api/v2/tools${qs}`,
+    );
+    const bundles = Array.isArray(data?.bundles) ? data.bundles : [];
+    return { bundles, total: Number(data?.total ?? bundles.length) };
+  },
+
+  async getToolBundle(
+    slug: string,
+    revisionNo?: number,
+    scopeSource?: 'active' | 'local',
+  ): Promise<ToolBundleDetail> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ToolBundleDetail>(
+        'get_local_tool_bundle_v2',
+        { slug, revisionNo },
+      );
+    }
+    const qs = toQuery({
+      revisionNo: revisionNo !== undefined ? revisionNo : undefined,
+    });
+    return requestJson<ToolBundleDetail>(
+      'GET',
+      `/api/v2/tools/${encodeURIComponent(slug)}${qs}`,
+    );
+  },
+
+  async deleteToolBundle(
+    slug: string,
+    scopeSource?: 'active' | 'local',
+  ): Promise<{ ok: boolean; slug: string }> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<{ ok: boolean; slug: string }>(
+        'delete_local_tool_bundle_v2',
+        { slug },
+      );
+    }
+    return requestJson<{ ok: boolean; slug: string }>(
+      'DELETE',
+      `/api/v2/tools/${encodeURIComponent(slug)}`,
+    );
+  },
+
+  async discoverLocalToolSources(): Promise<LocalToolDiscoveryResult> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<LocalToolDiscoveryResult>(
+        'discover_local_tool_sources_v2',
+        undefined,
+      );
+    }
+    return requestJson<LocalToolDiscoveryResult>(
+      'POST',
+      '/api/v2/tools/local/discover',
+      {},
+      {
+        baseUrl: getMirrorApiBaseUrl(),
+        skipRemoteAuth: false,
+      },
+    );
+  },
+
+  async packAndUploadToolBundle(req: PackUploadToolRequest): Promise<PackUploadToolResult> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<PackUploadToolResult>(
+        'pack_and_upload_tool_bundle_v2',
+        { request: req },
+      );
+    }
+    return requestJson<PackUploadToolResult>(
+      'POST',
+      '/api/v2/tools/local/pack-and-upload',
+      req,
+      {
+        baseUrl: getMirrorApiBaseUrl(),
+        skipRemoteAuth: false,
+      },
+    );
+  },
+
+  async previewToolBundleAlign(req: ToolAlignRequest): Promise<ToolAlignPreview> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ToolAlignPreview>(
+        'preview_tool_bundle_align_v2',
+        { request: req },
+      );
+    }
+    return requestJson<ToolAlignPreview>(
+      'POST',
+      '/api/v2/tools/local/preview-align',
+      req,
+      {
+        baseUrl: getMirrorApiBaseUrl(),
+        skipRemoteAuth: false,
+      },
+    );
+  },
+
+  async applyToolBundleAlign(req: ToolAlignRequest): Promise<ToolAlignApplyResult> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ToolAlignApplyResult>(
+        'apply_tool_bundle_align_v2',
+        { request: req },
+      );
+    }
+    return requestJson<ToolAlignApplyResult>(
+      'POST',
+      '/api/v2/tools/local/apply-align',
+      req,
       {
         baseUrl: getMirrorApiBaseUrl(),
         skipRemoteAuth: false,

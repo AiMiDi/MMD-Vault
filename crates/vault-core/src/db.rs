@@ -749,6 +749,50 @@ impl VaultDb {
                 pinned INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_blob_lru_pinned_time ON blob_access_lru(pinned, last_accessed_at ASC);
+
+            -- PE & Blender Tool/Plugin Bundles DDL (100% additive)
+            CREATE TABLE IF NOT EXISTS tool_bundles (
+                slug TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target_app TEXT NOT NULL,
+                target_version TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                current_revision_id TEXT,
+                current_revision_no INTEGER NOT NULL DEFAULT 0,
+                content_hash TEXT NOT NULL DEFAULT '',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                source_node TEXT NOT NULL DEFAULT '',
+                default_install_subdir TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS tool_bundle_revisions (
+                id TEXT PRIMARY KEY,
+                bundle_slug TEXT NOT NULL,
+                revision_no INTEGER NOT NULL,
+                parent_revision_id TEXT,
+                content_hash TEXT NOT NULL,
+                changelog TEXT NOT NULL DEFAULT '',
+                source_node TEXT NOT NULL DEFAULT '',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(bundle_slug, revision_no)
+            );
+            CREATE TABLE IF NOT EXISTS tool_bundle_files (
+                revision_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                blake3_hash TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                is_executable INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (revision_id, rel_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_bundle_revs_slug ON tool_bundle_revisions(bundle_slug, revision_no DESC);
+            CREATE INDEX IF NOT EXISTS idx_tool_bundle_files_hash ON tool_bundle_files(blake3_hash);
             ",
         )?;
 
@@ -2125,12 +2169,17 @@ impl VaultDb {
         }
     }
 
-    /// Recomputes accurate `ref_count` for all blobs from `version_files` and returns unreferenced blobs.
+    /// Recomputes accurate `ref_count` for all blobs from `version_files`,
+    /// `tool_bundle_files`, and `skill_revision_files` and returns unreferenced blobs.
     pub fn recompute_blob_ref_counts(&self) -> VaultResult<Vec<BlobRecord>> {
         self.conn.execute(
             "UPDATE blobs
              SET ref_count = (
                  SELECT COUNT(*) FROM version_files vf WHERE vf.blake3_hash = blobs.blake3_hash
+             ) + (
+                 SELECT COUNT(*) FROM tool_bundle_files tbf WHERE tbf.blake3_hash = blobs.blake3_hash
+             ) + (
+                 SELECT COUNT(*) FROM skill_revision_files srf WHERE srf.blake3_hash = blobs.blake3_hash
              )",
             [],
         )?;
@@ -2157,8 +2206,8 @@ impl VaultDb {
     }
 
     /// Deletes a blob catalog row (and its `blob_access_lru` entry) only when `ref_count <= 0`
-    /// and zero references remain in `version_files`, `skill_revision_files`, or active
-    /// `placeholder`/`uploading` `pending_commit_files`. Returns `true` iff the row was deleted.
+    /// and zero references remain in `version_files`, `skill_revision_files`, `tool_bundle_files`,
+    /// or active `placeholder`/`uploading` `pending_commit_files`. Returns `true` iff the row was deleted.
     pub fn delete_blob_record_if_unreferenced(&self, blake3_hash: &str) -> VaultResult<bool> {
         let hash = blake3_hash.trim().to_ascii_lowercase();
         if hash.is_empty() {
@@ -2178,6 +2227,14 @@ impl VaultDb {
             |row| row.get(0),
         )?;
         if skill_refs > 0 {
+            return Ok(false);
+        }
+        let tool_refs: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tool_bundle_files WHERE blake3_hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )?;
+        if tool_refs > 0 {
             return Ok(false);
         }
         let pending_refs: i64 = self.conn.query_row(

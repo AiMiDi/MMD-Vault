@@ -473,6 +473,7 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         )
         .merge(blob_routes)
         .merge(crate::v2_skills::skill_routes())
+        .merge(crate::v2_tools::tool_routes())
         .merge(crate::mcp_http::mcp_routes())
         .merge(crate::v2_mirror::mirror_routes())
         .merge(crate::v2_releases::release_routes())

@@ -7,6 +7,7 @@ pub mod mirror_core;
 pub mod models;
 pub mod skills_hub;
 pub mod storage_v2;
+pub mod tools_hub;
 pub mod v2_engine;
 pub mod versioning;
 pub mod workspace;
@@ -27,6 +28,7 @@ pub use error::{VaultError, VaultResult};
 pub use mirror_core::*;
 pub use models::*;
 pub use skills_hub::*;
+pub use tools_hub::*;
 pub use storage_v2::{
     commit_staged_m3_file, compute_storage_stats_db_part, delete_history_versions,
     delete_history_versions_with_pins, finalize_storage_stats_disk_usage,
@@ -1275,6 +1277,42 @@ impl VaultEngine {
 
     pub fn compute_skill_budget(&self, scope: Option<&str>) -> VaultResult<SkillBudgetSummary> {
         self.db.compute_skill_budget(scope)
+    }
+
+    // -------------------------------------------------------------------------
+    // PE & Blender Tool/Plugin Bundles
+    // -------------------------------------------------------------------------
+
+    pub fn list_tool_bundles(
+        &self,
+        kind_filter: Option<&str>,
+        include_deleted: bool,
+    ) -> VaultResult<Vec<ToolBundleSummary>> {
+        self.db.list_tool_bundles(kind_filter, include_deleted)
+    }
+
+    pub fn get_tool_bundle(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        include_deleted: bool,
+    ) -> VaultResult<ToolBundleDetail> {
+        self.db.get_tool_bundle(slug, revision_no, include_deleted)
+    }
+
+    pub fn upsert_tool_bundle_revision(
+        &self,
+        input: UpsertToolBundleRevisionInput,
+    ) -> VaultResult<ToolBundleDetail> {
+        self.db.upsert_tool_bundle_revision(input)
+    }
+
+    pub fn delete_tool_bundle(&self, slug: &str) -> VaultResult<bool> {
+        self.db.delete_tool_bundle(slug)
+    }
+
+    pub fn list_tool_bundle_referenced_hashes(&self) -> VaultResult<std::collections::HashSet<String>> {
+        self.db.list_tool_bundle_referenced_hashes()
     }
 
     // -------------------------------------------------------------------------

@@ -1395,3 +1395,83 @@ pub async fn evict_mirror_cache_v2(
         .await
         .map_err(|e| e.message)
 }
+
+#[tauri::command]
+pub async fn list_local_tool_bundles_v2(
+    state: State<'_, Arc<AppState>>,
+    kind: Option<String>,
+    include_deleted: Option<bool>,
+) -> Result<crate::v2_tools::ToolListResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        crate::v2_tools::list_tool_bundles_sync(
+            &s,
+            kind.as_deref(),
+            include_deleted.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_local_tool_bundle_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    revision_no: Option<u64>,
+) -> Result<vault_core::ToolBundleDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_tools::get_tool_bundle_sync(&s, &slug, revision_no, false)).await
+}
+
+#[tauri::command]
+pub async fn delete_local_tool_bundle_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<crate::v2_tools::DeleteToolResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_tools::delete_tool_bundle_sync(&s, &slug)).await
+}
+
+#[tauri::command]
+pub async fn discover_local_tool_sources_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::v2_tools::LocalToolDiscoveryResult, String> {
+    if state.inner().runtime_mode() == "docker" {
+        return Err("服务端 (Docker) 模式不支持探测本机工具与插件目录".to_string());
+    }
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_tools::discover_local_tool_sources(&s)).await
+}
+
+#[tauri::command]
+pub async fn pack_and_upload_tool_bundle_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_tools::PackUploadToolRequest,
+) -> Result<crate::v2_tools::PackUploadToolResult, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_tools::pack_and_upload_tool_bundle(s, request)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn preview_tool_bundle_align_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_tools::ToolAlignRequest,
+) -> Result<crate::v2_tools::ToolAlignPreview, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_tools::preview_tool_bundle_align(s, request)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn apply_tool_bundle_align_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_tools::ToolAlignRequest,
+) -> Result<crate::v2_tools::ToolAlignApplyResult, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_tools::apply_tool_bundle_align(s, request)
+        .await
+        .map_err(|e| e.message)
+}

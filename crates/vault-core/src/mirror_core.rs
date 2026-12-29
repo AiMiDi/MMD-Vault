@@ -1425,8 +1425,8 @@ impl VaultDb {
     }
 
     /// Lists LRU-ordered blobs eligible for edge-mirror cache eviction.
-    /// Never includes pinned blobs, skill blobs, placeholder/uploading blobs, thumbnails,
-    /// preview GLB sidecars, local-origin commits, or pinned asset/branch commits.
+    /// Never includes pinned blobs, skill blobs, tool bundle blobs, placeholder/uploading blobs,
+    /// thumbnails, preview GLB sidecars, local-origin commits, or pinned asset/branch commits.
     pub fn list_evictable_blobs_lru(
         &self,
         local_node_id: &str,
@@ -1434,6 +1434,7 @@ impl VaultDb {
         pinned_branches: &[String],
     ) -> VaultResult<Vec<BlobLruEntry>> {
         let mut protected: HashSet<String> = self.list_all_skill_protected_blob_hashes()?;
+        protected.extend(self.list_tool_bundle_referenced_hashes()?);
         let (_, pending_blobs, _) = self.list_pending_commit_protected_hashes()?;
         protected.extend(pending_blobs);
 

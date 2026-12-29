@@ -30,6 +30,7 @@ import {
   Server,
   Sparkles,
   Trash2,
+  Wrench,
   X,
   XCircle,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ import {
 } from '../api/collabApi';
 import { ModelPreviewLightbox } from './ModelPreviewLightbox';
 import { NasSpeedtestResultCard } from './NasSpeedtestResultCard';
+import { ToolsAlignPanel } from './ToolsAlignPanel';
 import {
   ApiHttpError,
   getActiveAuthToken,
@@ -76,7 +78,7 @@ import type { HealthInfo } from '../types/models';
 import { copyTextToClipboard } from '../utils/aiRef';
 import { formatBytes, formatRelativeTime, shortHash } from '../utils/format';
 
-export type CollabSubTab = 'skills' | 'lessons' | 'mcp' | 'mirror';
+export type CollabSubTab = 'skills' | 'lessons' | 'mcp' | 'mirror' | 'tools';
 
 export interface SkillsCollabViewProps {
   initialTab?: CollabSubTab;
@@ -374,6 +376,7 @@ export function SkillsCollabView({
   // ---------- Tab 4: Multi-site Mirror & Placeholders ----------
   const [mirrorConfig, setMirrorConfig] = useState<EdgeMirrorConfig>(defaultMirrorConfig);
   const [mirrorStatus, setMirrorStatus] = useState<EdgeMirrorStatus | null>(null);
+  const [mirrorStatusChecked, setMirrorStatusChecked] = useState(false);
   const [placeholders, setPlaceholders] = useState<PlaceholderCommitSummary[]>([]);
   const [mirrorLoading, setMirrorLoading] = useState(false);
   const [mirrorError, setMirrorError] = useState<string | null>(null);
@@ -993,6 +996,7 @@ export function SkillsCollabView({
       let envFromStatus = null;
       if (statusRes.status === 'fulfilled') {
         setMirrorStatus(statusRes.value);
+        setMirrorStatusChecked(true);
         if (
           statusRes.value.runtimeMode === 'docker' &&
           typeof vaultApi.getHealth === 'function'
@@ -1178,6 +1182,23 @@ export function SkillsCollabView({
       void loadMirrorTab();
     }
   }, [subTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (subTab !== 'tools' || mirrorStatusChecked) return;
+    let alive = true;
+    void collabApi
+      .getMirrorStatus()
+      .then((status) => {
+        if (alive) setMirrorStatus(status);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (alive) setMirrorStatusChecked(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [subTab, mirrorStatusChecked]);
 
   const handleAddPinTarget = () => {
     const assetId = newPinAssetId.trim();
@@ -1478,6 +1499,7 @@ export function SkillsCollabView({
               { key: 'lessons', label: '经验库', icon: Sparkles },
               { key: 'mcp', label: 'URL MCP 接入', icon: Link2 },
               { key: 'mirror', label: '多地镜像与定时同步', icon: CloudCog },
+              { key: 'tools', label: '工具与插件对齐', icon: Wrench },
             ] as const
           ).map(({ key, label, icon: Icon }) => {
             const active = subTab === key;
@@ -1486,6 +1508,7 @@ export function SkillsCollabView({
                 key={key}
                 type="button"
                 role="tab"
+                data-testid={`collab-tab-${key}`}
                 aria-selected={active}
                 onClick={() => setSubTab(key)}
                 className={`px-3 py-1.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
@@ -4088,6 +4111,24 @@ export function SkillsCollabView({
             </div>
           </div>
         )}
+
+        {/* ==================== SUBTAB 5: PE & BLENDER TOOLS ALIGN ==================== */}
+        {subTab === 'tools' &&
+          (mirrorStatusChecked ? (
+            <ToolsAlignPanel
+              isDockerServer={
+                mirrorStatus ? mirrorStatus.runtimeMode === 'docker' : !isTauriRuntime()
+              }
+              liveTransfers={liveTransfers}
+              onNotify={notify}
+              onLocalConfigSaved={onLocalConfigSaved}
+            />
+          ) : (
+            <div className="flex-1 flex items-center justify-center gap-2 text-[12px] text-[#7D879B]">
+              <Loader2 className="w-4 h-4 animate-spin text-[#5E9BFF]" />
+              <span>正在检查运行模式…</span>
+            </div>
+          ))}
       </div>
       <ModelPreviewLightbox
         open={lightboxOpen && Boolean(fileBlobUrl)}

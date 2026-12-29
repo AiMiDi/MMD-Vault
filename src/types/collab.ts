@@ -612,3 +612,165 @@ export interface LiveTransferStatus {
   tasks: TransferTaskItem[];
   serverTime: string;
 }
+
+// =============================================================================
+// PE & Blender Tool/Plugin Vault Alignment
+// =============================================================================
+
+export type ToolBundleKind =
+  | 'pmxeditor_full'
+  | 'pmxeditor_plugins'
+  | 'blender_addons'
+  | 'custom_tool';
+
+export interface ToolBundleSummary {
+  slug: string;
+  name: string;
+  kind: ToolBundleKind | string;
+  targetApp: string;
+  targetVersion: string;
+  description: string;
+  currentRevisionId?: string | null;
+  currentRevisionNo: number;
+  contentHash: string;
+  fileCount: number;
+  totalBytes: number;
+  sourceNode: string;
+  defaultInstallSubdir: string;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+}
+
+export interface ToolBundleRevision {
+  id: string;
+  bundleSlug: string;
+  revisionNo: number;
+  parentRevisionId?: string | null;
+  contentHash: string;
+  changelog: string;
+  sourceNode: string;
+  fileCount: number;
+  totalBytes: number;
+  createdAt: string;
+}
+
+export interface ToolBundleFileEntry {
+  relPath: string;
+  blake3Hash: string;
+  rawSize: number;
+  isExecutable: boolean;
+}
+
+export interface ToolBundleDetail {
+  bundle: ToolBundleSummary;
+  files: ToolBundleFileEntry[];
+  revisions: ToolBundleRevision[];
+}
+
+export interface LocalPmxEditorSource {
+  detected: boolean;
+  exePath: string;
+  rootDir: string;
+  hasPluginDir: boolean;
+  hasDataDir: boolean;
+  hasPmxAgent: boolean;
+  pluginCount: number;
+  estimatedFullFiles: number;
+  estimatedPluginFiles: number;
+}
+
+export interface LocalBlenderAddonItem {
+  name: string;
+  relPath: string; // e.g. 'scripts/addons/blender_mcp.py' or 'extensions/user_default/blender_mmd_tool'
+  isDir: boolean;
+  kind: 'addon' | 'extension';
+}
+
+export interface LocalBlenderVersionSource {
+  version: string; // e.g. '5.3'
+  baseDir: string;
+  addonsDir: string;
+  addonsExists: boolean;
+  addonItems: LocalBlenderAddonItem[];
+  extensionsDir: string;
+  extensionsExists: boolean;
+  extensionItems: LocalBlenderAddonItem[];
+  configDir: string;
+  hasUserpref: boolean;
+  hasStartup: boolean;
+}
+
+export interface LocalToolDiscoveryResult {
+  pmxEditor: LocalPmxEditorSource;
+  blenderVersions: LocalBlenderVersionSource[];
+  platform: string;
+}
+
+export interface PackUploadToolRequest {
+  slug: string;
+  name: string;
+  kind: ToolBundleKind;
+  targetApp: string;
+  targetVersion?: string;
+  description?: string;
+  changelog?: string;
+  sourceDir: string;
+  selectedItems?: string[];
+  includeBlenderConfig?: boolean;
+  pushToNas?: boolean;
+}
+
+export interface PackUploadToolResult {
+  ok: boolean;
+  localBundle: ToolBundleDetail;
+  remoteSynced: boolean;
+  remoteError?: string | null;
+  uploadedBlobs: number;
+  skippedBlobs: number;
+  uploadedBytes: number;
+  message: string;
+}
+
+export interface ToolAlignRequest {
+  slug: string;
+  revisionNo?: number;
+  targetDir: string;
+  source?: 'auto' | 'nas' | 'local';
+  exactMirror?: boolean;
+  backupBeforeOverwrite?: boolean;
+}
+
+export interface ToolAlignPreview {
+  slug: string;
+  revisionNo: number;
+  targetDir: string;
+  targetExists: boolean;
+  toAddCount: number;
+  toAddBytes: number;
+  toUpdateCount: number;
+  toUpdateBytes: number;
+  unchangedCount: number;
+  localOnlyCount: number;
+  sampleAdd: string[];
+  sampleUpdate: string[];
+  sampleLocalOnly: string[];
+  sourceUsed: 'nas' | 'local';
+}
+
+export interface ToolAlignApplyResult {
+  ok: boolean;
+  slug: string;
+  revisionNo: number;
+  targetDir: string;
+  addedFiles: number;
+  updatedFiles: number;
+  unchangedFiles: number;
+  removedFiles: number;
+  downloadedBlobs: number;
+  downloadedBytes: number;
+  backupDir?: string | null;
+  autoConfiguredExePath?: string | null;
+  message: string;
+}

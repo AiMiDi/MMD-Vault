@@ -777,6 +777,38 @@ fn frozen_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "list_tool_bundles",
+            "description": "列出已归档的 PmxEditor / Blender 工具与插件套件",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["pmxeditor_full", "pmxeditor_plugins", "blender_addons", "custom_tool"],
+                        "description": "按套件类型过滤"
+                    },
+                    "includeDeleted": {
+                        "type": "boolean",
+                        "description": "是否包含已删除的套件"
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_tool_bundle",
+            "description": "获取指定工具/插件套件的详情、文件清单与修订历史",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "工具套件 slug" },
+                    "revisionNo": { "type": "integer", "minimum": 1, "description": "可选：查看指定修订号" }
+                },
+                "required": ["slug"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1215,6 +1247,52 @@ async fn call_mcp_tool(
                 Ok(v) => Ok(tool_ok_json(&v)),
                 Err(e) => Ok(tool_err_text(e.message)),
             }
+        }
+        "list_tool_bundles" => {
+            let kind = str_arg(&args, "kind");
+            let include_deleted = args
+                .get("includeDeleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let list = crate::v2_tools::list_tool_bundles_sync(
+                    &st,
+                    kind.as_deref(),
+                    include_deleted,
+                )?;
+                Ok(serde_json::to_value(list).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "get_tool_bundle" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let revision_no = match args.get("revisionNo") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => {
+                        return Err((
+                            -32602,
+                            "Invalid 'revisionNo': expected integer >= 1".to_string(),
+                        ));
+                    }
+                },
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let detail = crate::v2_tools::get_tool_bundle_sync(&st, &slug, revision_no, false)?;
+                Ok(serde_json::to_value(detail).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
         }
         other => Err((-32602, format!("Unknown tool: {other}"))),
     }
