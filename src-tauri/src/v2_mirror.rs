@@ -5157,6 +5157,10 @@ async fn evict_mirror_cache_inner(
             .db()
             .list_tool_bundle_referenced_hashes()
             .unwrap_or_default();
+        let protected_project_blobs = engine
+            .db()
+            .list_project_referenced_hashes()
+            .unwrap_or_default();
         let (_, protected_pending_blobs, protected_pending_chunks) = engine
             .db()
             .list_pending_commit_protected_hashes()
@@ -5175,6 +5179,7 @@ async fn evict_mirror_cache_inner(
             let hash = entry.blake3_hash.to_ascii_lowercase();
             if protected_skill_blobs.contains(&hash)
                 || protected_tool_blobs.contains(&hash)
+                || protected_project_blobs.contains(&hash)
                 || protected_pending_blobs.contains(&hash)
             {
                 continue;

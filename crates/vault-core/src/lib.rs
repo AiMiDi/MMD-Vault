@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod mirror_core;
 pub mod models;
+pub mod projects_hub;
 pub mod skills_hub;
 pub mod storage_v2;
 pub mod tools_hub;
@@ -27,6 +28,7 @@ pub use db::{resolve_sqlite_journal_mode, VaultDb};
 pub use error::{VaultError, VaultResult};
 pub use mirror_core::*;
 pub use models::*;
+pub use projects_hub::*;
 pub use skills_hub::*;
 pub use tools_hub::*;
 pub use storage_v2::{
@@ -1337,6 +1339,71 @@ impl VaultEngine {
 
     pub fn list_tool_bundle_referenced_hashes(&self) -> VaultResult<std::collections::HashSet<String>> {
         self.db.list_tool_bundle_referenced_hashes()
+    }
+
+    // -------------------------------------------------------------------------
+    // Production Projects Module (v0.3.0)
+    // -------------------------------------------------------------------------
+
+    pub fn list_projects(
+        &self,
+        project_type_filter: Option<&str>,
+        status_filter: Option<&str>,
+        query: Option<&str>,
+        include_deleted: bool,
+    ) -> VaultResult<Vec<ProjectSummary>> {
+        self.db
+            .list_projects(project_type_filter, status_filter, query, include_deleted)
+    }
+
+    pub fn get_project(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        include_deleted: bool,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.get_project(slug, revision_no, include_deleted)
+    }
+
+    pub fn upsert_project_meta(
+        &self,
+        input: UpsertProjectMetaInput,
+    ) -> VaultResult<ProjectSummary> {
+        self.db.upsert_project_meta(input)
+    }
+
+    pub fn upsert_project_revision(
+        &self,
+        input: UpsertProjectRevisionInput,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.upsert_project_revision(input)
+    }
+
+    pub fn delete_project(&self, slug: &str) -> VaultResult<bool> {
+        self.db.delete_project(slug)
+    }
+
+    pub fn upsert_project_reference(
+        &self,
+        input: UpsertProjectReferenceInput,
+    ) -> VaultResult<ProjectReferenceRecord> {
+        self.db.upsert_project_reference(input)
+    }
+
+    pub fn delete_project_reference(
+        &self,
+        project_slug: &str,
+        ref_id: &str,
+    ) -> VaultResult<bool> {
+        self.db.delete_project_reference(project_slug, ref_id)
+    }
+
+    pub fn check_project_dependencies(&self, slug: &str) -> VaultResult<ProjectDependencyReport> {
+        self.db.check_project_dependencies(slug, &self.cas)
+    }
+
+    pub fn list_project_referenced_hashes(&self) -> VaultResult<std::collections::HashSet<String>> {
+        self.db.list_project_referenced_hashes()
     }
 
     // -------------------------------------------------------------------------

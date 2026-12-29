@@ -71,6 +71,11 @@ const SkillsCollabView = lazy(() =>
     default: m.SkillsCollabView,
   })),
 );
+const ProjectsView = lazy(() =>
+  import('./components/ProjectsView').then((m) => ({
+    default: m.ProjectsView,
+  })),
+);
 const BranchSyncModal = lazy(() =>
   import('./components/modals/BranchSyncModal').then((m) => ({ default: m.BranchSyncModal })),
 );
@@ -489,6 +494,7 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const detailRequest = useRef(0);
+  const pendingSelectedVersionRef = useRef<{ variantId: string; commitId: string } | null>(null);
   const [cardSize, setCardSize] = useState<CardSizeKey>('medium');
 
   // Selected variant, detail & v2 DAG graph
@@ -1191,7 +1197,13 @@ export function App() {
     setCompareSelection([]);
     setAssetGraph(null);
     setVariantDetail(null);
-    setSelectedVersionId(null);
+    const pending = pendingSelectedVersionRef.current;
+    if (pending && pending.variantId === selectedVariant?.id) {
+      pendingSelectedVersionRef.current = null;
+      setSelectedVersionId(pending.commitId);
+    } else {
+      setSelectedVersionId(null);
+    }
     void loadVariantDetail(selectedVariant);
   }, [selectedVariant?.id, offlineDemo, capabilities.apiVersion]);
 
@@ -3329,6 +3341,32 @@ export function App() {
     [allVariants, pushToast],
   );
 
+  const handleJumpToProjectVariant = useCallback(
+    (variantId: string, commitId?: string | null) => {
+      const target = allVariants.find(
+        (v) => v.id === variantId || v.assetId === variantId,
+      );
+      if (!target) {
+        pushToast('info', `未在当前资产库找到对应模型 ${variantId}`);
+        return;
+      }
+      setNavSelection({ type: 'all' });
+      setLibraryScope('all');
+      setSearchQuery('');
+      setQuickFilter('all');
+      setActiveView('library');
+      if (commitId) {
+        pendingSelectedVersionRef.current = { variantId: target.id, commitId };
+        setSelectedVersionId(commitId);
+      } else {
+        pendingSelectedVersionRef.current = null;
+      }
+      setSelectedVariantId(target.id);
+      setInspectorOpen(true);
+    },
+    [allVariants, pushToast],
+  );
+
   const handleCreateDerivedBranchFromPart = useCallback(
     (part: PartItem) => {
       if (!selectedCommit) {
@@ -5249,6 +5287,43 @@ export function App() {
             onCreateShelf={handleWorkspaceCreateShelf}
             onApplyShelf={handleWorkspaceApplyShelf}
           />
+        ) : activeView === 'projects' ? (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-[13px] text-[#8E98AD]">
+                正在加载制作工程…
+              </div>
+            }
+          >
+            <ProjectsView
+              key={dataSource}
+              library={library}
+              isDockerServer={!isDesktopTauri && isNasServer}
+              liveTransfers={liveTransfers}
+              onNotify={pushToast}
+              onJumpToVariant={handleJumpToProjectVariant}
+              onOpenFolder={
+                isDesktopTauri
+                  ? (dir) => {
+                      const tauriInvoke = window.__TAURI_INTERNALS__?.invoke;
+                      if (!tauriInvoke) {
+                        void handleCopyPath(dir);
+                        return;
+                      }
+                      void tauriInvoke('launch_external_app', {
+                        app: 'explorer',
+                        targetPath: dir,
+                      }).then(
+                        () => pushToast('success', '已启动 资源管理器', dir),
+                        () => void handleCopyPath(dir),
+                      );
+                    }
+                  : canLaunchDesktop
+                    ? (dir) => void handleLaunchApp('explorer', dir)
+                    : undefined
+              }
+            />
+          </Suspense>
         ) : activeView === 'storage' ? (
           <StorageStatsView
             stats={storageStats}

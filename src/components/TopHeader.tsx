@@ -3,6 +3,7 @@ import {
   BarChart3,
   Database,
   FolderGit2,
+  FolderKanban,
   HardDrive,
   Image as ImageIcon,
   Layers,
@@ -29,6 +30,7 @@ export type MainViewKey =
   | 'media'
   | 'outfit'
   | 'workspace'
+  | 'projects'
   | 'storage'
   | 'skills';
 
@@ -163,7 +165,7 @@ export function TopHeader({
         </div>
       )}
 
-      {/* Primary View Switcher: 资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 存储统计 */}
+      {/* Primary View Switcher: 资产库 | 参考图 | 部件衣柜 | 动作音频 | 换装搭配 | 工作区 | 工程 | 存储统计 */}
       <nav
         aria-label="主视图切换"
         className="flex items-center gap-0.5 bg-[#0F1115] p-1 rounded-lg border border-[#232833] shrink-0"
@@ -264,6 +266,21 @@ export function TopHeader({
               {workspacePendingCount}
             </span>
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeView('projects')}
+          disabled={!v2Enabled}
+          title={v2Enabled ? '制作工程：管理 MMD/Blender/MD 工程快照、引用资产与依赖检查' : '需要后端 /api/v2 支持'}
+          className={`px-2 py-1 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            activeView === 'projects'
+              ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+              : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+          }`}
+        >
+          <FolderKanban className="w-3.5 h-3.5 shrink-0" />
+          <span>工程</span>
         </button>
 
         <button

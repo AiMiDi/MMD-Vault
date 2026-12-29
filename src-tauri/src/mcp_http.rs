@@ -244,6 +244,7 @@ fn is_catalog_read_tool(tool_name: &str) -> bool {
             | "skills_list"
             | "skills_manifest"
             | "list_tool_bundles"
+            | "list_projects"
             | "vault_list_assets"
             | "vault_search_parts"
             | "vault_list_references"
@@ -253,7 +254,7 @@ fn is_catalog_read_tool(tool_name: &str) -> bool {
 }
 
 fn is_empty_catalog_tool_result(tool_name: &str, val: &Value) -> bool {
-    // Only allow fallback for the 9 read-only catalog tools; node-local operational
+    // Only allow fallback for the 10 read-only catalog tools; node-local operational
     // tools (mirror_trigger_sync, mirror_status, vault_health, etc.) must NEVER forward.
     if !is_catalog_read_tool(tool_name) {
         return false;
@@ -307,6 +308,15 @@ fn is_empty_catalog_tool_result(tool_name: &str, val: &Value) -> bool {
                 false
             }
         }
+        "list_projects" => sc
+            .map(|v| {
+                v.get("total").and_then(Value::as_u64) == Some(0)
+                    || v.get("projects")
+                        .and_then(Value::as_array)
+                        .map(Vec::is_empty)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false),
         "vault_list_assets" | "vault_search_parts" | "vault_list_references"
         | "search_lessons" | "list_lesson_candidates" => sc
             .and_then(|v| v.get("total"))
@@ -325,6 +335,7 @@ fn is_single_item_miss_tool(tool_name: &str) -> bool {
             | "vault_get_commit_manifest"
             | "vault_resolve_ref"
             | "get_tool_bundle"
+            | "get_project"
     )
 }
 
@@ -336,6 +347,7 @@ fn is_write_through_tool(tool_name: &str) -> bool {
             | "iterate_skill"
             | "review_lesson_candidate"
             | "skills_upsert"
+            | "upsert_project_reference"
     )
 }
 
@@ -402,6 +414,37 @@ fn validate_write_tool_args(tool_name: &str, args: &Value) -> Result<(), (i32, S
         "skills_upsert" => {
             let _ = req_str_arg(args, "slug")?;
             let _ = req_str_arg(args, "skillMd")?;
+        }
+        "upsert_project_reference" => {
+            let slug = req_str_arg(args, "projectSlug")?;
+            if !vault_core::is_valid_project_slug(&slug) {
+                return Err((-32602, format!("Invalid 'projectSlug': '{slug}'")));
+            }
+            let _ = req_str_arg(args, "refKind")?;
+            if let Some(tt) = args.get("targetType").filter(|v| !v.is_null()) {
+                let s = tt.as_str().ok_or_else(|| {
+                    (-32602, "Invalid 'targetType': expected string".to_string())
+                })?;
+                if !vault_core::is_valid_project_ref_target_type(s.trim()) {
+                    return Err((
+                        -32602,
+                        format!(
+                            "Invalid 'targetType': '{s}' (expected one of {})",
+                            vault_core::PROJECT_REF_TARGET_TYPES.join(", ")
+                        ),
+                    ));
+                }
+            }
+            if let Some(id_val) = args.get("id").filter(|v| !v.is_null()) {
+                if !id_val.is_string() {
+                    return Err((-32602, "Invalid 'id': expected string".to_string()));
+                }
+            }
+            if let Some(req_val) = args.get("required").filter(|v| !v.is_null()) {
+                if !req_val.is_boolean() {
+                    return Err((-32602, "Invalid 'required': expected boolean".to_string()));
+                }
+            }
         }
         _ => {}
     }
@@ -1003,7 +1046,7 @@ async fn read_skill_resource(state: &Arc<AppState>, uri: &str) -> Result<Value, 
 }
 
 // -----------------------------------------------------------------------------
-// 25 URL MCP Tools (Skills Hub, Ratings/Iteration, Vault, Mirror & Tools)
+// 28 URL MCP Tools (Skills Hub, Ratings/Iteration, Vault, Mirror, Tools & Projects)
 // -----------------------------------------------------------------------------
 
 fn frozen_tool_definitions() -> Vec<Value> {
@@ -1359,6 +1402,63 @@ fn frozen_tool_definitions() -> Vec<Value> {
                     "raterName": { "type": "string" }
                 },
                 "required": ["slug", "changelog"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_projects",
+            "description": "列出制作工程（支持按工程类型、状态和关键词筛选）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "projectType": { "type": "string", "description": "按工程类型过滤（如 mmd_pv、blender_film）" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["planning", "in_progress", "rendering", "completed", "archived"],
+                        "description": "按工程状态过滤"
+                    },
+                    "q": { "type": "string", "description": "关键词搜索（匹配 slug、名称、描述与标签）" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_project",
+            "description": "获取指定制作工程的详情、文件清单、修订历史、引用及可选依赖体检报告",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "工程 slug" },
+                    "revisionNo": { "type": "integer", "minimum": 1, "description": "可选：查看指定修订号" },
+                    "includeDependencies": { "type": "boolean", "description": "可选：同时返回依赖健康检查报告" }
+                },
+                "required": ["slug"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "upsert_project_reference",
+            "description": "新增或更新制作工程对模型/版本/工具包/参考图集/外部文件的引用",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "可选：更新既有引用的 ID" },
+                    "projectSlug": { "type": "string", "description": "工程 slug" },
+                    "refKind": { "type": "string", "description": "引用类别（如 pmx、vmd、tool_bundle、lut）" },
+                    "roleLabel": { "type": "string", "description": "角色或用途标签" },
+                    "targetType": {
+                        "type": "string",
+                        "enum": ["asset", "version", "tool_bundle", "reference_set", "external"],
+                        "description": "引用目标类型（默认 asset）"
+                    },
+                    "targetId": { "type": "string", "description": "目标资产/工具包/参考集 ID 或外部路径" },
+                    "targetCommitId": { "type": "string", "description": "可选：固定提交或工具包修订号" },
+                    "targetBranch": { "type": "string", "description": "可选：跟踪分支名" },
+                    "displayName": { "type": "string", "description": "可选：展示名称" },
+                    "notes": { "type": "string", "description": "可选：备注说明" },
+                    "required": { "type": "boolean", "description": "是否必需依赖（默认 true）" }
+                },
+                "required": ["projectSlug", "refKind"],
                 "additionalProperties": false
             }
         }),
@@ -2071,6 +2171,103 @@ async fn call_mcp_tool_local(
                 Err(e) => tool_err_text(e.message),
             })
         }
+        "list_projects" => {
+            let project_type = str_arg(&args, "projectType");
+            let status = str_arg(&args, "status");
+            let q = str_arg(&args, "q");
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let list = crate::v2_projects::list_projects_sync(
+                    &st,
+                    project_type.as_deref(),
+                    status.as_deref(),
+                    q.as_deref(),
+                    false,
+                )?;
+                Ok(serde_json::to_value(list).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "get_project" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let revision_no = match args.get("revisionNo") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => {
+                        return Err((
+                            -32602,
+                            "Invalid 'revisionNo': expected integer >= 1".to_string(),
+                        ));
+                    }
+                },
+            };
+            let include_dependencies = args
+                .get("includeDependencies")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let detail =
+                    crate::v2_projects::get_project_sync(&st, &slug, revision_no, false)?;
+                let mut val = serde_json::to_value(detail).unwrap_or(Value::Null);
+                if include_dependencies {
+                    let deps = crate::v2_projects::check_project_dependencies_sync(&st, &slug)?;
+                    if let Some(map) = val.as_object_mut() {
+                        map.insert(
+                            "dependencies".to_string(),
+                            serde_json::to_value(deps).unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                Ok(val)
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "upsert_project_reference" => {
+            let project_slug = req_str_arg(&args, "projectSlug")?;
+            let ref_kind = req_str_arg(&args, "refKind")?;
+            let target_type =
+                str_arg(&args, "targetType").unwrap_or_else(|| "asset".to_string());
+            let required = match args.get("required") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    (-32602, "Invalid 'required': expected boolean".to_string())
+                })?,
+            };
+            let input = vault_core::UpsertProjectReferenceInput {
+                id: str_arg(&args, "id"),
+                project_slug: project_slug.clone(),
+                ref_kind,
+                role_label: str_arg(&args, "roleLabel").unwrap_or_default(),
+                target_type,
+                target_id: str_arg(&args, "targetId").unwrap_or_default(),
+                target_commit_id: str_arg(&args, "targetCommitId").unwrap_or_default(),
+                target_branch: str_arg(&args, "targetBranch").unwrap_or_default(),
+                display_name: str_arg(&args, "displayName").unwrap_or_default(),
+                notes: str_arg(&args, "notes").unwrap_or_default(),
+                required,
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let saved =
+                    crate::v2_projects::upsert_project_reference_sync(&st, &project_slug, input)?;
+                Ok(serde_json::to_value(saved).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
         other => Err((-32602, format!("Unknown tool: {other}"))),
     }
 }
@@ -2134,7 +2331,7 @@ mod tests {
         )
         .unwrap();
 
-        // tools/list includes all 3 new tools (total 25)
+        // tools/list includes all 3 skill tools and 3 project tools (total 28)
         let list_resp = app
             .clone()
             .oneshot(
@@ -2163,8 +2360,15 @@ mod tests {
         )
         .unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
-        for name in ["list_skill_updates", "rate_skill", "iterate_skill"] {
+        assert_eq!(tools.len(), 28);
+        for name in [
+            "list_skill_updates",
+            "rate_skill",
+            "iterate_skill",
+            "list_projects",
+            "get_project",
+            "upsert_project_reference",
+        ] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing MCP tool {name}");
         }
 
@@ -2695,5 +2899,231 @@ mod tests {
             offline_lesson["result"]["structuredContent"]["servedBy"],
             "local_offline_fallback"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_project_tools_and_edge_mirror_routing() {
+        use axum::extract::State as AxumState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Default)]
+        struct MockState {
+            hits: Arc<AtomicUsize>,
+        }
+
+        async fn mock_nas_mcp(
+            AxumState(ms): AxumState<MockState>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            assert_eq!(
+                headers.get(MCP_HOP_HEADER).and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            ms.hits.fetch_add(1, Ordering::SeqCst);
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let res = match name {
+                "list_projects" => tool_ok_json(&json!({
+                    "projects": [{ "slug": "nas-only-proj", "name": "NAS Only" }],
+                    "total": 1,
+                    "servedBy": "upstream_nas"
+                })),
+                "get_project" => tool_ok_json(&json!({
+                    "project": { "slug": args["slug"], "name": "NAS Only" },
+                    "files": [],
+                    "revisions": [],
+                    "references": [],
+                    "servedBy": "upstream_nas"
+                })),
+                "upsert_project_reference" => tool_ok_json(&json!({
+                    "ok": true,
+                    "servedBy": "upstream_nas",
+                    "reference": { "refKind": args["refKind"], "projectSlug": args["projectSlug"] }
+                })),
+                _ => tool_err_text(format!("unexpected tool: {name}")),
+            };
+            jsonrpc_response(jsonrpc_ok(id, res), None)
+        }
+
+        let mock_state = MockState::default();
+        let mock_router = Router::new()
+            .route("/mcp", post(mock_nas_mcp))
+            .with_state(mock_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, mock_router)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("vault")),
+                Some(&tmp.path().join("ws")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        {
+            let eng = state.lock_engine().unwrap();
+            let mut cfg = eng.get_edge_mirror_config().unwrap();
+            cfg.mode = vault_core::EdgeMirrorMode::EdgeMirror;
+            cfg.enabled = true;
+            cfg.remote_url = mock_url.clone();
+            eng.db().save_edge_mirror_config(&cfg).unwrap();
+        }
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        async fn call_tool(app: &Router, name: &str, args: Value) -> Value {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": { "name": name, "arguments": args }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+
+        // Empty local catalog -> list_projects falls back to upstream NAS (hits == 1)
+        let list_miss = call_tool(&app, "list_projects", json!({})).await;
+        assert_eq!(
+            list_miss["result"]["structuredContent"]["servedBy"],
+            "upstream_nas"
+        );
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 1);
+
+        // Missing single project -> get_project falls back to upstream NAS (hits == 2)
+        let get_miss = call_tool(&app, "get_project", json!({ "slug": "nas-only-proj" })).await;
+        assert_eq!(
+            get_miss["result"]["structuredContent"]["servedBy"],
+            "upstream_nas"
+        );
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 2);
+
+        // Write-through online -> upsert_project_reference forwards to upstream NAS (hits == 3)
+        let ref_wt = call_tool(
+            &app,
+            "upsert_project_reference",
+            json!({
+                "projectSlug": "nas-only-proj",
+                "refKind": "lut",
+                "targetType": "external",
+                "targetId": "D:/a.cube"
+            }),
+        )
+        .await;
+        assert_eq!(
+            ref_wt["result"]["structuredContent"]["servedBy"],
+            "upstream_nas"
+        );
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 3);
+
+        // Seed a local project -> local hits avoid upstream forwarding
+        crate::v2_projects::upsert_project_meta_sync(
+            &state,
+            vault_core::UpsertProjectMetaInput {
+                slug: "local-proj".into(),
+                name: "Local Proj".into(),
+                project_type: "mmd_pv".into(),
+                status: "in_progress".into(),
+                description: "Local".into(),
+                tags: vec![],
+                local_dir: String::new(),
+                cover_path: String::new(),
+                source_node: "edge".into(),
+                metadata: None,
+            },
+        )
+        .unwrap();
+        crate::v2_projects::upsert_project_reference_sync(
+            &state,
+            "local-proj",
+            vault_core::UpsertProjectReferenceInput {
+                id: None,
+                project_slug: String::new(),
+                ref_kind: "lut".into(),
+                role_label: "grade".into(),
+                target_type: "external".into(),
+                target_id: "C:/lut.cube".into(),
+                target_commit_id: String::new(),
+                target_branch: String::new(),
+                display_name: "LUT".into(),
+                notes: String::new(),
+                required: false,
+            },
+        )
+        .unwrap();
+
+        let list_hit = call_tool(&app, "list_projects", json!({ "projectType": "mmd_pv" })).await;
+        assert_eq!(list_hit["result"]["structuredContent"]["total"], 1);
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 3);
+
+        let get_hit = call_tool(
+            &app,
+            "get_project",
+            json!({ "slug": "local-proj", "includeDependencies": true }),
+        )
+        .await;
+        assert_eq!(
+            get_hit["result"]["structuredContent"]["project"]["slug"],
+            "local-proj"
+        );
+        assert_eq!(
+            get_hit["result"]["structuredContent"]["dependencies"]["externalCount"],
+            1
+        );
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 3);
+
+        // Shut down mock server -> upsert_project_reference fails closed offline!
+        let _ = tx.send(());
+        server_task.await.unwrap();
+
+        let offline_ref = call_tool(
+            &app,
+            "upsert_project_reference",
+            json!({
+                "projectSlug": "local-proj",
+                "refKind": "pmx",
+                "targetType": "asset",
+                "targetId": "hero"
+            }),
+        )
+        .await;
+        assert_eq!(offline_ref["result"]["isError"], true);
+        assert!(offline_ref["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MCP_WRITE_THROUGH_ABORT_PREFIX));
     }
 }

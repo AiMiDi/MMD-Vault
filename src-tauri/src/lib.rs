@@ -21,6 +21,7 @@ pub mod v2_mirror;
 pub mod v2_nettest;
 pub mod v2_parts;
 pub mod v2_preview3d;
+pub mod v2_projects;
 pub mod v2_references;
 pub mod v2_releases;
 pub mod v2_skills;
@@ -254,6 +255,16 @@ pub fn run_tauri_desktop(
             tauri_commands::pack_and_upload_tool_bundle_v2,
             tauri_commands::preview_tool_bundle_align_v2,
             tauri_commands::apply_tool_bundle_align_v2,
+            tauri_commands::list_local_projects_v2,
+            tauri_commands::get_local_project_v2,
+            tauri_commands::save_local_project_meta_v2,
+            tauri_commands::delete_local_project_v2,
+            tauri_commands::upsert_local_project_reference_v2,
+            tauri_commands::delete_local_project_reference_v2,
+            tauri_commands::check_local_project_dependencies_v2,
+            tauri_commands::pack_and_upload_project_v2,
+            tauri_commands::preview_project_restore_v2,
+            tauri_commands::apply_project_restore_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -8876,7 +8887,7 @@ mod tests {
             }
         };
 
-        // 4. tools/list returns all 25 frozen tools (20 core + 2 read-only tool bundle tools + 3 skill rating/update/iterate tools)
+        // 4. tools/list returns all 28 frozen tools (20 core + 2 read-only tool bundle tools + 3 skill rating/update/iterate tools + 3 project tools)
         let (st, tools_list) = mcp_call(json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -8886,7 +8897,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let tools = tools_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25, "expected exactly 25 MCP tools, got {}", tools.len());
+        assert_eq!(tools.len(), 28, "expected exactly 28 MCP tools, got {}", tools.len());
 
         // Seed a skill via tools/call skills_upsert so resources/prompts/skills_* have data
         let (st, upsert_res) = mcp_call(json!({

@@ -809,6 +809,70 @@ impl VaultDb {
             );
             CREATE INDEX IF NOT EXISTS idx_tool_bundle_revs_slug ON tool_bundle_revisions(bundle_slug, revision_no DESC);
             CREATE INDEX IF NOT EXISTS idx_tool_bundle_files_hash ON tool_bundle_files(blake3_hash);
+
+            -- v0.3.0 Production Projects Module DDL (100% additive)
+            CREATE TABLE IF NOT EXISTS projects (
+                slug TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                project_type TEXT NOT NULL DEFAULT 'general',
+                status TEXT NOT NULL DEFAULT 'in_progress',
+                description TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                local_dir TEXT NOT NULL DEFAULT '',
+                cover_path TEXT NOT NULL DEFAULT '',
+                current_revision_id TEXT,
+                current_revision_no INTEGER NOT NULL DEFAULT 0,
+                content_hash TEXT NOT NULL DEFAULT '',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                source_node TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS project_revisions (
+                id TEXT PRIMARY KEY,
+                project_slug TEXT NOT NULL,
+                revision_no INTEGER NOT NULL,
+                parent_revision_id TEXT,
+                content_hash TEXT NOT NULL,
+                changelog TEXT NOT NULL DEFAULT '',
+                source_node TEXT NOT NULL DEFAULT '',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                changed_files_json TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(project_slug, revision_no)
+            );
+            CREATE TABLE IF NOT EXISTS project_revision_files (
+                revision_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                blake3_hash TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_role TEXT NOT NULL DEFAULT 'other',
+                is_executable INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (revision_id, rel_path)
+            );
+            CREATE TABLE IF NOT EXISTS project_references (
+                id TEXT PRIMARY KEY,
+                project_slug TEXT NOT NULL,
+                ref_kind TEXT NOT NULL,
+                role_label TEXT NOT NULL DEFAULT '',
+                target_type TEXT NOT NULL DEFAULT 'asset',
+                target_id TEXT NOT NULL DEFAULT '',
+                target_commit_id TEXT NOT NULL DEFAULT '',
+                target_branch TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                required INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_projects_deleted_updated ON projects(deleted_at, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_project_revs_slug ON project_revisions(project_slug, revision_no DESC);
+            CREATE INDEX IF NOT EXISTS idx_project_rev_files_hash ON project_revision_files(blake3_hash);
+            CREATE INDEX IF NOT EXISTS idx_project_refs_slug_updated ON project_references(project_slug, updated_at DESC);
             ",
         )?;
 
@@ -2191,7 +2255,8 @@ impl VaultDb {
     }
 
     /// Recomputes accurate `ref_count` for all blobs from `version_files`,
-    /// `tool_bundle_files`, and `skill_revision_files` and returns unreferenced blobs.
+    /// `tool_bundle_files`, `skill_revision_files`, and active `project_revision_files`
+    /// and returns unreferenced blobs.
     pub fn recompute_blob_ref_counts(&self) -> VaultResult<Vec<BlobRecord>> {
         self.conn.execute(
             "UPDATE blobs
@@ -2201,6 +2266,12 @@ impl VaultDb {
                  SELECT COUNT(*) FROM tool_bundle_files tbf WHERE tbf.blake3_hash = blobs.blake3_hash
              ) + (
                  SELECT COUNT(*) FROM skill_revision_files srf WHERE srf.blake3_hash = blobs.blake3_hash
+             ) + (
+                 SELECT COUNT(*)
+                 FROM project_revision_files prf
+                 JOIN project_revisions pr ON pr.id = prf.revision_id
+                 JOIN projects p ON p.slug = pr.project_slug
+                 WHERE prf.blake3_hash = blobs.blake3_hash AND p.deleted_at IS NULL
              )",
             [],
         )?;
@@ -2228,7 +2299,8 @@ impl VaultDb {
 
     /// Deletes a blob catalog row (and its `blob_access_lru` entry) only when `ref_count <= 0`
     /// and zero references remain in `version_files`, `skill_revision_files`, `tool_bundle_files`,
-    /// or active `placeholder`/`uploading` `pending_commit_files`. Returns `true` iff the row was deleted.
+    /// active `project_revision_files`, or active `placeholder`/`uploading` `pending_commit_files`.
+    /// Returns `true` iff the row was deleted.
     pub fn delete_blob_record_if_unreferenced(&self, blake3_hash: &str) -> VaultResult<bool> {
         let hash = blake3_hash.trim().to_ascii_lowercase();
         if hash.is_empty() {
@@ -2256,6 +2328,18 @@ impl VaultDb {
             |row| row.get(0),
         )?;
         if tool_refs > 0 {
+            return Ok(false);
+        }
+        let project_refs: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM project_revision_files prf
+             JOIN project_revisions pr ON pr.id = prf.revision_id
+             JOIN projects p ON p.slug = pr.project_slug
+             WHERE prf.blake3_hash = ?1 AND p.deleted_at IS NULL",
+            params![hash],
+            |row| row.get(0),
+        )?;
+        if project_refs > 0 {
             return Ok(false);
         }
         let pending_refs: i64 = self.conn.query_row(

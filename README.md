@@ -31,18 +31,27 @@ Blender 和 MMD 的资产库与多端协作工具。按封面管理模型和场�
 - **自定义槽位与跨端同步**　在内置槽位（素体、头/脸、上装、下装、整套服装、鞋履、头发等）之外，支持自定义部件槽位并与远端 NAS 同步。
 - **双模式装配**　支持 `exact_restore` 无损精确还原（校验 PMX 逐字节一致）与 `free_compose` 自由组合装配，自动处理增量骨架、足 IK 保留及物理刚体去重合并。
 
+## 制作工程（`工程`）
+
+把一次 MV、短片或建模项目的本地工程目录与所引用的跨资产清单纳入同一个版本化视图，关联关系和文件本体均受 BLAKE3 CAS 去重与 GC/LRU 保护（软删除前不回收）：
+
+- **可扩展跨资产引用**　支持把 `pmx`、`blend`、`vmd`、`audio`、`stage`、`tool_bundle`、`reference_set`、`external` 以及任意自定义类型（1–64 字符）绑定到工程，并标注角色/用途、分支、提交或修订号与必需/可选属性。
+- **依赖漂移与回填体检**　一键扫描全部引用，区分 `ok`、`outdated`（存在新提交/新修订）、`not_hydrated`（仍为远端占位或本地 CAS 缺 blob）、`missing_metadata` 与 `external`，方便跨设备开机前确认素材齐全。
+- **可取消 `.zst` 打包快照与安全恢复**　桌面端按增量跳过已存在 blob，将新增/变更文件以零重压缩 `.zst` 透传批次打包上传（单批最多 1024 个 blob / 48 MiB 原始字节，支持端到端取消且不提交半成品修订）；跨机恢复先预览增删改差异，覆写前自动备份到 `.mv-project-backup-<timestamp>`，并可选 `exactMirror`。
+
 ## 多地协作与边缘缓存
 
 ![主工作站推送快照、PE/Blender 工具插件包与 AI 技能至 ARM64 NAS 主服务端（BLAKE3+Zstd CAS 与 SQLite FTS5 + 原生 /mcp），异地电脑通过 Edge 镜像弱网同步占位快照、固定本地缓存、查看实时速率、一键对齐插件、自动落盘 .agents/.claude/.codex/.cursor 并支持一键原地自升级](docs/images/multi-site-collab.svg)
 
 - **多端架构**　以 ARM64 NAS 作为主服务端（Docker 容器，1 GiB 内存设备可用），支持多台 Windows 桌面端直连或启用 Edge 边缘镜像缓存节点。
-- **弱网与缓存优化**　内置延迟与带宽测速；上传大资产时先创建占位快照（Placeholder）再后台增量同步；模型推拉与按需回填（`push` / `pull` / `hydrate`）对 `<= 4 MiB` 小文件统一走压缩 ZIP 流式打包传输；模型库支持按目录或单模型一键固定到本地缓存，并提供缩略图显示开关（关闭后不发缩略图请求）；顶栏实时显示上下传速率与任务进度中心。
+- **弱网与缓存优化**　内置延迟与带宽测速；上传大资产时先创建占位快照（Placeholder）再后台增量同步；模型推拉与按需回填（`push` / `pull` / `hydrate`）支持零重压缩 `.zst` 透传打包传输（`X-Vault-Accept-Zstd-Bundle: 1`，单批最多 1024 个 blob，写入前 fail-closed 校验 BLAKE3），避免重复解压再压缩；模型库支持按目录或单模型一键固定到本地缓存，并提供缩略图显示开关（关闭后不发缩略图请求）；顶栏实时显示上下传速率与任务进度中心。
+- **本机桌面端 MCP 边缘缓存加速**　启用边缘镜像的 Windows 桌面端在本机 `http://127.0.0.1:17420/mcp` 暴露加速端点：读请求优先命中本机缓存、未命中或空列表自动回源主 NAS、写操作写穿主 NAS 并带防回环校验，工作区 Python MCP 与 `mvault.py` 也会自动探测该本机节点。
 - **远程连接与鉴权**　支持 `mmdvault://connect` 远程连接码一键导入远端地址、令牌与节点信息；内置账号密码与 API Token 鉴权，桌面端持久化跨源登录会话、通过本地代理转发远端请求，并在本机默认端口被占用时自动回退空闲临时端口。
 
 ## 工具对齐与 AI 协作
 
 - **PE & Blender 工具插件对齐**　自动探测本机 PmxEditor（本体、`_plugin`、`_data`、`PmxAgent` 与配置文件）及多版本 Blender（`scripts/addons`、4.2+/5.x `extensions/user_default` 与可选用户配置），经 BLAKE3 CAS 去重并压缩打包增量入库到 NAS。上传与对齐下载均支持端到端取消，已归档套件支持 `rN → rN+1` 增量更新；新电脑可先预览文件差异，覆盖前自动备份并一键对齐。
-- **AI 技能库与原生 URL MCP**　通过 SQLite FTS5 + CAS 托管技能包与历史经验，内置 `/mcp`（及 `/api/mcp`）Streamable HTTP 接口（**25 个工具**）供外部 AI 助手直接接入；支持 1–5 星质量评分（区分 `ai` / `human`、`needsIteration` 待迭代预警）、紧凑近期更新动态（`GET /api/v2/skills/updates` / `list_skill_updates`）以及带乐观并发校验与伴随文件无损保留的安全 AI 技能迭代（`iterate_skill`）。桌面端自动同步并按目标落盘到 `.agents/skills`、`.claude/skills`、`.codex/skills` 或 `.cursor/skills`。
+- **AI 技能库与原生 URL MCP**　通过 SQLite FTS5 + CAS 托管技能包与历史经验，内置 `/mcp`（及 `/api/mcp`）Streamable HTTP 接口（**28 个工具**，涵盖技能、经验、仓库、镜像、工具套件及 `list_projects` / `get_project` / `upsert_project_reference`）供外部 AI 助手直接接入；支持 1–5 星质量评分（区分 `ai` / `human`、`needsIteration` 待迭代预警）、紧凑近期更新动态（`GET /api/v2/skills/updates` / `list_skill_updates`）以及带乐观并发校验与伴随文件无损保留的安全 AI 技能迭代（`iterate_skill`）。桌面端自动同步并按目标落盘到 `.agents/skills`、`.claude/skills`、`.codex/skills` 或 `.cursor/skills`。
 
 ## Windows 桌面端
 
@@ -50,7 +59,7 @@ Blender 和 MMD 的资产库与多端协作工具。按封面管理模型和场�
 
 前往 GitHub Releases [`desktop-latest`](https://github.com/AiMiDi/MMD-Vault/releases/tag/desktop-latest) 下载 Windows x64 构建产物（含 NSIS 安装包、MSI 安装包与便携 ZIP，附 `SHA256SUMS.txt` 和 `release-meta.json`），也可在 NAS 网页右上角「下载客户端」面板获取。
 
-客户端内置一键原地自升级：支持 NSIS 安装版与便携版，优先直拉静态 CDN 的 `release-meta.json` 清单（不受 GitHub API 匿名限流影响），安装前强制校验 SHA-256。
+客户端内置一键原地自升级：支持 NSIS 安装版（以 `/P /UPDATE` 被动升级并写入 `last-update.log` 诊断日志）与便携版，优先直拉静态 CDN 的 `release-meta.json` 清单（不受 GitHub API 匿名限流影响），安装前强制校验 SHA-256。
 
 ### 从源码构建
 

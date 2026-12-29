@@ -1494,3 +1494,123 @@ pub async fn cancel_transfer_task(
         .await
         .map_err(|e| e.message)
 }
+
+#[tauri::command]
+pub async fn list_local_projects_v2(
+    state: State<'_, Arc<AppState>>,
+    project_type: Option<String>,
+    status: Option<String>,
+    query: Option<String>,
+    include_deleted: Option<bool>,
+) -> Result<crate::v2_projects::ProjectListResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        crate::v2_projects::list_projects_sync(
+            &s,
+            project_type.as_deref(),
+            status.as_deref(),
+            query.as_deref(),
+            include_deleted.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_local_project_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    revision_no: Option<u64>,
+    include_deleted: Option<bool>,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        crate::v2_projects::get_project_sync(
+            &s,
+            &slug,
+            revision_no,
+            include_deleted.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_local_project_meta_v2(
+    state: State<'_, Arc<AppState>>,
+    request: vault_core::UpsertProjectMetaInput,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::upsert_project_meta_sync(&s, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_local_project_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<crate::v2_projects::DeleteProjectResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::delete_project_sync(&s, &slug)).await
+}
+
+#[tauri::command]
+pub async fn upsert_local_project_reference_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    request: vault_core::UpsertProjectReferenceInput,
+) -> Result<crate::v2_projects::UpsertProjectReferenceResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::upsert_project_reference_sync(&s, &slug, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_local_project_reference_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    ref_id: String,
+) -> Result<crate::v2_projects::DeleteProjectReferenceResponse, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::delete_project_reference_sync(&s, &slug, &ref_id)).await
+}
+
+#[tauri::command]
+pub async fn check_local_project_dependencies_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<vault_core::ProjectDependencyReport, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::check_project_dependencies_sync(&s, &slug)).await
+}
+
+#[tauri::command]
+pub async fn pack_and_upload_project_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_projects::PackUploadProjectRequest,
+) -> Result<crate::v2_projects::PackUploadProjectResult, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_projects::pack_and_upload_project(s, request)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn preview_project_restore_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_projects::ProjectRestoreRequest,
+) -> Result<crate::v2_projects::ProjectRestorePreview, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_projects::preview_project_restore(s, request)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn apply_project_restore_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_projects::ProjectRestoreRequest,
+) -> Result<crate::v2_projects::ProjectRestoreApplyResult, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_projects::apply_project_restore(s, request)
+        .await
+        .map_err(|e| e.message)
+}

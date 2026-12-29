@@ -31,18 +31,27 @@ Scanning indexes files in place. Take a snapshot before and after editing, then 
 - **Custom slots with remote sync**　Extend the built-in slots (body, head/face, top, bottom, outfit, shoes, hair, etc.) with custom part slots that sync across devices.
 - **Dual assembly modes**　Support `exact_restore` for lossless PMX reconstruction (byte-for-byte verified) and `free_compose` for mix-and-match outfits with incremental skeleton grafting, Foot IK preservation, and physics rigid-body deduplication.
 
+## Production Projects
+
+Group a local MV, short, or modeling workspace together with its cross-asset manifest in one versioned view. Both files and references are protected from GC and LRU eviction while active (until soft-deleted):
+
+- **Extensible cross-asset references**　Link `pmx`, `blend`, `vmd`, `audio`, `stage`, `tool_bundle`, `reference_set`, `external`, or any custom kind (1–64 chars) with role labels, branches, pinned commits/revisions, and required/optional flags.
+- **Dependency drift and hydration checks**　Audit every reference as `ok`, `outdated` (newer commit/revision available), `not_hydrated` (still a remote stub or missing local CAS blobs), `missing_metadata`, or `external` before starting work on another PC.
+- **Cancellable `.zst` packed snapshots and safe restore**　Desktop snapshots skip existing blobs incrementally and upload changes in zero-recompress `.zst` passthrough batches (up to 1024 blobs / 48 MiB raw per batch, end-to-end cancellable with zero partial revisions committed). Restores preview add/update/remove diffs first, back up overwritten files under `.mv-project-backup-<timestamp>`, and support optional `exactMirror`.
+
 ## Multi-site collaboration and edge cache
 
 ![Primary Windows workstation pushes snapshots, PE/Blender tool bundles, and AI skills to the ARM64 NAS Docker hub (BLAKE3+Zstd dedup CAS, SQLite FTS5, and native /mcp URL); remote PCs use Edge mirror placeholder sync, pin folders or models to local cache, align plugins in one click, auto-write .agents/.claude/.codex/.cursor, monitor live transfer rates, and upgrade in place](docs/images/multi-site-collab.en.svg)
 
 - **Multi-device topology**　Run the primary server on an ARM64 NAS via Docker (fits 1 GiB RAM devices), with Windows desktop clients connecting directly or through an Edge mirror cache node.
-- **Weak-network and cache controls**　Includes latency/bandwidth speed tests, placeholder commits that sync files incrementally in the background, universal packed ZIP streaming for small files (`<= 4 MiB`) across model push/pull/hydration, one-click pin-to-local-cache per directory or model, a thumbnail visibility toggle (suppresses thumbnail requests when off), and a header live transfer bar with upload/download speeds and task progress.
+- **Weak-network and cache controls**　Includes latency/bandwidth speed tests, placeholder commits that sync files incrementally in the background, zero-recompress `.zst` passthrough bundle streaming (`X-Vault-Accept-Zstd-Bundle: 1`, up to 1024 blobs per batch with fail-closed BLAKE3 verification) across model push/pull/hydration, one-click pin-to-local-cache per directory or model, a thumbnail visibility toggle (suppresses thumbnail requests when off), and a header live transfer bar with upload/download speeds and task progress.
+- **Local desktop MCP edge-cache acceleration**　Windows desktop clients running Edge mirror expose `http://127.0.0.1:17420/mcp` to serve cached reads locally, fall back to the primary NAS on misses or empty catalog lists, and write through to the primary NAS with anti-loop protection. The workspace Python MCP and `mvault.py` auto-detect this local edge node as well.
 - **Remote connect and authentication**　Import remote profiles in one click using `mmdvault://connect` URIs. Built-in username/password and API token auth supports persistent cross-origin login sessions, local proxy forwarding, and automatic ephemeral port fallback on the desktop client when the default port is occupied.
 
 ## Tool alignment and AI collaboration
 
 - **PmxEditor and Blender plugin alignment**　Auto-detects local PmxEditor (app binary, `_plugin`, `_data`, `PmxAgent`, and config files) and multiple Blender versions (`scripts/addons`, 4.2+/5.x `extensions/user_default`, and optional user config), deduplicating via BLAKE3 CAS and streaming packed archives to and from the NAS. Transfers support end-to-end cancellation and `rN → rN+1` incremental updates; new machines can preview diffs, auto-backup before overwriting, and align in one click.
-- **AI skill hub and native URL MCP**　Hosts skills and recorded lessons with SQLite FTS5 search and CAS storage. Exposes a built-in `/mcp` (and `/api/mcp`) Streamable HTTP endpoint (**25 tools**) for external AI clients, featuring 1–5 star quality ratings (`ai`/`human`, `needsIteration` tracking), a compact recently-updated skills feed (`GET /api/v2/skills/updates` and `list_skill_updates`), and safe AI skill iteration (`iterate_skill` with optimistic concurrency and companion-file preservation). The desktop client syncs skills into `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.cursor/skills`.
+- **AI skill hub and native URL MCP**　Hosts skills and recorded lessons with SQLite FTS5 search and CAS storage. Exposes a built-in `/mcp` (and `/api/mcp`) Streamable HTTP endpoint (**28 tools**, covering skills, lessons, vault, mirror, tool bundles, and `list_projects` / `get_project` / `upsert_project_reference`) for external AI clients, featuring 1–5 star quality ratings (`ai`/`human`, `needsIteration` tracking), a compact recently-updated skills feed (`GET /api/v2/skills/updates` and `list_skill_updates`), and safe AI skill iteration (`iterate_skill` with optimistic concurrency and companion-file preservation). The desktop client syncs skills into `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.cursor/skills`.
 
 ## Windows
 
@@ -50,7 +59,7 @@ Scanning indexes files in place. Take a snapshot before and after editing, then 
 
 Download Windows x64 builds from GitHub Releases [`desktop-latest`](https://github.com/AiMiDi/MMD-Vault/releases/tag/desktop-latest) (NSIS installer, MSI, and portable ZIP with `SHA256SUMS.txt` and `release-meta.json`), or from the **下载客户端** button in the top-right corner of the NAS web UI.
 
-The desktop client includes built-in one-click in-place self-upgrade for both NSIS and portable installs: it fetches `release-meta.json` directly from GitHub's static CDN (avoiding API rate limits) and enforces SHA-256 verification before installing.
+The desktop client includes built-in one-click in-place self-upgrade for both NSIS (invoked passively with `/P /UPDATE`, writing diagnostics to `last-update.log`) and portable installs: it fetches `release-meta.json` directly from GitHub's static CDN (avoiding API rate limits) and enforces SHA-256 verification before installing.
 
 ### Build from source
 
