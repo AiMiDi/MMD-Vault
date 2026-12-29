@@ -2,9 +2,11 @@ use crate::service::{ApiError, AppState};
 use crate::v2_parts::SearchPartsQuery;
 use crate::v2_references::ListReferencesQuery;
 use crate::v2_skills::{
-    compute_budget_sync, encode_base64, get_skill_detail_sync, get_skills_manifest_sync,
-    list_candidates_sync, list_lessons_sync, list_skills_sync, read_skill_file_sync,
-    record_lesson_sync, review_candidate_sync, run_blocking_skill, upsert_skill_detail_sync,
+    compute_budget_sync, create_skill_rating_sync, encode_base64, get_skill_detail_sync,
+    get_skills_manifest_sync, iterate_skill_sync, list_candidates_sync, list_lessons_sync,
+    list_skill_updates_sync, list_skills_sync, read_skill_file_sync, record_lesson_sync,
+    review_candidate_sync, run_blocking_skill, upsert_skill_detail_sync,
+    CreateSkillRatingHttpRequest, IterateSkillPatchFile, IterateSkillRequest,
     RecordLessonHttpRequest, ReviewCandidateHttpRequest, UpsertSkillHttpRequest,
 };
 use axum::body::{Body, Bytes};
@@ -514,7 +516,7 @@ async fn read_skill_resource(state: &Arc<AppState>, uri: &str) -> Result<Value, 
 }
 
 // -----------------------------------------------------------------------------
-// 20 Frozen MCP Tools (strictly aligned with spec #191 & SkillsCollabView.tsx)
+// 25 URL MCP Tools (Skills Hub, Ratings/Iteration, Vault, Mirror & Tools)
 // -----------------------------------------------------------------------------
 
 fn frozen_tool_definitions() -> Vec<Value> {
@@ -806,6 +808,70 @@ fn frozen_tool_definitions() -> Vec<Value> {
                     "revisionNo": { "type": "integer", "minimum": 1, "description": "可选：查看指定修订号" }
                 },
                 "required": ["slug"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_skill_updates",
+            "description": "获取近期技能更新动态与低分待迭代技能列表（紧凑 Token 输出）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "可选：按作用域过滤" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "返回条数上限（默认 20）" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "rate_skill",
+            "description": "使用技能后提交 1-5 星质量评分与客观反馈，用于标记低分待迭代技能",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "技能 slug" },
+                    "score": { "type": "integer", "minimum": 1, "maximum": 5, "description": "1-5 分" },
+                    "outcome": { "type": "string", "enum": ["success", "partial", "failed", "outdated"] },
+                    "raterKind": { "type": "string", "enum": ["ai", "human"] },
+                    "raterName": { "type": "string" },
+                    "feedback": { "type": "string" },
+                    "suggestedChanges": { "type": "string" },
+                    "revisionNo": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["slug", "score"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "iterate_skill",
+            "description": "安全迭代已有技能（带乐观并发检查、秘密脱敏、保留伴随文件与旧版回滚）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "changelog": { "type": "string", "description": "必填：本次迭代说明" },
+                    "expectedRevisionNo": { "type": "integer", "minimum": 1 },
+                    "skillMdBody": { "type": "string", "description": "可选：更新后的完整 SKILL.md 正文（含 frontmatter，<=24KB）" },
+                    "patchFiles": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "relPath": { "type": "string" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["relPath", "content"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "removePaths": { "type": "array", "items": { "type": "string" } },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "scope": { "type": "string" },
+                    "raterName": { "type": "string" }
+                },
+                "required": ["slug", "changelog"],
                 "additionalProperties": false
             }
         }),
@@ -1294,6 +1360,379 @@ async fn call_mcp_tool(
                 Err(e) => tool_err_text(e.message),
             })
         }
+        "list_skill_updates" => {
+            let scope = str_arg(&args, "scope");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let summary = list_skill_updates_sync(&st, scope.as_deref(), limit)?;
+                Ok(json!({
+                    "updates": summary.updates,
+                    "lowScoreSkills": summary.low_score_skills,
+                    "totalSkills": summary.total_skills,
+                    "ratedSkills": summary.rated_skills,
+                    "needsIterationCount": summary.needs_iteration_count,
+                }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "rate_skill" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let score_u64 = args
+                .get("score")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| (-32602, "Missing or invalid required argument 'score'".to_string()))?;
+            if !(1..=5).contains(&score_u64) {
+                return Err((-32602, "Invalid 'score': expected integer 1..=5".to_string()));
+            }
+            let revision_no = match args.get("revisionNo") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => {
+                        return Err((
+                            -32602,
+                            "Invalid 'revisionNo': expected integer >= 1".to_string(),
+                        ));
+                    }
+                },
+            };
+            let rater_kind = str_arg(&args, "raterKind").unwrap_or_else(|| "ai".to_string());
+            let req = CreateSkillRatingHttpRequest {
+                revision_no,
+                score: score_u64 as u8,
+                outcome: str_arg(&args, "outcome"),
+                rater_kind: Some(rater_kind),
+                rater_name: str_arg(&args, "raterName"),
+                feedback: str_arg(&args, "feedback"),
+                suggested_changes: str_arg(&args, "suggestedChanges"),
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let saved = create_skill_rating_sync(&st, &slug, req)?;
+                Ok(serde_json::to_value(saved).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "iterate_skill" => {
+            let slug = req_str_arg(&args, "slug")?;
+            let changelog = req_str_arg(&args, "changelog")?;
+            let expected_revision_no = match args.get("expectedRevisionNo") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => {
+                        return Err((
+                            -32602,
+                            "Invalid 'expectedRevisionNo': expected integer >= 1".to_string(),
+                        ));
+                    }
+                },
+            };
+            let patch_files = match args.get("patchFiles") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let rel_path = req_str_arg(item, "relPath")?;
+                        let content = item
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                (-32602, "patchFiles item missing string 'content'".to_string())
+                            })?
+                            .to_string();
+                        out.push(IterateSkillPatchFile { rel_path, content });
+                    }
+                    Some(out)
+                }
+                Some(_) => {
+                    return Err((-32602, "Invalid 'patchFiles': expected array".to_string()));
+                }
+            };
+            let remove_paths = args.get("removePaths").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+            let tags = args.get("tags").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+            let source_node = str_arg(&args, "raterName").unwrap_or_else(|| "mcp-ai".to_string());
+            let req = IterateSkillRequest {
+                changelog,
+                expected_revision_no,
+                name: str_arg(&args, "name"),
+                description: str_arg(&args, "description"),
+                scope: str_arg(&args, "scope"),
+                tags,
+                skill_md_body: args
+                    .get("skillMdBody")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                patch_files,
+                remove_paths,
+                source_node: Some(source_node),
+            };
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let prev_rev = get_skill_detail_sync(&st, &slug, None, false)
+                    .ok()
+                    .map(|d| d.skill.current_revision_no);
+                let detail = iterate_skill_sync(&st, &slug, req)?;
+                let changed_summary = list_skill_updates_sync(&st, None, 50)
+                    .ok()
+                    .and_then(|s| {
+                        s.updates
+                            .into_iter()
+                            .find(|u| u.slug == detail.skill.slug)
+                            .map(|u| u.changed_files_summary)
+                    })
+                    .unwrap_or_default();
+                Ok(json!({
+                    "ok": true,
+                    "slug": detail.skill.slug,
+                    "previousRevisionNo": prev_rev,
+                    "revisionNo": detail.skill.current_revision_no,
+                    "changedFilesSummary": changed_summary,
+                    "avgScore": detail.skill.avg_score,
+                    "needsIteration": detail.skill.needs_iteration,
+                    "fileCount": detail.skill.file_count,
+                    "totalBytes": detail.skill.total_bytes,
+                }))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
         other => Err((-32602, format!("Unknown tool: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn mcp_lists_and_calls_skill_updates_rate_and_iterate_tools() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        // Seed a skill with a companion file
+        crate::v2_skills::push_single_skill_sync(
+            &state,
+            crate::v2_skills::HttpSkillPushItem {
+                slug: "mcp-rate-demo".into(),
+                scope: Some("global".into()),
+                name: Some("MCP Rate Demo".into()),
+                description: Some("Demo skill".into()),
+                changelog: Some("init".into()),
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: Some(false),
+                source_node: Some("pc-a".into()),
+                files: vec![
+                    crate::v2_skills::HttpSkillFileInput {
+                        rel_path: "SKILL.md".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some("---\nname: MCP Rate Demo\ndescription: v1\n---\nBody v1".into()),
+                        content_base64: None,
+                        mime_type: Some("text/markdown; charset=utf-8".into()),
+                        is_text: Some(true),
+                        is_executable: false,
+                    },
+                    crate::v2_skills::HttpSkillFileInput {
+                        rel_path: "scripts/helper.py".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some("print('helper')".into()),
+                        content_base64: None,
+                        mime_type: Some("text/x-python".into()),
+                        is_text: Some(true),
+                        is_executable: true,
+                    },
+                ],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+
+        // tools/list includes all 3 new tools (total 25)
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/list",
+                            "params": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let tools = list_json["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 25);
+        for name in ["list_skill_updates", "rate_skill", "iterate_skill"] {
+            assert!(tools.iter().any(|t| t["name"] == name), "missing MCP tool {name}");
+        }
+
+        // rate_skill
+        let rate_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "rate_skill",
+                                "arguments": {
+                                    "slug": "mcp-rate-demo",
+                                    "score": 2,
+                                    "outcome": "failed",
+                                    "raterName": "claude",
+                                    "feedback": "Needs update"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rate_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(rate_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let rate_sc = &rate_json["result"]["structuredContent"];
+        assert_eq!(rate_sc["ok"], true);
+        assert_eq!(rate_sc["rating"]["raterKind"], "ai");
+        assert_eq!(rate_sc["skill"]["needsIteration"], true);
+
+        // list_skill_updates
+        let upd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": { "name": "list_skill_updates", "arguments": { "limit": 10 } }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let upd_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(upd_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let upd_sc = &upd_json["result"]["structuredContent"];
+        assert_eq!(upd_sc["needsIterationCount"], 1);
+        assert_eq!(upd_sc["lowScoreSkills"][0]["slug"], "mcp-rate-demo");
+
+        // iterate_skill
+        let iter_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "iterate_skill",
+                                "arguments": {
+                                    "slug": "mcp-rate-demo",
+                                    "changelog": "Fix steps from feedback",
+                                    "expectedRevisionNo": 1,
+                                    "skillMdBody": "---\nname: MCP Rate Demo\ndescription: v2\n---\nBody v2",
+                                    "raterName": "claude"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let iter_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(iter_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let iter_sc = &iter_json["result"]["structuredContent"];
+        assert_eq!(iter_sc["ok"], true);
+        assert_eq!(iter_sc["previousRevisionNo"], 1);
+        assert_eq!(iter_sc["revisionNo"], 2);
+        assert_eq!(iter_sc["needsIteration"], false);
+        assert_eq!(iter_sc["fileCount"], 2);
+        assert!(iter_sc["changedFilesSummary"].as_str().unwrap().contains("SKILL.md"));
     }
 }

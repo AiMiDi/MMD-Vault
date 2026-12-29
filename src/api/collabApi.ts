@@ -7,12 +7,16 @@ import {
   getApiBaseUrl,
   getLocalDesktopApiBaseUrl,
   getRemoteSourceConfig,
+  initDesktopLocalApiBaseUrl,
   isTauriRuntime,
   isUsingRemoteNasSource,
 } from './vaultApi';
 import type {
   CancelPlaceholderResponse,
+  CancelTransferTaskResponse,
   ClientReleasesResponse,
+  CreateSkillRatingRequest,
+  CreateSkillRatingResponse,
   DeleteSkillResponse,
   DesktopUpdateCheckResult,
   DesktopUpdateProgress,
@@ -21,6 +25,7 @@ import type {
   DetectedSoftwarePaths,
   EdgeMirrorConfig,
   EdgeMirrorStatus,
+  IterateSkillRequest,
   LiveTransferStatus,
   LocalToolDiscoveryResult,
   McpToolDescriptor,
@@ -50,6 +55,8 @@ import type {
   SkillLessonTier,
   SkillListResponse,
   SkillManifestResponse,
+  SkillRatingRecord,
+  SkillUpdatesSummary,
   ToolAlignApplyResult,
   ToolAlignPreview,
   ToolAlignRequest,
@@ -213,6 +220,9 @@ function normalizeNasSpeedtestResult(
 export async function runBrowserDirectSpeedtest(
   opts?: BrowserDirectSpeedtestOptions,
 ): Promise<NasSpeedtestResult> {
+  if (!opts?.baseUrl && isTauriRuntime()) {
+    await initDesktopLocalApiBaseUrl();
+  }
   const rawBase = (opts?.baseUrl ?? getApiBaseUrl()).trim().replace(/\/+$/, '');
   const targetUrl = rawBase || (typeof window !== 'undefined' ? window.location.origin : '');
   const probeCount = Math.max(1, Math.min(10, opts?.probeCount ?? 5));
@@ -474,9 +484,13 @@ async function requestJson<T>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
-  options?: { baseUrl?: string; skipRemoteAuth?: boolean },
+  options?: { baseUrl?: string; skipRemoteAuth?: boolean; useLocalMirrorBase?: boolean },
 ): Promise<T> {
-  const baseUrl = options?.baseUrl ?? getApiBaseUrl();
+  if (isTauriRuntime()) {
+    await initDesktopLocalApiBaseUrl();
+  }
+  const baseUrl =
+    options?.baseUrl ?? (options?.useLocalMirrorBase ? getMirrorApiBaseUrl() : getApiBaseUrl());
   const url = `${baseUrl}${path}`;
   const headers: Record<string, string> = options?.skipRemoteAuth
     ? body !== undefined
@@ -689,6 +703,9 @@ export const collabApi = {
     etag: string | null;
     revisionNo: number | null;
   }> {
+    if (isTauriRuntime()) {
+      await initDesktopLocalApiBaseUrl();
+    }
     const qs = toQuery({ path: relPath });
     const url = `${getApiBaseUrl()}/api/v2/skills/${encodeURIComponent(slug)}/file${qs}`;
     const headers = buildAuthHeaders();
@@ -723,6 +740,9 @@ export const collabApi = {
     relPath: string,
     revisionNo?: number,
   ): Promise<{ blob: Blob; contentType: string }> {
+    if (isTauriRuntime()) {
+      await initDesktopLocalApiBaseUrl();
+    }
     const qs = toQuery({
       path: relPath,
       revisionNo: revisionNo !== undefined ? revisionNo : undefined,
@@ -767,6 +787,62 @@ export const collabApi = {
   async getSkillsManifest(scope?: string): Promise<SkillManifestResponse> {
     const qs = toQuery({ scope });
     return requestJson<SkillManifestResponse>('GET', `/api/v2/skills/manifest${qs}`);
+  },
+
+  async listSkillUpdates(opts?: {
+    scope?: string;
+    limit?: number;
+  }): Promise<SkillUpdatesSummary> {
+    const qs = toQuery({
+      scope: opts?.scope || undefined,
+      limit: opts?.limit,
+    });
+    const data = await requestJson<SkillUpdatesSummary>('GET', `/api/v2/skills/updates${qs}`);
+    return {
+      updates: Array.isArray(data?.updates) ? data.updates : [],
+      lowScoreSkills: Array.isArray(data?.lowScoreSkills) ? data.lowScoreSkills : [],
+      totalSkills: Number(data?.totalSkills ?? 0),
+      ratedSkills: Number(data?.ratedSkills ?? 0),
+      needsIterationCount: Number(data?.needsIterationCount ?? 0),
+    };
+  },
+
+  async listSkillRatings(
+    slug: string,
+    opts?: { revisionNo?: number; limit?: number },
+  ): Promise<{ ratings: SkillRatingRecord[]; total: number }> {
+    const qs = toQuery({
+      revisionNo: opts?.revisionNo !== undefined ? opts.revisionNo : undefined,
+      limit: opts?.limit,
+    });
+    const data = await requestJson<{ ratings: SkillRatingRecord[]; total: number }>(
+      'GET',
+      `/api/v2/skills/${encodeURIComponent(slug)}/ratings${qs}`,
+    );
+    const ratings = Array.isArray(data?.ratings) ? data.ratings : [];
+    return {
+      ratings,
+      total: Number(data?.total ?? ratings.length),
+    };
+  },
+
+  async rateSkill(
+    slug: string,
+    body: CreateSkillRatingRequest,
+  ): Promise<CreateSkillRatingResponse> {
+    return requestJson<CreateSkillRatingResponse>(
+      'POST',
+      `/api/v2/skills/${encodeURIComponent(slug)}/ratings`,
+      body,
+    );
+  },
+
+  async iterateSkill(slug: string, body: IterateSkillRequest): Promise<SkillDetail> {
+    return requestJson<SkillDetail>(
+      'POST',
+      `/api/v2/skills/${encodeURIComponent(slug)}/iterate`,
+      body,
+    );
   },
 
   // ---------- Auto-Skill Lessons ----------
@@ -859,7 +935,7 @@ export const collabApi = {
       return normalizeMirrorConfig(cfg);
     }
     const cfg = await requestJson<EdgeMirrorConfig>('GET', '/api/v2/mirror/config', undefined, {
-      baseUrl: getMirrorApiBaseUrl(),
+      useLocalMirrorBase: true,
       skipRemoteAuth: false,
     });
     return normalizeMirrorConfig(cfg);
@@ -880,7 +956,7 @@ export const collabApi = {
       return normalizeMirrorConfig(saved);
     }
     const saved = await requestJson<EdgeMirrorConfig>('PUT', '/api/v2/mirror/config', payload, {
-      baseUrl: getMirrorApiBaseUrl(),
+      useLocalMirrorBase: true,
       skipRemoteAuth: false,
     });
     return normalizeMirrorConfig(saved);
@@ -894,7 +970,7 @@ export const collabApi = {
       );
     }
     return requestJson<EdgeMirrorStatus>('GET', '/api/v2/mirror/status', undefined, {
-      baseUrl: getMirrorApiBaseUrl(),
+      useLocalMirrorBase: true,
       skipRemoteAuth: false,
     });
   },
@@ -907,7 +983,7 @@ export const collabApi = {
       );
     }
     return requestJson<MirrorSyncResult>('POST', '/api/v2/mirror/sync', payload ?? {}, {
-      baseUrl: getMirrorApiBaseUrl(),
+      useLocalMirrorBase: true,
       skipRemoteAuth: false,
     });
   },
@@ -924,7 +1000,7 @@ export const collabApi = {
       `/api/v2/mirror/hydrate/${encodeURIComponent(commitId)}`,
       {},
       {
-        baseUrl: getMirrorApiBaseUrl(),
+        useLocalMirrorBase: true,
         skipRemoteAuth: false,
       },
     );
@@ -938,7 +1014,7 @@ export const collabApi = {
       );
     }
     return requestJson<MirrorEvictResult>('POST', '/api/v2/mirror/evict', payload ?? {}, {
-      baseUrl: getMirrorApiBaseUrl(),
+      useLocalMirrorBase: true,
       skipRemoteAuth: false,
     });
   },
@@ -951,9 +1027,21 @@ export const collabApi = {
       );
     }
     return requestJson<PinCacheResponse>('POST', '/api/v2/mirror/pin-cache', req, {
-      baseUrl: getMirrorApiBaseUrl(),
+      useLocalMirrorBase: true,
       skipRemoteAuth: false,
     });
+  },
+
+  async removeKnownMirrorNode(nodeId: string): Promise<{ ok: boolean; nodeId: string }> {
+    return requestJson<{ ok: boolean; nodeId: string }>(
+      'DELETE',
+      `/api/v2/mirror/nodes/${encodeURIComponent(nodeId)}`,
+      undefined,
+      {
+        useLocalMirrorBase: true,
+        skipRemoteAuth: false,
+      },
+    );
   },
 
   // ---------- Client Releases & Speedtest ----------
@@ -1051,6 +1139,24 @@ export const collabApi = {
     return requestJson<LiveTransferStatus>('GET', '/api/v2/transfers/live');
   },
 
+  async cancelTransferTask(taskId: string): Promise<CancelTransferTaskResponse> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<CancelTransferTaskResponse>(
+        'cancel_transfer_task',
+        { taskId },
+      );
+    }
+    return requestJson<CancelTransferTaskResponse>(
+      'POST',
+      `/api/v2/transfers/${encodeURIComponent(taskId)}/cancel`,
+      {},
+      {
+        useLocalMirrorBase: true,
+        skipRemoteAuth: false,
+      },
+    );
+  },
+
   async detectLocalSoftwarePaths(): Promise<DetectedSoftwarePaths> {
     if (isTauriRuntime()) {
       return window.__TAURI_INTERNALS__!.invoke<DetectedSoftwarePaths>(
@@ -1063,7 +1169,7 @@ export const collabApi = {
       '/api/v2/mirror/detect-local-env',
       {},
       {
-        baseUrl: getMirrorApiBaseUrl(),
+        useLocalMirrorBase: true,
         skipRemoteAuth: false,
       },
     );
@@ -1146,7 +1252,7 @@ export const collabApi = {
       '/api/v2/tools/local/discover',
       {},
       {
-        baseUrl: getMirrorApiBaseUrl(),
+        useLocalMirrorBase: true,
         skipRemoteAuth: false,
       },
     );
@@ -1164,7 +1270,7 @@ export const collabApi = {
       '/api/v2/tools/local/pack-and-upload',
       req,
       {
-        baseUrl: getMirrorApiBaseUrl(),
+        useLocalMirrorBase: true,
         skipRemoteAuth: false,
       },
     );
@@ -1182,7 +1288,7 @@ export const collabApi = {
       '/api/v2/tools/local/preview-align',
       req,
       {
-        baseUrl: getMirrorApiBaseUrl(),
+        useLocalMirrorBase: true,
         skipRemoteAuth: false,
       },
     );
@@ -1200,7 +1306,7 @@ export const collabApi = {
       '/api/v2/tools/local/apply-align',
       req,
       {
-        baseUrl: getMirrorApiBaseUrl(),
+        useLocalMirrorBase: true,
         skipRemoteAuth: false,
       },
     );
@@ -1212,6 +1318,9 @@ export const collabApi = {
     tools: McpToolDescriptor[];
     endpoint: string;
   }> {
+    if (isTauriRuntime()) {
+      await initDesktopLocalApiBaseUrl();
+    }
     const endpoint = `${getApiBaseUrl()}/mcp`;
     const initHeaders = buildAuthHeaders({
       'Content-Type': 'application/json',

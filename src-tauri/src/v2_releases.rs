@@ -18,6 +18,14 @@ const GITHUB_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const GITHUB_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const GITHUB_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const GITHUB_USER_AGENT: &str = "model-vault-server/0.1";
+const MAX_GITHUB_REDIRECT_HOPS: usize = 5;
+const MAX_RELEASE_META_BYTES: usize = 1024 * 1024;
+const ALLOWED_GITHUB_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
 
 const SAFE_RELEASE_EXTENSIONS: &[&str] = &["exe", "msi", "zip", "7z", "sha256", "txt"];
 
@@ -368,7 +376,243 @@ fn parse_github_release_json(val: &serde_json::Value) -> Option<GithubReleaseDto
     })
 }
 
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with('.')
+        && !tag.contains("..")
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_allowed_github_https_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .map(|h| {
+                let lower = h.to_ascii_lowercase();
+                ALLOWED_GITHUB_DOWNLOAD_HOSTS.contains(&lower.as_str())
+            })
+            .unwrap_or(false)
+}
+
+fn build_github_cdn_client() -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_GITHUB_REDIRECT_HOPS {
+            return attempt.error("超过最大重定向次数限制");
+        }
+        if is_allowed_github_https_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("拒绝非 HTTPS 或未授权域名的 GitHub 重定向")
+        }
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .connect_timeout(GITHUB_HTTP_TIMEOUT)
+        .timeout(GITHUB_HTTP_TIMEOUT)
+        .user_agent(GITHUB_USER_AGENT)
+        .build()
+        .map_err(|e| format!("GitHub CDN HTTP 客户端初始化失败: {e}"))
+}
+
+fn parse_release_meta_to_github_dto(
+    repo: &str,
+    val: &serde_json::Value,
+) -> Option<GithubReleaseDto> {
+    if !is_valid_github_repo(repo) {
+        return None;
+    }
+    let tag_name = val
+        .get("tagName")
+        .or_else(|| val.get("tag_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop-latest");
+    if !is_safe_release_tag(tag_name) {
+        return None;
+    }
+
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let commit_sha = val
+        .get("commitSha")
+        .or_else(|| val.get("commit_sha"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let short_sha = val
+        .get("shortSha")
+        .or_else(|| val.get("short_sha"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let published_at = val
+        .get("builtAt")
+        .or_else(|| val.get("built_at"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let name = match version {
+        Some(v) => format!("MMD Vault Manager Desktop (Latest v{v})"),
+        None => tag_name.to_string(),
+    };
+    let html_url = format!("https://github.com/{repo}/releases/tag/{tag_name}");
+
+    let mut body_lines = Vec::new();
+    if let Some(v) = version {
+        body_lines.push(format!("- **Version**: `v{v}`"));
+    }
+    if let Some(full) = commit_sha {
+        let short = short_sha
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| full.chars().take(7).collect::<String>());
+        body_lines.push(format!("- **Commit**: `{short}` (`{full}`)"));
+    }
+    if let Some(ref built) = published_at {
+        body_lines.push(format!("- **Built**: {built}"));
+    }
+    let body = body_lines.join("\n");
+
+    let mut assets = Vec::new();
+    if let Some(arr) = val.get("assets").and_then(|v| v.as_array()) {
+        for a in arr {
+            let Some(raw_name) = a.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(asset_name) = validate_release_filename(raw_name) else {
+                continue;
+            };
+            let size_bytes = a
+                .get("sizeBytes")
+                .or_else(|| a.get("size"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let kind = classify_release_kind(&asset_name).to_string();
+            let download_url = format!(
+                "https://github.com/{repo}/releases/download/{tag_name}/{}",
+                urlencoded_segment(&asset_name)
+            );
+            assets.push(GithubReleaseAssetDto {
+                name: asset_name,
+                size_bytes,
+                download_url,
+                content_type: None,
+                updated_at: published_at.clone(),
+                kind,
+            });
+        }
+    }
+    if assets.is_empty() {
+        return None;
+    }
+
+    assets.sort_by(|a, b| {
+        recommendation_priority(&a.kind)
+            .cmp(&recommendation_priority(&b.kind))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Some(GithubReleaseDto {
+        tag_name: tag_name.to_string(),
+        name,
+        published_at,
+        html_url,
+        body,
+        assets,
+    })
+}
+
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err("GitHub release-meta.json 体积超过安全上限".to_string());
+        }
+    }
+    let cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 GitHub release-meta.json 失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("GitHub release-meta.json 体积超过安全上限".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn fetch_github_release_from_cdn_meta(
+    client: &reqwest::Client,
+    repo: &str,
+) -> Result<GithubReleaseDto, String> {
+    if !is_valid_github_repo(repo) {
+        return Err("非法的 GitHub 仓库标识".to_string());
+    }
+    let raw_url =
+        format!("https://github.com/{repo}/releases/download/desktop-latest/release-meta.json");
+    let parsed_url =
+        reqwest::Url::parse(&raw_url).map_err(|e| format!("无效的 release-meta.json URL: {e}"))?;
+    if !is_allowed_github_https_url(&parsed_url) {
+        return Err("拒绝访问未授权的 GitHub release-meta.json 地址".to_string());
+    }
+    let resp = client
+        .get(parsed_url)
+        .send()
+        .await
+        .map_err(|e| format!("直连 GitHub release-meta.json 失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub release-meta.json 返回 HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = read_response_bytes_capped(resp, MAX_RELEASE_META_BYTES).await?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("解析 GitHub release-meta.json 失败: {e}"))?;
+    parse_release_meta_to_github_dto(repo, &val)
+        .ok_or_else(|| "GitHub release-meta.json 格式无效".to_string())
+}
+
 async fn fetch_github_release_live(repo: &str) -> (Option<GithubReleaseDto>, Option<String>) {
+    let gh_token = std::env::var("MODEL_VAULT_GITHUB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let cdn_client = build_github_cdn_client();
+    let mut cdn_tried = false;
+    let mut cdn_err: Option<String> = None;
+
+    // When unauthenticated, try direct CDN release-meta.json first to stay 100% immune
+    // to api.github.com anonymous IP HTTP 403 rate limits.
+    if gh_token.is_none() {
+        cdn_tried = true;
+        match &cdn_client {
+            Ok(cc) => match fetch_github_release_from_cdn_meta(cc, repo).await {
+                Ok(rel) => return (Some(rel), None),
+                Err(e) => cdn_err = Some(e),
+            },
+            Err(e) => cdn_err = Some(e.clone()),
+        }
+    }
+
     let client = match reqwest::Client::builder()
         .connect_timeout(GITHUB_HTTP_TIMEOUT)
         .timeout(GITHUB_HTTP_TIMEOUT)
@@ -378,11 +622,6 @@ async fn fetch_github_release_live(repo: &str) -> (Option<GithubReleaseDto>, Opt
         Ok(c) => c,
         Err(e) => return (None, Some(format!("HTTP 客户端初始化失败: {e}"))),
     };
-
-    let gh_token = std::env::var("MODEL_VAULT_GITHUB_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     let endpoints = [
         format!("https://api.github.com/repos/{repo}/releases/tags/desktop-latest"),
@@ -406,10 +645,33 @@ async fn fetch_github_release_live(repo: &str) -> (Option<GithubReleaseDto>, Opt
                     continue;
                 }
                 if !status.is_success() {
-                    return (
-                        None,
-                        Some(format!("GitHub API 返回 HTTP {}", status.as_u16())),
-                    );
+                    if !cdn_tried {
+                        match &cdn_client {
+                            Ok(cc) => match fetch_github_release_from_cdn_meta(cc, repo).await {
+                                Ok(rel) => return (Some(rel), None),
+                                Err(e) => cdn_err = Some(e),
+                            },
+                            Err(e) => cdn_err = Some(e.clone()),
+                        }
+                    }
+                    let code = status.as_u16();
+                    let base_err = if code == 403 && gh_token.is_none() {
+                        "GitHub API 匿名限流 (HTTP 403)".to_string()
+                    } else if code == 429 {
+                        "GitHub API 请求过于频繁 (HTTP 429)".to_string()
+                    } else {
+                        format!("GitHub API 返回 HTTP {code}")
+                    };
+                    let cdn_label = if cdn_tried {
+                        "直连 release-meta.json 失败"
+                    } else {
+                        "release-meta.json 回退失败"
+                    };
+                    let msg = match cdn_err.as_deref() {
+                        Some(ce) => format!("{base_err}（{cdn_label}：{ce}）"),
+                        None => base_err,
+                    };
+                    return (None, Some(msg));
                 }
                 match resp.json::<serde_json::Value>().await {
                     Ok(val) => match parse_github_release_json(&val) {
@@ -420,7 +682,26 @@ async fn fetch_github_release_live(repo: &str) -> (Option<GithubReleaseDto>, Opt
                 }
             }
             Err(e) => {
-                return (None, Some(format!("无法连接 GitHub Releases: {e}")));
+                if !cdn_tried {
+                    match &cdn_client {
+                        Ok(cc) => match fetch_github_release_from_cdn_meta(cc, repo).await {
+                            Ok(rel) => return (Some(rel), None),
+                            Err(ce) => cdn_err = Some(ce),
+                        },
+                        Err(ce) => cdn_err = Some(ce.clone()),
+                    }
+                }
+                let base_err = format!("无法连接 GitHub Releases: {e}");
+                let cdn_label = if cdn_tried {
+                    "直连 release-meta.json 失败"
+                } else {
+                    "release-meta.json 回退失败"
+                };
+                let msg = match cdn_err.as_deref() {
+                    Some(ce) => format!("{base_err}（{cdn_label}：{ce}）"),
+                    None => base_err,
+                };
+                return (None, Some(msg));
             }
         }
     }
@@ -671,5 +952,83 @@ mod unit_tests {
         assert_eq!(rel.assets.len(), 2);
         assert_eq!(rel.assets[0].kind, "installer_nsis");
         assert_eq!(rel.assets[1].kind, "checksum");
+    }
+
+    #[test]
+    fn parses_release_meta_to_github_dto() {
+        let meta = serde_json::json!({
+            "version": "0.1.0",
+            "commitSha": "500238d7b77963a06f60ed39a2708acc50af41c2",
+            "shortSha": "500238d",
+            "builtAt": "2026-12-29T09:39:51Z",
+            "tagName": "desktop-latest",
+            "assets": [
+                {
+                    "name": "MMD-Vault-Manager_0.1.0_x64-portable.zip",
+                    "kind": "portable_zip",
+                    "sizeBytes": 16898081,
+                    "sha256": "7013bdbe880f808a000000000000000000000000000000000000000000000000"
+                },
+                {
+                    "name": "MMD-Vault-Manager_0.1.0_x64_en-US.msi",
+                    "kind": "msi",
+                    "sizeBytes": 30126080,
+                    "sha256": "7ba38f5a4bc87c75000000000000000000000000000000000000000000000000"
+                },
+                {
+                    "name": "MMD-Vault-Manager_0.1.0_x64-setup.exe",
+                    "kind": "installer_nsis",
+                    "sizeBytes": 21190791,
+                    "sha256": "b7f7455de3c0589d000000000000000000000000000000000000000000000000"
+                },
+                {
+                    "name": "../evil-setup.exe",
+                    "kind": "installer_nsis",
+                    "sizeBytes": 123,
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }
+            ]
+        });
+
+        let dto = parse_release_meta_to_github_dto("AiMiDi/MMD-Vault", &meta)
+            .expect("release-meta.json dto ok");
+        assert_eq!(dto.tag_name, "desktop-latest");
+        assert_eq!(dto.name, "MMD Vault Manager Desktop (Latest v0.1.0)");
+        assert_eq!(dto.published_at.as_deref(), Some("2026-12-29T09:39:51Z"));
+        assert_eq!(
+            dto.html_url,
+            "https://github.com/AiMiDi/MMD-Vault/releases/tag/desktop-latest"
+        );
+        assert!(dto.body.contains("500238d"));
+        assert!(dto.body.contains("500238d7b77963a06f60ed39a2708acc50af41c2"));
+        assert_eq!(dto.assets.len(), 3);
+        assert_eq!(dto.assets[0].name, "MMD-Vault-Manager_0.1.0_x64-setup.exe");
+        assert_eq!(dto.assets[0].kind, "installer_nsis");
+        assert_eq!(dto.assets[0].size_bytes, 21190791);
+        assert_eq!(
+            dto.assets[0].download_url,
+            "https://github.com/AiMiDi/MMD-Vault/releases/download/desktop-latest/MMD-Vault-Manager_0.1.0_x64-setup.exe"
+        );
+        assert_eq!(dto.assets[1].kind, "msi");
+        assert_eq!(dto.assets[2].kind, "portable_zip");
+
+        let bad_tag = serde_json::json!({
+            "tagName": "../bad",
+            "assets": [{ "name": "MMD-Vault-Manager_0.1.0_x64-setup.exe", "sizeBytes": 1 }]
+        });
+        assert!(parse_release_meta_to_github_dto("AiMiDi/MMD-Vault", &bad_tag).is_none());
+
+        assert!(is_allowed_github_https_url(
+            &reqwest::Url::parse("https://github.com/AiMiDi/MMD-Vault/releases/download/desktop-latest/release-meta.json").unwrap()
+        ));
+        assert!(is_allowed_github_https_url(
+            &reqwest::Url::parse("https://objects.githubusercontent.com/abc/file").unwrap()
+        ));
+        assert!(!is_allowed_github_https_url(
+            &reqwest::Url::parse("http://github.com/AiMiDi/MMD-Vault").unwrap()
+        ));
+        assert!(!is_allowed_github_https_url(
+            &reqwest::Url::parse("https://evil.example.com/release-meta.json").unwrap()
+        ));
     }
 }

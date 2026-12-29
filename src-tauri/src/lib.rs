@@ -61,7 +61,7 @@ pub fn run_tauri_desktop(
     workspace_root_override: Option<std::path::PathBuf>,
 ) {
     use crate::defaults::resolve_api_token;
-    use crate::http_server::serve_http_api;
+    use crate::http_server::{bind_http_listener, serve_http_on_listener};
     use crate::service::AppState;
     use std::sync::Arc;
 
@@ -82,7 +82,9 @@ pub fn run_tauri_desktop(
     );
 
     let (host, port) = resolve_api_host_port();
+    let ready_host = host.clone();
     let http_state = Arc::clone(&state);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u16, String>>(1);
 
     // Spawn embedded Axum HTTP server on a background Tokio thread (serves dev UI, raw files, blobs & MCP)
     std::thread::spawn(move || {
@@ -91,11 +93,38 @@ pub fn run_tauri_desktop(
             .build()
             .expect("Failed to start Tokio runtime for embedded HTTP API");
         rt.block_on(async move {
-            if let Err(err) = serve_http_api(http_state, &host, port, None).await {
-                tracing::error!("Embedded HTTP API failed: {err}");
+            match bind_http_listener(&host, port, true).await {
+                Ok((listener, actual_port)) => {
+                    http_state.set_actual_http_port(actual_port);
+                    if actual_port != port {
+                        tracing::warn!(
+                            "Desktop embedded HTTP API switched from {host}:{port} to {host}:{actual_port}"
+                        );
+                    }
+                    let _ = ready_tx.send(Ok(actual_port));
+                    if let Err(err) = serve_http_on_listener(listener, http_state, None).await {
+                        tracing::error!("Embedded HTTP API failed: {err}");
+                    }
+                }
+                Err(err) => {
+                    tracing::error!("Embedded HTTP API failed to bind: {err}");
+                    let _ = ready_tx.send(Err(err));
+                }
             }
         });
     });
+
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(actual_port)) => {
+            tracing::info!("Desktop embedded HTTP API ready on {ready_host}:{actual_port}");
+        }
+        Ok(Err(err)) => {
+            tracing::error!("Desktop embedded HTTP API bind failed: {err}");
+        }
+        Err(err) => {
+            tracing::error!("Timed out waiting for desktop embedded HTTP API startup: {err}");
+        }
+    }
 
     tauri::Builder::default()
         .manage(state)
@@ -204,6 +233,8 @@ pub fn run_tauri_desktop(
             tauri_commands::create_reference_version_v2,
             tauri_commands::update_reference_version_v2,
             tauri_commands::restore_reference_version_v2,
+            tauri_commands::get_local_api_base_url,
+            tauri_commands::cancel_transfer_task,
             tauri_commands::check_desktop_update,
             tauri_commands::get_desktop_update_status,
             tauri_commands::start_desktop_self_update,
@@ -8845,7 +8876,7 @@ mod tests {
             }
         };
 
-        // 4. tools/list returns all 22 frozen tools (20 core + 2 read-only tool bundle tools)
+        // 4. tools/list returns all 25 frozen tools (20 core + 2 read-only tool bundle tools + 3 skill rating/update/iterate tools)
         let (st, tools_list) = mcp_call(json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -8855,7 +8886,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let tools = tools_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22, "expected exactly 22 MCP tools, got {}", tools.len());
+        assert_eq!(tools.len(), 25, "expected exactly 25 MCP tools, got {}", tools.len());
 
         // Seed a skill via tools/call skills_upsert so resources/prompts/skills_* have data
         let (st, upsert_res) = mcp_call(json!({

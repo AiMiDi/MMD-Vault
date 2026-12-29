@@ -1,4 +1,7 @@
 use crate::service::{ApiError, AppState};
+use crate::transfer_telemetry::CountingDownloadReader;
+use crate::v2_preview3d::is_valid_blake3_hex;
+use crate::v2_streaming::body_from_blocking_reader;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -6,29 +9,46 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use vault_core::{
-    is_valid_skill_slug, normalize_rel_path, parse_skill_conflict_error, LessonCandidateStatus,
-    LessonReviewAction, LessonStatus, LessonTier, RecordLessonInput, RecordLessonResult,
-    ReviewLessonCandidateInput, ReviewLessonCandidateResult, SkillBudgetSummary, SkillDetail,
-    SkillFileInput, SkillLessonCandidateRecord, SkillLessonRecord, SkillManifestResponse,
-    SkillPushResult, SkillRevisionFileRecord, SkillSummary, UpsertSkillRevisionInput, VaultError,
+    is_valid_skill_slug, normalize_rel_path, parse_skill_conflict_error, redact_secrets,
+    CreateSkillRatingInput, LessonCandidateStatus, LessonReviewAction, LessonStatus, LessonTier,
+    RecordLessonInput, RecordLessonResult, ReviewLessonCandidateInput, ReviewLessonCandidateResult,
+    SkillBudgetSummary, SkillDetail, SkillFileInput, SkillLessonCandidateRecord,
+    SkillLessonRecord, SkillManifestResponse, SkillPushResult, SkillRatingRecord,
+    SkillRevisionFileRecord, SkillSummary, SkillUpdatesSummary, UpsertSkillRevisionInput,
+    VaultError, SKILL_FILE_BYTE_LIMIT,
 };
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 const SKILL_JSON_BODY_LIMIT: usize = 64 * 1024 * 1024;
+const SKILL_SYNC_BUNDLE_MAX_HASHES: usize = 256;
+const SKILL_SYNC_BUNDLE_MAX_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SKILL_ITERATE_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn skill_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v2/skills", get(handle_list_skills))
         .route("/api/v2/skills/manifest", get(handle_skills_manifest))
+        .route("/api/v2/skills/updates", get(handle_list_skill_updates))
         .route("/api/v2/skills/sync/push", post(handle_push_skills))
+        .route("/api/v2/skills/sync/bundle", post(handle_skill_sync_bundle))
         .route(
             "/api/v2/skills/:slug",
             get(handle_get_skill)
                 .put(handle_upsert_skill)
                 .delete(handle_delete_skill),
         )
+        .route(
+            "/api/v2/skills/:slug/ratings",
+            get(handle_list_skill_ratings).post(handle_create_skill_rating),
+        )
+        .route("/api/v2/skills/:slug/iterate", post(handle_iterate_skill))
         .route("/api/v2/skills/:slug/file", get(handle_get_skill_file_query))
         .route(
             "/api/v2/skills/:slug/files/*rel_path",
@@ -159,6 +179,12 @@ pub struct PushSkillsResponse {
     pub results: Vec<SkillPushResult>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSyncBundleRequest {
+    pub hashes: Vec<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertSkillHttpRequest {
@@ -277,6 +303,85 @@ pub struct SkillBudgetQuery {
     pub scope: Option<String>,
     #[serde(default)]
     pub include_global: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpdatesQuery {
+    pub scope: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSkillRatingsQuery {
+    pub revision_no: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSkillRatingsResponseDto {
+    pub ratings: Vec<SkillRatingRecord>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSkillRatingHttpRequest {
+    #[serde(default)]
+    pub revision_no: Option<u64>,
+    pub score: u8,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub rater_kind: Option<String>,
+    #[serde(default)]
+    pub rater_name: Option<String>,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub suggested_changes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSkillRatingResponseDto {
+    pub ok: bool,
+    pub rating: SkillRatingRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<SkillSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IterateSkillPatchFile {
+    pub rel_path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IterateSkillRequest {
+    pub changelog: String,
+    #[serde(default)]
+    pub expected_revision_no: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub skill_md_body: Option<String>,
+    #[serde(default)]
+    pub patch_files: Option<Vec<IterateSkillPatchFile>>,
+    #[serde(default)]
+    pub remove_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub source_node: Option<String>,
 }
 
 // -----------------------------------------------------------------------------
@@ -497,7 +602,7 @@ pub(crate) fn get_skill_detail_sync(
         )));
     }
     let cas = state.cas_snapshot()?;
-    let (skill, revisions, files, skill_md_blob) = {
+    let (skill, revisions, files, skill_md_blob, recent_ratings) = {
         let engine = state.lock_engine()?;
         let db = engine.db();
         let skill = db
@@ -540,7 +645,10 @@ pub(crate) fn get_skill_detail_sync(
                     .map(|b| b.compression);
                 (f.blake3_hash.clone(), comp)
             });
-        (skill, revisions, files, skill_md_blob)
+        let recent_ratings = db
+            .list_skill_ratings(slug_clean, None, 20)
+            .unwrap_or_default();
+        (skill, revisions, files, skill_md_blob, recent_ratings)
     };
 
     // Read SKILL.md bytes lock-free from CAS
@@ -554,6 +662,7 @@ pub(crate) fn get_skill_detail_sync(
         skill_md,
         files,
         revisions,
+        recent_ratings,
     })
 }
 
@@ -933,6 +1042,396 @@ pub(crate) fn compute_budget_sync(
     engine.compute_skill_budget(scope).map_err(map_skill_error)
 }
 
+pub(crate) fn list_skill_updates_sync(
+    state: &AppState,
+    scope: Option<&str>,
+    limit: usize,
+) -> Result<SkillUpdatesSummary, ApiError> {
+    let engine = state.lock_engine()?;
+    engine
+        .list_skill_updates(scope, limit.clamp(1, 100))
+        .map_err(map_skill_error)
+}
+
+pub(crate) fn list_skill_ratings_sync(
+    state: &AppState,
+    slug: &str,
+    revision_no: Option<u64>,
+    limit: usize,
+) -> Result<Vec<SkillRatingRecord>, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_skill_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid skill slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .list_skill_ratings(slug_clean, revision_no, limit.clamp(1, 100))
+        .map_err(map_skill_error)
+}
+
+pub(crate) fn create_skill_rating_sync(
+    state: &AppState,
+    slug: &str,
+    req: CreateSkillRatingHttpRequest,
+) -> Result<CreateSkillRatingResponseDto, ApiError> {
+    let slug_clean = slug.trim().to_string();
+    if !is_valid_skill_slug(&slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid skill slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    let rating = engine
+        .create_skill_rating(CreateSkillRatingInput {
+            slug: slug_clean.clone(),
+            revision_no: req.revision_no,
+            score: req.score,
+            outcome: req.outcome,
+            rater_kind: req.rater_kind,
+            rater_name: req.rater_name,
+            feedback: req.feedback,
+            suggested_changes: req.suggested_changes,
+        })
+        .map_err(map_skill_error)?;
+    let skill = engine
+        .db()
+        .get_skill_summary(&slug_clean, false)
+        .ok()
+        .flatten();
+    Ok(CreateSkillRatingResponseDto {
+        ok: true,
+        rating,
+        skill,
+    })
+}
+
+fn apply_frontmatter_tags_override(markdown: &str, tags: &[String]) -> String {
+    let clean_tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.replace(['\r', '\n', '[', ']', '"'], ""))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let tags_line = format!("tags: [{}]", clean_tags.join(", "));
+    let trimmed = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+
+    if let Some(after_open) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    {
+        let newline = if trimmed.starts_with("---\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let close_pos = after_open
+            .find("\n---\n")
+            .map(|i| (i, 5))
+            .or_else(|| after_open.find("\n---\r\n").map(|i| (i, 6)))
+            .or_else(|| {
+                if after_open.ends_with("\n---") {
+                    Some((after_open.len() - 4, 4))
+                } else {
+                    None
+                }
+            });
+        if let Some((end_idx, delim_len)) = close_pos {
+            let fm_text = &after_open[..end_idx];
+            let body = &after_open[end_idx + delim_len..];
+            let mut lines = Vec::new();
+            let mut replaced = false;
+            let mut skipping_tag_items = false;
+            for line in fm_text.lines() {
+                if skipping_tag_items {
+                    if line.trim_start().starts_with("- ") {
+                        continue;
+                    }
+                    skipping_tag_items = false;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim() == "tags" {
+                        lines.push(tags_line.clone());
+                        replaced = true;
+                        if v.trim().is_empty() {
+                            skipping_tag_items = true;
+                        }
+                        continue;
+                    }
+                }
+                lines.push(line.to_string());
+            }
+            if !replaced {
+                lines.push(tags_line);
+            }
+            return format!("---{newline}{}{newline}---{newline}{body}", lines.join(newline));
+        }
+    }
+
+    format!("---\n{tags_line}\n---\n\n{trimmed}")
+}
+
+pub(crate) fn iterate_skill_sync(
+    state: &AppState,
+    slug: &str,
+    req: IterateSkillRequest,
+) -> Result<SkillDetail, ApiError> {
+    let slug_clean = slug.trim().to_string();
+    if !is_valid_skill_slug(&slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid skill slug '{slug_clean}'"
+        )));
+    }
+    let changelog = redact_secrets(req.changelog.trim());
+    if changelog.trim().is_empty() {
+        return Err(ApiError::bad_request("changelog 不能为空"));
+    }
+    if let Some(ref raw_md) = req.skill_md_body {
+        if raw_md.trim().is_empty() {
+            return Err(ApiError::bad_request("skillMdBody 不能为空"));
+        }
+    }
+
+    let has_md = req.skill_md_body.is_some();
+    let patch_files = req.patch_files.unwrap_or_default();
+    let remove_paths = req.remove_paths.unwrap_or_default();
+    let has_meta = req.name.is_some()
+        || req.description.is_some()
+        || req.scope.is_some()
+        || req.tags.is_some();
+    if !has_md && patch_files.is_empty() && remove_paths.is_empty() && !has_meta {
+        return Err(ApiError::bad_request(
+            "迭代请求至少需要提供 skillMdBody、patchFiles、removePaths 或元数据变更之一",
+        ));
+    }
+
+    // Load active existing skill + companion files + current SKILL.md.
+    let existing = get_skill_detail_sync(state, &slug_clean, None, false)?;
+    let current_rev = existing.skill.current_revision_no;
+    if let Some(exp) = req.expected_revision_no {
+        if exp != current_rev {
+            let mut extra = serde_json::Map::new();
+            extra.insert("slug".to_string(), serde_json::json!(slug_clean));
+            extra.insert("currentRevisionNo".to_string(), serde_json::json!(current_rev));
+            extra.insert(
+                "currentContentHash".to_string(),
+                serde_json::json!(existing.skill.content_hash),
+            );
+            return Err(ApiError {
+                status: StatusCode::CONFLICT,
+                message: format!(
+                    "技能 '{slug_clean}' 存在并发修订冲突（期望 r{exp}，当前为 r{current_rev}）"
+                ),
+                error_code: Some("SKILL_CONFLICT"),
+                extra: Some(extra),
+            });
+        }
+    }
+
+    let mut merged: BTreeMap<String, SkillFileInput> = BTreeMap::new();
+    for f in &existing.files {
+        merged.insert(
+            f.rel_path.clone(),
+            SkillFileInput {
+                rel_path: f.rel_path.clone(),
+                blake3_hash: Some(f.blake3_hash.clone()),
+                raw_size: Some(f.raw_size),
+                content_text: None,
+                content_bytes: None,
+                mime_type: Some(f.mime_type.clone()),
+                is_text: Some(f.is_text),
+                is_executable: f.is_executable,
+            },
+        );
+    }
+
+    for raw_rm in remove_paths {
+        let rel = normalize_skill_query_rel_path(&raw_rm)?;
+        if rel.eq_ignore_ascii_case("SKILL.md") {
+            return Err(ApiError::bad_request("禁止通过 removePaths 删除 SKILL.md"));
+        }
+        merged.remove(&rel);
+    }
+
+    let _io_read = state.acquire_storage_read()?;
+    let cas = state.cas_snapshot()?;
+    let mut staged_blobs = Vec::new();
+
+    let mut patch_skill_md_override: Option<String> = None;
+    for pf in patch_files {
+        let rel = normalize_skill_query_rel_path(&pf.rel_path)?;
+        let redacted = redact_secrets(&pf.content);
+        if rel.eq_ignore_ascii_case("SKILL.md") {
+            if redacted.trim().is_empty() {
+                return Err(ApiError::bad_request("SKILL.md 内容不能为空"));
+            }
+            if redacted.len() as u64 > SKILL_FILE_BYTE_LIMIT {
+                return Err(ApiError::bad_request(format!(
+                    "SKILL.md 脱敏后体积 {} 字节超过上限 {SKILL_FILE_BYTE_LIMIT} 字节",
+                    redacted.len()
+                )));
+            }
+            patch_skill_md_override = Some(redacted);
+            continue;
+        }
+        if redacted.len() > MAX_SKILL_ITERATE_FILE_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "文件 '{rel}' 体积 {} 字节超过迭代单文件上限 ({MAX_SKILL_ITERATE_FILE_BYTES} 字节)",
+                redacted.len()
+            )));
+        }
+        let info = cas
+            .put_bytes(redacted.as_bytes(), Some(&rel))
+            .map_err(map_skill_error)?;
+        let existing_exec = merged
+            .get(&rel)
+            .map(|e| e.is_executable)
+            .unwrap_or(false);
+        merged.insert(
+            rel.clone(),
+            SkillFileInput {
+                rel_path: rel,
+                blake3_hash: Some(info.blake3_hash.clone()),
+                raw_size: Some(info.raw_size),
+                content_text: None,
+                content_bytes: None,
+                mime_type: None,
+                is_text: Some(true),
+                is_executable: existing_exec,
+            },
+        );
+        staged_blobs.push(info);
+    }
+
+    let effective_skill_md: Option<String> = if let Some(body) = req.skill_md_body {
+        Some(redact_secrets(&body))
+    } else if let Some(patched) = patch_skill_md_override {
+        Some(patched)
+    } else if req.tags.is_some() {
+        Some(redact_secrets(&existing.skill_md))
+    } else {
+        None
+    };
+
+    let parsed_effective_md = effective_skill_md
+        .as_deref()
+        .or(Some(existing.skill_md.as_str()))
+        .map(vault_core::parse_skill_frontmatter);
+
+    if let Some(mut md_text) = effective_skill_md {
+        if let Some(ref tags) = req.tags {
+            md_text = apply_frontmatter_tags_override(&md_text, tags);
+        }
+        if md_text.trim().is_empty() {
+            return Err(ApiError::bad_request("SKILL.md 内容不能为空"));
+        }
+        if md_text.len() as u64 > SKILL_FILE_BYTE_LIMIT {
+            return Err(ApiError::bad_request(format!(
+                "SKILL.md 脱敏后体积 {} 字节超过上限 {SKILL_FILE_BYTE_LIMIT} 字节",
+                md_text.len()
+            )));
+        }
+        let info = cas
+            .put_bytes(md_text.as_bytes(), Some("SKILL.md"))
+            .map_err(map_skill_error)?;
+        merged.retain(|k, _| !k.eq_ignore_ascii_case("SKILL.md"));
+        merged.insert(
+            "SKILL.md".to_string(),
+            SkillFileInput {
+                rel_path: "SKILL.md".to_string(),
+                blake3_hash: Some(info.blake3_hash.clone()),
+                raw_size: Some(info.raw_size),
+                content_text: None,
+                content_bytes: None,
+                mime_type: Some("text/markdown; charset=utf-8".to_string()),
+                is_text: Some(true),
+                is_executable: false,
+            },
+        );
+        staged_blobs.push(info);
+    }
+
+    if !staged_blobs.is_empty() {
+        state.pin_upload_hashes(staged_blobs.iter().map(|b| b.blake3_hash.as_str()));
+    }
+
+    let name_opt = req
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| parsed_effective_md.as_ref().and_then(|p| p.name.clone()))
+        .or_else(|| {
+            let cur = existing.skill.name.trim();
+            if cur.is_empty() {
+                None
+            } else {
+                Some(cur.to_string())
+            }
+        });
+    let desc_opt = req
+        .description
+        .map(|s| redact_secrets(s.trim()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parsed_effective_md
+                .as_ref()
+                .and_then(|p| p.description.as_deref())
+                .map(redact_secrets)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            let cur = existing.skill.description.trim();
+            if cur.is_empty() {
+                None
+            } else {
+                Some(cur.to_string())
+            }
+        });
+    let scope_opt = req
+        .scope
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(existing.skill.scope.clone()));
+    let source_node = req
+        .source_node
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "api".to_string());
+
+    {
+        let engine = state.lock_engine()?;
+        let db = engine.db();
+        for info in &staged_blobs {
+            db.ensure_blob_present(
+                &info.blake3_hash,
+                info.raw_size,
+                info.stored_size,
+                info.compression,
+            )
+            .map_err(map_skill_error)?;
+        }
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: slug_clean.clone(),
+                scope: scope_opt,
+                name: name_opt,
+                description: desc_opt,
+                changelog: Some(changelog),
+                expected_revision_no: Some(current_rev),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some(source_node),
+                files: merged.into_values().collect(),
+            })
+            .map_err(map_skill_error)?;
+    }
+
+    drop(_io_read);
+    get_skill_detail_sync(state, &slug_clean, None, false)
+}
+
 // -----------------------------------------------------------------------------
 // HTTP Route Handlers
 // -----------------------------------------------------------------------------
@@ -988,6 +1487,160 @@ async fn handle_push_skills(
     })
     .await?;
     Ok(Json(PushSkillsResponse { results }))
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct GuardedFileReader {
+    file: File,
+    // Declared after `file` so the OS handle closes before TempFileGuard removes the file (Windows).
+    _guard: TempFileGuard,
+}
+
+impl Read for GuardedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+async fn handle_skill_sync_bundle(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SkillSyncBundleRequest>,
+) -> Result<Response, ApiError> {
+    if body.hashes.is_empty() {
+        return Err(ApiError::bad_request("hashes must not be empty"));
+    }
+    if body.hashes.len() > SKILL_SYNC_BUNDLE_MAX_HASHES {
+        return Err(ApiError::bad_request(format!(
+            "Too many hashes requested ({}); max {}",
+            body.hashes.len(),
+            SKILL_SYNC_BUNDLE_MAX_HASHES
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(body.hashes.len());
+    let mut requested = Vec::with_capacity(body.hashes.len());
+    for raw in body.hashes {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !is_valid_blake3_hex(&norm) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid blake3 hash in bundle request: '{raw}'"
+            )));
+        }
+        if seen.insert(norm.clone()) {
+            requested.push(norm);
+        }
+    }
+
+    let st_build = Arc::clone(&state);
+    let (file, tmp_guard, zip_len, included_count, omitted_count) =
+        run_blocking_skill(move || {
+            let io_read = st_build.acquire_storage_read()?;
+            let staging_dir = st_build.cas_snapshot()?.staging_dir();
+            let allowed_hashes: HashSet<String> = {
+                let engine = st_build.lock_engine()?;
+                engine
+                    .db()
+                    .list_all_skill_protected_blob_hashes()
+                    .map_err(map_skill_error)?
+                    .into_iter()
+                    .map(|h| h.to_ascii_lowercase())
+                    .collect()
+            };
+
+            fs::create_dir_all(&staging_dir)
+                .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
+            let tmp_path = staging_dir
+                .join(format!(".tmp-skill-bundle-{}.zip", uuid::Uuid::new_v4()));
+            let tmp_guard = TempFileGuard(tmp_path.clone());
+
+            let out_file = File::create(&tmp_path)
+                .map_err(|e| ApiError::internal(format!("Create skill bundle temp zip failed: {e}")))?;
+            let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            let mut total_uncompressed: u64 = 0;
+            let mut included_count: usize = 0;
+            let mut omitted_count: usize = 0;
+
+            for hash in requested {
+                // Security: ONLY serve blobs referenced by skill_revision_files.
+                if !allowed_hashes.contains(&hash) {
+                    omitted_count += 1;
+                    continue;
+                }
+                let handle = match st_build.open_blob_handle(&hash) {
+                    Ok(h) => h,
+                    Err(e) if e.status == StatusCode::NOT_FOUND => {
+                        omitted_count += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if total_uncompressed.saturating_add(handle.raw_size)
+                    > SKILL_SYNC_BUNDLE_MAX_UNCOMPRESSED_BYTES
+                {
+                    omitted_count += 1;
+                    continue;
+                }
+                zip.start_file(&hash, opts).map_err(|e| {
+                    ApiError::internal(format!("Skill bundle ZIP start_file failed: {e}"))
+                })?;
+                handle.stream_to_writer(&mut zip)?;
+                total_uncompressed = total_uncompressed.saturating_add(handle.raw_size);
+                included_count += 1;
+            }
+
+            let mut buf_writer = zip
+                .finish()
+                .map_err(|e| ApiError::internal(format!("Skill bundle ZIP finish failed: {e}")))?;
+            buf_writer
+                .flush()
+                .map_err(|e| ApiError::internal(format!("Skill bundle ZIP flush failed: {e}")))?;
+            drop(buf_writer);
+            drop(io_read);
+
+            let read_file = File::open(&tmp_path)
+                .map_err(|e| ApiError::internal(format!("Open skill bundle temp zip failed: {e}")))?;
+            let zip_len = read_file
+                .metadata()
+                .map_err(|e| ApiError::internal(format!("Stat skill bundle temp zip failed: {e}")))?
+                .len();
+            Ok((read_file, tmp_guard, zip_len, included_count, omitted_count))
+        })
+        .await?;
+
+    let reader = CountingDownloadReader::new(
+        GuardedFileReader {
+            file,
+            _guard: tmp_guard,
+        },
+        Arc::clone(&state.transfers),
+    );
+    let body = body_from_blocking_reader(reader);
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Ok(val) = HeaderValue::from_str(&zip_len.to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&included_count.to_string()) {
+        builder = builder.header("x-skill-bundle-count", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&omitted_count.to_string()) {
+        builder = builder.header("x-skill-bundle-omitted", val);
+    }
+    builder
+        .body(body)
+        .map_err(|e| ApiError::internal(format!("Failed to build skill bundle response: {e}")))
 }
 
 async fn handle_get_skill(
@@ -1166,9 +1819,59 @@ async fn handle_skill_budget(
     Ok(Json(summary))
 }
 
+async fn handle_list_skill_updates(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SkillUpdatesQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let summary = run_blocking_skill(move || {
+        list_skill_updates_sync(&state, query.scope.as_deref(), limit)
+    })
+    .await?;
+    Ok(Json(summary))
+}
+
+async fn handle_list_skill_ratings(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(query): Query<ListSkillRatingsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let ratings = run_blocking_skill(move || {
+        list_skill_ratings_sync(&state, &slug, query.revision_no, limit)
+    })
+    .await?;
+    let total = ratings.len();
+    Ok(Json(ListSkillRatingsResponseDto { ratings, total }))
+}
+
+async fn handle_create_skill_rating(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Json(body): Json<CreateSkillRatingHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking_skill(move || create_skill_rating_sync(&state, &slug, body)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_iterate_skill(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Json(body): Json<IterateSkillRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let detail = run_blocking_skill(move || iterate_skill_sync(&state, &slug, body)).await?;
+    Ok(Json(detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+    use zip::ZipArchive;
 
     #[test]
     fn base64_round_trip() {
@@ -1186,5 +1889,498 @@ mod tests {
         let with_ws = "aGVs\nbG8g d29ybGQ=";
         assert_eq!(decode_base64(with_ws).unwrap(), b"hello world");
         assert!(decode_base64("abc").is_err());
+    }
+
+    #[tokio::test]
+    async fn skill_sync_bundle_serves_only_skill_blobs_compresses_and_validates() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "server",
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        let md_text = format!(
+            "---\nname: Bundle Test\ndescription: compression test\n---\n{}",
+            "Reusable workflow instructions for anime rigging.\n".repeat(40)
+        );
+        let bin_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+        let push_body = serde_json::json!({
+            "sourceNode": "pc-a",
+            "skills": [{
+                "slug": "bundle-test-skill",
+                "scope": "global",
+                "files": [
+                    { "relPath": "SKILL.md", "contentText": md_text, "isText": true },
+                    { "relPath": "assets/icon.png", "contentBase64": encode_base64(&bin_bytes), "isText": false }
+                ]
+            }]
+        });
+        let push_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/push")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(push_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+
+        // Insert a non-skill blob directly into CAS + DB blobs table
+        let secret_model_bytes = b"NON_SKILL_MODEL_DATA_SHOULD_NEVER_LEAK";
+        let secret_hash = vault_core::CasStore::hash_bytes(secret_model_bytes);
+        state
+            .put_verified_blob(&secret_hash, secret_model_bytes)
+            .unwrap();
+
+        let md_hash = vault_core::CasStore::hash_bytes(md_text.as_bytes());
+        let bin_hash = vault_core::CasStore::hash_bytes(&bin_bytes);
+
+        // Reject empty list
+        let resp_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"hashes":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status(), StatusCode::BAD_REQUEST);
+
+        // Reject invalid hash
+        let resp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"hashes":["not-a-hash"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Reject oversized hash list (>256)
+        let too_many: Vec<String> = (0..257).map(|i| format!("{i:064x}")).collect();
+        let resp_over = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "hashes": too_many }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_over.status(), StatusCode::BAD_REQUEST);
+
+        // Valid mixed request: skill blobs returned, non-skill blob refused/omitted, text compressed
+        let req_body = serde_json::json!({
+            "hashes": [md_hash.to_ascii_uppercase(), bin_hash, secret_hash, md_hash]
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-skill-bundle-count").unwrap(), "2");
+        assert_eq!(resp.headers().get("x-skill-bundle-omitted").unwrap(), "1");
+        let zip_bytes = to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap();
+        assert!(
+            zip_bytes.len() < md_text.len(),
+            "expected Deflated ZIP ({}) to compress repetitive SKILL.md ({})",
+            zip_bytes.len(),
+            md_text.len()
+        );
+
+        let mut archive = ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut extracted: HashMap<String, Vec<u8>> = HashMap::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            assert_eq!(f.compression(), CompressionMethod::Deflated);
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            extracted.insert(f.name().to_string(), buf);
+        }
+        assert_eq!(extracted.get(&md_hash).unwrap().as_slice(), md_text.as_bytes());
+        assert_eq!(extracted.get(&bin_hash).unwrap().as_slice(), bin_bytes.as_slice());
+        assert!(!extracted.contains_key(&secret_hash));
+    }
+
+    #[tokio::test]
+    async fn skill_ratings_updates_and_safe_iteration_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        // Seed v1 with SKILL.md + companion script + reference file
+        let push_body = serde_json::json!({
+            "sourceNode": "pc-a",
+            "skills": [{
+                "slug": "rig-qa",
+                "scope": "global",
+                "files": [
+                    {
+                        "relPath": "SKILL.md",
+                        "contentText": "---\nname: Rig QA\ndescription: Rig check guide\ntags: [rig]\n---\nInitial instructions.",
+                        "isText": true
+                    },
+                    {
+                        "relPath": "scripts/check.py",
+                        "contentText": "print('keep me')",
+                        "isText": true,
+                        "isExecutable": true
+                    },
+                    {
+                        "relPath": "references/old.md",
+                        "contentText": "old ref",
+                        "isText": true
+                    }
+                ]
+            }]
+        });
+        let push_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/push")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(push_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+
+        // Rate r1 poorly -> needsIteration becomes true
+        let rate_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/rig-qa/ratings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "score": 2,
+                            "outcome": "outdated",
+                            "raterKind": "ai",
+                            "raterName": "codex",
+                            "feedback": "Old API token=sk-secret1234567890abcdef",
+                            "suggestedChanges": "Update steps"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rate_resp.status(), StatusCode::OK);
+        let rate_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(rate_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(rate_json["ok"], true);
+        assert_eq!(rate_json["skill"]["needsIteration"], true);
+        assert!(!rate_json["rating"]["feedback"]
+            .as_str()
+            .unwrap()
+            .contains("sk-secret1234567890abcdef"));
+
+        // GET ratings list
+        let list_ratings_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/skills/rig-qa/ratings?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_ratings_resp.status(), StatusCode::OK);
+        let ratings_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(list_ratings_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ratings_json["total"], 1);
+
+        // GET updates feed lists lowScoreSkills
+        let upd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/skills/updates?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let upd_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(upd_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(upd_json["needsIterationCount"], 1);
+        assert_eq!(upd_json["lowScoreSkills"][0]["slug"], "rig-qa");
+
+        // Reject removing SKILL.md
+        let rm_md_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/rig-qa/iterate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "changelog": "bad rm",
+                            "removePaths": ["SKILL.md"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rm_md_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Reject >24 KB SKILL.md
+        let huge_md = format!("---\nname: Rig QA\n---\n{}", "a".repeat(25_000));
+        let huge_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/rig-qa/iterate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "changelog": "too big",
+                            "skillMdBody": huge_md
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Reject stale expectedRevisionNo with 409
+        let conflict_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/rig-qa/iterate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "changelog": "stale",
+                            "expectedRevisionNo": 99,
+                            "skillMdBody": "---\nname: Rig QA\n---\nNew"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // Valid iterate: updates SKILL.md + patches companion + removes old.md + redacts secrets + preserves scripts/check.py
+        let iter_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/rig-qa/iterate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "changelog": "Refresh steps and drop old ref",
+                            "expectedRevisionNo": 1,
+                            "skillMdBody": "---\nname: Rig QA\ndescription: Updated guide\ntags: [rig]\n---\nUpdated with api_key=sk-1234567890abcdef1234",
+                            "patchFiles": [{ "relPath": "references/new.md", "content": "new ref password=supersecretvalue" }],
+                            "removePaths": ["references/old.md"],
+                            "sourceNode": "codex"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(iter_resp.status(), StatusCode::OK);
+        let detail: SkillDetail =
+            serde_json::from_slice(&to_bytes(iter_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(detail.skill.current_revision_no, 2);
+        assert!(!detail.skill.needs_iteration);
+        assert!(!detail.skill_md.contains("sk-1234567890abcdef1234"));
+        assert!(detail.skill_md.contains("[REDACTED]"));
+        assert_eq!(detail.recent_ratings.len(), 1);
+        assert!(detail.files.iter().any(|f| f.rel_path == "scripts/check.py" && f.is_executable));
+        assert!(detail.files.iter().any(|f| f.rel_path == "references/new.md"));
+        assert!(!detail.files.iter().any(|f| f.rel_path == "references/old.md"));
+
+        let (_, new_ref_bytes, _, _) =
+            read_skill_file_sync(&state, "rig-qa", "references/new.md", None).unwrap();
+        let new_ref_text = String::from_utf8(new_ref_bytes).unwrap();
+        assert!(!new_ref_text.contains("supersecretvalue"));
+        assert!(new_ref_text.contains("[REDACTED]"));
+
+        // Reject future nonexistent revisionNo in rating
+        let future_rate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/rig-qa/ratings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "revisionNo": 99, "score": 1 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(future_rate.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn iterate_preserves_non_global_scope_and_persists_metadata_only_updates() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+
+        push_single_skill_sync(
+            &state,
+            HttpSkillPushItem {
+                slug: "ws-scoped-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Original Name".into()),
+                description: Some("Original Description".into()),
+                changelog: Some("init".into()),
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: Some(false),
+                source_node: Some("pc-a".into()),
+                files: vec![HttpSkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some("Body without frontmatter.".into()),
+                    content_base64: None,
+                    mime_type: Some("text/markdown; charset=utf-8".into()),
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+
+        // 1. Reject blank skillMdBody
+        let blank_err = iterate_skill_sync(
+            &state,
+            "ws-scoped-skill",
+            IterateSkillRequest {
+                changelog: "blank".into(),
+                skill_md_body: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(blank_err.status, StatusCode::BAD_REQUEST);
+
+        // 2. Patch companion file without scope/name/description -> must preserve all three!
+        let d2 = iterate_skill_sync(
+            &state,
+            "ws-scoped-skill",
+            IterateSkillRequest {
+                changelog: "Fix note with token=sk-secret9876543210abcdef".into(),
+                patch_files: Some(vec![IterateSkillPatchFile {
+                    rel_path: "references/notes.md".into(),
+                    content: "helpful note".into(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d2.skill.current_revision_no, 2);
+        assert_eq!(d2.skill.scope, "blender-workspace");
+        assert_eq!(d2.skill.name, "Original Name");
+        assert_eq!(d2.skill.description, "Original Description");
+        assert!(!d2.revisions[0].changelog.contains("sk-secret9876543210abcdef"));
+        assert!(d2.revisions[0].changelog.contains("[REDACTED]"));
+
+        // 3. Metadata-only name/description update must NOT be dropped as Unchanged!
+        let d3 = iterate_skill_sync(
+            &state,
+            "ws-scoped-skill",
+            IterateSkillRequest {
+                changelog: "Update display metadata".into(),
+                name: Some("Renamed Skill".into()),
+                description: Some("Updated desc api_key=sk-abcdef0123456789".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d3.skill.current_revision_no, 3);
+        assert_eq!(d3.skill.scope, "blender-workspace");
+        assert_eq!(d3.skill.name, "Renamed Skill");
+        assert!(!d3.skill.description.contains("sk-abcdef0123456789"));
+        assert!(d3.skill.description.contains("[REDACTED]"));
     }
 }

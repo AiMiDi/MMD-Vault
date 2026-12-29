@@ -5,6 +5,7 @@ use crate::api_types::{
 };
 use crate::service::{ApiError, AppState};
 use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -13,8 +14,576 @@ use vault_core::{
     CompressionKind, FileRole, LibraryTree, SyncReceiveVersionPayload, SyncReceiveVersionResult,
     SyncVersionFilePayload,
 };
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const MAX_CONCURRENT_UPLOADS: usize = 4;
+const SMALL_BLOB_PACK_THRESHOLD: u64 = 4 * 1024 * 1024;
+const SMALL_BLOB_PACK_MIN_COUNT: usize = 3;
+const SMALL_BLOB_PACK_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const SMALL_BLOB_PACK_BATCH_MAX_FILES: usize = 512;
+const SMALL_BLOB_DL_BATCH_MAX_HASHES: usize = 256;
+const SMALL_BLOB_DL_MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+const SMALL_BLOB_DL_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const SMALL_BLOB_DL_MAX_TOTAL_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024;
+
+struct SyncTempFileGuard(std::path::PathBuf);
+
+impl Drop for SyncTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn wait_for_job_cancel(state: Arc<AppState>, job_id: Option<String>) {
+    let Some(jid) = job_id else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if state.is_job_cancelled(&jid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+/// Packs and uploads small whole blobs (`<= 4 MiB`, when count >= 3) as bounded Deflated ZIP
+/// batches to `POST /api/blobs/upload-bundle` (note: `reqwest/stream` is absent in locked
+/// `Cargo.toml`, so batches stay `<= 32 MiB` raw and `.send()` races cancellation via `select!`).
+/// Returns `(remaining_single_items, cancelled)`.
+#[allow(clippy::too_many_arguments)]
+async fn upload_small_blob_batches(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthHeaders,
+    items: Vec<UploadWorkItem>,
+    job_id: Option<&str>,
+    upload_started: Instant,
+    telemetry: &mut PushTelemetry,
+    mut placeholder_ctx: Option<&mut PlaceholderProgressCtx>,
+    transfer_task_id: Option<&str>,
+) -> Result<(Vec<UploadWorkItem>, bool), ApiError> {
+    let mut small_blobs: Vec<UploadWorkItem> = Vec::new();
+    let mut single_items: Vec<UploadWorkItem> = Vec::new();
+
+    for item in items {
+        match &item {
+            UploadWorkItem::Blob { raw_size, .. }
+                if *raw_size > 0 && *raw_size <= SMALL_BLOB_PACK_THRESHOLD =>
+            {
+                small_blobs.push(item);
+            }
+            _ => single_items.push(item),
+        }
+    }
+
+    if small_blobs.len() < SMALL_BLOB_PACK_MIN_COUNT {
+        single_items.extend(small_blobs);
+        return Ok((single_items, false));
+    }
+
+    let mut batches: Vec<Vec<UploadWorkItem>> = Vec::new();
+    let mut cur_batch: Vec<UploadWorkItem> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+    for item in small_blobs {
+        let sz = match &item {
+            UploadWorkItem::Blob { raw_size, .. } => *raw_size,
+            UploadWorkItem::Chunk { raw_size, .. } => *raw_size,
+        };
+        if !cur_batch.is_empty()
+            && (cur_batch.len() >= SMALL_BLOB_PACK_BATCH_MAX_FILES
+                || cur_bytes.saturating_add(sz) > SMALL_BLOB_PACK_BATCH_MAX_BYTES)
+        {
+            batches.push(std::mem::take(&mut cur_batch));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(sz);
+        cur_batch.push(item);
+    }
+    if !cur_batch.is_empty() {
+        batches.push(cur_batch);
+    }
+
+    let mut batch_iter = batches.into_iter();
+    while let Some(batch) = batch_iter.next() {
+        if let Some(jid) = job_id {
+            if state.is_job_cancelled(jid) {
+                return Ok((Vec::new(), true));
+            }
+        }
+
+        let batch_count = batch.len() as u64;
+        let batch_raw_bytes: u64 = batch
+            .iter()
+            .map(|it| match it {
+                UploadWorkItem::Blob { raw_size, .. } => *raw_size,
+                UploadWorkItem::Chunk { raw_size, .. } => *raw_size,
+            })
+            .sum();
+        let batch_entries: Vec<(String, String)> = batch
+            .iter()
+            .filter_map(|it| match it {
+                UploadWorkItem::Blob { hash, label, .. } => Some((hash.clone(), label.clone())),
+                UploadWorkItem::Chunk { .. } => None,
+            })
+            .collect();
+
+        let st_pack = Arc::clone(state);
+        let jid_pack = job_id.map(ToOwned::to_owned);
+        let pack_res = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, ApiError> {
+            let staging_dir = st_pack.cas_snapshot()?.staging_dir();
+            std::fs::create_dir_all(&staging_dir)
+                .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
+            let tmp_zip = staging_dir.join(format!(
+                ".tmp-push-blob-bundle-{}.zip",
+                uuid::Uuid::new_v4()
+            ));
+            let _guard = SyncTempFileGuard(tmp_zip.clone());
+
+            let out_file = std::fs::File::create(&tmp_zip).map_err(|e| {
+                ApiError::internal(format!("Create push blob bundle temp zip failed: {e}"))
+            })?;
+            let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            for (hash, _label) in &batch_entries {
+                if let Some(ref jid) = jid_pack {
+                    if st_pack.is_job_cancelled(jid) {
+                        return Ok(None);
+                    }
+                }
+                let handle = st_pack.open_blob_handle(hash)?;
+                let hash_lower = hash.trim().to_ascii_lowercase();
+                zip.start_file(&hash_lower, opts).map_err(|e| {
+                    ApiError::internal(format!("Push blob bundle ZIP start_file failed: {e}"))
+                })?;
+                handle.stream_to_writer(&mut zip)?;
+            }
+
+            let mut writer = zip.finish().map_err(|e| {
+                ApiError::internal(format!("Push blob bundle ZIP finish failed: {e}"))
+            })?;
+            writer.flush().map_err(|e| {
+                ApiError::internal(format!("Push blob bundle ZIP flush failed: {e}"))
+            })?;
+            drop(writer);
+
+            let bytes = std::fs::read(&tmp_zip).map_err(|e| {
+                ApiError::internal(format!("Read push blob bundle temp zip failed: {e}"))
+            })?;
+            Ok(Some(bytes))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("Push blob bundle pack join error: {e}")))??;
+
+        let Some(zip_bytes) = pack_res else {
+            return Ok((Vec::new(), true));
+        };
+
+        let send_fut = apply_auth(
+            client
+                .post(format!("{base_url}/api/blobs/upload-bundle"))
+                .header("Content-Type", "application/zip")
+                .body(zip_bytes),
+            auth,
+        )
+        .send();
+
+        let resp_res = tokio::select! {
+            r = send_fut => r,
+            _ = wait_for_job_cancel(Arc::clone(state), job_id.map(ToOwned::to_owned)) => {
+                return Ok((Vec::new(), true));
+            }
+        };
+
+        let resp = resp_res.map_err(|e| {
+            ApiError::internal(format!("Failed uploading blob bundle to NAS: {e}"))
+        })?;
+        let status = resp.status();
+        let code = status.as_u16();
+        if matches!(code, 404 | 405 | 501) {
+            // Older NAS without /api/blobs/upload-bundle: seamlessly fall back to concurrent PUT.
+            single_items.extend(batch);
+            for rest in batch_iter {
+                single_items.extend(rest);
+            }
+            return Ok((single_items, false));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ApiError::internal(format!(
+                "NAS POST /api/blobs/upload-bundle failed (HTTP {code}): {text}"
+            )));
+        }
+
+        telemetry.uploaded_items += batch_count;
+        telemetry.uploaded_bytes += batch_raw_bytes;
+        telemetry.current_item = format!("批量上传 {batch_count} 个小文件");
+        let elapsed = upload_started.elapsed().as_secs_f64().max(0.001);
+        telemetry.speed_bytes_per_sec = (telemetry.uploaded_bytes as f64 / elapsed) as u64;
+        if let Some(tid) = transfer_task_id {
+            state.transfers.record_task_upload_bytes(tid, batch_raw_bytes);
+            let item_prog = if telemetry.total_items > 0 {
+                (telemetry.uploaded_items as f64 / telemetry.total_items as f64).min(1.0)
+            } else {
+                1.0
+            };
+            state.transfers.update_task(
+                tid,
+                Some("uploading"),
+                Some(&format!(
+                    "已打包上传 {}/{} 项 · {}",
+                    telemetry.uploaded_items, telemetry.total_items, telemetry.current_item
+                )),
+                Some(0.08 + 0.84 * item_prog),
+                None,
+                None,
+                Some(telemetry.uploaded_items),
+                Some(Some(telemetry.total_items)),
+            );
+        }
+        let frac = if telemetry.total_items > 0 {
+            telemetry.uploaded_items as f64 / telemetry.total_items as f64
+        } else {
+            1.0
+        };
+        let msg = format!(
+            "批量上传中 {}/{} 项 · {:.1} MB/s",
+            telemetry.uploaded_items,
+            telemetry.total_items,
+            telemetry.speed_bytes_per_sec as f64 / (1024.0 * 1024.0)
+        );
+        report_push_progress(
+            state,
+            job_id,
+            0.08 + 0.84 * frac,
+            "uploading",
+            msg,
+            telemetry,
+        )
+        .await;
+
+        if let Some(ref mut pctx) = placeholder_ctx {
+            let is_last = telemetry.uploaded_items >= telemetry.total_items;
+            if is_last || pctx.last_report.elapsed() >= Duration::from_secs(2) {
+                pctx.last_report = Instant::now();
+                let approx_files = if telemetry.total_items > 0 {
+                    ((telemetry.uploaded_items as f64 / telemetry.total_items as f64)
+                        * pctx.total_files as f64)
+                        .round() as u64
+                } else {
+                    pctx.total_files
+                };
+                let approx_bytes = telemetry
+                    .uploaded_bytes
+                    .saturating_add(telemetry.saved_bytes)
+                    .min(pctx.total_bytes);
+                let _ = apply_auth(
+                    client
+                        .post(format!(
+                            "{base_url}/api/v2/sync/placeholder/{}/progress",
+                            pctx.commit_id
+                        ))
+                        .timeout(Duration::from_secs(8))
+                        .json(&serde_json::json!({
+                            "uploadedFiles": approx_files.min(pctx.total_files),
+                            "uploadedBytes": approx_bytes,
+                            "statusNote": telemetry.current_item,
+                        })),
+                    auth,
+                )
+                .send()
+                .await;
+            }
+        }
+    }
+
+    Ok((single_items, false))
+}
+
+/// Fetches small missing whole blobs (`<= 4 MiB`, when count >= 3) in Deflated ZIP batches via
+/// `POST /api/blobs/download-bundle`, enforcing strict zip-bomb bounds and fail-closed BLAKE3
+/// verification. Returns `(downloaded_count, downloaded_bytes, remaining_single_hashes)`.
+async fn download_blob_bundles_into_cas(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthHeaders,
+    missing_blobs: Vec<(String, u64)>,
+    transfer_task_id: Option<&str>,
+) -> Result<(u64, u64, Vec<String>), ApiError> {
+    let mut dedup: HashMap<String, u64> = HashMap::new();
+    for (hash, sz) in missing_blobs {
+        let h = hash.trim().to_ascii_lowercase();
+        if !crate::v2_preview3d::is_valid_blake3_hex(&h) {
+            continue;
+        }
+        dedup
+            .entry(h)
+            .and_modify(|cur| {
+                if sz > *cur {
+                    *cur = sz;
+                }
+            })
+            .or_insert(sz);
+    }
+
+    let mut small_candidates: Vec<(String, u64)> = Vec::new();
+    let mut remaining_single: Vec<String> = Vec::new();
+    for (h, sz) in dedup {
+        if sz > 0 && sz <= SMALL_BLOB_PACK_THRESHOLD {
+            small_candidates.push((h, sz));
+        } else {
+            remaining_single.push(h);
+        }
+    }
+
+    if small_candidates.len() < SMALL_BLOB_PACK_MIN_COUNT {
+        remaining_single.extend(small_candidates.into_iter().map(|(h, _)| h));
+        return Ok((0, 0, remaining_single));
+    }
+
+    small_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut batches: Vec<Vec<(String, u64)>> = Vec::new();
+    let mut cur_batch: Vec<(String, u64)> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+    for (h, sz) in small_candidates {
+        if !cur_batch.is_empty()
+            && (cur_batch.len() >= SMALL_BLOB_DL_BATCH_MAX_HASHES
+                || cur_bytes.saturating_add(sz) > SMALL_BLOB_PACK_BATCH_MAX_BYTES)
+        {
+            batches.push(std::mem::take(&mut cur_batch));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(sz);
+        cur_batch.push((h, sz));
+    }
+    if !cur_batch.is_empty() {
+        batches.push(cur_batch);
+    }
+
+    let staging_dir = {
+        let st = Arc::clone(state);
+        tokio::task::spawn_blocking(move || Ok::<_, ApiError>(st.cas_snapshot()?.staging_dir()))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))??
+    };
+
+    let mut downloaded_count: u64 = 0;
+    let mut downloaded_bytes: u64 = 0;
+    let mut batch_iter = batches.into_iter();
+    while let Some(batch) = batch_iter.next() {
+        let size_map: HashMap<String, u64> = batch.iter().cloned().collect();
+        let req_hashes: Vec<String> = batch.iter().map(|(h, _)| h.clone()).collect();
+        let mut resp = match apply_auth(
+            client
+                .post(format!("{base_url}/api/blobs/download-bundle"))
+                .json(&serde_json::json!({ "hashes": req_hashes })),
+            auth,
+        )
+        .send()
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                remaining_single.extend(batch.into_iter().map(|(h, _)| h));
+                for rest in batch_iter {
+                    remaining_single.extend(rest.into_iter().map(|(h, _)| h));
+                }
+                break;
+            }
+        };
+
+        let code = resp.status().as_u16();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if matches!(code, 404 | 405 | 501)
+            || !resp.status().is_success()
+            || ct.to_ascii_lowercase().contains("text/html")
+            || is_cf_access_url(resp.url().as_str())
+        {
+            remaining_single.extend(batch.into_iter().map(|(h, _)| h));
+            for rest in batch_iter {
+                remaining_single.extend(rest.into_iter().map(|(h, _)| h));
+            }
+            break;
+        }
+
+        if std::fs::create_dir_all(&staging_dir).is_err() {
+            remaining_single.extend(batch.into_iter().map(|(h, _)| h));
+            continue;
+        }
+        let tmp_zip = staging_dir.join(format!(
+            ".tmp-dl-blob-bundle-{}.zip",
+            uuid::Uuid::new_v4()
+        ));
+        let tmp_guard = SyncTempFileGuard(tmp_zip.clone());
+        let mut zip_writer = match std::fs::File::create(&tmp_zip) {
+            Ok(f) => BufWriter::with_capacity(128 * 1024, f),
+            Err(_) => {
+                remaining_single.extend(batch.into_iter().map(|(h, _)| h));
+                continue;
+            }
+        };
+        let mut zip_len: u64 = 0;
+        let mut stream_ok = true;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    zip_len = zip_len.saturating_add(chunk.len() as u64);
+                    if zip_len > SMALL_BLOB_DL_MAX_ZIP_BYTES {
+                        stream_ok = false;
+                        break;
+                    }
+                    if let Some(tid) = transfer_task_id {
+                        state
+                            .transfers
+                            .record_task_download_bytes(tid, chunk.len() as u64);
+                    } else {
+                        state.transfers.record_download_bytes(chunk.len() as u64);
+                    }
+                    if zip_writer.write_all(&chunk).is_err() {
+                        stream_ok = false;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    stream_ok = false;
+                    break;
+                }
+            }
+        }
+        if !stream_ok || zip_writer.flush().is_err() {
+            drop(zip_writer);
+            drop(tmp_guard);
+            remaining_single.extend(batch.into_iter().map(|(h, _)| h));
+            continue;
+        }
+        drop(zip_writer);
+
+        let st_ext = Arc::clone(state);
+        let zip_path_ext = tmp_zip.clone();
+        let stg_ext = staging_dir.clone();
+        let expected_set: HashSet<String> = req_hashes.iter().cloned().collect();
+        let (verified, omitted) = tokio::task::spawn_blocking(move || {
+            extract_verified_blob_bundle_zip(&st_ext, &zip_path_ext, &stg_ext, expected_set)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("Blob bundle extract join error: {e}")))??;
+        drop(tmp_guard);
+
+        for h in verified {
+            downloaded_count += 1;
+            downloaded_bytes = downloaded_bytes.saturating_add(size_map.get(&h).copied().unwrap_or(0));
+        }
+        remaining_single.extend(omitted);
+    }
+
+    Ok((downloaded_count, downloaded_bytes, remaining_single))
+}
+
+fn extract_verified_blob_bundle_zip(
+    state: &AppState,
+    zip_path: &std::path::Path,
+    staging_dir: &std::path::Path,
+    mut expected_set: HashSet<String>,
+) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| ApiError::internal(format!("Open downloaded blob bundle failed: {e}")))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| ApiError::internal(format!("Parse downloaded blob bundle ZIP failed: {e}")))?;
+
+    let mut verified: Vec<String> = Vec::new();
+    let mut omitted: Vec<String> = Vec::new();
+    let mut total_extracted: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for idx in 0..archive.len() {
+        if expected_set.is_empty() {
+            break;
+        }
+        let remaining = SMALL_BLOB_DL_MAX_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
+        if remaining == 0 {
+            break;
+        }
+        let entry = match archive.by_index(idx) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().trim().to_ascii_lowercase();
+        if !expected_set.remove(&name) {
+            continue;
+        }
+
+        let entry_cap = remaining.min(SMALL_BLOB_DL_MAX_ENTRY_BYTES);
+        let read_limit = entry_cap.saturating_add(1);
+        let part_path =
+            staging_dir.join(format!(".tmp-dl-unpack-{}.part", uuid::Uuid::new_v4()));
+        let part_guard = SyncTempFileGuard(part_path.clone());
+        let mut part_file = BufWriter::with_capacity(
+            64 * 1024,
+            std::fs::File::create(&part_path)
+                .map_err(|e| ApiError::internal(format!("Create blob unpack temp file failed: {e}")))?,
+        );
+
+        let mut limited = entry.take(read_limit);
+        let mut entry_bytes: u64 = 0;
+        let mut oversize = false;
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| {
+                ApiError::internal(format!("Decompress blob bundle entry '{name}' failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(n as u64);
+            total_extracted = total_extracted.saturating_add(n as u64);
+            if entry_bytes > entry_cap || total_extracted > SMALL_BLOB_DL_MAX_TOTAL_EXTRACTED_BYTES {
+                oversize = true;
+                break;
+            }
+            part_file
+                .write_all(&buf[..n])
+                .map_err(|e| ApiError::internal(format!("Write blob unpack temp file failed: {e}")))?;
+        }
+        part_file
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Flush blob unpack temp file failed: {e}")))?;
+        drop(part_file);
+
+        if oversize {
+            // Track in separate `omitted` vec so `expected_set` shrinks monotonically (no re-read of duplicates).
+            omitted.push(name);
+            drop(part_guard);
+            if total_extracted >= SMALL_BLOB_DL_MAX_TOTAL_EXTRACTED_BYTES {
+                break;
+            }
+            continue;
+        }
+
+        // Fail-closed BLAKE3 verification before committing into local CAS.
+        state.put_verified_blob_file_with_codec(&name, &part_path, false, None)?;
+        drop(part_guard);
+        verified.push(name);
+    }
+
+    omitted.extend(expected_set);
+    omitted.sort();
+    Ok((verified, omitted))
+}
 
 /// Redirect policy that follows up to 5 same-origin redirects and stops on cross-origin
 /// or Cloudflare Access redirects so custom auth headers and session cookies never leak.
@@ -601,16 +1170,33 @@ async fn upload_items_concurrently(
     items: Vec<UploadWorkItem>,
     job_id: Option<String>,
     telemetry: &mut PushTelemetry,
-    placeholder_ctx: Option<&mut PlaceholderProgressCtx>,
+    mut placeholder_ctx: Option<&mut PlaceholderProgressCtx>,
     transfer_task_id: Option<&str>,
 ) -> Result<(u64, u64, bool), ApiError> {
     if items.is_empty() {
         return Ok((0, 0, false));
     }
 
+    let upload_started = Instant::now();
+    let (items, cancelled) = upload_small_blob_batches(
+        &state,
+        &client,
+        &base_url,
+        &auth,
+        items,
+        job_id.as_deref(),
+        upload_started,
+        telemetry,
+        placeholder_ctx.as_deref_mut(),
+        transfer_task_id,
+    )
+    .await?;
+    if cancelled {
+        return Ok((telemetry.uploaded_items, telemetry.uploaded_bytes, true));
+    }
+
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
     let mut join_set: JoinSet<Result<(u64, String), ApiError>> = JoinSet::new();
-    let upload_started = Instant::now();
 
     for item in items {
         if let Some(ref jid) = job_id {
@@ -739,7 +1325,6 @@ async fn upload_items_concurrently(
         });
     }
 
-    let mut placeholder_ctx = placeholder_ctx;
     while let Some(res) = join_set.join_next().await {
         if let Some(ref jid) = job_id {
             if state.is_job_cancelled(jid) {
@@ -1670,8 +2255,64 @@ pub async fn pull_version_from_nas(
         active: true,
     };
 
-    // Step 3: Download ONLY missing blobs and verify BLAKE3 integrity locally
-    for missing_hash in local_check.missing {
+    // Step 3: Download ONLY missing blobs (packed Deflated ZIP batches for small blobs <= 4 MiB,
+    // streaming GET fallback for large blobs / omitted entries / older servers) and verify BLAKE3.
+    let mut blob_size_hints: HashMap<String, u64> = HashMap::new();
+    for f in &bundle.files {
+        let h = f.blake3_hash.to_ascii_lowercase();
+        blob_size_hints
+            .entry(h)
+            .and_modify(|cur| {
+                if f.raw_size > *cur {
+                    *cur = f.raw_size;
+                }
+            })
+            .or_insert(f.raw_size);
+    }
+    let missing_with_sizes: Vec<(String, u64)> = local_check
+        .missing
+        .into_iter()
+        .map(|h| {
+            let sz = blob_size_hints.get(&h).copied().unwrap_or(0);
+            (h, sz)
+        })
+        .collect();
+    let (bundle_count, _bundle_bytes, remaining_missing) = match download_blob_bundles_into_cas(
+        &state,
+        &client,
+        &base_url,
+        &auth,
+        missing_with_sizes,
+        Some(&pull_tid),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            state.transfers.finish_task(&pull_tid, "failed", &e.message);
+            pull_guard.active = false;
+            return Err(e);
+        }
+    };
+    downloaded_blobs += bundle_count;
+    if bundle_count > 0 {
+        state.transfers.update_task(
+            &pull_tid,
+            Some("downloading"),
+            Some(&format!("已批量拉取 {downloaded_blobs}/{total_missing} 个对象")),
+            Some(if total_missing > 0 {
+                downloaded_blobs as f64 / total_missing as f64
+            } else {
+                1.0
+            }),
+            None,
+            None,
+            Some(downloaded_blobs),
+            Some(Some(total_missing)),
+        );
+    }
+
+    for missing_hash in remaining_missing {
         let blob_resp = match apply_auth(
             client.get(format!("{base_url}/api/blobs/{missing_hash}")),
             &auth,
@@ -2463,6 +3104,25 @@ pub(crate) async fn hydrate_single_commit_from_remote_with_auth_opt(
     }
 
     if !missing_blobs.is_empty() {
+        let missing_with_sizes: Vec<(String, u64)> = missing_blobs
+            .into_iter()
+            .map(|h| {
+                let sz = blob_sizes.get(&h).copied().unwrap_or(0);
+                (h, sz)
+            })
+            .collect();
+        let (bundle_count, bundle_bytes, remaining_blobs) = download_blob_bundles_into_cas(
+            state,
+            &client,
+            &base_url,
+            &auth_owned,
+            missing_with_sizes,
+            Some(&hydrate_tid),
+        )
+        .await?;
+        downloaded_blobs += bundle_count;
+        downloaded_bytes += bundle_bytes;
+
         struct HydrateTempFileGuard(std::path::PathBuf);
         impl Drop for HydrateTempFileGuard {
             fn drop(&mut self) {
@@ -2472,7 +3132,7 @@ pub(crate) async fn hydrate_single_commit_from_remote_with_auth_opt(
 
         let staging_dir = cas.staging_dir();
         let mut js: JoinSet<Result<u64, ApiError>> = JoinSet::new();
-        for bh in missing_blobs {
+        for bh in remaining_blobs {
             let permit = Arc::clone(&sem)
                 .acquire_owned()
                 .await
@@ -2990,5 +3650,202 @@ mod sync_gap_tests {
         let _ = b_url;
         b_srv.abort();
         a_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn small_blob_packed_upload_and_download_roundtrip_and_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (src_state, _) = setup_part_instance(
+            &tmp.path().join("src"),
+            "pc",
+            custom_slot("halo", "光环", PartSlotRole::Multi, &["halo"], 130),
+            None,
+        );
+        let (srv_state, _) = setup_part_instance(
+            &tmp.path().join("srv"),
+            "nas",
+            custom_slot("halo", "光环", PartSlotRole::Multi, &["halo"], 130),
+            None,
+        );
+        let (dst_state, _) = setup_part_instance(
+            &tmp.path().join("dst"),
+            "edge",
+            custom_slot("halo", "光环", PartSlotRole::Multi, &["halo"], 130),
+            None,
+        );
+
+        let blobs: Vec<(String, Vec<u8>)> = (0..4u8)
+            .map(|i| {
+                let data = format!("small blob payload #{i} ").repeat(30).into_bytes();
+                let h = vault_core::CasStore::hash_bytes(&data);
+                src_state.put_verified_blob(&h, &data).unwrap();
+                (h, data)
+            })
+            .collect();
+
+        let up_bundle_hits = Arc::new(AtomicUsize::new(0));
+        let dl_bundle_hits = Arc::new(AtomicUsize::new(0));
+        let up_h = Arc::clone(&up_bundle_hits);
+        let dl_h = Arc::clone(&dl_bundle_hits);
+
+        let app = crate::http_server::build_router(Arc::clone(&srv_state), None).layer(
+            axum::middleware::from_fn(
+                move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                    let up_h = Arc::clone(&up_h);
+                    let dl_h = Arc::clone(&dl_h);
+                    async move {
+                        match req.uri().path() {
+                            "/api/blobs/upload-bundle" => {
+                                up_h.fetch_add(1, Ordering::Relaxed);
+                            }
+                            "/api/blobs/download-bundle" => {
+                                dl_h.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                        next.run(req).await
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        let client = build_http_client().unwrap();
+        let auth = RemoteAuthHeaders::default();
+        let items: Vec<UploadWorkItem> = blobs
+            .iter()
+            .map(|(h, data)| UploadWorkItem::Blob {
+                hash: h.clone(),
+                raw_size: data.len() as u64,
+                label: format!("blob-{h}"),
+                allow_zstd_codec: true,
+            })
+            .collect();
+        let mut telemetry = PushTelemetry {
+            phase: "uploading",
+            uploaded_items: 0,
+            total_items: items.len() as u64,
+            skipped_items: 0,
+            uploaded_bytes: 0,
+            total_upload_bytes: blobs.iter().map(|(_, d)| d.len() as u64).sum(),
+            saved_bytes: 0,
+            speed_bytes_per_sec: 0,
+            current_item: String::new(),
+        };
+
+        let (remaining_up, cancelled) = upload_small_blob_batches(
+            &src_state,
+            &client,
+            &base_url,
+            &auth,
+            items,
+            None,
+            Instant::now(),
+            &mut telemetry,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!cancelled);
+        assert!(remaining_up.is_empty());
+        assert_eq!(up_bundle_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.uploaded_items, 4);
+
+        // Download into dst via packed bundle (3+ small blobs) while leaving 1 large blob in remaining
+        let large_hash = "f".repeat(64);
+        let mut req_dl: Vec<(String, u64)> = blobs
+            .iter()
+            .map(|(h, d)| (h.clone(), d.len() as u64))
+            .collect();
+        req_dl.push((large_hash.clone(), SMALL_BLOB_PACK_THRESHOLD + 1));
+
+        let (dl_cnt, _dl_bytes, rem_dl) = download_blob_bundles_into_cas(
+            &dst_state,
+            &client,
+            &base_url,
+            &auth,
+            req_dl,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_cnt, 4);
+        assert_eq!(dl_bundle_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(rem_dl, vec![large_hash]);
+
+        for (h, expected) in &blobs {
+            let got = dst_state.read_blob_bytes(h).unwrap();
+            assert_eq!(&got, expected);
+        }
+
+        // Verify 404 fallback returns all small blobs back to single-item queue
+        let srv_404 = axum::Router::new()
+            .route(
+                "/api/blobs/upload-bundle",
+                axum::routing::post(|| async { axum::http::StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/api/blobs/download-bundle",
+                axum::routing::post(|| async { axum::http::StatusCode::NOT_FOUND }),
+            );
+        let l404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a404 = l404.local_addr().unwrap();
+        let h404 = tokio::spawn(async move {
+            let _ = axum::serve(l404, srv_404).await;
+        });
+        let u404 = format!("http://{a404}");
+        let items_fb: Vec<UploadWorkItem> = blobs
+            .iter()
+            .map(|(h, d)| UploadWorkItem::Blob {
+                hash: h.clone(),
+                raw_size: d.len() as u64,
+                label: h.clone(),
+                allow_zstd_codec: true,
+            })
+            .collect();
+        let (rem_fb, cancel_fb) = upload_small_blob_batches(
+            &src_state,
+            &client,
+            &u404,
+            &auth,
+            items_fb,
+            None,
+            Instant::now(),
+            &mut telemetry,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!cancel_fb);
+        assert_eq!(rem_fb.len(), 4);
+
+        let dl_fb_req: Vec<(String, u64)> = blobs
+            .iter()
+            .map(|(h, d)| (h.clone(), d.len() as u64))
+            .collect();
+        let (dl_fb_cnt, _, dl_fb_rem) = download_blob_bundles_into_cas(
+            &dst_state,
+            &client,
+            &u404,
+            &auth,
+            dl_fb_req,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_fb_cnt, 0);
+        assert_eq!(dl_fb_rem.len(), 4);
+
+        h404.abort();
+        srv_handle.abort();
     }
 }

@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ModalShell } from './ModalShell';
+import { getLocalDesktopApiBaseUrl } from '../../api/vaultApi';
 import { copyTextToClipboard } from '../../utils/aiRef';
 import { encodeRemoteConnectCode } from '../../utils/remoteConnect';
 import type {
@@ -134,7 +135,7 @@ export function AccountSecurityModal({
     const origin =
       typeof window !== 'undefined' && window.location?.origin
         ? window.location.origin
-        : 'http://127.0.0.1:17420';
+        : getLocalDesktopApiBaseUrl();
     try {
       const code = encodeRemoteConnectCode({ url: origin, token: freshToken });
       const ok = await copyTextToClipboard(code);

@@ -78,9 +78,28 @@ function toolKindMeta(kind: string): { label: string; cls: string } {
 function errMessage(err: unknown): string {
   const cfMsg = formatCfAccessError(err);
   if (cfMsg) return cfMsg;
+  if (typeof err === 'string' && err.trim()) return err.trim();
   if (err instanceof ApiHttpError) return err.message;
   if (err instanceof Error) return err.message;
   return '操作失败，请稍后重试';
+}
+
+function isCancelledError(err: unknown): boolean {
+  if (err instanceof ApiHttpError && err.errorCode === 'TASK_CANCELLED') {
+    return true;
+  }
+  return /TASK_CANCELLED|已取消/.test(errMessage(err));
+}
+
+function getSavedSelectedItems(bundle: ToolBundleSummary | null | undefined): string[] {
+  const raw = bundle?.metadata?.selectedItems;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => String(item).trim()).filter(Boolean);
+}
+
+function getSavedSourceDir(bundle: ToolBundleSummary | null | undefined): string {
+  const raw = bundle?.metadata?.sourceDir;
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 function blenderDefaultSlug(version: string): string {
@@ -106,6 +125,11 @@ function suggestAlignTargetDir(
     if (bundle.targetVersion) {
       const exact = versions.find((v) => v.version === bundle.targetVersion);
       if (exact?.baseDir) return exact.baseDir;
+      const root = (discovery?.defaultBlenderConfigRoot ?? '').trim().replace(/[\\/]+$/, '');
+      if (root) {
+        const sep = root.includes('\\') ? '\\' : '/';
+        return `${root}${sep}${bundle.targetVersion}`;
+      }
     }
     return versions[0]?.baseDir || '';
   }
@@ -135,6 +159,7 @@ export function ToolsAlignPanel({
 
   const [pmxDirInput, setPmxDirInput] = useState('');
   const [selectedBlenderVersion, setSelectedBlenderVersion] = useState('');
+  const [blenderDirInput, setBlenderDirInput] = useState('');
   const [selectedBlenderItems, setSelectedBlenderItems] = useState<Set<string>>(new Set());
   const [includeBlenderConfig, setIncludeBlenderConfig] = useState(false);
   const [blenderSlug, setBlenderSlug] = useState('blender-addons');
@@ -150,7 +175,17 @@ export function ToolsAlignPanel({
   const [uploadChangelog, setUploadChangelog] = useState('');
   const [pushToNas, setPushToNas] = useState(true);
   const [uploadingKind, setUploadingKind] = useState<string | null>(null);
+  const [cancellingTaskId, setCancellingTaskId] = useState<string | null>(null);
   const [lastUploadResult, setLastUploadResult] = useState<PackUploadToolResult | null>(null);
+
+  // ---------- Inline Update Drawer State ----------
+  const [updateDrawerOpen, setUpdateDrawerOpen] = useState(false);
+  const [updateName, setUpdateName] = useState('');
+  const [updateDescription, setUpdateDescription] = useState('');
+  const [updateSourceDir, setUpdateSourceDir] = useState('');
+  const [updateChangelog, setUpdateChangelog] = useState('');
+  const [updateSelectedItems, setUpdateSelectedItems] = useState<Set<string>>(new Set());
+  const [updateIncludeConfig, setUpdateIncludeConfig] = useState(false);
 
   // ---------- Catalog & Detail State ----------
   const [scopeSource, setScopeSource] = useState<'active' | 'local'>('active');
@@ -200,11 +235,13 @@ export function ToolsAlignPanel({
     setIncludeBlenderConfig(false);
     if (!src) {
       setSelectedBlenderVersion('');
+      setBlenderDirInput('');
       setSelectedBlenderItems(new Set());
       setBlenderSlug('blender-addons');
       return;
     }
     setSelectedBlenderVersion(src.version);
+    setBlenderDirInput(src.baseDir || '');
     setSelectedBlenderItems(new Set(getAllBlenderItems(src).map((item) => item.relPath)));
     setBlenderSlug(blenderDefaultSlug(src.version));
   }, []);
@@ -223,6 +260,7 @@ export function ToolsAlignPanel({
       if (versions.length > 0) {
         setSelectedBlenderVersion((prev) => {
           const picked = versions.find((v) => v.version === prev) ?? versions[0];
+          setBlenderDirInput(picked.baseDir || '');
           setSelectedBlenderItems(new Set(getAllBlenderItems(picked).map((item) => item.relPath)));
           setBlenderSlug(blenderDefaultSlug(picked.version));
           if (picked.version !== prev || (!picked.hasUserpref && !picked.hasStartup)) {
@@ -344,6 +382,7 @@ export function ToolsAlignPanel({
     setAlignPreview(null);
     setAlignResult(null);
     setFileFilter('');
+    setUpdateDrawerOpen(false);
   }, [selectedSlug, effectiveScope]);
 
   const handleSelectBlenderVersion = (version: string) => {
@@ -360,14 +399,30 @@ export function ToolsAlignPanel({
     });
   };
 
-  const handlePackAndUpload = async (req: PackUploadToolRequest, busyKey: string) => {
+  const handleCancelTask = async (taskId: string) => {
+    if (!taskId || cancellingTaskId) return;
+    setCancellingTaskId(taskId);
+    try {
+      await collabApi.cancelTransferTask(taskId);
+      notify('info', '已发送取消请求', '任务正在中止，不会写入未完成的修订或覆盖目标目录');
+    } catch (err) {
+      notify('error', '取消任务失败', errMessage(err));
+    } finally {
+      setCancellingTaskId(null);
+    }
+  };
+
+  const handlePackAndUpload = async (
+    req: PackUploadToolRequest,
+    busyKey: string,
+  ): Promise<boolean> => {
     if (!req.sourceDir.trim()) {
       notify('error', '请填写源目录路径');
-      return;
+      return false;
     }
     if (!req.slug.trim()) {
       notify('error', '请填写工具包 Slug 标识');
-      return;
+      return false;
     }
     setUploadingKind(busyKey);
     setLastUploadResult(null);
@@ -376,7 +431,7 @@ export function ToolsAlignPanel({
         ...req,
         slug: req.slug.trim().toLowerCase(),
         sourceDir: req.sourceDir.trim(),
-        changelog: uploadChangelog.trim() || req.changelog || undefined,
+        changelog: req.changelog?.trim() || uploadChangelog.trim() || undefined,
         pushToNas,
       });
       setLastUploadResult(result);
@@ -399,8 +454,14 @@ export function ToolsAlignPanel({
       setSelectedRevisionNo(result.localBundle.bundle.currentRevisionNo);
       setDetailError(null);
       await loadBundles({ preferredSlug: nextSlug, keepDetail: true });
+      return true;
     } catch (err) {
-      notify('error', '打包入库失败', errMessage(err));
+      if (isCancelledError(err)) {
+        notify('info', '已取消打包上传', '已中止上传，未生成新修订');
+      } else {
+        notify('error', '打包入库失败', errMessage(err));
+      }
+      return false;
     } finally {
       setUploadingKind(null);
     }
@@ -435,22 +496,32 @@ export function ToolsAlignPanel({
   };
 
   const handlePackBlender = () => {
-    if (!activeBlenderSource) return;
+    const targetDir = blenderDirInput.trim() || activeBlenderSource?.baseDir || '';
+    if (!targetDir) {
+      notify('error', '请填写 Blender 配置/插件目录');
+      return;
+    }
     const selectedList = Array.from(selectedBlenderItems);
-    if (selectedList.length === 0) {
+    if (activeBlenderAllItems.length > 0 && selectedList.length === 0) {
       notify('error', '请至少勾选一个 Blender 插件或扩展');
       return;
     }
     void handlePackAndUpload(
       {
-        slug: blenderSlug.trim() || blenderDefaultSlug(activeBlenderSource.version),
-        name: `Blender ${activeBlenderSource.version} 插件与扩展`,
+        slug:
+          blenderSlug.trim() ||
+          (activeBlenderSource ? blenderDefaultSlug(activeBlenderSource.version) : 'blender-addons'),
+        name: activeBlenderSource
+          ? `Blender ${activeBlenderSource.version} 插件与扩展`
+          : 'Blender 插件与扩展',
         kind: 'blender_addons',
         targetApp: 'blender',
-        targetVersion: activeBlenderSource.version,
-        description: `Blender ${activeBlenderSource.version} 选中的插件与扩展`,
-        sourceDir: activeBlenderSource.baseDir,
-        selectedItems: selectedList,
+        targetVersion: activeBlenderSource?.version || undefined,
+        description: activeBlenderSource
+          ? `Blender ${activeBlenderSource.version} 选中的插件与扩展`
+          : '自定义 Blender 配置/插件目录',
+        sourceDir: targetDir,
+        ...(selectedList.length > 0 ? { selectedItems: selectedList } : {}),
         includeBlenderConfig,
       },
       'blender_addons',
@@ -537,6 +608,60 @@ export function ToolsAlignPanel({
     }
   };
 
+  const handleOpenUpdateDrawer = () => {
+    if (!selectedDetail) return;
+    if (updateDrawerOpen) {
+      setUpdateDrawerOpen(false);
+      return;
+    }
+    const b = selectedDetail.bundle;
+    setUpdateName(b.name);
+    setUpdateDescription(b.description || '');
+    setUpdateSourceDir(getSavedSourceDir(b) || suggestAlignTargetDir(b, discovery));
+    setUpdateChangelog('');
+    if (b.kind === 'blender_addons') {
+      const saved = getSavedSelectedItems(b);
+      setUpdateSelectedItems(new Set(saved));
+      setUpdateIncludeConfig(Boolean(b.metadata?.includeBlenderConfig));
+    } else {
+      setUpdateSelectedItems(new Set());
+      setUpdateIncludeConfig(false);
+    }
+    setUpdateDrawerOpen(true);
+  };
+
+  const handleSubmitUpdateDrawer = async () => {
+    if (!selectedDetail) return;
+    const b = selectedDetail.bundle;
+    const isBlender = b.kind === 'blender_addons';
+    if (isBlender && updateDrawerBlenderAllItems.length > 0 && updateSelectedItems.size === 0) {
+      notify('error', '请至少勾选一个 Blender 插件或扩展');
+      return;
+    }
+    const selectedList = isBlender ? Array.from(updateSelectedItems) : undefined;
+    const ok = await handlePackAndUpload(
+      {
+        slug: b.slug,
+        name: updateName.trim() || b.name,
+        kind: b.kind as ToolBundleKind,
+        targetApp: b.targetApp,
+        targetVersion: b.targetVersion || undefined,
+        description: updateDescription.trim() || undefined,
+        changelog: updateChangelog.trim() || undefined,
+        sourceDir: updateSourceDir,
+        ...(isBlender && selectedList && selectedList.length > 0
+          ? { selectedItems: selectedList }
+          : {}),
+        ...(isBlender ? { includeBlenderConfig: updateIncludeConfig } : {}),
+      },
+      'update_drawer',
+    );
+    if (ok) {
+      setUpdateDrawerOpen(false);
+      setUpdateChangelog('');
+    }
+  };
+
   const handleApplyAlign = async () => {
     if (!selectedDetail) return;
     const targetDir = alignTargetDir.trim();
@@ -570,7 +695,11 @@ export function ToolsAlignPanel({
       }
     } catch (err) {
       if (reqId !== alignSeqRef.current) return;
-      notify('error', '执行对齐失败', errMessage(err));
+      if (isCancelledError(err)) {
+        notify('info', '已取消工具对齐', '已中止对齐操作');
+      } else {
+        notify('error', '执行对齐失败', errMessage(err));
+      }
     } finally {
       if (reqId === alignSeqRef.current) {
         setApplyingAlign(false);
@@ -578,12 +707,49 @@ export function ToolsAlignPanel({
     }
   };
 
+  const existingBundleBySlug = useMemo(() => {
+    const map = new Map<string, ToolBundleSummary>();
+    for (const b of bundles) {
+      map.set(b.slug.toLowerCase(), b);
+    }
+    return map;
+  }, [bundles]);
+
+  const existingPmxFull = existingBundleBySlug.get('pmxeditor-full') ?? null;
+  const existingPmxPlugins = existingBundleBySlug.get('pmxeditor-plugins') ?? null;
+  const existingBlender = existingBundleBySlug.get(blenderSlug.trim().toLowerCase()) ?? null;
+  const existingBlenderSavedItems = useMemo(
+    () => getSavedSelectedItems(existingBlender),
+    [existingBlender],
+  );
+  const existingCustom = existingBundleBySlug.get(customSlug.trim().toLowerCase()) ?? null;
+
+  const updateDrawerBlenderSource = useMemo<LocalBlenderVersionSource | null>(() => {
+    if (!selectedDetail || selectedDetail.bundle.kind !== 'blender_addons') return null;
+    const targetVer = selectedDetail.bundle.targetVersion;
+    if (!targetVer) return null;
+    return (discovery?.blenderVersions ?? []).find((v) => v.version === targetVer) ?? null;
+  }, [selectedDetail, discovery]);
+
+  const updateDrawerBlenderAllItems = useMemo(
+    () => getAllBlenderItems(updateDrawerBlenderSource),
+    [updateDrawerBlenderSource],
+  );
+
   const runningToolTasks = useMemo(
     () =>
       (liveTransfers?.tasks ?? []).filter(
         (t) => t.status === 'running' && (t.kind === 'tool_upload' || t.kind === 'tool_align'),
       ),
     [liveTransfers],
+  );
+  const runningUploadTask = useMemo(
+    () => runningToolTasks.find((t) => t.kind === 'tool_upload' && t.cancellable) ?? null,
+    [runningToolTasks],
+  );
+  const runningAlignTask = useMemo(
+    () => runningToolTasks.find((t) => t.kind === 'tool_align' && t.cancellable) ?? null,
+    [runningToolTasks],
   );
 
   const selectedRevisionMeta = useMemo(() => {
@@ -627,9 +793,22 @@ export function ToolsAlignPanel({
                     {task.message ? ` · ${task.message}` : ''}
                   </span>
                 </div>
-                <span className="font-mono-num text-[11px] text-[#9DD3FF] shrink-0">
-                  {pct !== null ? `${pct}%` : '进行中'}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono-num text-[11px] text-[#9DD3FF]">
+                    {pct !== null ? `${pct}%` : '进行中'}
+                  </span>
+                  {task.cancellable && (
+                    <button
+                      type="button"
+                      data-testid="tools-cancel-task-btn"
+                      disabled={cancellingTaskId === task.id}
+                      onClick={() => void handleCancelTask(task.id)}
+                      className="h-6 px-2.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-400/45 text-[11px] font-medium text-rose-100 cursor-pointer transition"
+                    >
+                      {cancellingTaskId === task.id ? '取消中…' : '取消'}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="h-1.5 rounded-full bg-[#0C121D] overflow-hidden">
                 <div
@@ -760,6 +939,7 @@ export function ToolsAlignPanel({
                     <span>PmxEditor 根目录（可手动修改）</span>
                     <input
                       type="text"
+                      autoComplete="off"
                       data-testid="tools-pmx-dir-input"
                       value={pmxDirInput}
                       onChange={(e) => setPmxDirInput(e.target.value)}
@@ -773,6 +953,26 @@ export function ToolsAlignPanel({
                       <span>完整估算约 {discovery.pmxEditor.estimatedFullFiles} 文件</span>
                       <span>插件估算约 {discovery.pmxEditor.estimatedPluginFiles} 文件</span>
                       <span>_data：{discovery.pmxEditor.hasDataDir ? '存在' : '无'}</span>
+                    </div>
+                  )}
+                  {(existingPmxFull || existingPmxPlugins) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {existingPmxFull && (
+                        <span
+                          data-testid="tools-pmx-full-existing-badge"
+                          className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/35 text-[10px] font-medium text-emerald-200"
+                        >
+                          完整套件已入库 r{existingPmxFull.currentRevisionNo} · 可增量更新
+                        </span>
+                      )}
+                      {existingPmxPlugins && (
+                        <span
+                          data-testid="tools-pmx-plugins-existing-badge"
+                          className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/35 text-[10px] font-medium text-emerald-200"
+                        >
+                          插件包已入库 r{existingPmxPlugins.currentRevisionNo} · 可增量更新
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
@@ -790,7 +990,11 @@ export function ToolsAlignPanel({
                     ) : (
                       <Upload className="w-3.5 h-3.5" />
                     )}
-                    <span>PE 完整套件入库（本体+插件+配置）</span>
+                    <span>
+                      {existingPmxFull
+                        ? `打包更新 PE 完整套件 (r${existingPmxFull.currentRevisionNo} → 新修订)`
+                        : 'PE 完整套件入库（本体+插件+配置）'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -804,8 +1008,22 @@ export function ToolsAlignPanel({
                     ) : (
                       <Package className="w-3.5 h-3.5" />
                     )}
-                    <span>仅 PE 插件与配置入库</span>
+                    <span>
+                      {existingPmxPlugins
+                        ? `打包更新 PE 插件 (r${existingPmxPlugins.currentRevisionNo} → 新修订)`
+                        : '仅 PE 插件与配置入库'}
+                    </span>
                   </button>
+                  {runningUploadTask && (
+                    <button
+                      type="button"
+                      disabled={cancellingTaskId === runningUploadTask.id}
+                      onClick={() => void handleCancelTask(runningUploadTask.id)}
+                      className="h-8.5 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-400/45 text-[11.5px] font-medium text-rose-100 cursor-pointer"
+                    >
+                      {cancellingTaskId === runningUploadTask.id ? '取消中…' : '取消上传'}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -816,9 +1034,25 @@ export function ToolsAlignPanel({
               >
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Package className="w-4 h-4 text-orange-400" />
                       <span className="text-[13px] font-semibold text-white">Blender 插件与扩展</span>
+                      {activeBlenderSource?.isPortable && (
+                        <span
+                          data-testid="tools-blender-portable-badge"
+                          className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/35 text-[10px] font-medium text-emerald-200"
+                        >
+                          便携版
+                        </span>
+                      )}
+                      {activeBlenderSource?.configDirExists === false && (
+                        <span
+                          data-testid="tools-blender-pending-init-badge"
+                          className="px-2 py-0.5 rounded-full bg-sky-500/12 border border-sky-400/35 text-[10px] font-medium text-sky-200"
+                        >
+                          已从 blenderPath 识别 · 配置目录待初始化
+                        </span>
+                      )}
                     </div>
                     {discovery && discovery.blenderVersions.length > 0 && (
                       <select
@@ -837,17 +1071,42 @@ export function ToolsAlignPanel({
                     )}
                   </div>
 
+                  {discovery?.configuredBlenderExe && (
+                    <div className="text-[10.5px] font-mono-num text-[#8FA0BC] break-all">
+                      已配置程序：{discovery.configuredBlenderExe}
+                    </div>
+                  )}
+
+                  <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                    <span>Blender 配置/插件目录（可手动修改）</span>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      data-testid="tools-blender-dir-input"
+                      value={blenderDirInput}
+                      onChange={(e) => setBlenderDirInput(e.target.value)}
+                      placeholder={
+                        discovery?.defaultBlenderConfigRoot
+                          ? `${discovery.defaultBlenderConfigRoot}\\5.3`
+                          : '例如：C:\\Users\\demo\\AppData\\Roaming\\Blender Foundation\\Blender\\5.3'
+                      }
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-[12px] font-mono-num text-white placeholder:text-[#5F697D] focus:outline-none focus:border-[#4F8CFF]"
+                    />
+                  </label>
+
                   {!activeBlenderSource ? (
-                    <div className="py-5 text-center text-[11.5px] text-[#7D879B] bg-[#0B0E13] rounded-lg border border-[#1E2533]">
+                    <div className="py-3.5 px-3 text-center text-[11.5px] text-[#7D879B] bg-[#0B0E13] rounded-lg border border-[#1E2533]">
                       {discovering
                         ? '正在探测本机 Blender 目录…'
-                        : '未自动探测到 Blender 插件或扩展目录，可使用下方「自定义工具目录入库」。'}
+                        : '未自动探测到 Blender 插件或扩展目录，可在上方手动填写目录，或直接从下方一键对齐自动创建。'}
                     </div>
                   ) : (
                     <>
-                      <div className="text-[10.5px] font-mono-num text-[#808EA8] break-all">
-                        {activeBlenderSource.baseDir}
-                      </div>
+                      {activeBlenderSource.configDirExists === false && (
+                        <div className="p-2 rounded-lg bg-sky-500/10 border border-sky-400/30 text-[11px] text-sky-100">
+                          该版本尚未生成用户配置目录，可直接从下方「一键对齐到本机」自动创建并写入插件。
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] text-[#9EB0CE]">
@@ -923,6 +1182,7 @@ export function ToolsAlignPanel({
                       <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2 items-center">
                         <input
                           type="text"
+                          autoComplete="off"
                           data-testid="tools-blender-slug-input"
                           value={blenderSlug}
                           onChange={(e) => setBlenderSlug(e.target.value)}
@@ -950,28 +1210,74 @@ export function ToolsAlignPanel({
                           <span>同时包含 userpref.blend / startup.blend 配置</span>
                         </label>
                       </div>
+                      {existingBlender && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span
+                            data-testid="tools-blender-existing-badge"
+                            className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/35 text-[10px] font-medium text-emerald-200"
+                          >
+                            已入库 r{existingBlender.currentRevisionNo} · 可增量更新
+                          </span>
+                          {existingBlenderSavedItems.length > 0 && (
+                            <button
+                              type="button"
+                              data-testid="tools-blender-load-saved-selection-btn"
+                              onClick={() => {
+                                setSelectedBlenderItems(new Set(existingBlenderSavedItems));
+                                if (
+                                  activeBlenderSource.hasUserpref ||
+                                  activeBlenderSource.hasStartup
+                                ) {
+                                  setIncludeBlenderConfig(
+                                    Boolean(existingBlender.metadata?.includeBlenderConfig),
+                                  );
+                                }
+                              }}
+                              className="h-6 px-2 rounded bg-[#182840] hover:bg-[#223859] border border-[#355A8E] text-[10.5px] font-medium text-[#B8D5FF] cursor-pointer"
+                            >
+                              载入 r{existingBlender.currentRevisionNo} 已选清单
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  data-testid="tools-pack-blender-btn"
-                  disabled={
-                    uploadingKind !== null ||
-                    !activeBlenderSource ||
-                    selectedBlenderItems.size === 0
-                  }
-                  onClick={handlePackBlender}
-                  className="h-8.5 px-3 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  {uploadingKind === 'blender_addons' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Upload className="w-3.5 h-3.5" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="tools-pack-blender-btn"
+                    disabled={
+                      uploadingKind !== null ||
+                      !(blenderDirInput.trim() || activeBlenderSource?.baseDir) ||
+                      (activeBlenderAllItems.length > 0 && selectedBlenderItems.size === 0)
+                    }
+                    onClick={handlePackBlender}
+                    className="flex-1 min-w-[180px] h-8.5 px-3 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {uploadingKind === 'blender_addons' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {existingBlender
+                        ? `打包更新选中插件 (r${existingBlender.currentRevisionNo} → 新修订)`
+                        : '打包选中插件并入库'}
+                    </span>
+                  </button>
+                  {runningUploadTask && (
+                    <button
+                      type="button"
+                      disabled={cancellingTaskId === runningUploadTask.id}
+                      onClick={() => void handleCancelTask(runningUploadTask.id)}
+                      className="h-8.5 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-400/45 text-[11.5px] font-medium text-rose-100 cursor-pointer"
+                    >
+                      {cancellingTaskId === runningUploadTask.id ? '取消中…' : '取消上传'}
+                    </button>
                   )}
-                  <span>打包选中插件并入库</span>
-                </button>
+                </div>
               </div>
             </div>
 
@@ -997,6 +1303,7 @@ export function ToolsAlignPanel({
                       <span>源目录路径</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={customDir}
                         onChange={(e) => setCustomDir(e.target.value)}
                         placeholder="例如：D:\Tools\CustomPreset"
@@ -1007,6 +1314,7 @@ export function ToolsAlignPanel({
                       <span>Slug 标识</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={customSlug}
                         onChange={(e) => setCustomSlug(e.target.value)}
                         placeholder="my-tool-pack"
@@ -1056,20 +1364,43 @@ export function ToolsAlignPanel({
                       />
                     </label>
                   </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={uploadingKind !== null || !customDir.trim() || !customSlug.trim()}
-                      onClick={handlePackCustom}
-                      className="h-8 px-3.5 rounded-lg bg-[#253249] hover:bg-[#314260] disabled:opacity-50 border border-[#3B5176] text-[11.5px] font-medium text-[#DCEBFF] inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {uploadingKind === 'custom_tool' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Upload className="w-3.5 h-3.5" />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      {existingCustom && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/35 text-[10px] font-medium text-emerald-200">
+                          已入库 r{existingCustom.currentRevisionNo} · 可增量更新
+                        </span>
                       )}
-                      <span>打包自定义目录并入库</span>
-                    </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {runningUploadTask && (
+                        <button
+                          type="button"
+                          disabled={cancellingTaskId === runningUploadTask.id}
+                          onClick={() => void handleCancelTask(runningUploadTask.id)}
+                          className="h-8 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-400/45 text-[11.5px] font-medium text-rose-100 cursor-pointer"
+                        >
+                          {cancellingTaskId === runningUploadTask.id ? '取消中…' : '取消上传'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={uploadingKind !== null || !customDir.trim() || !customSlug.trim()}
+                        onClick={handlePackCustom}
+                        className="h-8 px-3.5 rounded-lg bg-[#253249] hover:bg-[#314260] disabled:opacity-50 border border-[#3B5176] text-[11.5px] font-medium text-[#DCEBFF] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {uploadingKind === 'custom_tool' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {existingCustom
+                            ? `打包更新自定义目录 (r${existingCustom.currentRevisionNo} → 新修订)`
+                            : '打包自定义目录并入库'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -1094,11 +1425,22 @@ export function ToolsAlignPanel({
                   <span>{lastUploadResult.message}</span>
                 </div>
                 <div className="text-[11px] font-mono-num opacity-90">
-                  {lastUploadResult.localBundle.bundle.slug} r
-                  {lastUploadResult.localBundle.bundle.currentRevisionNo} · 上传对象{' '}
-                  {lastUploadResult.uploadedBlobs} · 跳过重复 {lastUploadResult.skippedBlobs} ·{' '}
-                  {formatBytes(lastUploadResult.uploadedBytes)} ·{' '}
-                  {lastUploadResult.remoteSynced ? '已同步至 NAS' : '仅本地入库'}
+                  {lastUploadResult.localBundle.bundle.slug}{' '}
+                  {lastUploadResult.isUpdate
+                    ? `更新 ${
+                        lastUploadResult.previousRevisionNo != null
+                          ? `r${lastUploadResult.previousRevisionNo} → `
+                          : ''
+                      }r${lastUploadResult.localBundle.bundle.currentRevisionNo}`
+                    : `r${lastUploadResult.localBundle.bundle.currentRevisionNo}`}{' '}
+                  · 上传对象 {lastUploadResult.uploadedBlobs} · 跳过重复{' '}
+                  {lastUploadResult.skippedBlobs} · {formatBytes(lastUploadResult.uploadedBytes)}
+                  {(lastUploadResult.packedBatchCount ?? 0) > 0
+                    ? ` · 压缩打包 ${lastUploadResult.packedBatchCount} 批 · 压缩包 ${formatBytes(
+                        lastUploadResult.packedArchiveBytes ?? 0,
+                      )}`
+                    : ''}{' '}
+                  · {lastUploadResult.remoteSynced ? '已同步至 NAS' : '仅本地入库'}
                 </div>
                 {lastUploadResult.remoteError && (
                   <div className="text-[11px] text-amber-200">
@@ -1313,7 +1655,22 @@ export function ToolsAlignPanel({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {!isDockerServer && (
+                        <button
+                          type="button"
+                          data-testid="tools-open-update-btn"
+                          onClick={handleOpenUpdateDrawer}
+                          className={`h-8 px-2.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                            updateDrawerOpen
+                              ? 'bg-[#24437A] border-[#4F8CFF]/70 text-white'
+                              : 'bg-[#1A2942] hover:bg-[#23375A] border-[#355A8E] text-[#CFE0FF]'
+                          }`}
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>更新工具包</span>
+                        </button>
+                      )}
                       {selectedDetail.revisions.length > 0 && (
                         <select
                           aria-label="选择工具包修订版本"
@@ -1342,6 +1699,172 @@ export function ToolsAlignPanel({
                     </div>
                   </div>
 
+                  {/* Inline Update Bundle Drawer */}
+                  {!isDockerServer && updateDrawerOpen && (
+                    <div
+                      data-testid="tools-update-drawer"
+                      className="rounded-xl bg-[#101826] border border-[#355A8E] p-3.5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[12.5px] font-semibold text-white">
+                          更新工具包 (r{selectedDetail.bundle.currentRevisionNo} → 新修订)
+                        </div>
+                        <span className="px-2 py-0.5 rounded bg-[#0B0E13] border border-[#27354D] text-[10.5px] font-mono-num text-[#9EC0FF]">
+                          {selectedDetail.bundle.slug}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                          <span>显示名称</span>
+                          <input
+                            type="text"
+                            autoComplete="off"
+                            data-testid="tools-update-name-input"
+                            value={updateName}
+                            onChange={(e) => setUpdateName(e.target.value)}
+                            className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[12px] text-white"
+                          />
+                        </label>
+                        <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                          <span>说明（可选）</span>
+                          <input
+                            type="text"
+                            autoComplete="off"
+                            data-testid="tools-update-desc-input"
+                            value={updateDescription}
+                            onChange={(e) => setUpdateDescription(e.target.value)}
+                            className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[12px] text-white"
+                          />
+                        </label>
+                      </div>
+
+                      <label className="block space-y-1 text-[11px] text-[#9BA6BC]">
+                        <span>源目录路径</span>
+                        <input
+                          type="text"
+                          autoComplete="off"
+                          data-testid="tools-update-source-input"
+                          value={updateSourceDir}
+                          onChange={(e) => setUpdateSourceDir(e.target.value)}
+                          placeholder="填写用于打包新修订的本机源目录"
+                          className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[12px] font-mono-num text-white"
+                        />
+                      </label>
+
+                      {selectedDetail.bundle.kind === 'blender_addons' && (
+                        <div className="space-y-2 p-2.5 rounded-lg bg-[#0B0E13] border border-[#233047]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9EB0CE]">
+                            <span>
+                              已保留插件清单：
+                              <strong className="font-mono-num text-white ml-1">
+                                {updateSelectedItems.size}
+                              </strong>{' '}
+                              项
+                            </span>
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#CBD5E8] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={updateIncludeConfig}
+                                onChange={(e) => setUpdateIncludeConfig(e.target.checked)}
+                                className="rounded border-[#39455D] bg-[#0C0F14] text-[#4F8CFF]"
+                              />
+                              <span>包含 userpref.blend / startup.blend 配置</span>
+                            </label>
+                          </div>
+                          {updateDrawerBlenderAllItems.length > 0 && (
+                            <div className="max-h-[120px] overflow-y-auto space-y-1">
+                              {updateDrawerBlenderAllItems.map((item) => {
+                                const checked = updateSelectedItems.has(item.relPath);
+                                return (
+                                  <label
+                                    key={item.relPath}
+                                    className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-[#141D2D] text-[11px] text-[#DCE6F8] cursor-pointer"
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setUpdateSelectedItems((prev) => {
+                                            const next = new Set(prev);
+                                            if (next.has(item.relPath)) next.delete(item.relPath);
+                                            else next.add(item.relPath);
+                                            return next;
+                                          })
+                                        }
+                                        className="rounded border-[#39455D] bg-[#0C0F14] text-[#4F8CFF]"
+                                      />
+                                      <span className="truncate">{item.name}</span>
+                                    </span>
+                                    <span className="text-[9.5px] text-[#8DA0C0] shrink-0">
+                                      {item.kind === 'extension' ? '扩展' : '插件'}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <input
+                          type="text"
+                          autoComplete="off"
+                          data-testid="tools-update-changelog-input"
+                          value={updateChangelog}
+                          onChange={(e) => setUpdateChangelog(e.target.value)}
+                          placeholder="更新备注（可选）"
+                          className="flex-1 min-w-[200px] h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[12px] text-white"
+                        />
+                        <label className="inline-flex items-center gap-2 text-[11.5px] text-[#CBD5E8] cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={pushToNas}
+                            onChange={(e) => setPushToNas(e.target.checked)}
+                            className="rounded border-[#39455D] bg-[#0C0F14] text-[#4F8CFF]"
+                          />
+                          <span>同时推送到 NAS</span>
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        {runningUploadTask && (
+                          <button
+                            type="button"
+                            disabled={cancellingTaskId === runningUploadTask.id}
+                            onClick={() => void handleCancelTask(runningUploadTask.id)}
+                            className="h-8 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-400/45 text-[11.5px] font-medium text-rose-100 cursor-pointer"
+                          >
+                            {cancellingTaskId === runningUploadTask.id ? '取消中…' : '取消上传'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setUpdateDrawerOpen(false)}
+                          className="h-8 px-3 rounded-lg bg-[#1A202D] hover:bg-[#232C3E] border border-[#2D3648] text-[11.5px] text-[#CBD5E8] cursor-pointer"
+                        >
+                          收起
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="tools-submit-update-btn"
+                          disabled={uploadingKind !== null || !updateSourceDir.trim()}
+                          onClick={() => void handleSubmitUpdateDrawer()}
+                          className="h-8 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {uploadingKind === 'update_drawer' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          <span>压缩打包并更新</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Desktop One-Click Align Box */}
                   {!isDockerServer && (
                     <div
@@ -1363,6 +1886,7 @@ export function ToolsAlignPanel({
                         <span>目标安装目录（已根据本机探测自动推荐）</span>
                         <input
                           type="text"
+                          autoComplete="off"
                           data-testid="tools-align-target-input"
                           value={alignTargetDir}
                           onChange={(e) => {
@@ -1442,6 +1966,16 @@ export function ToolsAlignPanel({
                           )}
                           <span>立即对齐到本机</span>
                         </button>
+                        {runningAlignTask && (
+                          <button
+                            type="button"
+                            disabled={cancellingTaskId === runningAlignTask.id}
+                            onClick={() => void handleCancelTask(runningAlignTask.id)}
+                            className="h-8 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-400/45 text-[11.5px] font-medium text-rose-100 cursor-pointer"
+                          >
+                            {cancellingTaskId === runningAlignTask.id ? '取消中…' : '取消对齐'}
+                          </button>
+                        )}
                       </div>
 
                       {/* Diff Preview Card */}

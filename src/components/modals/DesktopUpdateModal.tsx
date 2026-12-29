@@ -226,6 +226,9 @@ export function DesktopUpdateModal({
   const isBusy = checking || starting || isUpdating;
   const modeMeta = installModeMeta(info?.installMode ?? '');
   const selectedAsset = info?.selectedAsset ?? null;
+  const hasRemoteCheckFailure = Boolean(
+    info?.error?.trim() && !selectedAsset && !info.latestCommit && !info.latestVersion,
+  );
   const pct =
     progress?.percent != null
       ? Math.max(0, Math.min(100, progress.percent))
@@ -405,17 +408,31 @@ export function DesktopUpdateModal({
         {info && (
           <div
             data-testid="desktop-update-latest-card"
-            className="rounded-xl bg-[#0F131A] border border-[#253147] p-3.5 space-y-2.5"
+            className={`rounded-xl border p-3.5 space-y-2.5 ${
+              hasRemoteCheckFailure
+                ? 'bg-rose-500/8 border-rose-400/35'
+                : 'bg-[#0F131A] border-[#253147]'
+            }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#EFF3FA]">
-                {info.updateAvailable ? (
+              <div
+                className={`flex items-center gap-2 text-[12.5px] font-semibold ${
+                  hasRemoteCheckFailure ? 'text-rose-100' : 'text-[#EFF3FA]'
+                }`}
+              >
+                {hasRemoteCheckFailure ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                ) : info.updateAvailable ? (
                   <Sparkles className="w-4 h-4 text-emerald-300" />
                 ) : (
                   <CheckCircle2 className="w-4 h-4 text-[#5E9BFF]" />
                 )}
-                <span>
-                  {info.updateAvailable ? '发现可用新版本' : '当前已是最新版本'}
+                <span data-testid="desktop-update-status-label">
+                  {hasRemoteCheckFailure
+                    ? '检查更新失败（无法获取远端版本）'
+                    : info.updateAvailable
+                      ? '发现可用新版本'
+                      : '当前已是最新版本'}
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
@@ -487,6 +504,13 @@ export function DesktopUpdateModal({
                     </>
                   )}
                 </div>
+              </div>
+            ) : hasRemoteCheckFailure ? (
+              <div
+                data-testid="desktop-update-failure-hint"
+                className="text-[11.5px] text-amber-200/90"
+              >
+                请稍后重试，或点击左下角「前往 GitHub Releases 手动下载」。
               </div>
             ) : (
               <div className="text-[11.5px] text-[#8E99AD]">

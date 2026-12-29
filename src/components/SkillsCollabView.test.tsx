@@ -38,6 +38,10 @@ vi.mock('../api/collabApi', async () => {
       upsertSkill: vi.fn(),
       deleteSkill: vi.fn(),
       getSkillsManifest: vi.fn(),
+      listSkillUpdates: vi.fn(),
+      listSkillRatings: vi.fn(),
+      rateSkill: vi.fn(),
+      iterateSkill: vi.fn(),
       searchLessons: vi.fn(),
       recordLesson: vi.fn(),
       listLessonCandidates: vi.fn(),
@@ -51,6 +55,7 @@ vi.mock('../api/collabApi', async () => {
       triggerMirrorSync: vi.fn(),
       hydrateCommit: vi.fn(),
       evictMirrorCache: vi.fn(),
+      removeKnownMirrorNode: vi.fn(),
       getClientReleases: vi.fn(),
       runNasSpeedtest: vi.fn(),
       detectLocalSoftwarePaths: vi.fn(),
@@ -265,6 +270,13 @@ describe('SkillsCollabView', () => {
     });
     mockedApi.listSkills.mockResolvedValue({ skills: [SAMPLE_SKILL], total: 1 });
     mockedApi.getSkill.mockResolvedValue(SAMPLE_DETAIL);
+    mockedApi.listSkillUpdates.mockResolvedValue({
+      updates: [],
+      lowScoreSkills: [],
+      totalSkills: 1,
+      ratedSkills: 0,
+      needsIterationCount: 0,
+    });
     mockedApi.readSkillFile.mockResolvedValue({
       content: '# Checklist\n- 检查发根贴合',
       contentType: 'text/markdown',
@@ -334,10 +346,35 @@ describe('SkillsCollabView', () => {
 
   it('displays CJK token budget warning and approves lesson candidate', async () => {
     const user = userEvent.setup();
+    mockedApi.getSkillBudget.mockResolvedValueOnce({
+      ...SAMPLE_BUDGET,
+      onDemandTotalBytes: 28000,
+      onDemandTotalTokens: 12345,
+      items: [
+        {
+          kind: 'skill',
+          slug: 'blender-hair-qa',
+          title: '头发验收',
+          bytes: 120,
+          estimatedTokens: 60,
+          onDemandBytes: 28000,
+          onDemandTokens: 12345,
+          overFileLimit: true,
+        },
+      ],
+    });
     render(<SkillsCollabView initialTab="lessons" />);
 
     const budgetCard = await screen.findByTestId('lesson-budget-card');
+    expect(budgetCard).toHaveTextContent('常驻上下文预算');
     expect(budgetCard).toHaveTextContent('16,500 / 20,000 tokens');
+    expect(screen.getByTestId('lesson-budget-ondemand-summary')).toHaveTextContent(
+      '按需技能正文总计 12,345 tokens',
+    );
+    await user.click(screen.getByRole('button', { name: '查看明细' }));
+    expect(budgetCard).toHaveTextContent('常驻 60t / 按需 12,345t');
+    expect(budgetCard).toHaveTextContent('超 24 KB');
+    expect(screen.getByRole('tablist', { name: '技能与协作子视图' })).toHaveClass('flex-wrap');
 
     expect(await screen.findByText('禁止修改 Cargo.lock')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '批准入库' }));
@@ -1084,5 +1121,313 @@ describe('SkillsCollabView', () => {
       { assetId: 'asset-a' },
       { assetId: 'asset-b', branchName: 'dev' },
     ]);
+  });
+
+  it('sends only nodeName when saving Docker server node name even if remoteUrl has non-URL value', async () => {
+    const user = userEvent.setup();
+    mockedApi.getMirrorConfig.mockResolvedValueOnce({
+      ...SAMPLE_MIRROR_CONFIG,
+      mode: 'primary',
+      nodeName: 'old-nas',
+      remoteUrl: 'aimidi',
+    });
+    mockedApi.getMirrorStatus.mockResolvedValue({
+      ...SAMPLE_MIRROR_STATUS,
+      runtimeMode: 'docker',
+      mode: 'primary',
+      nodeName: 'old-nas',
+      vaultRoot: '/data/vault',
+      workspaceRoot: '/data/models',
+    });
+    mockedApi.saveMirrorConfig.mockResolvedValueOnce({
+      ...SAMPLE_MIRROR_CONFIG,
+      mode: 'primary',
+      nodeName: 'nas',
+      remoteUrl: '',
+    });
+
+    render(<SkillsCollabView initialTab="mirror" />);
+
+    await screen.findByTestId('mirror-docker-server-card');
+    await user.click(screen.getByTestId('mirror-docker-advanced-toggle'));
+    const input = screen.getByTestId('mirror-docker-nodename-input');
+    expect(input).toHaveAttribute('autocomplete', 'off');
+    await user.clear(input);
+    await user.type(input, 'nas');
+    await user.click(screen.getByRole('button', { name: '保存节点名' }));
+
+    await waitFor(() => {
+      expect(mockedApi.saveMirrorConfig).toHaveBeenCalledTimes(1);
+    });
+    const savedArg = mockedApi.saveMirrorConfig.mock.calls[0][0];
+    expect(savedArg).toEqual({ nodeName: 'nas' });
+    expect('remoteUrl' in savedArg).toBe(false);
+  });
+
+  it('renders Docker knownNodes overview card with self and edge PCs and removes non-self node', async () => {
+    const user = userEvent.setup();
+    const initialNodes = [
+      {
+        nodeId: 'node-nas',
+        nodeName: 'nas',
+        mode: 'primary',
+        platform: 'linux',
+        arch: 'aarch64',
+        version: '0.1.0 (500238d)',
+        lastSeenAt: '2026-12-29T09:50:00Z',
+        lastSyncAt: '2026-12-29T09:49:00Z',
+        lastAction: '主服务端运行中',
+        cacheBytes: 5 * 1024 ** 3,
+        pendingPlaceholders: 0,
+        online: true,
+        isSelf: true,
+      },
+      {
+        nodeId: 'node-he',
+        nodeName: 'he',
+        mode: 'edge_mirror',
+        platform: 'windows',
+        arch: 'x86_64',
+        version: '0.1.0 (500238d)',
+        lastSeenAt: '2026-12-29T09:48:00Z',
+        lastSyncAt: '2026-12-29T09:45:00Z',
+        lastAction: '双向同步完成',
+        cacheBytes: 2 * 1024 ** 3,
+        pendingPlaceholders: 1,
+        online: true,
+        isSelf: false,
+      },
+      {
+        nodeId: 'node-co',
+        nodeName: 'co',
+        mode: 'edge_mirror',
+        platform: 'windows',
+        arch: 'x86_64',
+        version: '0.1.0 (3f98512)',
+        lastSeenAt: '2026-12-28T09:00:00Z',
+        lastSyncAt: '2026-12-28T08:50:00Z',
+        lastAction: '技能同步完成',
+        cacheBytes: 512 * 1024 ** 2,
+        pendingPlaceholders: 0,
+        online: false,
+        isSelf: false,
+      },
+    ];
+
+    mockedApi.getMirrorStatus
+      .mockResolvedValueOnce({
+        ...SAMPLE_MIRROR_STATUS,
+        runtimeMode: 'docker',
+        mode: 'primary',
+        nodeId: 'node-nas',
+        nodeName: 'nas',
+        vaultRoot: '/data/vault',
+        workspaceRoot: '/data/models',
+        knownNodes: initialNodes,
+      })
+      .mockResolvedValueOnce({
+        ...SAMPLE_MIRROR_STATUS,
+        runtimeMode: 'docker',
+        mode: 'primary',
+        nodeId: 'node-nas',
+        nodeName: 'nas',
+        vaultRoot: '/data/vault',
+        workspaceRoot: '/data/models',
+        knownNodes: initialNodes.slice(0, 2),
+      });
+    mockedApi.removeKnownMirrorNode.mockResolvedValueOnce({ ok: true, nodeId: 'node-co' });
+
+    render(<SkillsCollabView initialTab="mirror" />);
+
+    const nodesCard = await screen.findByTestId('mirror-docker-nodes-card');
+    expect(nodesCard).toHaveTextContent('集群全部节点 (3)');
+
+    const nasRow = screen.getByTestId('mirror-node-row-node-nas');
+    expect(nasRow).toHaveTextContent('nas');
+    expect(nasRow).toHaveTextContent('主服务端');
+    expect(nasRow).toHaveTextContent('本机');
+    expect(nasRow).toHaveTextContent('在线');
+    expect(nasRow).toHaveTextContent('linux aarch64 · 0.1.0 (500238d)');
+    expect(screen.queryByTestId('mirror-node-remove-node-nas')).not.toBeInTheDocument();
+
+    const heRow = screen.getByTestId('mirror-node-row-node-he');
+    expect(heRow).toHaveTextContent('he');
+    expect(heRow).toHaveTextContent('边缘镜像');
+    expect(heRow).toHaveTextContent('在线');
+    expect(heRow).toHaveTextContent('待上传 1');
+    expect(heRow).toHaveTextContent('双向同步完成');
+    expect(screen.getByTestId('mirror-node-remove-node-he')).toBeInTheDocument();
+
+    const coRow = screen.getByTestId('mirror-node-row-node-co');
+    expect(coRow).toHaveTextContent('co');
+    expect(coRow).toHaveTextContent('离线');
+
+    await user.click(screen.getByTestId('mirror-node-remove-node-co'));
+    await waitFor(() => {
+      expect(mockedApi.removeKnownMirrorNode).toHaveBeenCalledWith('node-co');
+    });
+    expect(await screen.findByTestId('mirror-docker-nodes-card')).toHaveTextContent(
+      '集群全部节点 (2)',
+    );
+    expect(screen.queryByTestId('mirror-node-row-node-co')).not.toBeInTheDocument();
+  });
+
+  it('renders recent updates strip, low-score badge, and submits skill rating & feedback', async () => {
+    const user = userEvent.setup();
+    const ratedSkill: SkillSummary = {
+      ...SAMPLE_SKILL,
+      avgScore: 2.5,
+      ratingCount: 2,
+      latestRevisionAvgScore: 2.5,
+      latestRevisionRatingCount: 2,
+      needsIteration: true,
+    };
+    mockedApi.listSkills.mockResolvedValue({ skills: [ratedSkill], total: 1 });
+    mockedApi.getSkill.mockResolvedValue({
+      ...SAMPLE_DETAIL,
+      skill: ratedSkill,
+      recentRatings: [
+        {
+          id: 'rate-0',
+          skillSlug: 'blender-hair-qa',
+          revisionNo: 2,
+          score: 2,
+          outcome: 'outdated',
+          raterKind: 'ai',
+          raterName: 'codex',
+          feedback: 'Blender 5.x 参数名变更',
+          suggestedChanges: '更新脚本参数说明',
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+    });
+    mockedApi.listSkillUpdates.mockResolvedValue({
+      updates: [
+        {
+          slug: 'blender-hair-qa',
+          name: '头发验收',
+          scope: 'blender-workspace',
+          revisionNo: 2,
+          previousRevisionNo: 1,
+          changelog: '补充侧视图检查项',
+          changedFilesSummary: '修改 SKILL.md (+0 ~1 -0)',
+          addedFiles: [],
+          modifiedFiles: ['SKILL.md'],
+          removedFiles: [],
+          sourceNode: 'studio-win',
+          updatedAt: '2026-12-29T09:00:00Z',
+          avgScore: 2.5,
+          ratingCount: 2,
+          needsIteration: true,
+        },
+      ],
+      lowScoreSkills: [
+        {
+          slug: 'blender-hair-qa',
+          name: '头发验收',
+          scope: 'blender-workspace',
+          revisionNo: 2,
+          avgScore: 2.5,
+          ratingCount: 2,
+          latestOutcome: 'outdated',
+          latestFeedback: 'Blender 5.x 参数名变更',
+          suggestedChanges: '更新脚本参数说明',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+      totalSkills: 1,
+      ratedSkills: 1,
+      needsIterationCount: 1,
+    });
+    mockedApi.rateSkill.mockResolvedValueOnce({
+      ok: true,
+      rating: {
+        id: 'rate-1',
+        skillSlug: 'blender-hair-qa',
+        revisionNo: 2,
+        score: 4,
+        outcome: 'partial',
+        raterKind: 'human',
+        raterName: 'demo',
+        feedback: '步骤基本准确，细节待补',
+        suggestedChanges: '补充侧光截图示例',
+        createdAt: '2026-12-29T09:30:00Z',
+      },
+      skill: {
+        ...ratedSkill,
+        avgScore: 3.0,
+        ratingCount: 3,
+      },
+    });
+
+    render(<SkillsCollabView />);
+
+    const strip = await screen.findByTestId('skills-recent-updates');
+    expect(strip).toHaveTextContent('近期技能更新 (1)');
+    expect(screen.getByTestId('skills-low-score-badge')).toHaveTextContent('待迭代 (1)');
+    expect(screen.getByTestId('low-score-chip-blender-hair-qa')).toHaveTextContent('2.5');
+    expect(screen.getByTestId('skill-update-row-blender-hair-qa')).toHaveTextContent('r1→r2');
+    expect(screen.getByTestId('skill-update-row-blender-hair-qa')).toHaveTextContent(
+      '修改 SKILL.md (+0 ~1 -0)',
+    );
+
+    const panel = await screen.findByTestId('skill-rating-panel');
+    expect(panel).toHaveTextContent('Blender 5.x 参数名变更');
+    expect(panel).toHaveTextContent('已过时');
+    expect(panel).toHaveTextContent('AI · codex');
+
+    await user.click(screen.getByTestId('skill-rate-star-4'));
+    await user.selectOptions(screen.getByTestId('skill-rate-outcome-select'), 'partial');
+    await user.type(screen.getByTestId('skill-rate-feedback-input'), '步骤基本准确，细节待补');
+    await user.type(screen.getByTestId('skill-rate-suggested-input'), '补充侧光截图示例');
+    await user.click(screen.getByTestId('skill-rate-submit-btn'));
+
+    await waitFor(() => {
+      expect(mockedApi.rateSkill).toHaveBeenCalledWith('blender-hair-qa', {
+        revisionNo: 2,
+        score: 4,
+        outcome: 'partial',
+        raterKind: 'human',
+        feedback: '步骤基本准确，细节待补',
+        suggestedChanges: '补充侧光截图示例',
+      });
+    });
+    expect(await screen.findByText('步骤基本准确，细节待补')).toBeInTheDocument();
+  });
+
+  it('submits quick skill iteration via iterateSkill while preserving companion files', async () => {
+    const user = userEvent.setup();
+    mockedApi.iterateSkill.mockResolvedValueOnce({
+      ...SAMPLE_DETAIL,
+      skill: {
+        ...SAMPLE_SKILL,
+        currentRevisionNo: 3,
+      },
+      skillMd: '# 头发验收 v3\n已补充 Blender 5.x 参数说明。',
+    });
+
+    render(<SkillsCollabView />);
+
+    await user.click(await screen.findByTestId('skill-iterate-toggle-btn'));
+    expect(screen.getByTestId('skill-iterate-drawer')).toBeInTheDocument();
+    await user.type(
+      screen.getByTestId('skill-iterate-changelog-input'),
+      '更新 Blender 5.x 参数说明',
+    );
+    const mdInput = screen.getByTestId('skill-iterate-md-input');
+    await user.clear(mdInput);
+    await user.type(mdInput, '# 头发验收 v3\n已补充 Blender 5.x 参数说明。');
+    await user.click(screen.getByTestId('skill-iterate-submit-btn'));
+
+    await waitFor(() => {
+      expect(mockedApi.iterateSkill).toHaveBeenCalledWith('blender-hair-qa', {
+        expectedRevisionNo: 2,
+        changelog: '更新 Blender 5.x 参数说明',
+        skillMdBody: '# 头发验收 v3\n已补充 Blender 5.x 参数说明。',
+        sourceNode: 'web-ui',
+      });
+    });
+    expect(await screen.findByText(/已补充 Blender 5\.x 参数说明/)).toBeInTheDocument();
+    expect(screen.queryByTestId('skill-iterate-drawer')).not.toBeInTheDocument();
   });
 });

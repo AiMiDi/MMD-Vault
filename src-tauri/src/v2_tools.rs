@@ -18,8 +18,9 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -28,8 +29,25 @@ use vault_core::{
     ToolBundleDetail, ToolBundleFileEntry, ToolBundleFileRefInput, ToolBundleSummary,
     UpsertToolBundleRevisionInput, VaultError, TOOL_BUNDLE_KINDS,
 };
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const TOOL_MANIFEST_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const TOOL_BUNDLE_UPLOAD_BODY_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
+const MAX_UPLOAD_BUNDLE_ENTRIES: usize = 4_096;
+const MAX_UPLOAD_BUNDLE_ENTRY_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+const MAX_UPLOAD_BUNDLE_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const TOOL_DOWNLOAD_BUNDLE_MAX_HASHES: usize = 512;
+const TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const TOOL_DOWNLOAD_BUNDLE_MAX_WIRE_BYTES: u64 =
+    TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES + 16 * 1024 * 1024;
+const TOOL_UPLOAD_BATCH_MAX_RAW_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB
+const TOOL_UPLOAD_BATCH_MAX_FILES: usize = 1_000;
+const TOOL_UPLOAD_SINGLE_STREAM_THRESHOLD: u64 = 64 * 1024 * 1024; // 64 MiB
+const TOOL_DOWNLOAD_BATCH_MAX_HASHES: usize = 256;
+const TOOL_DOWNLOAD_BATCH_MAX_RAW_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const TOOL_UPLOAD_FALLBACK_CONCURRENCY: usize = 4;
+const TOOL_STREAM_IO_BUF_SIZE: usize = 64 * 1024; // 64 KiB
 const MAX_TOOL_BUNDLE_FILES: usize = 20_000;
 const MAX_TOOL_BUNDLE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const BLOB_CHECK_BATCH_SIZE: usize = 500;
@@ -42,7 +60,7 @@ const BACKUP_DIR_PREFIX: &str = ".mv-tool-backup-";
 // -----------------------------------------------------------------------------
 
 pub fn tool_routes() -> Router<Arc<AppState>> {
-    Router::new()
+    let manifest_routes = Router::new()
         .route("/api/v2/tools", get(handle_list_tools))
         .route(
             "/api/v2/tools/local/discover",
@@ -61,6 +79,10 @@ pub fn tool_routes() -> Router<Arc<AppState>> {
             post(handle_local_apply_align),
         )
         .route(
+            "/api/v2/tools/blobs/download-bundle",
+            post(handle_download_bundle),
+        )
+        .route(
             "/api/v2/tools/:slug",
             get(handle_get_tool)
                 .put(handle_upsert_tool)
@@ -70,7 +92,16 @@ pub fn tool_routes() -> Router<Arc<AppState>> {
             "/api/v2/tools/:slug/files/*rel_path",
             get(handle_get_tool_file),
         )
-        .layer(DefaultBodyLimit::max(TOOL_MANIFEST_BODY_LIMIT))
+        .layer(DefaultBodyLimit::max(TOOL_MANIFEST_BODY_LIMIT));
+
+    let upload_bundle_route = Router::new()
+        .route(
+            "/api/v2/tools/blobs/upload-bundle",
+            post(handle_upload_bundle),
+        )
+        .layer(DefaultBodyLimit::max(TOOL_BUNDLE_UPLOAD_BODY_LIMIT));
+
+    manifest_routes.merge(upload_bundle_route)
 }
 
 // -----------------------------------------------------------------------------
@@ -152,6 +183,10 @@ pub struct LocalBlenderVersionSource {
     pub config_dir: String,
     pub has_userpref: bool,
     pub has_startup: bool,
+    #[serde(default)]
+    pub is_portable: bool,
+    #[serde(default)]
+    pub config_dir_exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +195,10 @@ pub struct LocalToolDiscoveryResult {
     pub pmx_editor: LocalPmxEditorSource,
     pub blender_versions: Vec<LocalBlenderVersionSource>,
     pub platform: String,
+    #[serde(default)]
+    pub default_blender_config_root: String,
+    #[serde(default)]
+    pub configured_blender_exe: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,7 +233,38 @@ pub struct PackUploadToolResult {
     pub uploaded_blobs: usize,
     pub skipped_blobs: usize,
     pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub previous_revision_no: Option<u64>,
+    #[serde(default)]
+    pub is_update: bool,
+    #[serde(default)]
+    pub packed_archive_bytes: u64,
+    #[serde(default)]
+    pub packed_batch_count: usize,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolUploadBundleResponse {
+    pub ok: bool,
+    pub stored_blobs: usize,
+    pub skipped_blobs: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDownloadBundleRequest {
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelTransferTaskResponse {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub task_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,14 +331,28 @@ impl Drop for TempFileGuard {
     }
 }
 
+struct GuardedFileReader {
+    file: File,
+    // Declared after `file` so the OS handle closes before TempFileGuard removes the file (Windows).
+    _guard: TempFileGuard,
+}
+
+impl Read for GuardedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
 struct TransferTaskGuard {
     state: Arc<AppState>,
     id: String,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     finished: bool,
 }
 
 impl TransferTaskGuard {
-    fn start(
+    fn start_cancellable(
         state: Arc<AppState>,
         kind: &str,
         title: String,
@@ -277,25 +361,38 @@ impl TransferTaskGuard {
         total_items: Option<u64>,
     ) -> Self {
         let id = format!("{kind}:{}", Uuid::new_v4());
-        state.transfers.start_task(
-            id.clone(),
+        let (task_id, cancel_flag) = state.transfers.start_cancellable_task(
+            id,
             kind,
             title,
             direction,
             total_bytes,
             total_items,
             None,
-            false,
         );
+        let cancel_notify = state
+            .transfers
+            .cancel_notify_for_task(&task_id)
+            .unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
         Self {
             state,
-            id,
+            id: task_id,
+            cancel_flag,
+            cancel_notify,
             finished: false,
         }
     }
 
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    fn cancel_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.cancel_notify)
     }
 
     fn finish(&mut self, status: &str, message: impl Into<String>) {
@@ -310,11 +407,98 @@ impl Drop for TransferTaskGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.finished = true;
-            self.state
-                .transfers
-                .finish_task(&self.id, "failed", "任务异常中止");
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                self.state
+                    .transfers
+                    .finish_task(&self.id, "cancelled", "任务已取消");
+            } else {
+                self.state
+                    .transfers
+                    .finish_task(&self.id, "failed", "任务异常中止");
+            }
         }
     }
+}
+
+fn cancelled_error(msg: &str) -> ApiError {
+    ApiError::conflict_code("TASK_CANCELLED", msg, None)
+}
+
+fn check_cancelled(cancel_flag: &AtomicBool, msg: &str) -> Result<(), ApiError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        Err(cancelled_error(msg))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_strict_blake3_lower_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn await_cancellable<F, T>(
+    fut: F,
+    cancel_flag: &AtomicBool,
+    cancel_notify: &tokio::sync::Notify,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let notified = cancel_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if cancel_flag.load(Ordering::SeqCst) {
+        return None;
+    }
+    tokio::select! {
+        res = fut => Some(res),
+        _ = notified => None,
+    }
+}
+
+/// Cancels either an in-memory cancellable telemetry task (`tool_upload:*`, `tool_align:*`, etc.)
+/// or a SQLite background job (accepting either `"job:<id>"` or raw `<id>`).
+pub async fn cancel_transfer_task_by_id(
+    state: &Arc<AppState>,
+    task_id: &str,
+) -> Result<CancelTransferTaskResponse, ApiError> {
+    let clean = task_id.trim();
+    if clean.is_empty() {
+        return Err(ApiError::bad_request("taskId 不能为空"));
+    }
+    if state.transfers.cancel_task(clean) {
+        return Ok(CancelTransferTaskResponse {
+            ok: true,
+            cancelled: true,
+            task_id: clean.to_string(),
+        });
+    }
+    let job_id = state
+        .transfers
+        .job_id_for_task(clean)
+        .unwrap_or_else(|| clean.strip_prefix("job:").unwrap_or(clean).trim().to_string());
+    let cancelled = if job_id.is_empty() {
+        false
+    } else {
+        let st = Arc::clone(state);
+        run_blocking_tool(move || match st.cancel_job_v2(&job_id) {
+            Ok(_) => Ok(true),
+            Err(e) if e.status == StatusCode::NOT_FOUND => Ok(false),
+            Err(e) => Err(e),
+        })
+        .await?
+    };
+    Ok(CancelTransferTaskResponse {
+        ok: true,
+        cancelled,
+        task_id: clean.to_string(),
+    })
 }
 
 fn ensure_not_docker(state: &AppState) -> Result<(), ApiError> {
@@ -754,6 +938,7 @@ fn scan_source_dir_for_pack(
     kind: &str,
     selected_items: &[String],
     include_blender_config: bool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<Vec<ScannedToolFile>, ApiError> {
     let meta = fs::symlink_metadata(source_dir).map_err(|e| {
         ApiError::bad_request(format!("无法访问 sourceDir {}: {e}", source_dir.display()))
@@ -775,13 +960,23 @@ fn scan_source_dir_for_pack(
     let mut files = Vec::new();
     let mut total_bytes: u64 = 0;
 
+    let mut visited_entries: usize = 0;
     while let Some((dir_path, rel_prefix)) = stack.pop() {
+        if let Some(flag) = cancel_flag {
+            check_cancelled(flag, "已取消打包上传")?;
+        }
         let entries = fs::read_dir(&dir_path).map_err(|e| {
             ApiError::bad_request(format!("读取目录失败 {}: {e}", dir_path.display()))
         })?;
         let is_top_level = rel_prefix.is_empty();
 
         for entry_res in entries {
+            visited_entries += 1;
+            if visited_entries % 64 == 0 {
+                if let Some(flag) = cancel_flag {
+                    check_cancelled(flag, "已取消打包上传")?;
+                }
+            }
             let entry = entry_res.map_err(|e| {
                 ApiError::bad_request(format!("遍历目录项失败 {}: {e}", dir_path.display()))
             })?;
@@ -1238,8 +1433,136 @@ fn estimate_pmx_file_counts(root_dir: &Path) -> (usize, usize) {
     (full_count, plugin_count)
 }
 
+fn extract_blender_major_minor(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let maj_str = &name[start..i];
+            if (1..=2).contains(&maj_str.len())
+                && i < bytes.len()
+                && bytes[i] == b'.'
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+            {
+                let min_start = i + 1;
+                let mut j = min_start;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let min_str = &name[min_start..j];
+                if (1..=2).contains(&min_str.len()) {
+                    let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+                    let next_ok = j >= bytes.len() || !bytes[j].is_ascii_digit();
+                    if prev_ok && next_ok {
+                        if let (Ok(maj), Ok(_min)) = (maj_str.parse::<u32>(), min_str.parse::<u32>())
+                        {
+                            if (2..=99).contains(&maj) {
+                                return Some(format!("{maj_str}.{min_str}"));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn infer_blender_version_from_install(install_dir: &Path) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(entries) = fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_version_dir_name(&name) {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir()
+                && (p.join("scripts").is_dir()
+                    || p.join("python").is_dir()
+                    || p.join("datafiles").is_dir())
+            {
+                candidates.push(name);
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        candidates.sort_by(|a, b| {
+            let ka = parse_version_sort_key(a);
+            let kb = parse_version_sort_key(b);
+            kb.cmp(&ka).then_with(|| b.cmp(a))
+        });
+        return candidates.into_iter().next();
+    }
+    install_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(extract_blender_major_minor)
+}
+
+fn build_blender_version_source(
+    ver: String,
+    base_dir: PathBuf,
+    is_portable: bool,
+) -> LocalBlenderVersionSource {
+    let config_dir_exists = base_dir.is_dir();
+    let addons_dir = base_dir.join("scripts").join("addons");
+    let addons_exists = addons_dir.is_dir();
+    let addon_items = if addons_exists {
+        list_immediate_blender_items(&addons_dir, "scripts/addons", "addon")
+    } else {
+        Vec::new()
+    };
+    let extensions_dir = base_dir.join("extensions").join("user_default");
+    let extensions_exists = extensions_dir.is_dir();
+    let extension_items = if extensions_exists {
+        list_immediate_blender_items(&extensions_dir, "extensions/user_default", "extension")
+    } else {
+        Vec::new()
+    };
+    let config_dir = base_dir.join("config");
+    let has_userpref = config_dir.join("userpref.blend").is_file();
+    let has_startup = config_dir.join("startup.blend").is_file();
+
+    LocalBlenderVersionSource {
+        version: ver,
+        base_dir: base_dir.to_string_lossy().to_string(),
+        addons_dir: addons_dir.to_string_lossy().to_string(),
+        addons_exists,
+        addon_items,
+        extensions_dir: extensions_dir.to_string_lossy().to_string(),
+        extensions_exists,
+        extension_items,
+        config_dir: config_dir.to_string_lossy().to_string(),
+        has_userpref,
+        has_startup,
+        is_portable,
+        config_dir_exists,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn discover_local_tool_sources_from(
     configured_exe_path: Option<&str>,
+    blender_root_override: Option<&Path>,
+) -> LocalToolDiscoveryResult {
+    discover_local_tool_sources_with_blender_exe(
+        configured_exe_path,
+        None,
+        blender_root_override,
+    )
+}
+
+pub(crate) fn discover_local_tool_sources_with_blender_exe(
+    configured_exe_path: Option<&str>,
+    configured_blender_exe: Option<&str>,
     blender_root_override: Option<&Path>,
 ) -> LocalToolDiscoveryResult {
     let mut pmx = LocalPmxEditorSource::default();
@@ -1286,58 +1609,99 @@ pub(crate) fn discover_local_tool_sources_from(
     }
 
     let mut blender_versions = Vec::new();
+    let mut seen_base_dirs = HashSet::new();
     let blender_root = blender_root_override
         .map(Path::to_path_buf)
         .or_else(default_blender_config_root);
-    if let Some(root) = blender_root.filter(|p| p.is_dir()) {
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let ver = entry.file_name().to_string_lossy().to_string();
-                if !is_version_dir_name(&ver) {
-                    continue;
-                }
-                let base_dir = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&base_dir) else {
-                    continue;
-                };
-                if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-                    continue;
-                }
-                let addons_dir = base_dir.join("scripts").join("addons");
-                let addons_exists = addons_dir.is_dir();
-                let addon_items = if addons_exists {
-                    list_immediate_blender_items(&addons_dir, "scripts/addons", "addon")
-                } else {
-                    Vec::new()
-                };
-                let extensions_dir = base_dir.join("extensions").join("user_default");
-                let extensions_exists = extensions_dir.is_dir();
-                let extension_items = if extensions_exists {
-                    list_immediate_blender_items(
-                        &extensions_dir,
-                        "extensions/user_default",
-                        "extension",
-                    )
-                } else {
-                    Vec::new()
-                };
-                let config_dir = base_dir.join("config");
-                let has_userpref = config_dir.join("userpref.blend").is_file();
-                let has_startup = config_dir.join("startup.blend").is_file();
+    let default_blender_config_root_str = blender_root
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
 
-                blender_versions.push(LocalBlenderVersionSource {
-                    version: ver,
-                    base_dir: base_dir.to_string_lossy().to_string(),
-                    addons_dir: addons_dir.to_string_lossy().to_string(),
-                    addons_exists,
-                    addon_items,
-                    extensions_dir: extensions_dir.to_string_lossy().to_string(),
-                    extensions_exists,
-                    extension_items,
-                    config_dir: config_dir.to_string_lossy().to_string(),
-                    has_userpref,
-                    has_startup,
-                });
+    if let Some(ref root) = blender_root {
+        if root.is_dir() {
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let ver = entry.file_name().to_string_lossy().to_string();
+                    if !is_version_dir_name(&ver) {
+                        continue;
+                    }
+                    let base_dir = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&base_dir) else {
+                        continue;
+                    };
+                    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                        continue;
+                    }
+                    let key = base_dir.to_string_lossy().to_ascii_lowercase();
+                    if seen_base_dirs.insert(key) {
+                        blender_versions.push(build_blender_version_source(ver, base_dir, false));
+                    }
+                }
+            }
+        }
+    }
+
+    let blender_exe_clean = configured_blender_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if !blender_exe_clean.is_empty() {
+        let candidate = PathBuf::from(blender_exe_clean);
+        let looks_like_user_config_dir = candidate.is_dir()
+            && (candidate.join("scripts").join("addons").is_dir()
+                || candidate.join("extensions").join("user_default").is_dir()
+                || candidate.join("config").is_dir());
+        if looks_like_user_config_dir {
+            let ver = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| {
+                    if is_version_dir_name(s) {
+                        s.to_string()
+                    } else {
+                        extract_blender_major_minor(s).unwrap_or_else(|| "custom".to_string())
+                    }
+                })
+                .unwrap_or_else(|| "custom".to_string());
+            let key = candidate.to_string_lossy().to_ascii_lowercase();
+            if seen_base_dirs.insert(key) {
+                blender_versions.push(build_blender_version_source(ver, candidate, true));
+            }
+        } else {
+            let install_dir = if candidate.is_file() {
+                candidate.parent().map(Path::to_path_buf)
+            } else if candidate.is_dir() {
+                Some(candidate.clone())
+            } else {
+                candidate.parent().map(Path::to_path_buf)
+            };
+            if let Some(dir) = install_dir {
+                if let Some(ver) = infer_blender_version_from_install(&dir) {
+                    let portable_ver = dir.join(&ver).join("portable");
+                    let portable_root = dir.join("portable");
+                    let (base_dir, is_portable) = if portable_ver.is_dir() {
+                        (portable_ver, true)
+                    } else if portable_root.is_dir() {
+                        (portable_root, true)
+                    } else if let Some(ref root) = blender_root {
+                        (root.join(&ver), false)
+                    } else {
+                        (dir.join(&ver), false)
+                    };
+                    let key = base_dir.to_string_lossy().to_ascii_lowercase();
+                    let dup_non_portable = !is_portable
+                        && blender_versions
+                            .iter()
+                            .any(|v| !v.is_portable && v.version == ver);
+                    if !dup_non_portable && seen_base_dirs.insert(key) {
+                        blender_versions.push(build_blender_version_source(
+                            ver,
+                            base_dir,
+                            is_portable,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1345,26 +1709,51 @@ pub(crate) fn discover_local_tool_sources_from(
     blender_versions.sort_by(|a, b| {
         let ka = parse_version_sort_key(&a.version);
         let kb = parse_version_sort_key(&b.version);
-        kb.cmp(&ka).then_with(|| b.version.cmp(&a.version))
+        kb.cmp(&ka)
+            .then_with(|| b.version.cmp(&a.version))
+            .then_with(|| b.is_portable.cmp(&a.is_portable))
     });
 
     LocalToolDiscoveryResult {
         pmx_editor: pmx,
         blender_versions,
         platform: std::env::consts::OS.to_string(),
+        default_blender_config_root: default_blender_config_root_str,
+        configured_blender_exe: blender_exe_clean.to_string(),
     }
 }
 
 pub fn discover_local_tool_sources(state: &AppState) -> Result<LocalToolDiscoveryResult, ApiError> {
     ensure_not_docker(state)?;
-    let configured_exe = state
+    let (configured_pe, configured_blender) = state
         .get_settings()
         .ok()
-        .map(|s| s.pmx_editor_path.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let exe_path = configured_exe
-        .or_else(|| detect_local_software_paths_with_state(state).pmx_editor_path);
-    Ok(discover_local_tool_sources_from(exe_path.as_deref(), None))
+        .map(|s| {
+            let pe = {
+                let t = s.pmx_editor_path.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            };
+            let bl = {
+                let t = s.blender_path.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            };
+            (pe, bl)
+        })
+        .unwrap_or((None, None));
+    let detected = if configured_pe.is_none() || configured_blender.is_none() {
+        Some(detect_local_software_paths_with_state(state))
+    } else {
+        None
+    };
+    let pe_path = configured_pe
+        .or_else(|| detected.as_ref().and_then(|d| d.pmx_editor_path.clone()));
+    let blender_path = configured_blender
+        .or_else(|| detected.as_ref().and_then(|d| d.blender_path.clone()));
+    Ok(discover_local_tool_sources_with_blender_exe(
+        pe_path.as_deref(),
+        blender_path.as_deref(),
+        None,
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -1502,14 +1891,301 @@ fn select_revision_files(detail: &ToolBundleDetail, requested_rev: Option<u64>) 
     requested_rev.unwrap_or(detail.bundle.current_revision_no)
 }
 
+enum PushNasError {
+    Cancelled,
+    Failed(String),
+}
+
+struct PushNasOutcome {
+    uploaded_blobs: usize,
+    skipped_blobs: usize,
+    uploaded_bytes: u64,
+    packed_archive_bytes: u64,
+    packed_batch_count: usize,
+}
+
+async fn push_single_blob_to_nas(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthHeaders,
+    hash: &str,
+    raw_size: u64,
+    cancel_flag: &AtomicBool,
+    cancel_notify: &tokio::sync::Notify,
+) -> Result<u64, PushNasError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PushNasError::Cancelled);
+    }
+    let h_read = hash.to_string();
+    let st_read = Arc::clone(state);
+    let (payload, is_zstd) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
+            let _io = st_read.acquire_storage_read().map_err(|e| e.message)?;
+            if let Some((raw_disk, comp)) = st_read
+                .read_raw_blob_on_disk(&h_read)
+                .map_err(|e| e.message)?
+            {
+                return Ok((raw_disk, comp == CompressionKind::Zstd));
+            }
+            let plain = st_read.read_blob_bytes(&h_read).map_err(|e| e.message)?;
+            Ok((plain, false))
+        })
+        .await
+        .map_err(|e| PushNasError::Failed(format!("读取本地 CAS 块失败: {e}")))?
+        .map_err(PushNasError::Failed)?;
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PushNasError::Cancelled);
+    }
+
+    let wire_len = payload.len() as u64;
+    let reported_raw = if raw_size > 0 { raw_size } else { wire_len };
+    let mut req_builder = client
+        .put(format!("{base_url}/api/blobs/{hash}"))
+        .header("Content-Type", "application/octet-stream");
+    if is_zstd {
+        req_builder = req_builder
+            .header("X-Vault-Codec", "zstd")
+            .header("X-Vault-Raw-Size", reported_raw.to_string());
+    }
+    let resp = await_cancellable(
+        apply_remote_auth(req_builder.body(payload), auth).send(),
+        cancel_flag,
+        cancel_notify,
+    )
+    .await
+    .ok_or(PushNasError::Cancelled)?
+    .map_err(|e| PushNasError::Failed(format!("上传文件块 {hash} 失败: {e}")))?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let final_url = resp.url().as_str().to_string();
+    let bytes = await_cancellable(resp.bytes(), cancel_flag, cancel_notify)
+        .await
+        .ok_or(PushNasError::Cancelled)?
+        .map_err(|e| PushNasError::Failed(format!("读取上传响应失败: {e}")))?;
+    let preview = preview_utf8(&bytes, 1024);
+    if let Some(cf_err) =
+        detect_cloudflare_access_block(status.as_u16(), &content_type, &final_url, &preview)
+    {
+        return Err(PushNasError::Failed(cf_err));
+    }
+    if !status.is_success() {
+        return Err(PushNasError::Failed(format!(
+            "NAS PUT /api/blobs/{hash} 失败 (HTTP {}): {}",
+            status.as_u16(),
+            preview
+        )));
+    }
+    Ok(wire_len)
+}
+
+async fn push_blobs_concurrent_fallback(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthHeaders,
+    hashes: Vec<String>,
+    unique_map: &HashMap<String, (u64, String)>,
+    task_id: &str,
+    total_missing_count: usize,
+    completed_so_far: &mut usize,
+    uploaded_bytes: &mut u64,
+    cancel_flag: &Arc<AtomicBool>,
+    cancel_notify: &Arc<tokio::sync::Notify>,
+) -> Result<(), PushNasError> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(TOOL_UPLOAD_FALLBACK_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for hash in hashes {
+        if cancel_flag.load(Ordering::SeqCst) {
+            join_set.abort_all();
+            return Err(PushNasError::Cancelled);
+        }
+        let permit = await_cancellable(Arc::clone(&sem).acquire_owned(), cancel_flag, cancel_notify)
+            .await
+            .ok_or_else(|| {
+                join_set.abort_all();
+                PushNasError::Cancelled
+            })?
+            .map_err(|_| PushNasError::Cancelled)?;
+
+        let (raw_size, label) = unique_map
+            .get(&hash)
+            .cloned()
+            .unwrap_or((0, hash.clone()));
+        let st = Arc::clone(state);
+        let cli = client.clone();
+        let burl = base_url.to_string();
+        let a = auth.clone();
+        let cf = Arc::clone(cancel_flag);
+        let cn = Arc::clone(cancel_notify);
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let res = push_single_blob_to_nas(&st, &cli, &burl, &a, &hash, raw_size, &cf, &cn).await;
+            (label, res)
+        });
+    }
+
+    let mut first_err: Option<PushNasError> = None;
+    while let Some(joined) = await_cancellable(join_set.join_next(), cancel_flag, cancel_notify).await
+    {
+        let Some(res) = joined else {
+            break;
+        };
+        match res {
+            Ok((label, Ok(wire_len))) => {
+                *completed_so_far += 1;
+                *uploaded_bytes = uploaded_bytes.saturating_add(wire_len);
+                state.transfers.record_task_upload_bytes(task_id, wire_len);
+                let prog = 0.45 + 0.45 * (*completed_so_far as f64 / total_missing_count.max(1) as f64);
+                state.transfers.update_task(
+                    task_id,
+                    Some("uploading"),
+                    Some(&format!(
+                        "正在上传 {}/{} · {}",
+                        *completed_so_far, total_missing_count, label
+                    )),
+                    Some(prog),
+                    None,
+                    None,
+                    Some(*completed_so_far as u64),
+                    None,
+                );
+            }
+            Ok((_, Err(PushNasError::Cancelled))) => {
+                join_set.abort_all();
+                return Err(PushNasError::Cancelled);
+            }
+            Ok((_, Err(err))) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                    join_set.abort_all();
+                }
+            }
+            Err(join_err) => {
+                if !join_err.is_cancelled() && first_err.is_none() {
+                    first_err = Some(PushNasError::Failed(format!("并发上传任务异常: {join_err}")));
+                    join_set.abort_all();
+                }
+            }
+        }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        join_set.abort_all();
+        return Err(PushNasError::Cancelled);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn build_packed_upload_zip(
+    state: &Arc<AppState>,
+    batch_hashes: &[String],
+    cancel_flag: &AtomicBool,
+) -> Result<(Vec<u8>, u64), PushNasError> {
+    let io_read = state
+        .acquire_storage_read()
+        .map_err(|e| PushNasError::Failed(e.message))?;
+    let staging_dir = state
+        .cas_snapshot()
+        .map_err(|e| PushNasError::Failed(e.message))?
+        .staging_dir();
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| PushNasError::Failed(format!("创建打包临时目录失败: {e}")))?;
+
+    let tmp_path = staging_dir.join(format!(".tmp-tool-push-batch-{}.zip", Uuid::new_v4()));
+    let _tmp_guard = TempFileGuard(tmp_path.clone());
+
+    let out_file = File::create(&tmp_path)
+        .map_err(|e| PushNasError::Failed(format!("创建打包临时 ZIP 失败: {e}")))?;
+    let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    for (idx, hash) in batch_hashes.iter().enumerate() {
+        if idx % 16 == 0 && cancel_flag.load(Ordering::SeqCst) {
+            return Err(PushNasError::Cancelled);
+        }
+        let handle = state
+            .open_blob_handle(hash)
+            .map_err(|e| PushNasError::Failed(format!("打开本地 CAS 块 {hash} 失败: {}", e.message)))?;
+        zip.start_file(hash, opts)
+            .map_err(|e| PushNasError::Failed(format!("写入压缩包条目失败 ({hash}): {e}")))?;
+        handle
+            .stream_to_writer(&mut zip)
+            .map_err(|e| PushNasError::Failed(format!("压缩文件块失败 ({hash}): {e}")))?;
+    }
+
+    let mut writer = zip
+        .finish()
+        .map_err(|e| PushNasError::Failed(format!("完成压缩包写入失败: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| PushNasError::Failed(format!("刷新压缩包缓冲失败: {e}")))?;
+    drop(writer);
+    drop(io_read);
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PushNasError::Cancelled);
+    }
+
+    // Read the bounded compressed temp ZIP into memory in 64 KiB chunks checking cancel_flag.
+    // (reqwest in this repo does not enable the "stream" feature, keeping Cargo.lock untouched.)
+    let read_file = File::open(&tmp_path)
+        .map_err(|e| PushNasError::Failed(format!("读取打包临时 ZIP 失败: {e}")))?;
+    let zip_len = read_file
+        .metadata()
+        .map_err(|e| PushNasError::Failed(format!("获取打包临时 ZIP 大小失败: {e}")))?
+        .len();
+    if zip_len > TOOL_BUNDLE_UPLOAD_BODY_LIMIT as u64 {
+        return Err(PushNasError::Failed(format!(
+            "单批压缩包超过 128 MiB 上限 ({zip_len} bytes)"
+        )));
+    }
+    let mut reader = BufReader::with_capacity(TOOL_STREAM_IO_BUF_SIZE, read_file);
+    let mut zip_bytes = Vec::with_capacity(zip_len as usize);
+    let mut buf = [0u8; TOOL_STREAM_IO_BUF_SIZE];
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(PushNasError::Cancelled);
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| PushNasError::Failed(format!("分块读取打包临时 ZIP 失败: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        zip_bytes.extend_from_slice(&buf[..n]);
+    }
+    Ok((zip_bytes, zip_len))
+}
+
 async fn push_bundle_to_remote_nas(
     state: &Arc<AppState>,
     base_url: &str,
     auth: &RemoteAuthHeaders,
     input: &UpsertToolBundleRevisionInput,
     task_id: &str,
-) -> Result<(usize, usize, u64), String> {
-    let client = build_tool_http_client().map_err(|e| e.message)?;
+    cancel_flag: &Arc<AtomicBool>,
+    cancel_notify: &Arc<tokio::sync::Notify>,
+) -> Result<PushNasOutcome, PushNasError> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PushNasError::Cancelled);
+    }
+    let client = build_tool_http_client().map_err(|e| PushNasError::Failed(e.message))?;
 
     let mut unique_map: HashMap<String, (u64, String)> = HashMap::new();
     for f in &input.files {
@@ -1517,22 +2193,31 @@ async fn push_bundle_to_remote_nas(
             .entry(f.blake3_hash.to_ascii_lowercase())
             .or_insert_with(|| (f.raw_size, f.rel_path.clone()));
     }
-    let all_hashes: Vec<String> = unique_map.keys().cloned().collect();
+    let mut all_hashes: Vec<String> = unique_map.keys().cloned().collect();
+    all_hashes.sort();
     let mut missing_hashes: Vec<String> = Vec::new();
 
     for chunk in all_hashes.chunks(BLOB_CHECK_BATCH_SIZE) {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(PushNasError::Cancelled);
+        }
         let req_body = BlobCheckRequest {
             hashes: chunk.to_vec(),
         };
-        let resp = apply_remote_auth(
-            client
-                .post(format!("{base_url}/api/blobs/check"))
-                .json(&req_body),
-            auth,
+        let resp = await_cancellable(
+            apply_remote_auth(
+                client
+                    .post(format!("{base_url}/api/blobs/check"))
+                    .json(&req_body),
+                auth,
+            )
+            .send(),
+            cancel_flag,
+            cancel_notify,
         )
-        .send()
         .await
-        .map_err(|e| format!("检查 NAS 已有块失败: {e}"))?;
+        .ok_or(PushNasError::Cancelled)?
+        .map_err(|e| PushNasError::Failed(format!("检查 NAS 已有块失败: {e}")))?;
 
         let status = resp.status();
         let content_type = resp
@@ -1542,25 +2227,25 @@ async fn push_bundle_to_remote_nas(
             .unwrap_or("")
             .to_string();
         let final_url = resp.url().as_str().to_string();
-        let bytes = resp
-            .bytes()
+        let bytes = await_cancellable(resp.bytes(), cancel_flag, cancel_notify)
             .await
-            .map_err(|e| format!("读取 /api/blobs/check 响应失败: {e}"))?;
+            .ok_or(PushNasError::Cancelled)?
+            .map_err(|e| PushNasError::Failed(format!("读取 /api/blobs/check 响应失败: {e}")))?;
         let preview = preview_utf8(&bytes, 1024);
         if let Some(cf_err) =
             detect_cloudflare_access_block(status.as_u16(), &content_type, &final_url, &preview)
         {
-            return Err(cf_err);
+            return Err(PushNasError::Failed(cf_err));
         }
         if !status.is_success() {
-            return Err(format!(
+            return Err(PushNasError::Failed(format!(
                 "NAS /api/blobs/check 失败 (HTTP {}): {}",
                 status.as_u16(),
                 preview
-            ));
+            )));
         }
         let check: BlobCheckResponse = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("解析 /api/blobs/check 响应失败: {e}"))?;
+            .map_err(|e| PushNasError::Failed(format!("解析 /api/blobs/check 响应失败: {e}")))?;
         for h in check.missing {
             let clean = h.trim().to_ascii_lowercase();
             if !clean.is_empty() {
@@ -1574,60 +2259,132 @@ async fn push_bundle_to_remote_nas(
         .iter()
         .filter_map(|h| unique_map.get(h).map(|(sz, _)| *sz))
         .sum();
+    let total_missing_count = missing_hashes.len();
     state.transfers.update_task(
         task_id,
         Some("uploading"),
         Some(&format!(
-            "待增量上传 {} 个新文件块（跳过 {} 个已存在块）",
-            missing_hashes.len(),
-            skipped_blobs
+            "待增量上传 {total_missing_count} 个新文件块（跳过 {skipped_blobs} 个已存在块）"
         )),
-        Some(if missing_hashes.is_empty() { 0.9 } else { 0.1 }),
+        Some(if missing_hashes.is_empty() { 0.9 } else { 0.45 }),
         Some(0),
         Some(Some(total_missing_bytes)),
         Some(0),
-        Some(Some(missing_hashes.len() as u64)),
+        Some(Some(total_missing_count as u64)),
     );
+
+    // Partition missing blobs: very large single binaries (>64 MiB) upload directly;
+    // everything else is packed into Deflated ZIP batches (<=48 MiB raw or <=1,000 files).
+    let mut single_large_hashes: Vec<String> = Vec::new();
+    let mut pack_batches: Vec<Vec<String>> = Vec::new();
+    let mut cur_batch: Vec<String> = Vec::new();
+    let mut cur_batch_raw: u64 = 0;
+
+    for hash in missing_hashes {
+        let raw_size = unique_map.get(&hash).map(|(sz, _)| *sz).unwrap_or(0);
+        if raw_size > TOOL_UPLOAD_SINGLE_STREAM_THRESHOLD {
+            single_large_hashes.push(hash);
+            continue;
+        }
+        if !cur_batch.is_empty()
+            && (cur_batch.len() >= TOOL_UPLOAD_BATCH_MAX_FILES
+                || cur_batch_raw.saturating_add(raw_size) > TOOL_UPLOAD_BATCH_MAX_RAW_BYTES)
+        {
+            pack_batches.push(std::mem::take(&mut cur_batch));
+            cur_batch_raw = 0;
+        }
+        cur_batch_raw = cur_batch_raw.saturating_add(raw_size);
+        cur_batch.push(hash);
+    }
+    if !cur_batch.is_empty() {
+        pack_batches.push(cur_batch);
+    }
 
     let mut uploaded_blobs = 0usize;
     let mut uploaded_bytes = 0u64;
-    for (idx, hash) in missing_hashes.iter().enumerate() {
-        let (raw_size, label) = unique_map
-            .get(hash)
-            .cloned()
-            .unwrap_or((0, hash.clone()));
-        let h_read = hash.clone();
-        let st_read = Arc::clone(state);
-        let (payload, is_zstd) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
-                let _io = st_read.acquire_storage_read().map_err(|e| e.message)?;
-                if let Some((raw_disk, comp)) = st_read
-                    .read_raw_blob_on_disk(&h_read)
-                    .map_err(|e| e.message)?
-                {
-                    return Ok((raw_disk, comp == CompressionKind::Zstd));
-                }
-                let plain = st_read.read_blob_bytes(&h_read).map_err(|e| e.message)?;
-                Ok((plain, false))
-            })
-            .await
-            .map_err(|e| format!("读取本地 CAS 块失败: {e}"))??;
+    let mut packed_archive_bytes = 0u64;
+    let mut packed_batch_count = 0usize;
+    let mut fallback_hashes: Vec<String> = Vec::new();
+    let total_batches = pack_batches.len();
 
-        let wire_len = payload.len() as u64;
-        let reported_raw = if raw_size > 0 { raw_size } else { wire_len };
-        let mut req_builder = client
-            .put(format!("{base_url}/api/blobs/{hash}"))
-            .header("Content-Type", "application/octet-stream");
-        if is_zstd {
-            req_builder = req_builder
-                .header("X-Vault-Codec", "zstd")
-                .header("X-Vault-Raw-Size", reported_raw.to_string());
+    for (batch_idx, batch_hashes) in pack_batches.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(PushNasError::Cancelled);
         }
-        let resp = apply_remote_auth(req_builder.body(payload), auth)
-            .send()
-            .await
-            .map_err(|e| format!("上传文件块 {hash} 失败: {e}"))?;
+        if !fallback_hashes.is_empty() {
+            fallback_hashes.extend(batch_hashes);
+            continue;
+        }
+
+        let batch_count = batch_hashes.len();
+        state.transfers.update_task(
+            task_id,
+            Some("packing"),
+            Some(&format!(
+                "正在打包压缩第 {}/{} 批（{batch_count} 个文件）...",
+                batch_idx + 1,
+                total_batches
+            )),
+            None,
+            None,
+            None,
+            Some(uploaded_blobs as u64),
+            None,
+        );
+
+        let st_zip = Arc::clone(state);
+        let bh_zip = batch_hashes.clone();
+        let cf_zip = Arc::clone(cancel_flag);
+        let (zip_bytes, zip_len) = tokio::task::spawn_blocking(move || {
+            build_packed_upload_zip(&st_zip, &bh_zip, &cf_zip)
+        })
+        .await
+        .map_err(|e| PushNasError::Failed(format!("打包线程异常: {e}")))??;
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(PushNasError::Cancelled);
+        }
+
+        state.transfers.update_task(
+            task_id,
+            Some("uploading"),
+            Some(&format!(
+                "正在上传压缩包第 {}/{} 批（{batch_count} 个文件）...",
+                batch_idx + 1,
+                total_batches
+            )),
+            None,
+            None,
+            None,
+            Some(uploaded_blobs as u64),
+            None,
+        );
+
+        let resp = await_cancellable(
+            apply_remote_auth(
+                client
+                    .post(format!("{base_url}/api/v2/tools/blobs/upload-bundle"))
+                    .header("Content-Type", "application/zip")
+                    .body(zip_bytes),
+                auth,
+            )
+            .send(),
+            cancel_flag,
+            cancel_notify,
+        )
+        .await
+        .ok_or(PushNasError::Cancelled)?
+        .map_err(|e| PushNasError::Failed(format!("上传工具压缩包失败: {e}")))?;
+
         let status = resp.status();
+        // Graceful fallback for older NAS without upload-bundle endpoint.
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            fallback_hashes.extend(batch_hashes);
+            continue;
+        }
+
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -1635,43 +2392,68 @@ async fn push_bundle_to_remote_nas(
             .unwrap_or("")
             .to_string();
         let final_url = resp.url().as_str().to_string();
-        let bytes = resp
-            .bytes()
+        let bytes = await_cancellable(resp.bytes(), cancel_flag, cancel_notify)
             .await
-            .map_err(|e| format!("读取上传响应失败: {e}"))?;
+            .ok_or(PushNasError::Cancelled)?
+            .map_err(|e| PushNasError::Failed(format!("读取 upload-bundle 响应失败: {e}")))?;
         let preview = preview_utf8(&bytes, 1024);
         if let Some(cf_err) =
             detect_cloudflare_access_block(status.as_u16(), &content_type, &final_url, &preview)
         {
-            return Err(cf_err);
+            return Err(PushNasError::Failed(cf_err));
         }
         if !status.is_success() {
-            return Err(format!(
-                "NAS PUT /api/blobs/{hash} 失败 (HTTP {}): {}",
+            return Err(PushNasError::Failed(format!(
+                "NAS POST /api/v2/tools/blobs/upload-bundle 失败 (HTTP {}): {}",
                 status.as_u16(),
                 preview
-            ));
+            )));
         }
 
-        uploaded_blobs += 1;
-        uploaded_bytes = uploaded_bytes.saturating_add(wire_len);
-        state.transfers.record_task_upload_bytes(task_id, wire_len);
-        let prog = 0.1 + 0.8 * ((idx + 1) as f64 / missing_hashes.len().max(1) as f64);
+        packed_archive_bytes = packed_archive_bytes.saturating_add(zip_len);
+        packed_batch_count += 1;
+        uploaded_blobs += batch_count;
+        uploaded_bytes = uploaded_bytes.saturating_add(zip_len);
+        state.transfers.record_task_upload_bytes(task_id, zip_len);
+        let prog = 0.45 + 0.45 * (uploaded_blobs as f64 / total_missing_count.max(1) as f64);
         state.transfers.update_task(
             task_id,
             Some("uploading"),
             Some(&format!(
-                "正在上传 {}/{} · {}",
-                idx + 1,
-                missing_hashes.len(),
-                label
+                "已上传压缩包第 {}/{} 批（{uploaded_blobs}/{total_missing_count} 个文件块）",
+                batch_idx + 1,
+                total_batches
             )),
             Some(prog),
             None,
             None,
-            Some((idx + 1) as u64),
+            Some(uploaded_blobs as u64),
             None,
         );
+    }
+
+    // Upload fallback (404/405) or oversized (>64 MiB) blobs via 4-way bounded concurrent PUT.
+    fallback_hashes.extend(single_large_hashes);
+    if !fallback_hashes.is_empty() {
+        push_blobs_concurrent_fallback(
+            state,
+            &client,
+            base_url,
+            auth,
+            fallback_hashes,
+            &unique_map,
+            task_id,
+            total_missing_count,
+            &mut uploaded_blobs,
+            &mut uploaded_bytes,
+            cancel_flag,
+            cancel_notify,
+        )
+        .await?;
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PushNasError::Cancelled);
     }
 
     state.transfers.update_task(
@@ -1684,15 +2466,20 @@ async fn push_bundle_to_remote_nas(
         None,
         None,
     );
-    let resp = apply_remote_auth(
-        client
-            .put(format!("{base_url}/api/v2/tools/{}", input.slug))
-            .json(input),
-        auth,
+    let resp = await_cancellable(
+        apply_remote_auth(
+            client
+                .put(format!("{base_url}/api/v2/tools/{}", input.slug))
+                .json(input),
+            auth,
+        )
+        .send(),
+        cancel_flag,
+        cancel_notify,
     )
-    .send()
     .await
-    .map_err(|e| format!("提交工具套件清单到 NAS 失败: {e}"))?;
+    .ok_or(PushNasError::Cancelled)?
+    .map_err(|e| PushNasError::Failed(format!("提交工具套件清单到 NAS 失败: {e}")))?;
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -1701,26 +2488,329 @@ async fn push_bundle_to_remote_nas(
         .unwrap_or("")
         .to_string();
     let final_url = resp.url().as_str().to_string();
-    let bytes = resp
-        .bytes()
+    let bytes = await_cancellable(resp.bytes(), cancel_flag, cancel_notify)
         .await
-        .map_err(|e| format!("读取 NAS 清单提交响应失败: {e}"))?;
+        .ok_or(PushNasError::Cancelled)?
+        .map_err(|e| PushNasError::Failed(format!("读取 NAS 清单提交响应失败: {e}")))?;
     let preview = preview_utf8(&bytes, 1024);
     if let Some(cf_err) =
         detect_cloudflare_access_block(status.as_u16(), &content_type, &final_url, &preview)
     {
-        return Err(cf_err);
+        return Err(PushNasError::Failed(cf_err));
     }
     if !status.is_success() {
-        return Err(format!(
+        return Err(PushNasError::Failed(format!(
             "NAS PUT /api/v2/tools/{} 失败 (HTTP {}): {}",
             input.slug,
             status.as_u16(),
             preview
-        ));
+        )));
     }
 
-    Ok((uploaded_blobs, skipped_blobs, uploaded_bytes))
+    Ok(PushNasOutcome {
+        uploaded_blobs,
+        skipped_blobs,
+        uploaded_bytes,
+        packed_archive_bytes,
+        packed_batch_count,
+    })
+}
+
+fn extract_verified_tool_bundle_zip(
+    state: &Arc<AppState>,
+    zip_path: &Path,
+    expected_sizes: &HashMap<String, u64>,
+    cancel_flag: &AtomicBool,
+) -> Result<(Vec<String>, u64), ApiError> {
+    let staging_dir = state.cas_snapshot()?.staging_dir();
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| ApiError::internal(format!("创建解压临时目录失败: {e}")))?;
+
+    let file = File::open(zip_path)
+        .map_err(|e| ApiError::internal(format!("打开下载压缩包失败: {e}")))?;
+    let mut archive = ZipArchive::new(BufReader::with_capacity(TOOL_STREAM_IO_BUF_SIZE, file))
+        .map_err(|e| ApiError::bad_request(format!("下载的工具压缩包格式无效: {e}")))?;
+
+    let mut remaining_expected: HashMap<String, u64> = expected_sizes
+        .iter()
+        .map(|(h, sz)| (h.to_ascii_lowercase(), *sz))
+        .collect();
+    let mut extracted_hashes = Vec::new();
+    let mut total_extracted: u64 = 0;
+    let mut total_verified_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        check_cancelled(cancel_flag, "已取消工具对齐")?;
+        if remaining_expected.is_empty() {
+            break;
+        }
+        let remaining_budget = TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES.saturating_sub(total_extracted);
+        if remaining_budget == 0 {
+            break;
+        }
+
+        let entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().trim().to_ascii_lowercase();
+        let Some(expected_raw_size) = remaining_expected.remove(&name) else {
+            continue;
+        };
+
+        let read_limit = remaining_budget
+            .min(MAX_UPLOAD_BUNDLE_ENTRY_BYTES)
+            .saturating_add(1);
+        let part_path = staging_dir.join(format!(".tmp-tool-dl-part-{}.part", Uuid::new_v4()));
+        let _part_guard = TempFileGuard(part_path.clone());
+
+        let mut limited = entry.take(read_limit);
+        let mut entry_written: u64 = 0;
+        let mut buf = [0u8; TOOL_STREAM_IO_BUF_SIZE];
+        let mut exceeded = false;
+        {
+            let part_file = File::create(&part_path)
+                .map_err(|e| ApiError::internal(format!("创建解压临时文件失败: {e}")))?;
+            let mut writer = BufWriter::with_capacity(TOOL_STREAM_IO_BUF_SIZE, part_file);
+            let mut chunk_idx = 0usize;
+            loop {
+                if chunk_idx % 16 == 0 {
+                    check_cancelled(cancel_flag, "已取消工具对齐")?;
+                }
+                chunk_idx += 1;
+                let n = match limited.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        exceeded = true;
+                        break;
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                entry_written = entry_written.saturating_add(n as u64);
+                total_extracted = total_extracted.saturating_add(n as u64);
+                if entry_written > expected_raw_size
+                    || entry_written > MAX_UPLOAD_BUNDLE_ENTRY_BYTES
+                    || total_extracted > TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES
+                {
+                    exceeded = true;
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| ApiError::internal(format!("写入解压临时文件失败: {e}")))?;
+            }
+            writer
+                .flush()
+                .map_err(|e| ApiError::internal(format!("刷新解压临时文件失败: {e}")))?;
+        }
+
+        if exceeded || entry_written != expected_raw_size {
+            if total_extracted >= TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES {
+                break;
+            }
+            continue;
+        }
+
+        // Fail-closed BLAKE3 & raw size verification into CAS + SQLite index.
+        if state
+            .put_verified_blob_file_with_codec(&name, &part_path, false, Some(expected_raw_size))
+            .is_ok()
+        {
+            extracted_hashes.push(name);
+            total_verified_bytes = total_verified_bytes.saturating_add(entry_written);
+        }
+
+        if total_extracted >= TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES {
+            break;
+        }
+    }
+
+    Ok((extracted_hashes, total_verified_bytes))
+}
+
+async fn download_tool_bundle_batch(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthHeaders,
+    batch: &[(String, u64)],
+    task_id: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    cancel_notify: &Arc<tokio::sync::Notify>,
+) -> Result<(Option<HashSet<String>>, u64, bool), ApiError> {
+    if base_url.trim().is_empty() {
+        return Err(ApiError::bad_request("本地缺少工具文件块，且未配置远端 NAS 地址。"));
+    }
+    check_cancelled(cancel_flag, "已取消工具对齐")?;
+
+    let req_body = ToolDownloadBundleRequest {
+        hashes: batch.iter().map(|(h, _)| h.clone()).collect(),
+    };
+    let mut resp = await_cancellable(
+        apply_remote_auth(
+            client
+                .post(format!("{base_url}/api/v2/tools/blobs/download-bundle"))
+                .json(&req_body),
+            auth,
+        )
+        .send(),
+        cancel_flag,
+        cancel_notify,
+    )
+    .await
+    .ok_or_else(|| cancelled_error("已取消工具对齐"))?
+    .map_err(|e| ApiError::internal(format!("从 NAS 批量下载工具压缩包失败: {e}")))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return Ok((None, 0, true));
+    }
+    if !status.is_success() {
+        return Ok((None, 0, false));
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    if crate::sync_client::is_cf_access_url(&final_url) {
+        return Err(ApiError::cf_access_required(
+            "请求被 Cloudflare Access 拦截，请检查 CF-Access 服务令牌配置。",
+        ));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let staging_dir = {
+        let st = Arc::clone(state);
+        run_blocking_tool(move || Ok(st.cas_snapshot()?.staging_dir())).await?
+    };
+    let tmp_path = staging_dir.join(format!(".tmp-tool-dl-bundle-{}.zip", Uuid::new_v4()));
+    let tmp_guard = Arc::new(TempFileGuard(tmp_path.clone()));
+
+    let mut first_chunk_opt: Option<axum::body::Bytes> = None;
+    if content_type.to_ascii_lowercase().contains("text/html") {
+        if let Some(first) = await_cancellable(resp.chunk(), cancel_flag, cancel_notify)
+            .await
+            .ok_or_else(|| cancelled_error("已取消工具对齐"))?
+            .map_err(|e| ApiError::internal(format!("读取压缩包首包失败: {e}")))?
+        {
+            let preview = preview_utf8(&first, 1024);
+            if let Some(cf_err) = detect_cloudflare_access_block(
+                status.as_u16(),
+                &content_type,
+                &final_url,
+                &preview,
+            ) {
+                return Err(ApiError::cf_access_required(cf_err));
+            }
+            if !first.is_empty() {
+                first_chunk_opt = Some(first);
+            }
+        }
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
+    let writer_path = tmp_path.clone();
+    let writer_guard = Arc::clone(&tmp_guard);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = writer_guard;
+        if let Some(parent) = writer_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        let file = File::create(&writer_path)
+            .map_err(|e| ApiError::internal(format!("创建下载压缩包临时文件失败: {e}")))?;
+        let mut writer = BufWriter::with_capacity(128 * 1024, file);
+        while let Some(chunk) = rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| ApiError::internal(format!("写入下载压缩包临时文件失败: {e}")))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("刷新下载压缩包临时文件失败: {e}")))?;
+        Ok(())
+    });
+
+    let mut wire_bytes = 0u64;
+    let mut stream_err: Option<ApiError> = None;
+    if let Some(first) = first_chunk_opt {
+        let len = first.len() as u64;
+        wire_bytes = wire_bytes.saturating_add(len);
+        if wire_bytes > TOOL_DOWNLOAD_BUNDLE_MAX_WIRE_BYTES {
+            stream_err = Some(ApiError::bad_request("下载的工具压缩包超出大小上限"));
+        } else {
+            state.transfers.record_task_download_bytes(task_id, len);
+            let _ = tx.send(first).await;
+        }
+    }
+    if stream_err.is_none() {
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                stream_err = Some(cancelled_error("已取消工具对齐"));
+                break;
+            }
+            let next = match await_cancellable(resp.chunk(), cancel_flag, cancel_notify).await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(err)) => {
+                    stream_err = Some(ApiError::internal(format!("下载工具压缩包中断: {err}")));
+                    break;
+                }
+                None => {
+                    stream_err = Some(cancelled_error("已取消工具对齐"));
+                    break;
+                }
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            if !chunk.is_empty() {
+                let len = chunk.len() as u64;
+                wire_bytes = wire_bytes.saturating_add(len);
+                if wire_bytes > TOOL_DOWNLOAD_BUNDLE_MAX_WIRE_BYTES {
+                    stream_err = Some(ApiError::bad_request("下载的工具压缩包超出大小上限"));
+                    break;
+                }
+                state.transfers.record_task_download_bytes(task_id, len);
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| ApiError::internal(format!("压缩包下载写入线程异常: {e}")))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    writer_res?;
+
+    let expected_sizes: HashMap<String, u64> = batch.iter().cloned().collect();
+    let st_ex = Arc::clone(state);
+    let zip_path = tmp_path.clone();
+    let cf_ex = Arc::clone(cancel_flag);
+    let extract_guard = Arc::clone(&tmp_guard);
+    let extract_res = run_blocking_tool(move || {
+        let _guard = extract_guard;
+        extract_verified_tool_bundle_zip(&st_ex, &zip_path, &expected_sizes, &cf_ex)
+    })
+    .await;
+
+    match extract_res {
+        Ok((hashes, _verified_bytes)) => Ok((Some(hashes.into_iter().collect()), wire_bytes, false)),
+        Err(e) if e.error_code == Some("TASK_CANCELLED") => Err(e),
+        Err(_) => Ok((None, 0, false)),
+    }
 }
 
 async fn download_remote_blob_into_cas(
@@ -1731,12 +2821,15 @@ async fn download_remote_blob_into_cas(
     hash: &str,
     expected_raw_size: u64,
     task_id: &str,
+    cancel_flag: &AtomicBool,
+    cancel_notify: &tokio::sync::Notify,
 ) -> Result<u64, ApiError> {
     if base_url.trim().is_empty() {
         return Err(ApiError::bad_request(format!(
             "本地缺少文件块 {hash}，且未配置远端 NAS 地址。"
         )));
     }
+    check_cancelled(cancel_flag, "已取消工具对齐")?;
     let staging_dir = {
         let st = Arc::clone(state);
         run_blocking_tool(move || Ok(st.cas_snapshot()?.staging_dir())).await?
@@ -1744,10 +2837,14 @@ async fn download_remote_blob_into_cas(
     let tmp_path = staging_dir.join(format!(".tmp-tool-dl-{}.part", Uuid::new_v4()));
     let tmp_guard = Arc::new(TempFileGuard(tmp_path.clone()));
 
-    let mut resp = apply_remote_auth(client.get(format!("{base_url}/api/blobs/{hash}")), auth)
-        .send()
-        .await
-        .map_err(|e| ApiError::internal(format!("从 NAS 下载文件块 {hash} 失败: {e}")))?;
+    let mut resp = await_cancellable(
+        apply_remote_auth(client.get(format!("{base_url}/api/blobs/{hash}")), auth).send(),
+        cancel_flag,
+        cancel_notify,
+    )
+    .await
+    .ok_or_else(|| cancelled_error("已取消工具对齐"))?
+    .map_err(|e| ApiError::internal(format!("从 NAS 下载文件块 {hash} 失败: {e}")))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -1772,8 +2869,8 @@ async fn download_remote_blob_into_cas(
 
     let mut first_chunk_opt: Option<axum::body::Bytes> = None;
     if content_type.to_ascii_lowercase().contains("text/html") {
-        match resp.chunk().await {
-            Ok(Some(first)) => {
+        match await_cancellable(resp.chunk(), cancel_flag, cancel_notify).await {
+            Some(Ok(Some(first))) => {
                 let preview = preview_utf8(&first, 1024);
                 if let Some(cf_err) = detect_cloudflare_access_block(
                     status.as_u16(),
@@ -1787,11 +2884,14 @@ async fn download_remote_blob_into_cas(
                     first_chunk_opt = Some(first);
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
+            Some(Ok(None)) => {}
+            Some(Err(err)) => {
                 return Err(ApiError::internal(format!(
                     "下载文件块 {hash} 首包读取失败: {err}"
                 )));
+            }
+            None => {
+                return Err(cancelled_error("已取消工具对齐"));
             }
         }
     }
@@ -1834,8 +2934,12 @@ async fn download_remote_blob_into_cas(
     }
     if stream_err.is_none() {
         loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
+            if cancel_flag.load(Ordering::SeqCst) {
+                stream_err = Some(cancelled_error("已取消工具对齐"));
+                break;
+            }
+            match await_cancellable(resp.chunk(), cancel_flag, cancel_notify).await {
+                Some(Ok(Some(chunk))) => {
                     if !chunk.is_empty() {
                         let len = chunk.len() as u64;
                         downloaded = downloaded.saturating_add(len);
@@ -1851,11 +2955,15 @@ async fn download_remote_blob_into_cas(
                         }
                     }
                 }
-                Ok(None) => break,
-                Err(err) => {
+                Some(Ok(None)) => break,
+                Some(Err(err)) => {
                     stream_err = Some(ApiError::internal(format!(
                         "下载文件块 {hash} 中断: {err}"
                     )));
+                    break;
+                }
+                None => {
+                    stream_err = Some(cancelled_error("已取消工具对齐"));
                     break;
                 }
             }
@@ -1870,11 +2978,15 @@ async fn download_remote_blob_into_cas(
     }
     writer_res?;
 
+    check_cancelled(cancel_flag, "已取消工具对齐")?;
+
     // Fail-closed BLAKE3 & raw-size verification inside put_verified_blob_file_with_codec.
     let st_put = Arc::clone(state);
     let hash_owned = hash.to_string();
     let verify_path = tmp_path.clone();
+    let verify_guard = Arc::clone(&tmp_guard);
     run_blocking_tool(move || {
+        let _guard = verify_guard;
         st_put
             .put_verified_blob_file_with_codec(
                 &hash_owned,
@@ -1938,7 +3050,7 @@ pub async fn pack_and_upload_tool_bundle(
 
     let (base_url, auth, node_label) = resolve_remote_tool_endpoint(&state);
 
-    let mut task_guard = TransferTaskGuard::start(
+    let mut task_guard = TransferTaskGuard::start_cancellable(
         Arc::clone(&state),
         "tool_upload",
         format!("打包入库：{name}"),
@@ -1947,11 +3059,30 @@ pub async fn pack_and_upload_tool_bundle(
         None,
     );
     let task_id = task_guard.id().to_string();
+    let cancel_flag = task_guard.cancel_flag();
+    let cancel_notify = task_guard.cancel_notify();
     state
         .transfers
         .update_task(&task_id, Some("scanning"), Some("正在扫描本机目录..."), Some(-1.0), None, None, None, None);
 
-    // Phase 1 & 2: Scan + stage into local CAS + commit SQLite revision.
+    // Check existing local revision before staging so we can report update metadata cleanly.
+    let previous_revision_no: Option<u64> = {
+        let st_prev = Arc::clone(&state);
+        let slug_prev = slug.clone();
+        run_blocking_tool(move || {
+            let engine = st_prev.lock_engine()?;
+            match engine.get_tool_bundle(&slug_prev, None, false) {
+                Ok(detail) => Ok(Some(detail.bundle.current_revision_no)),
+                Err(VaultError::NotFound(_)) => Ok(None),
+                Err(e) => Err(map_tool_error(e)),
+            }
+        })
+        .await?
+    };
+    let is_update = previous_revision_no.is_some();
+
+    // Phase 1 & 2: Scan + stage into local CAS + ensure_blob_present (NO revision commit yet so
+    // user cancellation at ANY stage leaves zero unwanted revision locally or on NAS!).
     let st_pack = Arc::clone(&state);
     let slug_c = slug.clone();
     let name_c = name.clone();
@@ -1963,13 +3094,17 @@ pub async fn pack_and_upload_tool_bundle(
     let node_c = node_label.clone();
     let tid_c = task_id.clone();
     let sel_for_meta = selected_items.clone();
+    let source_dir_meta = req.source_dir.trim().to_string();
+    let cf_pack = Arc::clone(&cancel_flag);
 
-    let (local_bundle, upsert_input) = run_blocking_tool(move || {
+    let stage_res = run_blocking_tool(move || {
+        check_cancelled(&cf_pack, "已取消打包上传")?;
         let scanned = scan_source_dir_for_pack(
             &source_dir,
             &kind_c,
             &selected_items,
             include_blender_config,
+            Some(&cf_pack),
         )?;
         if scanned.is_empty() {
             return Err(ApiError::bad_request(
@@ -1997,6 +3132,7 @@ pub async fn pack_and_upload_tool_bundle(
         let mut processed_bytes = 0u64;
 
         for (idx, item) in scanned.into_iter().enumerate() {
+            check_cancelled(&cf_pack, "已取消打包上传")?;
             let info = cas.put_file(&item.abs_path).map_err(ApiError::from)?;
             st_pack.pin_cas_hashes([info.blake3_hash.as_str()]);
             processed_bytes = processed_bytes.saturating_add(item.raw_size);
@@ -2023,6 +3159,7 @@ pub async fn pack_and_upload_tool_bundle(
         }
 
         let mut meta = serde_json::json!({
+            "sourceDir": source_dir_meta,
             "includeBlenderConfig": include_blender_config,
         });
         if !sel_for_meta.is_empty() {
@@ -2044,6 +3181,7 @@ pub async fn pack_and_upload_tool_bundle(
             files: file_refs,
         };
 
+        check_cancelled(&cf_pack, "已取消打包上传")?;
         let engine = st_pack.lock_engine()?;
         let db = engine.db();
         for blob in &staged_blobs {
@@ -2054,61 +3192,135 @@ pub async fn pack_and_upload_tool_bundle(
                 blob.compression,
             )?;
         }
-        let detail = engine
-            .upsert_tool_bundle_revision(input.clone())
-            .map_err(map_tool_error)?;
-        Ok((detail, input))
+        Ok(input)
     })
-    .await?;
+    .await;
 
-    // Phase 3: Optional incremental push to remote NAS.
+    let upsert_input = match stage_res {
+        Ok(input) => input,
+        Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+            task_guard.finish("cancelled", err.message.clone());
+            return Err(err);
+        }
+        Err(err) => {
+            task_guard.finish("failed", err.message.clone());
+            return Err(err);
+        }
+    };
+
+    // Phase 3: Optional packed incremental push to remote NAS.
     let mut remote_synced = false;
     let mut remote_error: Option<String> = None;
     let mut uploaded_blobs = 0usize;
     let mut skipped_blobs = 0usize;
     let mut uploaded_bytes = 0u64;
+    let mut packed_archive_bytes = 0u64;
+    let mut packed_batch_count = 0usize;
 
     if push_to_nas && !base_url.trim().is_empty() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            task_guard.finish("cancelled", "已取消打包上传");
+            return Err(cancelled_error("已取消打包上传"));
+        }
         state.transfers.update_task(
             &task_id,
             Some("checking_remote"),
             Some("正在对比 NAS 已有文件块..."),
-            Some(0.45),
+            Some(0.42),
             None,
             None,
             None,
             None,
         );
-        match push_bundle_to_remote_nas(&state, &base_url, &auth, &upsert_input, &task_id).await {
-            Ok((up_n, skip_n, up_bytes)) => {
+        match push_bundle_to_remote_nas(
+            &state,
+            &base_url,
+            &auth,
+            &upsert_input,
+            &task_id,
+            &cancel_flag,
+            &cancel_notify,
+        )
+        .await
+        {
+            Ok(outcome) => {
                 remote_synced = true;
-                uploaded_blobs = up_n;
-                skipped_blobs = skip_n;
-                uploaded_bytes = up_bytes;
+                uploaded_blobs = outcome.uploaded_blobs;
+                skipped_blobs = outcome.skipped_blobs;
+                uploaded_bytes = outcome.uploaded_bytes;
+                packed_archive_bytes = outcome.packed_archive_bytes;
+                packed_batch_count = outcome.packed_batch_count;
             }
-            Err(err_msg) => {
-                tracing::warn!("Tool bundle '{slug}' saved locally but NAS push failed: {err_msg}");
+            Err(PushNasError::Cancelled) => {
+                task_guard.finish("cancelled", "已取消打包上传");
+                return Err(cancelled_error("已取消打包上传"));
+            }
+            Err(PushNasError::Failed(err_msg)) => {
+                tracing::warn!("Tool bundle '{slug}' NAS push failed (committing local copy): {err_msg}");
                 remote_error = Some(err_msg);
             }
         }
     }
 
+    // Phase 4: Commit revision locally ONLY if not cancelled.
+    if cancel_flag.load(Ordering::SeqCst) {
+        task_guard.finish("cancelled", "已取消打包上传");
+        return Err(cancelled_error("已取消打包上传"));
+    }
+    let st_commit = Arc::clone(&state);
+    let cf_commit = Arc::clone(&cancel_flag);
+    let commit_input = upsert_input.clone();
+    let local_bundle = match run_blocking_tool(move || {
+        check_cancelled(&cf_commit, "已取消打包上传")?;
+        let engine = st_commit.lock_engine()?;
+        engine
+            .upsert_tool_bundle_revision(commit_input)
+            .map_err(map_tool_error)
+    })
+    .await
+    {
+        Ok(detail) => detail,
+        Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+            task_guard.finish("cancelled", err.message.clone());
+            return Err(err);
+        }
+        Err(err) => {
+            task_guard.finish("failed", err.message.clone());
+            return Err(err);
+        }
+    };
+
     let rev_no = local_bundle.bundle.current_revision_no;
     let file_count = local_bundle.bundle.file_count;
+    let action_label = if let Some(prev) = previous_revision_no {
+        if rev_no > prev {
+            format!("已更新 {slug} r{prev} → r{rev_no}")
+        } else {
+            format!("已入库 {slug} r{rev_no}")
+        }
+    } else {
+        format!("已入库 {slug} r{rev_no}")
+    };
     let message = if remote_synced {
-        format!(
-            "已入库 {slug} r{rev_no}（{file_count} 个文件）并增量推送至 NAS（新上传 {uploaded_blobs} 块，跳过 {skipped_blobs} 块）。"
-        )
+        if packed_batch_count > 0 {
+            format!(
+                "{action_label}（{file_count} 个文件），已压缩打包 {packed_batch_count} 批并增量推送至 NAS（新上传 {uploaded_blobs} 块，跳过 {skipped_blobs} 块）。"
+            )
+        } else {
+            format!(
+                "{action_label}（{file_count} 个文件）并增量推送至 NAS（新上传 {uploaded_blobs} 块，跳过 {skipped_blobs} 块）。"
+            )
+        }
     } else if let Some(ref re) = remote_error {
         format!(
-            "已保存本地 {slug} r{rev_no}（{file_count} 个文件），但推送 NAS 失败：{re}"
+            "{action_label}（{file_count} 个文件），已保存本地，但推送 NAS 失败：{re}"
         )
     } else if push_to_nas {
         format!(
-            "已保存本地 {slug} r{rev_no}（{file_count} 个文件）；未配置 NAS 远端地址，跳过远端推送。"
+            "{action_label}（{file_count} 个文件）；未配置 NAS 远端地址，跳过远端推送。"
         )
     } else {
-        format!("已保存本地 {slug} r{rev_no}（{file_count} 个文件）。")
+        format!("{action_label}（{file_count} 个文件）。")
     };
 
     task_guard.finish("succeeded", message.clone());
@@ -2121,6 +3333,10 @@ pub async fn pack_and_upload_tool_bundle(
         uploaded_blobs,
         skipped_blobs,
         uploaded_bytes,
+        previous_revision_no,
+        is_update,
+        packed_archive_bytes,
+        packed_batch_count,
         message,
     })
 }
@@ -2360,7 +3576,7 @@ pub async fn apply_tool_bundle_align(
     let (detail, source_used, base_url, auth) =
         resolve_bundle_for_align(&state, &slug, req.revision_no, source_mode).await?;
 
-    let mut task_guard = TransferTaskGuard::start(
+    let mut task_guard = TransferTaskGuard::start_cancellable(
         Arc::clone(&state),
         "tool_align",
         format!("对齐工具套件：{slug}"),
@@ -2369,11 +3585,29 @@ pub async fn apply_tool_bundle_align(
         None,
     );
     let task_id = task_guard.id().to_string();
+    let cancel_flag = task_guard.cancel_flag();
+    let cancel_notify = task_guard.cancel_notify();
 
     let target_dir_c = target_dir.clone();
     let detail_c = detail.clone();
     let req_rev = req.revision_no;
-    let plan = run_blocking_tool(move || compute_align_plan(&detail_c, req_rev, &target_dir_c)).await?;
+    let cf_plan = Arc::clone(&cancel_flag);
+    let plan = match run_blocking_tool(move || {
+        check_cancelled(&cf_plan, "已取消工具对齐")?;
+        compute_align_plan(&detail_c, req_rev, &target_dir_c)
+    })
+    .await
+    {
+        Ok(p) => p,
+        Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+            task_guard.finish("cancelled", err.message.clone());
+            return Err(err);
+        }
+        Err(err) => {
+            task_guard.finish("failed", err.message.clone());
+            return Err(err);
+        }
+    };
 
     let total_write_items = (plan.to_add.len() + plan.to_update.len()) as u64;
     let total_write_bytes: u64 = plan
@@ -2407,7 +3641,9 @@ pub async fn apply_tool_bundle_align(
 
     let missing_blobs: Vec<(String, u64)> = {
         let st_chk = Arc::clone(&state);
-        run_blocking_tool(move || {
+        let cf_chk = Arc::clone(&cancel_flag);
+        match run_blocking_tool(move || {
+            check_cancelled(&cf_chk, "已取消工具对齐")?;
             let _io = st_chk.acquire_storage_read()?;
             let cas = st_chk.cas_snapshot()?;
             let mut missing = Vec::new();
@@ -2416,36 +3652,160 @@ pub async fn apply_tool_bundle_align(
                     missing.push((h, sz));
                 }
             }
+            missing.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(missing)
         })
-        .await?
+        .await
+        {
+            Ok(m) => m,
+            Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+                task_guard.finish("cancelled", err.message.clone());
+                return Err(err);
+            }
+            Err(err) => {
+                task_guard.finish("failed", err.message.clone());
+                return Err(err);
+            }
+        }
     };
 
     let mut downloaded_blobs = 0usize;
     let mut downloaded_bytes = 0u64;
     if !missing_blobs.is_empty() {
         let client = build_tool_http_client()?;
-        for (idx, (hash, raw_size)) in missing_blobs.iter().enumerate() {
-            let got = download_remote_blob_into_cas(
-                &state,
-                &client,
-                &base_url,
-                &auth,
-                hash,
-                *raw_size,
-                &task_id,
-            )
-            .await?;
-            downloaded_blobs += 1;
-            downloaded_bytes = downloaded_bytes.saturating_add(got);
-            let prog = 0.05 + 0.55 * ((idx + 1) as f64 / missing_blobs.len().max(1) as f64);
+        let total_missing = missing_blobs.len();
+
+        // Partition into packed download-bundle batches (<=256 hashes, <=64 MiB raw) and large singles.
+        let mut pack_batches: Vec<Vec<(String, u64)>> = Vec::new();
+        let mut cur_batch: Vec<(String, u64)> = Vec::new();
+        let mut cur_bytes: u64 = 0;
+        let mut fallback_singles: Vec<(String, u64)> = Vec::new();
+
+        for item in missing_blobs {
+            if item.1 > TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES {
+                fallback_singles.push(item);
+                continue;
+            }
+            if !cur_batch.is_empty()
+                && (cur_batch.len() >= TOOL_DOWNLOAD_BATCH_MAX_HASHES
+                    || cur_bytes.saturating_add(item.1) > TOOL_DOWNLOAD_BATCH_MAX_RAW_BYTES)
+            {
+                pack_batches.push(std::mem::take(&mut cur_batch));
+                cur_bytes = 0;
+            }
+            cur_bytes = cur_bytes.saturating_add(item.1);
+            cur_batch.push(item);
+        }
+        if !cur_batch.is_empty() {
+            pack_batches.push(cur_batch);
+        }
+
+        let mut bundle_unsupported = false;
+        for batch in pack_batches {
+            if cancel_flag.load(Ordering::SeqCst) {
+                task_guard.finish("cancelled", "已取消工具对齐");
+                return Err(cancelled_error("已取消工具对齐"));
+            }
+            if bundle_unsupported {
+                fallback_singles.extend(batch);
+                continue;
+            }
             state.transfers.update_task(
                 &task_id,
                 Some("downloading"),
                 Some(&format!(
-                    "已从 NAS 下载 {}/{} 个文件块...",
-                    idx + 1,
-                    missing_blobs.len()
+                    "正在批量下载压缩包（已就绪 {downloaded_blobs}/{total_missing} 块）..."
+                )),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let batch_res = download_tool_bundle_batch(
+                &state,
+                &client,
+                &base_url,
+                &auth,
+                &batch,
+                &task_id,
+                &cancel_flag,
+                &cancel_notify,
+            )
+            .await;
+            match batch_res {
+                Ok((Some(extracted), wire_bytes, _)) => {
+                    downloaded_bytes = downloaded_bytes.saturating_add(wire_bytes);
+                    downloaded_blobs += extracted.len();
+                    for item in batch {
+                        if !extracted.contains(&item.0.to_ascii_lowercase()) {
+                            fallback_singles.push(item);
+                        }
+                    }
+                    let prog = 0.05 + 0.55 * (downloaded_blobs as f64 / total_missing.max(1) as f64);
+                    state.transfers.update_task(
+                        &task_id,
+                        Some("downloading"),
+                        Some(&format!(
+                            "已从 NAS 批量下载 {downloaded_blobs}/{total_missing} 个文件块..."
+                        )),
+                        Some(prog),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                Ok((None, _, unsupported)) => {
+                    if unsupported {
+                        bundle_unsupported = true;
+                    }
+                    fallback_singles.extend(batch);
+                }
+                Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+                    task_guard.finish("cancelled", err.message.clone());
+                    return Err(err);
+                }
+                Err(err) => {
+                    task_guard.finish("failed", err.message.clone());
+                    return Err(err);
+                }
+            }
+        }
+
+        // Single-blob fallback (404/405 older NAS, omitted blobs, or >64 MiB binaries).
+        for (hash, raw_size) in fallback_singles {
+            let got = match download_remote_blob_into_cas(
+                &state,
+                &client,
+                &base_url,
+                &auth,
+                &hash,
+                raw_size,
+                &task_id,
+                &cancel_flag,
+                &cancel_notify,
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+                    task_guard.finish("cancelled", err.message.clone());
+                    return Err(err);
+                }
+                Err(err) => {
+                    task_guard.finish("failed", err.message.clone());
+                    return Err(err);
+                }
+            };
+            downloaded_blobs += 1;
+            downloaded_bytes = downloaded_bytes.saturating_add(got);
+            let prog = 0.05 + 0.55 * (downloaded_blobs as f64 / total_missing.max(1) as f64);
+            state.transfers.update_task(
+                &task_id,
+                Some("downloading"),
+                Some(&format!(
+                    "已从 NAS 下载 {downloaded_blobs}/{total_missing} 个文件块..."
                 )),
                 Some(prog),
                 None,
@@ -2456,12 +3816,20 @@ pub async fn apply_tool_bundle_align(
         }
     }
 
+    // Check cancellation before touching ANY destination file.
+    if cancel_flag.load(Ordering::SeqCst) {
+        task_guard.finish("cancelled", "已取消工具对齐");
+        return Err(cancelled_error("已取消工具对齐"));
+    }
+
     // Apply writes atomically with backup-before-overwrite.
     let st_apply = Arc::clone(&state);
     let target_dir_apply = target_dir.clone();
     let tid_apply = task_id.clone();
-    let (added_files, updated_files, removed_files, backup_dir_opt) =
-        run_blocking_tool(move || {
+    let cf_apply = Arc::clone(&cancel_flag);
+    let (added_files, updated_files, removed_files, backup_dir_opt) = match run_blocking_tool(
+        move || {
+            check_cancelled(&cf_apply, "已取消工具对齐")?;
             fs::create_dir_all(&target_dir_apply).map_err(|e| {
                 ApiError::internal(format!(
                     "创建目标目录失败 {}: {e}",
@@ -2481,6 +3849,7 @@ pub async fn apply_tool_bundle_align(
             let mut done_items = 0u64;
 
             for entry in &plan.to_add {
+                check_cancelled(&cf_apply, "已取消工具对齐")?;
                 let dest = check_no_reparse_under_root(&target_dir_apply, &entry.rel_path)?;
                 cas.extract_blob_to_file(&entry.blake3_hash, None, &dest)
                     .map_err(ApiError::from)?;
@@ -2491,7 +3860,10 @@ pub async fn apply_tool_bundle_align(
                 st_apply.transfers.update_task(
                     &tid_apply,
                     Some("writing"),
-                    Some(&format!("正在写入 {done_items}/{total_write_items} · {}", entry.rel_path)),
+                    Some(&format!(
+                        "正在写入 {done_items}/{total_write_items} · {}",
+                        entry.rel_path
+                    )),
                     Some(prog),
                     None,
                     None,
@@ -2501,6 +3873,7 @@ pub async fn apply_tool_bundle_align(
             }
 
             for (entry, existing_path) in &plan.to_update {
+                check_cancelled(&cf_apply, "已取消工具对齐")?;
                 let dest = check_no_reparse_under_root(&target_dir_apply, &entry.rel_path)?;
                 if backup_before_overwrite {
                     let meta = fs::symlink_metadata(existing_path).map_err(|e| {
@@ -2527,7 +3900,10 @@ pub async fn apply_tool_bundle_align(
                 st_apply.transfers.update_task(
                     &tid_apply,
                     Some("writing"),
-                    Some(&format!("正在更新 {done_items}/{total_write_items} · {}", entry.rel_path)),
+                    Some(&format!(
+                        "正在更新 {done_items}/{total_write_items} · {}",
+                        entry.rel_path
+                    )),
                     Some(prog),
                     None,
                     None,
@@ -2538,6 +3914,7 @@ pub async fn apply_tool_bundle_align(
 
             if exact_mirror {
                 for (rel, _path) in &plan.local_only {
+                    check_cancelled(&cf_apply, "已取消工具对齐")?;
                     let checked = check_no_reparse_under_root(&target_dir_apply, rel)?;
                     if let Ok(meta) = fs::symlink_metadata(&checked) {
                         if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
@@ -2564,8 +3941,20 @@ pub async fn apply_tool_bundle_align(
                 None
             };
             Ok((added, updated, removed, backup_dir_str))
-        })
-        .await?;
+        },
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) if err.error_code == Some("TASK_CANCELLED") => {
+            task_guard.finish("cancelled", err.message.clone());
+            return Err(err);
+        }
+        Err(err) => {
+            task_guard.finish("failed", err.message.clone());
+            return Err(err);
+        }
+    };
 
     // Auto-configure PmxEditor path when aligning pmxeditor_full onto a machine with empty setting.
     let mut auto_configured_exe_path: Option<String> = None;
@@ -2827,4 +4216,782 @@ async fn handle_local_apply_align(
     ensure_not_docker(&state)?;
     let res = apply_tool_bundle_align(state, req).await?;
     Ok(Json(res))
+}
+
+fn unpack_and_store_upload_bundle_zip(
+    state: &Arc<AppState>,
+    zip_path: &Path,
+) -> Result<ToolUploadBundleResponse, ApiError> {
+    let staging_dir = state.cas_snapshot()?.staging_dir();
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
+
+    let file = File::open(zip_path)
+        .map_err(|e| ApiError::internal(format!("Open upload bundle temp zip failed: {e}")))?;
+    let mut archive = ZipArchive::new(BufReader::with_capacity(TOOL_STREAM_IO_BUF_SIZE, file))
+        .map_err(|e| ApiError::bad_request(format!("Invalid tool upload ZIP archive: {e}")))?;
+
+    if archive.len() > MAX_UPLOAD_BUNDLE_ENTRIES {
+        return Err(ApiError::bad_request(format!(
+            "Upload bundle entry count ({}) exceeds limit ({MAX_UPLOAD_BUNDLE_ENTRIES})",
+            archive.len()
+        )));
+    }
+
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(archive.len());
+    let mut total_extracted: u64 = 0;
+    let mut stored_blobs: usize = 0;
+    let mut skipped_blobs: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| ApiError::bad_request(format!("Corrupt ZIP entry at index {i}: {e}")))?;
+        if entry.is_dir() {
+            return Err(ApiError::bad_request(
+                "Upload bundle must not contain directory entries",
+            ));
+        }
+        let name = entry.name().to_string();
+        if !is_strict_blake3_lower_hex(&name) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid blob hash entry name in upload bundle: '{name}'"
+            )));
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "Duplicate blob hash entry in upload bundle: '{name}'"
+            )));
+        }
+
+        // Fast skip when already present in both CAS and SQLite blobs table (never nest storage_io_gate!).
+        let exists_on_disk = {
+            let _io_read = state.acquire_storage_read()?;
+            state.cas_snapshot()?.locate_existing_blob(&name)?.is_some()
+        };
+        if exists_on_disk {
+            let exists_in_db = {
+                let engine = state.lock_engine()?;
+                engine.db().get_blob(&name)?.is_some()
+            };
+            if exists_in_db {
+                state.pin_cas_hashes([name.as_str()]);
+                skipped_blobs += 1;
+                continue;
+            }
+        }
+
+        let remaining = MAX_UPLOAD_BUNDLE_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
+        if remaining == 0 {
+            return Err(ApiError::bad_request(
+                "Upload bundle total extracted size exceeds 256 MiB limit",
+            ));
+        }
+        let read_limit = remaining
+            .min(MAX_UPLOAD_BUNDLE_ENTRY_BYTES)
+            .saturating_add(1);
+
+        let part_path = staging_dir.join(format!(".tmp-tool-ub-{}.part", Uuid::new_v4()));
+        let _part_guard = TempFileGuard(part_path.clone());
+
+        let mut limited = entry.take(read_limit);
+        let mut entry_written: u64 = 0;
+        let mut buf = [0u8; TOOL_STREAM_IO_BUF_SIZE];
+        {
+            let part_file = File::create(&part_path)
+                .map_err(|e| ApiError::internal(format!("Create temp blob file failed: {e}")))?;
+            let mut writer = BufWriter::with_capacity(TOOL_STREAM_IO_BUF_SIZE, part_file);
+            loop {
+                let n = limited.read(&mut buf).map_err(|e| {
+                    ApiError::bad_request(format!("Failed reading ZIP entry '{name}': {e}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                entry_written = entry_written.saturating_add(n as u64);
+                total_extracted = total_extracted.saturating_add(n as u64);
+                // Always increment counters BEFORE rejecting oversize so no zip-bomb bypass occurs.
+                if entry_written > MAX_UPLOAD_BUNDLE_ENTRY_BYTES {
+                    return Err(ApiError::bad_request(format!(
+                        "ZIP entry '{name}' exceeds 128 MiB limit"
+                    )));
+                }
+                if total_extracted > MAX_UPLOAD_BUNDLE_TOTAL_EXTRACTED_BYTES {
+                    return Err(ApiError::bad_request(
+                        "Upload bundle total extracted size exceeds 256 MiB limit",
+                    ));
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| ApiError::internal(format!("Write temp blob file failed: {e}")))?;
+            }
+            writer
+                .flush()
+                .map_err(|e| ApiError::internal(format!("Flush temp blob file failed: {e}")))?;
+        }
+
+        let put_res = state.put_verified_blob_file_with_codec(&name, &part_path, false, None)?;
+        if put_res.existed {
+            skipped_blobs += 1;
+        } else {
+            stored_blobs += 1;
+            total_bytes = total_bytes.saturating_add(entry_written);
+        }
+    }
+
+    Ok(ToolUploadBundleResponse {
+        ok: true,
+        stored_blobs,
+        skipped_blobs,
+        total_bytes,
+    })
+}
+
+async fn handle_upload_bundle(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Body,
+) -> Result<impl IntoResponse, ApiError> {
+    let staging_dir = {
+        let st = Arc::clone(&state);
+        run_blocking_tool(move || Ok(st.cas_snapshot()?.staging_dir())).await?
+    };
+    let tmp_path = staging_dir.join(format!(".tmp-tool-upload-bundle-{}.zip", Uuid::new_v4()));
+    let tmp_guard = Arc::new(TempFileGuard(tmp_path.clone()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(4);
+    let writer_path = tmp_path.clone();
+    let writer_guard = Arc::clone(&tmp_guard);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = writer_guard;
+        if let Some(parent) = writer_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        let file = File::create(&writer_path)
+            .map_err(|e| ApiError::internal(format!("Create upload bundle temp zip failed: {e}")))?;
+        let mut writer = BufWriter::with_capacity(128 * 1024, file);
+        while let Some(chunk) = rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| ApiError::internal(format!("Write upload bundle temp zip failed: {e}")))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Flush upload bundle temp zip failed: {e}")))?;
+        Ok(())
+    });
+
+    let mut received: u64 = 0;
+    let max_bytes = TOOL_BUNDLE_UPLOAD_BODY_LIMIT as u64;
+    let mut stream = std::pin::pin!(body.into_data_stream());
+    let mut stream_err: Option<ApiError> = None;
+    while let Some(next) = std::future::poll_fn(|cx| {
+        futures_core::Stream::poll_next(stream.as_mut(), cx)
+    })
+    .await
+    {
+        match next {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    received = received.saturating_add(chunk.len() as u64);
+                    if received > max_bytes {
+                        stream_err = Some(ApiError {
+                            status: StatusCode::PAYLOAD_TOO_LARGE,
+                            message: "Tool upload bundle exceeds 128 MiB limit".to_string(),
+                            error_code: Some("PAYLOAD_TOO_LARGE"),
+                            extra: None,
+                        });
+                        break;
+                    }
+                    state.transfers.record_upload_bytes(chunk.len() as u64);
+                    if tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                stream_err = Some(ApiError::bad_request(format!(
+                    "Upload bundle body stream error: {err}"
+                )));
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| ApiError::internal(format!("Upload bundle writer join error: {e}")))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    writer_res?;
+
+    let st_unpack = Arc::clone(&state);
+    let zip_path = tmp_path.clone();
+    let unpack_guard = Arc::clone(&tmp_guard);
+    let res = run_blocking_tool(move || {
+        let _guard = unpack_guard;
+        unpack_and_store_upload_bundle_zip(&st_unpack, &zip_path)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_download_bundle(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ToolDownloadBundleRequest>,
+) -> Result<Response, ApiError> {
+    if body.hashes.is_empty() {
+        return Err(ApiError::bad_request("hashes must not be empty"));
+    }
+    if body.hashes.len() > TOOL_DOWNLOAD_BUNDLE_MAX_HASHES {
+        return Err(ApiError::bad_request(format!(
+            "Too many hashes requested ({}); max {TOOL_DOWNLOAD_BUNDLE_MAX_HASHES}",
+            body.hashes.len()
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(body.hashes.len());
+    let mut requested = Vec::with_capacity(body.hashes.len());
+    for raw in body.hashes {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !is_valid_blake3_hex(&norm) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid blake3 hash in tool download bundle request: '{raw}'"
+            )));
+        }
+        if seen.insert(norm.clone()) {
+            requested.push(norm);
+        }
+    }
+
+    let st_build = Arc::clone(&state);
+    let (file, tmp_guard, zip_len, included_count, omitted_count) = run_blocking_tool(move || {
+        let allowed_hashes: HashSet<String> = {
+            let engine = st_build.lock_engine()?;
+            engine
+                .db()
+                .list_tool_bundle_referenced_hashes()
+                .map_err(map_tool_error)?
+                .into_iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect()
+        };
+
+        let io_read = st_build.acquire_storage_read()?;
+        let staging_dir = st_build.cas_snapshot()?.staging_dir();
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
+        let tmp_path = staging_dir.join(format!(".tmp-tool-dl-srv-{}.zip", Uuid::new_v4()));
+        let tmp_guard = TempFileGuard(tmp_path.clone());
+
+        let out_file = File::create(&tmp_path)
+            .map_err(|e| ApiError::internal(format!("Create tool bundle temp zip failed: {e}")))?;
+        let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut total_uncompressed: u64 = 0;
+        let mut included_count: usize = 0;
+        let mut omitted_count: usize = 0;
+
+        for hash in requested {
+            // Security: ONLY serve blobs referenced by tool_bundle_files.
+            if !allowed_hashes.contains(&hash) {
+                omitted_count += 1;
+                continue;
+            }
+            let handle = match st_build.open_blob_handle(&hash) {
+                Ok(h) => h,
+                Err(e) if e.status == StatusCode::NOT_FOUND => {
+                    omitted_count += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if total_uncompressed.saturating_add(handle.raw_size)
+                > TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES
+            {
+                omitted_count += 1;
+                continue;
+            }
+            zip.start_file(&hash, opts)
+                .map_err(|e| ApiError::internal(format!("Tool bundle ZIP start_file failed: {e}")))?;
+            handle.stream_to_writer(&mut zip)?;
+            total_uncompressed = total_uncompressed.saturating_add(handle.raw_size);
+            included_count += 1;
+        }
+
+        let mut buf_writer = zip
+            .finish()
+            .map_err(|e| ApiError::internal(format!("Tool bundle ZIP finish failed: {e}")))?;
+        buf_writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Tool bundle ZIP flush failed: {e}")))?;
+        drop(buf_writer);
+        drop(io_read);
+
+        let read_file = File::open(&tmp_path)
+            .map_err(|e| ApiError::internal(format!("Open tool bundle temp zip failed: {e}")))?;
+        let zip_len = read_file
+            .metadata()
+            .map_err(|e| ApiError::internal(format!("Stat tool bundle temp zip failed: {e}")))?
+            .len();
+        Ok((read_file, tmp_guard, zip_len, included_count, omitted_count))
+    })
+    .await?;
+
+    let reader = CountingDownloadReader::new(
+        GuardedFileReader {
+            file,
+            _guard: tmp_guard,
+        },
+        Arc::clone(&state.transfers),
+    );
+    let body = body_from_blocking_reader(reader);
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Ok(val) = HeaderValue::from_str(&zip_len.to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&included_count.to_string()) {
+        builder = builder.header("X-Vault-Bundle-Count", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&omitted_count.to_string()) {
+        builder = builder.header("X-Vault-Bundle-Omitted", val);
+    }
+    builder
+        .body(body)
+        .map_err(|e| ApiError::internal(format!("Failed to build tool bundle response: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    fn make_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn upload_bundle_roundtrip_dedup_bad_hash_and_oversize_bomb_guard() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        let a = b"plugin alpha contents repeated ".repeat(100);
+        let b = b"plugin beta binary data".to_vec();
+        let ha = CasStore::hash_bytes(&a);
+        let hb = CasStore::hash_bytes(&b);
+
+        // Valid upload roundtrip
+        let zip_ok = make_zip_bytes(&[(&ha, &a), (&hb, &b)]);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(zip_ok.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let parsed: ToolUploadBundleResponse = serde_json::from_slice(&body).unwrap();
+        assert!(parsed.ok);
+        assert_eq!(parsed.stored_blobs, 2);
+        assert_eq!(parsed.skipped_blobs, 0);
+        assert_eq!(parsed.total_bytes, (a.len() + b.len()) as u64);
+
+        // Re-uploading same ZIP skips existing blobs
+        let resp_dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(zip_ok))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_dup.status(), StatusCode::OK);
+        let parsed_dup: ToolUploadBundleResponse =
+            serde_json::from_slice(&to_bytes(resp_dup.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(parsed_dup.stored_blobs, 0);
+        assert_eq!(parsed_dup.skipped_blobs, 2);
+
+        // Reject invalid entry name
+        let bad_name_zip = make_zip_bytes(&[("../evil", b"boom")]);
+        let resp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(bad_name_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Reject uppercase hash entry name (must be strict lowercase 64-hex)
+        let hc_bytes = b"uppercase test payload";
+        let hc_upper = CasStore::hash_bytes(hc_bytes).to_ascii_uppercase();
+        let upper_zip = make_zip_bytes(&[(&hc_upper, hc_bytes)]);
+        let resp_upper = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(upper_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_upper.status(), StatusCode::BAD_REQUEST);
+
+        // Reject mismatched BLAKE3 payload (fail-closed)
+        let fake_hash = "0".repeat(64);
+        let tamper_zip = make_zip_bytes(&[(&fake_hash, b"tampered")]);
+        let resp_tamper = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(tamper_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tamper.status(), StatusCode::BAD_REQUEST);
+
+        // Reject oversized single entry (>128 MiB) without buffering in RAM
+        let bomb_hash = "f".repeat(64);
+        let bomb_zip_path = tmp.path().join("bomb.zip");
+        {
+            let f = File::create(&bomb_zip_path).unwrap();
+            let mut zip = ZipWriter::new(BufWriter::new(f));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file(&bomb_hash, opts).unwrap();
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..129 {
+                zip.write_all(&zeros).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let bomb_bytes = fs::read(&bomb_zip_path).unwrap();
+        let resp_bomb = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(bomb_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bomb.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn download_bundle_gates_non_tool_hashes_and_packs_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "docker")
+                .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        let tool_bytes = b"tool addon source code ".repeat(50);
+        let tool_hash = CasStore::hash_bytes(&tool_bytes);
+        state.put_verified_blob(&tool_hash, &tool_bytes).unwrap();
+
+        let non_tool_bytes = b"SECRET_MODEL_BLOB_MUST_NOT_LEAK";
+        let non_tool_hash = CasStore::hash_bytes(non_tool_bytes);
+        state
+            .put_verified_blob(&non_tool_hash, non_tool_bytes)
+            .unwrap();
+
+        // Register only tool_hash in tool_bundle_files
+        {
+            let engine = state.lock_engine().unwrap();
+            engine
+                .upsert_tool_bundle_revision(UpsertToolBundleRevisionInput {
+                    slug: "test-tool-bundle".into(),
+                    name: "Test Tool".into(),
+                    kind: "custom_tool".into(),
+                    target_app: "Blender".into(),
+                    target_version: "4.2".into(),
+                    description: String::new(),
+                    changelog: "r1".into(),
+                    source_node: "nas".into(),
+                    default_install_subdir: String::new(),
+                    metadata: None,
+                    expected_revision_no: None,
+                    files: vec![ToolBundleFileRefInput {
+                        rel_path: "addon/__init__.py".into(),
+                        blake3_hash: tool_hash.clone(),
+                        raw_size: tool_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                })
+                .unwrap();
+        }
+
+        // Request empty / invalid / >512 rejected with 400
+        for bad_json in [
+            serde_json::json!({ "hashes": [] }),
+            serde_json::json!({ "hashes": ["bad"] }),
+            serde_json::json!({ "hashes": (0..513).map(|i| format!("{i:064x}")).collect::<Vec<_>>() }),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v2/tools/blobs/download-bundle")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_json.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Mixed request serves tool_hash, refuses/omits non_tool_hash
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/download-bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "hashes": [tool_hash, non_tool_hash] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-vault-bundle-count").unwrap(), "1");
+        assert_eq!(resp.headers().get("x-vault-bundle-omitted").unwrap(), "1");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/zip"
+        );
+
+        let zip_bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let mut archive = ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.name(), tool_hash);
+        let mut got = Vec::new();
+        entry.read_to_end(&mut got).unwrap();
+        assert_eq!(got, tool_bytes);
+    }
+
+    #[tokio::test]
+    async fn pack_and_upload_cancellation_leaves_zero_committed_revision() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("client_vault");
+        let workspace = tmp.path().join("client_ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+
+        // Start a mock NAS server that hangs on /api/blobs/check so cancellation aborts cleanly mid-flight.
+        let hang_app = Router::new().route(
+            "/api/blobs/check",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Json(serde_json::json!({ "missing": [] }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, hang_app).await;
+        });
+
+        let mut settings = state.get_settings().unwrap();
+        settings.remote_vault_url = format!("http://{addr}");
+        state.update_settings(settings).unwrap();
+
+        let src_dir = tmp.path().join("addon_src");
+        fs::create_dir_all(src_dir.join("scripts").join("addons").join("demo")).unwrap();
+        fs::write(
+            src_dir.join("scripts").join("addons").join("demo").join("__init__.py"),
+            b"print('hello')",
+        )
+        .unwrap();
+
+        let st_run = Arc::clone(&state);
+        let src_str = src_dir.to_string_lossy().to_string();
+        let pack_task = tokio::spawn(async move {
+            pack_and_upload_tool_bundle(
+                st_run,
+                PackUploadToolRequest {
+                    slug: "cancel-demo".into(),
+                    name: "Cancel Demo".into(),
+                    kind: "blender_addons".into(),
+                    target_app: "Blender".into(),
+                    target_version: Some("4.2".into()),
+                    description: None,
+                    changelog: Some("should not commit".into()),
+                    source_dir: src_str,
+                    selected_items: Some(vec!["scripts/addons/demo".into()]),
+                    include_blender_config: Some(false),
+                    push_to_nas: Some(true),
+                },
+            )
+            .await
+        });
+
+        // Wait until the running tool_upload task reaches checking_remote, then cancel it.
+        let mut cancelled_id = None;
+        for _ in 0..100 {
+            let snap = state.live_transfer_status();
+            if let Some(t) = snap
+                .tasks
+                .iter()
+                .find(|t| t.kind == "tool_upload" && t.status == "running" && t.stage == "checking_remote")
+            {
+                let res = cancel_transfer_task_by_id(&state, &t.id).await.unwrap();
+                assert!(res.ok && res.cancelled);
+                cancelled_id = Some(t.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cancelled_id = cancelled_id.expect("tool_upload task should reach checking_remote");
+
+        let pack_err = pack_task.await.unwrap().unwrap_err();
+        assert_eq!(pack_err.status, StatusCode::CONFLICT);
+        assert_eq!(pack_err.error_code, Some("TASK_CANCELLED"));
+        assert_eq!(pack_err.message, "已取消打包上传");
+
+        let final_snap = state.live_transfer_status();
+        let task_after = final_snap
+            .tasks
+            .iter()
+            .find(|t| t.id == cancelled_id)
+            .unwrap();
+        assert_eq!(task_after.status, "cancelled");
+        assert!(!task_after.cancellable);
+
+        // Zero revision committed locally!
+        assert!(get_tool_bundle_sync(&state, "cancel-demo", None, true).is_err());
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn discover_local_tool_sources_infers_fresh_and_portable_blender_from_exe() {
+        let tmp = TempDir::new().unwrap();
+        let fake_appdata_blender = tmp.path().join("appdata_blender");
+        fs::create_dir_all(&fake_appdata_blender).unwrap();
+
+        // (a) Fresh Blender 5.3 install: <install>/5.3/scripts exists, APPDATA/5.3 does NOT exist yet
+        let fresh_install = tmp.path().join("Blender 5.3");
+        fs::create_dir_all(fresh_install.join("5.3").join("scripts")).unwrap();
+        let fresh_exe = fresh_install.join("blender.exe");
+        fs::write(&fresh_exe, b"EXE").unwrap();
+
+        let fresh = discover_local_tool_sources_with_blender_exe(
+            None,
+            Some(fresh_exe.to_string_lossy().as_ref()),
+            Some(&fake_appdata_blender),
+        );
+        assert_eq!(
+            fresh.default_blender_config_root,
+            fake_appdata_blender.to_string_lossy()
+        );
+        assert_eq!(fresh.configured_blender_exe, fresh_exe.to_string_lossy());
+        assert_eq!(fresh.blender_versions.len(), 1);
+        assert_eq!(fresh.blender_versions[0].version, "5.3");
+        assert!(!fresh.blender_versions[0].is_portable);
+        assert!(!fresh.blender_versions[0].config_dir_exists);
+        assert_eq!(
+            fresh.blender_versions[0].base_dir,
+            fake_appdata_blender.join("5.3").to_string_lossy()
+        );
+
+        // (b) Portable Blender 5.3 install: <install>/5.3/portable exists
+        let port_install = tmp.path().join("blender-5.3.0-windows-x64");
+        let port_dir = port_install.join("5.3").join("portable");
+        fs::create_dir_all(port_dir.join("scripts").join("addons").join("demo_addon")).unwrap();
+        let port_exe = port_install.join("blender.exe");
+        fs::write(&port_exe, b"EXE").unwrap();
+
+        let portable = discover_local_tool_sources_with_blender_exe(
+            None,
+            Some(port_exe.to_string_lossy().as_ref()),
+            Some(&fake_appdata_blender),
+        );
+        assert_eq!(portable.blender_versions.len(), 1);
+        assert_eq!(portable.blender_versions[0].version, "5.3");
+        assert!(portable.blender_versions[0].is_portable);
+        assert!(portable.blender_versions[0].config_dir_exists);
+        assert_eq!(
+            portable.blender_versions[0].base_dir,
+            port_dir.to_string_lossy()
+        );
+        assert_eq!(portable.blender_versions[0].addon_items.len(), 1);
+
+        // (c) Folder-name fallback when no version subdir exists
+        let folder_only = tmp.path().join("blender-4.2.1-windows-x64");
+        fs::create_dir_all(&folder_only).unwrap();
+        let folder_exe = folder_only.join("blender.exe");
+        fs::write(&folder_exe, b"EXE").unwrap();
+        let fb = discover_local_tool_sources_with_blender_exe(
+            None,
+            Some(folder_exe.to_string_lossy().as_ref()),
+            Some(&fake_appdata_blender),
+        );
+        assert_eq!(fb.blender_versions.len(), 1);
+        assert_eq!(fb.blender_versions[0].version, "4.2");
+        assert!(!fb.blender_versions[0].config_dir_exists);
+        assert!(!fb.blender_versions[0].is_portable);
+    }
 }

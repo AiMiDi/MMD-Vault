@@ -32,9 +32,97 @@ export interface SkillSummary {
   sourceNode: string;
   matchType?: SkillMatchType;
   score?: number;
+  avgScore?: number;
+  ratingCount?: number;
+  latestRevisionAvgScore?: number;
+  latestRevisionRatingCount?: number;
+  needsIteration?: boolean;
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;
+}
+
+export type SkillRatingOutcome = 'success' | 'partial' | 'failed' | 'outdated';
+
+export interface SkillRatingRecord {
+  id: string;
+  skillSlug: string;
+  revisionNo: number;
+  score: number;
+  outcome: SkillRatingOutcome | string;
+  raterKind: 'ai' | 'human' | string;
+  raterName: string;
+  feedback: string;
+  suggestedChanges: string;
+  createdAt: string;
+}
+
+export interface CreateSkillRatingRequest {
+  revisionNo?: number;
+  score: number;
+  outcome?: SkillRatingOutcome;
+  raterKind?: 'ai' | 'human';
+  raterName?: string;
+  feedback?: string;
+  suggestedChanges?: string;
+}
+
+export interface CreateSkillRatingResponse {
+  ok: boolean;
+  rating: SkillRatingRecord;
+  skill?: SkillSummary;
+}
+
+export interface SkillUpdateItem {
+  slug: string;
+  name: string;
+  scope: string;
+  revisionNo: number;
+  previousRevisionNo?: number | null;
+  changelog: string;
+  changedFilesSummary: string;
+  addedFiles: string[];
+  modifiedFiles: string[];
+  removedFiles: string[];
+  sourceNode: string;
+  updatedAt: string;
+  avgScore: number;
+  ratingCount: number;
+  needsIteration: boolean;
+}
+
+export interface LowScoreSkillItem {
+  slug: string;
+  name: string;
+  scope: string;
+  revisionNo: number;
+  avgScore: number;
+  ratingCount: number;
+  latestOutcome: string;
+  latestFeedback: string;
+  suggestedChanges: string;
+  updatedAt: string;
+}
+
+export interface SkillUpdatesSummary {
+  updates: SkillUpdateItem[];
+  lowScoreSkills: LowScoreSkillItem[];
+  totalSkills: number;
+  ratedSkills: number;
+  needsIterationCount: number;
+}
+
+export interface IterateSkillRequest {
+  changelog: string;
+  expectedRevisionNo?: number;
+  name?: string;
+  description?: string;
+  scope?: string;
+  tags?: string[];
+  skillMdBody?: string;
+  patchFiles?: Array<{ relPath: string; content: string }>;
+  removePaths?: string[];
+  sourceNode?: string;
 }
 
 export interface SkillFileEntry {
@@ -64,6 +152,7 @@ export interface SkillDetail {
   skillMd: string;
   files: SkillFileEntry[];
   revisions: SkillRevision[];
+  recentRatings?: SkillRatingRecord[];
 }
 
 export interface SkillManifestEntry {
@@ -198,6 +287,8 @@ export interface SkillBudgetItem {
   bytes: number;
   estimatedTokens: number;
   overFileLimit: boolean;
+  onDemandBytes?: number;
+  onDemandTokens?: number;
 }
 
 export interface SkillBudgetSummary {
@@ -207,6 +298,8 @@ export interface SkillBudgetSummary {
   warnRatio: number;
   totalBytes: number;
   totalEstimatedTokens: number;
+  onDemandTotalBytes?: number;
+  onDemandTotalTokens?: number;
   warn: boolean;
   overBudget: boolean;
   items: SkillBudgetItem[];
@@ -327,6 +420,22 @@ export interface DetectedSoftwarePaths {
   pythonPath?: string | null;
 }
 
+export interface KnownMirrorNode {
+  nodeId: string;
+  nodeName: string;
+  mode: string;
+  platform?: string;
+  arch?: string;
+  version?: string;
+  lastSeenAt: string;
+  lastSyncAt?: string | null;
+  lastAction?: string | null;
+  cacheBytes?: number | null;
+  pendingPlaceholders?: number | null;
+  online: boolean;
+  isSelf?: boolean;
+}
+
 export interface EdgeMirrorStatus {
   nodeId: string;
   nodeName: string;
@@ -352,6 +461,7 @@ export interface EdgeMirrorStatus {
   localEnv?: EdgeLocalEnvInfo;
   skillSyncSummary: MirrorSkillSyncSummary;
   recentLog: MirrorLogEntry[];
+  knownNodes?: KnownMirrorNode[];
 }
 
 export interface MirrorSyncRequest {
@@ -700,12 +810,16 @@ export interface LocalBlenderVersionSource {
   configDir: string;
   hasUserpref: boolean;
   hasStartup: boolean;
+  isPortable?: boolean;
+  configDirExists?: boolean;
 }
 
 export interface LocalToolDiscoveryResult {
   pmxEditor: LocalPmxEditorSource;
   blenderVersions: LocalBlenderVersionSource[];
   platform: string;
+  defaultBlenderConfigRoot?: string;
+  configuredBlenderExe?: string;
 }
 
 export interface PackUploadToolRequest {
@@ -731,6 +845,16 @@ export interface PackUploadToolResult {
   skippedBlobs: number;
   uploadedBytes: number;
   message: string;
+  previousRevisionNo?: number | null;
+  isUpdate?: boolean;
+  packedArchiveBytes?: number;
+  packedBatchCount?: number;
+}
+
+export interface CancelTransferTaskResponse {
+  ok: boolean;
+  cancelled: boolean;
+  taskId: string;
 }
 
 export interface ToolAlignRequest {

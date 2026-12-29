@@ -5,8 +5,10 @@ import {
   ApiUnavailableError,
   AuthRequiredError,
   getActiveDataSource,
+  getLocalDesktopApiBaseUrl,
   getRemoteSourceConfig,
   HeadMovedError,
+  initDesktopLocalApiBaseUrl,
   isTauriRuntime,
   setActiveDataSource,
   setRemoteSourceConfig,
@@ -652,6 +654,7 @@ export function App() {
     async (silent = false) => {
       try {
         if (isDesktopTauri) {
+          await initDesktopLocalApiBaseUrl();
           const [localCfg, mirrorCfg] = await Promise.all([
             vaultApi.getLocalSettingsDirect().catch(() => null),
             collabApi.getMirrorConfig().catch(() => null),
@@ -4988,7 +4991,7 @@ export function App() {
               <span className="hidden sm:inline text-amber-200/80 ml-2">
                 {isDesktopTauri && dataSource === 'nas'
                   ? `（远端地址 ${localRemoteConfig.url || '未设置'}）`
-                  : '（等待本地服务 http://127.0.0.1:17420 启动）'}
+                  : `（等待本地服务 ${getLocalDesktopApiBaseUrl()} 启动）`}
               </span>
             </span>
           </div>

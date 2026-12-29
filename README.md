@@ -1,8 +1,8 @@
 # MMD-Vault
 
-[English](README.en.md) · [Windows](#windows-桌面端) · [NAS 部署](docs/nas-docker-deploy.md#2-用-compose-部署和更新) · [CLI / MCP](python/README.md)
+[English](README.en.md) · [多地协作](#多地协作与边缘缓存) · [Windows](#windows-桌面端) · [NAS 部署](docs/nas-docker-deploy.md#2-用-compose-部署和更新) · [CLI / MCP](python/README.md)
 
-Blender 和 MMD 的资产库。按封面找模型和场景，按角色整理三视图和设定稿。保存快照时，`.blend`、PMX 和贴图一起归档。
+Blender 和 MMD 的资产库与多端协作工具。按封面管理模型和场景，按角色/皮肤归档三视图与设定稿，并把 `.blend`、PMX、贴图、工具插件与 AI 技能统一纳入 BLAKE3 内容寻址（CAS）版本库。
 
 ![动作音频界面，左侧选择跑步片段，右侧用木偶预览第 30 帧](docs/images/motion.png)
 
@@ -12,7 +12,10 @@ Blender 和 MMD 的资产库。按封面找模型和场景，按角色整理三�
 
 ![工程目录保存快照到本机或 NAS，旧版可以下载为副本，浏览器按需读取文件](docs/images/workflow.svg)
 
-扫描只建索引，原文件留在原处。比如重做裙摆物理，可以在修改前后各存一份快照。点「多选对比」，勾选这两版，就能查到改了哪些刚体和关节。下载旧版会得到一份独立副本。
+扫描只建索引，原文件留在原处。修改前后各存一份快照，点「多选对比」就能查看刚体、关节和贴图差异；下载旧版会得到一份独立副本。
+
+- **源主干与影子分支**　支持以 Blender / Marvelous Designer（BL/MD）工程作为主干并自动联动派生分支，PMX 导出分支可折叠为影子分支，保持主版本线清晰。
+- **跨设备 3D 预览与看图**　支持为 `.blend` 资产生成 CAS `.glb` 预览文件，在无 Blender 的网页端或另一台设备直接查看 3D 模型；分支 DAG 图支持全屏展开，参考图支持放大查看。
 
 <details>
 <summary>查看对比示例 · 夏季演出服 v1.2 → v1.3</summary>
@@ -21,7 +24,35 @@ Blender 和 MMD 的资产库。按封面找模型和场景，按角色整理三�
 
 </details>
 
+## 部件拆装与换装装配
+
+![BL/MD 源工程主干通过自定义部件槽位库进行 exact_restore 无损还原或 free_compose 自由装配，自动联动长发与双马尾派生分支并折叠 PMX 导出影子，同时从 .blend 生成 CAS .glb 供跨设备网页 3D 预览](docs/images/branch-assembly.svg)
+
+- **自定义槽位与跨端同步**　在内置槽位（素体、头/脸、上装、下装、整套服装、鞋履、头发等）之外，支持自定义部件槽位并与远端 NAS 同步。
+- **双模式装配**　支持 `exact_restore` 无损精确还原（校验 PMX 逐字节一致）与 `free_compose` 自由组合装配，自动处理增量骨架、足 IK 保留及物理刚体去重合并。
+
+## 多地协作与边缘缓存
+
+![主工作站推送快照、PE/Blender 工具插件包与 AI 技能至 ARM64 NAS 主服务端（BLAKE3+Zstd CAS 与 SQLite FTS5 + 原生 /mcp），异地电脑通过 Edge 镜像弱网同步占位快照、固定本地缓存、查看实时速率、一键对齐插件、自动落盘 .agents/.claude/.codex/.cursor 并支持一键原地自升级](docs/images/multi-site-collab.svg)
+
+- **多端架构**　以 ARM64 NAS 作为主服务端（Docker 容器，1 GiB 内存设备可用），支持多台 Windows 桌面端直连或启用 Edge 边缘镜像缓存节点。
+- **弱网与缓存优化**　内置延迟与带宽测速；上传大资产时先创建占位快照（Placeholder）再后台增量同步；模型推拉与按需回填（`push` / `pull` / `hydrate`）对 `<= 4 MiB` 小文件统一走压缩 ZIP 流式打包传输；模型库支持按目录或单模型一键固定到本地缓存，并提供缩略图显示开关（关闭后不发缩略图请求）；顶栏实时显示上下传速率与任务进度中心。
+- **远程连接与鉴权**　支持 `mmdvault://connect` 远程连接码一键导入远端地址、令牌与节点信息；内置账号密码与 API Token 鉴权，桌面端持久化跨源登录会话、通过本地代理转发远端请求，并在本机默认端口被占用时自动回退空闲临时端口。
+
+## 工具对齐与 AI 协作
+
+- **PE & Blender 工具插件对齐**　自动探测本机 PmxEditor（本体、`_plugin`、`_data`、`PmxAgent` 与配置文件）及多版本 Blender（`scripts/addons`、4.2+/5.x `extensions/user_default` 与可选用户配置），经 BLAKE3 CAS 去重并压缩打包增量入库到 NAS。上传与对齐下载均支持端到端取消，已归档套件支持 `rN → rN+1` 增量更新；新电脑可先预览文件差异，覆盖前自动备份并一键对齐。
+- **AI 技能库与原生 URL MCP**　通过 SQLite FTS5 + CAS 托管技能包与历史经验，内置 `/mcp`（及 `/api/mcp`）Streamable HTTP 接口（**25 个工具**）供外部 AI 助手直接接入；支持 1–5 星质量评分（区分 `ai` / `human`、`needsIteration` 待迭代预警）、紧凑近期更新动态（`GET /api/v2/skills/updates` / `list_skill_updates`）以及带乐观并发校验与伴随文件无损保留的安全 AI 技能迭代（`iterate_skill`）。桌面端自动同步并按目标落盘到 `.agents/skills`、`.claude/skills`、`.codex/skills` 或 `.cursor/skills`。
+
 ## Windows 桌面端
+
+### 下载预编译安装包（推荐）
+
+前往 GitHub Releases [`desktop-latest`](https://github.com/AiMiDi/MMD-Vault/releases/tag/desktop-latest) 下载 Windows x64 构建产物（含 NSIS 安装包、MSI 安装包与便携 ZIP，附 `SHA256SUMS.txt` 和 `release-meta.json`），也可在 NAS 网页右上角「下载客户端」面板获取。
+
+客户端内置一键原地自升级：支持 NSIS 安装版与便携版，优先直拉静态 CDN 的 `release-meta.json` 清单（不受 GitHub API 匿名限流影响），安装前强制校验 SHA-256。
+
+### 从源码构建
 
 装好 Node.js 22、Rust 1.90+ 和 Visual Studio 的 C++ 桌面开发工具。在仓库根目录打开 PowerShell，把两个示例路径换成自己的工程目录和版本库目录。
 
@@ -39,6 +70,6 @@ export MODEL_VAULT_IMAGE=ghcr.io/aimidi/mmd-vault:latest
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 
-在局域网打开 `http://<NAS-IP>:17420`。默认未设置访问令牌。如何挂载已有模型目录、设置令牌和更新镜像，见[部署指南](docs/nas-docker-deploy.md#2-用-compose-部署和更新)。
+在局域网打开 `http://<NAS-IP>:17420`。默认策略为局域网直连免登、经反向代理或公网访问强制鉴权；首次开放公网前，可在网页右上角设置管理员密码与 API Token（也可通过环境变量配置）。如何挂载已有模型目录、配置令牌和更新镜像，见[部署指南](docs/nas-docker-deploy.md#2-用-compose-部署和更新)。
 
 [构建与测试](docs/development.md) · [MIT](Cargo.toml)

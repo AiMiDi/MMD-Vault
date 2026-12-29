@@ -305,6 +305,8 @@ struct ReleaseMetaAssetJson {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    size_bytes: u64,
+    #[serde(default)]
     sha256: String,
 }
 
@@ -315,6 +317,8 @@ struct ReleaseMetaJson {
     version: String,
     #[serde(default)]
     commit_sha: String,
+    #[serde(default)]
+    short_sha: String,
     #[serde(default)]
     built_at: String,
     #[serde(default)]
@@ -679,8 +683,11 @@ fn resolve_nas_base_and_auth(state: &AppState) -> (Option<String>, RemoteAuthHea
             Some(m.to_string())
         }
     });
-    let auth =
+    let mut auth =
         RemoteAuthHeaders::from_state_with_overrides(state, None, None, None).unwrap_or_default();
+    if let Some(ref base_url) = base {
+        auth = auth.with_session_for_url(state, base_url);
+    }
     (base, auth)
 }
 
@@ -711,6 +718,122 @@ fn make_safe_asset_file_name(raw: &str) -> Result<String, String> {
         return Err(format!("非法的更新包文件名: '{raw}'"));
     }
     Ok(name.to_string())
+}
+
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with('.')
+        && !tag.contains("..")
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn urlencoded_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn classify_github_asset_kind(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".msi") {
+        Some("msi")
+    } else if lower.ends_with(".exe") {
+        if lower.contains("setup") || lower.contains("nsis") || lower.contains("install") {
+            Some("installer_nsis")
+        } else {
+            Some("executable")
+        }
+    } else if lower.ends_with(".zip") && lower.contains("portable") {
+        Some("portable_zip")
+    } else {
+        None
+    }
+}
+
+const MAX_RELEASE_META_BYTES: usize = 1024 * 1024;
+
+fn build_candidate_from_release_meta(
+    repo: &str,
+    meta: ReleaseMetaJson,
+    install_mode: &str,
+) -> Result<GithubUpdateCandidate, String> {
+    let tag = if meta.tag_name.trim().is_empty() {
+        "desktop-latest"
+    } else {
+        meta.tag_name.trim()
+    };
+    if !is_safe_release_tag(tag) {
+        return Err(format!("release-meta.json 包含非法的标签名: '{tag}'"));
+    }
+
+    let mut best: Option<(u8, DesktopUpdateAssetInfo)> = None;
+    for a in &meta.assets {
+        let Ok(safe_name) = make_safe_asset_file_name(&a.name) else {
+            continue;
+        };
+        let sha_clean = a.sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256_hex(&sha_clean) {
+            continue;
+        }
+        let Some(kind) = classify_github_asset_kind(&safe_name) else {
+            continue;
+        };
+        let prio = asset_priority_for_mode(install_mode, kind);
+        if prio >= 99 {
+            continue;
+        }
+        let download_url = format!(
+            "https://github.com/{repo}/releases/download/{tag}/{}",
+            urlencoded_segment(&safe_name)
+        );
+        let validated_url = validate_github_download_url(&download_url)?;
+        let info = DesktopUpdateAssetInfo {
+            name: safe_name,
+            kind: kind.to_string(),
+            size_bytes: a.size_bytes,
+            download_url: validated_url,
+            sha256: Some(sha_clean),
+            source: "github".to_string(),
+        };
+        match &best {
+            Some((prev_p, _)) if *prev_p <= prio => {}
+            _ => best = Some((prio, info)),
+        }
+    }
+
+    let (_, selected_asset) = best.ok_or_else(|| {
+        "release-meta.json 中未找到通过文件名与 SHA-256 校验的匹配安装包".to_string()
+    })?;
+
+    let published_at = {
+        let b = meta.built_at.trim();
+        if b.is_empty() {
+            None
+        } else {
+            Some(b.to_string())
+        }
+    };
+    let html_url = format!("https://github.com/{repo}/releases/tag/{tag}");
+    let tag_name = Some(tag.to_string());
+
+    Ok(GithubUpdateCandidate {
+        selected_asset: Some(selected_asset),
+        meta: Some(meta),
+        checksum_source: Some("release-meta.json".to_string()),
+        tag_name,
+        body_commit: None,
+        published_at,
+        release_notes: None,
+        html_url,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -860,10 +983,73 @@ struct GithubUpdateCandidate {
     html_url: String,
 }
 
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err("release-meta.json 体积超过安全上限".to_string());
+        }
+    }
+    let cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 release-meta.json 失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("release-meta.json 体积超过安全上限".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn fetch_github_update_candidate(
     repo: &str,
     install_mode: &str,
 ) -> Result<GithubUpdateCandidate, String> {
+    let dl_client = build_allowlisted_client("github", None)?;
+
+    // 1. Try direct CDN release-meta.json first (zero api.github.com rate limit!)
+    let cdn_meta_url =
+        format!("https://github.com/{repo}/releases/download/desktop-latest/release-meta.json");
+    let cdn_err = match validate_github_download_url(&cdn_meta_url) {
+        Ok(valid_url) => match dl_client
+            .get(&valid_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                match read_response_bytes_capped(resp, MAX_RELEASE_META_BYTES).await {
+                    Ok(bytes) => match serde_json::from_slice::<ReleaseMetaJson>(&bytes) {
+                        Ok(meta) => {
+                            match build_candidate_from_release_meta(repo, meta, install_mode) {
+                                Ok(cand) => return Ok(cand),
+                                Err(e) => Some(e),
+                            }
+                        }
+                        Err(e) => Some(format!("解析 release-meta.json 失败: {e}")),
+                    },
+                    Err(e) => Some(e),
+                }
+            }
+            Ok(resp) => Some(format!(
+                "直连 release-meta.json 返回 HTTP {}",
+                resp.status().as_u16()
+            )),
+            Err(e) => Some(format!("直连 release-meta.json 失败: {e}")),
+        },
+        Err(e) => Some(e),
+    };
+
+    // 2. Fallback to api.github.com only when direct CDN release-meta.json fails
     let api_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
@@ -880,6 +1066,11 @@ async fn fetch_github_update_candidate(
         format!("https://api.github.com/repos/{repo}/releases/tags/desktop-latest"),
         format!("https://api.github.com/repos/{repo}/releases/latest"),
     ];
+
+    let cdn_suffix = cdn_err
+        .as_deref()
+        .map(|e| format!("（直连 release-meta.json 失败：{e}）"))
+        .unwrap_or_default();
 
     let mut rel_json_opt: Option<serde_json::Value> = None;
     let mut last_err = String::new();
@@ -904,20 +1095,35 @@ async fn fetch_github_update_candidate(
                 last_err = "未找到 desktop-latest 发布，尝试回退 latest".to_string();
                 continue;
             }
+            Ok(resp) if resp.status().as_u16() == 403 => {
+                let msg = if gh_token.is_none() {
+                    format!(
+                        "GitHub API 匿名限流 (HTTP 403)，请稍后重试或配置 MODEL_VAULT_GITHUB_TOKEN / 使用 NAS 本地发布源{cdn_suffix}"
+                    )
+                } else {
+                    format!(
+                        "GitHub API 访问受限 (HTTP 403)，可能触发限流或令牌权限不足{cdn_suffix}"
+                    )
+                };
+                return Err(msg);
+            }
             Ok(resp) => {
-                return Err(format!("GitHub API 返回 HTTP {}", resp.status().as_u16()));
+                return Err(format!(
+                    "GitHub API 返回 HTTP {}{cdn_suffix}",
+                    resp.status().as_u16()
+                ));
             }
             Err(e) => {
-                return Err(format!("无法连接 GitHub Releases: {e}"));
+                return Err(format!("无法连接 GitHub Releases: {e}{cdn_suffix}"));
             }
         }
     }
 
     let rel_json = rel_json_opt.ok_or_else(|| {
         if last_err.is_empty() {
-            "未找到可用的 GitHub Release".to_string()
+            format!("未找到可用的 GitHub Release{cdn_suffix}")
         } else {
-            last_err
+            format!("{last_err}{cdn_suffix}")
         }
     })?;
 
@@ -946,7 +1152,6 @@ async fn fetch_github_update_candidate(
         .cloned()
         .unwrap_or_default();
 
-    let dl_client = build_allowlisted_client("github", None)?;
     let mut meta_opt: Option<ReleaseMetaJson> = None;
     let mut sha_map: HashMap<String, String> = HashMap::new();
     let mut checksum_src: Option<String> = None;
@@ -1015,17 +1220,7 @@ async fn fetch_github_update_candidate(
         };
         let size_bytes = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
         let lower = name.to_ascii_lowercase();
-        let kind = if lower.ends_with(".msi") {
-            "msi"
-        } else if lower.ends_with(".exe") {
-            if lower.contains("setup") || lower.contains("nsis") || lower.contains("install") {
-                "installer_nsis"
-            } else {
-                "executable"
-            }
-        } else if lower.ends_with(".zip") && lower.contains("portable") {
-            "portable_zip"
-        } else {
+        let Some(kind) = classify_github_asset_kind(name) else {
             continue;
         };
         let prio = asset_priority_for_mode(install_mode, kind);
@@ -1115,6 +1310,8 @@ pub async fn check_desktop_update(
                             }
                             if !m.commit_sha.trim().is_empty() {
                                 latest_commit_full = Some(m.commit_sha.trim().to_ascii_lowercase());
+                            } else if !m.short_sha.trim().is_empty() {
+                                latest_commit_full = Some(m.short_sha.trim().to_ascii_lowercase());
                             }
                             if !m.tag_name.trim().is_empty() {
                                 latest_tag = Some(m.tag_name.trim().to_string());
@@ -1152,6 +1349,8 @@ pub async fn check_desktop_update(
                     }
                     if !m.commit_sha.trim().is_empty() {
                         latest_commit_full = Some(m.commit_sha.trim().to_ascii_lowercase());
+                    } else if !m.short_sha.trim().is_empty() {
+                        latest_commit_full = Some(m.short_sha.trim().to_ascii_lowercase());
                     }
                     if published_at.is_none() && !m.built_at.trim().is_empty() {
                         published_at = Some(m.built_at.trim().to_string());
@@ -2015,5 +2214,178 @@ mod tests {
         let parsed: UpdatePlan = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
         assert_eq!(parsed.exe_path, sentinel_path);
         assert_eq!(parsed.pid, 4242);
+    }
+
+    #[test]
+    fn builds_direct_candidate_from_release_meta_with_strict_validation() {
+        let sha_setup = "1".repeat(64);
+        let sha_portable = "2".repeat(64);
+        let sha_msi = "3".repeat(64);
+        let sample_meta: ReleaseMetaJson = serde_json::from_value(serde_json::json!({
+            "version": "0.1.0",
+            "commitSha": "500238d7b77963a06f60ed39a2708acc50af41c2",
+            "shortSha": "500238d",
+            "builtAt": "2026-12-29T09:39:51Z",
+            "tagName": "desktop-latest",
+            "assets": [
+                {
+                    "name": "MMD-Vault-Manager_0.1.0_x64-setup.exe",
+                    "kind": "installer_nsis",
+                    "sizeBytes": 21190791,
+                    "sha256": sha_setup
+                },
+                {
+                    "name": "MMD-Vault-Manager_0.1.0_x64_en-US.msi",
+                    "kind": "msi",
+                    "sizeBytes": 30126080,
+                    "sha256": sha_msi
+                },
+                {
+                    "name": "MMD-Vault-Manager_0.1.0_x64-portable.zip",
+                    "kind": "portable_zip",
+                    "sizeBytes": 16898081,
+                    "sha256": sha_portable
+                }
+            ]
+        }))
+        .expect("deserialize release meta");
+
+        // installed_nsis selects setup.exe with exact URL, sha256, checksum_source
+        let nsis_cand = build_candidate_from_release_meta(
+            "AiMiDi/MMD-Vault",
+            sample_meta.clone(),
+            "installed_nsis",
+        )
+        .expect("nsis candidate ok");
+        let nsis_asset = nsis_cand.selected_asset.expect("nsis asset");
+        assert_eq!(nsis_asset.name, "MMD-Vault-Manager_0.1.0_x64-setup.exe");
+        assert_eq!(nsis_asset.kind, "installer_nsis");
+        assert_eq!(nsis_asset.size_bytes, 21190791);
+        assert_eq!(
+            nsis_asset.download_url,
+            "https://github.com/AiMiDi/MMD-Vault/releases/download/desktop-latest/MMD-Vault-Manager_0.1.0_x64-setup.exe"
+        );
+        assert_eq!(nsis_asset.sha256.as_deref(), Some(sha_setup.as_str()));
+        assert_eq!(nsis_asset.source, "github");
+        assert_eq!(
+            nsis_cand.checksum_source.as_deref(),
+            Some("release-meta.json")
+        );
+        assert_eq!(
+            nsis_cand.published_at.as_deref(),
+            Some("2026-12-29T09:39:51Z")
+        );
+        assert_eq!(
+            nsis_cand.html_url,
+            "https://github.com/AiMiDi/MMD-Vault/releases/tag/desktop-latest"
+        );
+        assert_eq!(nsis_cand.tag_name.as_deref(), Some("desktop-latest"));
+
+        // portable selects portable.zip
+        let portable_cand = build_candidate_from_release_meta(
+            "AiMiDi/MMD-Vault",
+            sample_meta,
+            "portable",
+        )
+        .expect("portable candidate ok");
+        let portable_asset = portable_cand.selected_asset.expect("portable asset");
+        assert_eq!(
+            portable_asset.name,
+            "MMD-Vault-Manager_0.1.0_x64-portable.zip"
+        );
+        assert_eq!(portable_asset.kind, "portable_zip");
+        assert_eq!(portable_asset.size_bytes, 16898081);
+        assert_eq!(
+            portable_asset.download_url,
+            "https://github.com/AiMiDi/MMD-Vault/releases/download/desktop-latest/MMD-Vault-Manager_0.1.0_x64-portable.zip"
+        );
+        assert_eq!(portable_asset.sha256.as_deref(), Some(sha_portable.as_str()));
+
+        // unsafe asset name alone is rejected
+        let unsafe_asset_meta = ReleaseMetaJson {
+            version: "0.1.0".to_string(),
+            tag_name: "desktop-latest".to_string(),
+            assets: vec![ReleaseMetaAssetJson {
+                name: "../evil-setup.exe".to_string(),
+                size_bytes: 100,
+                sha256: sha_setup.clone(),
+            }],
+            ..Default::default()
+        };
+        assert!(build_candidate_from_release_meta(
+            "AiMiDi/MMD-Vault",
+            unsafe_asset_meta,
+            "installed_nsis"
+        )
+        .is_err());
+
+        // invalid SHA-256 is rejected (and skipped in favor of valid fallback in portable mode)
+        let bad_sha_only = ReleaseMetaJson {
+            version: "0.1.0".to_string(),
+            tag_name: "desktop-latest".to_string(),
+            assets: vec![ReleaseMetaAssetJson {
+                name: "MMD-Vault-Manager_0.1.0_x64-setup.exe".to_string(),
+                size_bytes: 100,
+                sha256: "not-a-valid-sha256".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(build_candidate_from_release_meta(
+            "AiMiDi/MMD-Vault",
+            bad_sha_only,
+            "installed_nsis"
+        )
+        .is_err());
+
+        let mixed_portable_meta = ReleaseMetaJson {
+            version: "0.1.0".to_string(),
+            tag_name: "v0.1.0".to_string(),
+            assets: vec![
+                ReleaseMetaAssetJson {
+                    name: "MMD-Vault-Manager_0.1.0_x64-portable.zip".to_string(),
+                    size_bytes: 100,
+                    sha256: "deadbeef".to_string(),
+                },
+                ReleaseMetaAssetJson {
+                    name: "MMD-Vault-Manager_0.1.0_x64-setup.exe".to_string(),
+                    size_bytes: 200,
+                    sha256: sha_setup.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        let fallback_cand = build_candidate_from_release_meta(
+            "AiMiDi/MMD-Vault",
+            mixed_portable_meta,
+            "portable",
+        )
+        .expect("falls back to valid setup.exe");
+        assert_eq!(
+            fallback_cand.selected_asset.unwrap().name,
+            "MMD-Vault-Manager_0.1.0_x64-setup.exe"
+        );
+
+        // unsafe tag names are rejected
+        for bad_tag in ["../evil", "v1/../../x", "tag?foo=bar", ".hidden"] {
+            let bad_tag_meta = ReleaseMetaJson {
+                version: "0.1.0".to_string(),
+                tag_name: bad_tag.to_string(),
+                assets: vec![ReleaseMetaAssetJson {
+                    name: "MMD-Vault-Manager_0.1.0_x64-setup.exe".to_string(),
+                    size_bytes: 200,
+                    sha256: sha_setup.clone(),
+                }],
+                ..Default::default()
+            };
+            assert!(
+                build_candidate_from_release_meta(
+                    "AiMiDi/MMD-Vault",
+                    bad_tag_meta,
+                    "installed_nsis"
+                )
+                .is_err(),
+                "expected rejection for tag '{bad_tag}'"
+            );
+        }
     }
 }

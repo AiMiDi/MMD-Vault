@@ -1475,3 +1475,18 @@ pub async fn apply_tool_bundle_align_v2(
         .await
         .map_err(|e| e.message)
 }
+
+#[tauri::command]
+pub fn get_local_api_base_url(state: State<'_, Arc<AppState>>) -> String {
+    format!("http://127.0.0.1:{}", state.inner().actual_http_port())
+}
+
+#[tauri::command]
+pub async fn cancel_transfer_task(
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+) -> Result<crate::v2_tools::CancelTransferTaskResponse, String> {
+    crate::v2_tools::cancel_transfer_task_by_id(state.inner(), &task_id)
+        .await
+        .map_err(|e| e.message)
+}

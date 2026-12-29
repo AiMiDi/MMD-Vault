@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Activity,
   ArrowDown,
@@ -80,11 +81,18 @@ export function TransferStatusBar({
   onStatusUpdate,
 }: TransferStatusBarProps) {
   const [open, setOpen] = useState(false);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; right: number; maxHeight: number }>({
+    top: 68,
+    right: 12,
+    maxHeight: 520,
+  });
   const [status, setStatus] = useState<LiveTransferStatus>(EMPTY_STATUS);
-  const [cancelingJobId, setCancelingJobId] = useState<string | null>(null);
+  const [cancelingTaskId, setCancelingTaskId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerBtnRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const onStatusUpdateRef = useRef(onStatusUpdate);
   onStatusUpdateRef.current = onStatusUpdate;
   const timerRef = useRef<number | null>(null);
@@ -155,26 +163,68 @@ export function TransferStatusBar({
     };
   }, [enabled, fetchStatus]);
 
+  const updatePopoverPosition = useCallback(() => {
+    const btn = triggerBtnRef.current;
+    if (!btn || typeof window === 'undefined') return;
+    const rect = btn.getBoundingClientRect();
+    const estimatedWidth = Math.min(370, Math.max(0, window.innerWidth - 24));
+    const maxRight = Math.max(12, window.innerWidth - estimatedWidth - 12);
+    const right = Math.min(Math.max(12, window.innerWidth - rect.right), maxRight);
+    const top = Math.max(12, Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 160)));
+    const maxHeight = Math.max(140, Math.min(window.innerHeight - 80, window.innerHeight - top - 12));
+    setPopoverPos((prev) =>
+      prev.top === top && prev.right === right && prev.maxHeight === maxHeight
+        ? prev
+        : { top, right, maxHeight },
+    );
+  }, []);
+
   useEffect(() => {
     if (!open) return;
+    updatePopoverPosition();
     const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        (containerRef.current && containerRef.current.contains(target)) ||
+        (popoverRef.current && popoverRef.current.contains(target))
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
         setOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [open]);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', updatePopoverPosition);
+    window.addEventListener('scroll', updatePopoverPosition, true);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', updatePopoverPosition);
+      window.removeEventListener('scroll', updatePopoverPosition, true);
+    };
+  }, [open, updatePopoverPosition]);
 
   const handleCancel = async (task: TransferTaskItem) => {
-    if (!onCancelJob || !task.jobId || cancelingJobId) return;
-    setCancelingJobId(task.jobId);
+    if (!task.cancellable || cancelingTaskId) return;
+    const cancelKey = task.jobId ?? task.id;
+    setCancelingTaskId(cancelKey);
     try {
-      await onCancelJob(task.jobId);
+      if (task.jobId && onCancelJob) {
+        await onCancelJob(task.jobId);
+      } else {
+        await collabApi.cancelTransferTask(task.id);
+      }
       await fetchStatus(false);
+    } catch {
+      // Keep UI responsive; avoid unhandled rejection on transient cancel failures
     } finally {
       if (mountedRef.current) {
-        setCancelingJobId(null);
+        setCancelingTaskId(null);
       }
     }
   };
@@ -192,12 +242,16 @@ export function TransferStatusBar({
   return (
     <div ref={containerRef} className="relative shrink-0" data-testid="transfer-status-bar">
       <button
+        ref={triggerBtnRef}
         type="button"
         data-testid="transfer-status-pill"
         onClick={() => {
           const nextOpen = !open;
+          if (nextOpen) {
+            updatePopoverPosition();
+            void fetchStatus(false);
+          }
           setOpen(nextOpen);
-          if (nextOpen) void fetchStatus(false);
         }}
         title="查看实时上传/下载速度与后台任务进度"
         className={`relative overflow-hidden h-8 px-2.5 rounded-lg border text-[11px] font-mono-num flex items-center gap-2 transition cursor-pointer whitespace-nowrap ${
@@ -247,13 +301,21 @@ export function TransferStatusBar({
         )}
       </button>
 
-      {open && (
-        <div
-          data-testid="transfer-popover"
-          className="absolute right-0 top-10 w-[370px] max-w-[calc(100vw-24px)] rounded-xl bg-[#131720] border border-[#2B3548] shadow-[0_18px_48px_rgba(0,0,0,0.62)] z-50 overflow-hidden"
-        >
-          {/* Header */}
-          <div className="px-3.5 py-2.5 border-b border-[#222A3A] bg-[#161B26] flex items-center justify-between gap-2">
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            data-testid="transfer-popover"
+            style={{
+              top: popoverPos.top,
+              right: popoverPos.right,
+              maxHeight: popoverPos.maxHeight,
+            }}
+            className="fixed w-[370px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-80px)] flex flex-col rounded-xl bg-[#131720] border border-[#2B3548] shadow-[0_18px_48px_rgba(0,0,0,0.62)] z-[9999] overflow-hidden"
+          >
+            {/* Header */}
+            <div className="shrink-0 px-3.5 py-2.5 border-b border-[#222A3A] bg-[#161B26] flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#EFF3FA]">
               <Activity className="w-4 h-4 text-[#6EA8FF]" />
               <span>实时传输与任务进度</span>
@@ -279,7 +341,7 @@ export function TransferStatusBar({
           </div>
 
           {/* Aggregate Speeds */}
-          <div className="px-3.5 py-2.5 border-b border-[#202736] grid grid-cols-2 gap-2.5 bg-[#0F131B]">
+          <div className="shrink-0 px-3.5 py-2.5 border-b border-[#202736] grid grid-cols-2 gap-2.5 bg-[#0F131B]">
             <div className="rounded-lg bg-[#141A25] border border-[#222B3C] px-2.5 py-2 space-y-0.5">
               <div className="text-[10.5px] text-[#8390A8] flex items-center gap-1">
                 <ArrowUp className="w-3 h-3 text-emerald-400" />
@@ -307,7 +369,7 @@ export function TransferStatusBar({
           </div>
 
           {/* Task List */}
-          <div className="max-h-[340px] overflow-y-auto p-3 space-y-2">
+          <div className="flex-1 min-h-0 max-h-[340px] overflow-y-auto p-3 space-y-2">
             {status.tasks.length === 0 ? (
               <div
                 data-testid="transfer-empty-state"
@@ -365,15 +427,15 @@ export function TransferStatusBar({
                             {pct}%
                           </span>
                         ) : null}
-                        {isRunning && task.cancellable && task.jobId && onCancelJob && (
+                        {isRunning && task.cancellable && (
                           <button
                             type="button"
                             data-testid={`transfer-cancel-${task.id}`}
-                            disabled={cancelingJobId === task.jobId}
+                            disabled={cancelingTaskId === (task.jobId ?? task.id)}
                             onClick={() => void handleCancel(task)}
-                            className="h-5 px-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[10px] text-rose-200 cursor-pointer"
+                            className="h-5 px-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 border border-rose-400/35 text-[10px] text-rose-200 cursor-pointer"
                           >
-                            取消
+                            {cancelingTaskId === (task.jobId ?? task.id) ? '取消中' : '取消'}
                           </button>
                         )}
                       </div>
@@ -416,8 +478,9 @@ export function TransferStatusBar({
               })
             )}
           </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

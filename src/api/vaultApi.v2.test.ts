@@ -6,9 +6,12 @@ import {
   fetchBlobArrayBuffer,
   getActiveDataSource,
   getApiBaseUrl,
+  getLocalDesktopApiBaseUrl,
   HeadMovedError,
+  initDesktopLocalApiBaseUrl,
   isTauriRuntime,
   isUsingRemoteNasSource,
+  resetDesktopLocalApiBaseUrlForTests,
   setActiveDataSource,
   setRemoteSourceConfig,
   setStoredWebApiToken,
@@ -37,6 +40,7 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     setStoredWebApiToken('');
     setActiveDataSource('local');
     setRemoteSourceConfig('', '');
+    resetDesktopLocalApiBaseUrlForTests();
     delete window.__TAURI_INTERNALS__;
   });
 
@@ -973,5 +977,64 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     const syncRes = await vaultApi.executeBranchSync('comp-r1', { overrideRecipe: recipe });
     expect(JSON.parse(String(fetchMock.mock.calls[6][1]?.body)).overrideRecipe).toEqual(recipe);
     expect(syncRes.exactRestoreVerified).toBe(true);
+  });
+
+  it('adopts validated dynamic loopback port from Tauri IPC and routes remote-proxy calls through it', async () => {
+    const invokeMock = vi.fn(async (cmd: string) => {
+      if (cmd === 'get_local_api_base_url') return 'http://127.0.0.1:54321/';
+      return {};
+    });
+    window.__TAURI_INTERNALS__ = {
+      invoke: invokeMock as unknown as NonNullable<Window['__TAURI_INTERNALS__']>['invoke'],
+    };
+
+    const first = await initDesktopLocalApiBaseUrl();
+    const second = await initDesktopLocalApiBaseUrl();
+    expect(first).toBe('http://127.0.0.1:54321');
+    expect(second).toBe('http://127.0.0.1:54321');
+    expect(getLocalDesktopApiBaseUrl()).toBe('http://127.0.0.1:54321');
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    setRemoteSourceConfig('https://nas.example.com', 'tok-123');
+    setActiveDataSource('nas');
+    expect(getApiBaseUrl()).toBe('http://127.0.0.1:54321/api/v2/remote-proxy');
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ characters: [], stats: { totalCharacters: 0 } }),
+    );
+    await vaultApi.getLibrary();
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'http://127.0.0.1:54321/api/v2/remote-proxy/api/library',
+    );
+  });
+
+  it.each([
+    'http://evil.example.com:54321',
+    'https://127.0.0.1:54321',
+    'http://127.0.0.1:0',
+    'http://127.0.0.1:70000',
+    'not-a-url',
+  ])('rejects invalid dynamic local API base URL %s and falls back to 17420', async (badUrl) => {
+    window.__TAURI_INTERNALS__ = {
+      invoke: vi.fn(async () => badUrl) as unknown as NonNullable<
+        Window['__TAURI_INTERNALS__']
+      >['invoke'],
+    };
+
+    const resolved = await initDesktopLocalApiBaseUrl();
+    expect(resolved).toBe('http://127.0.0.1:17420');
+    expect(getLocalDesktopApiBaseUrl()).toBe('http://127.0.0.1:17420');
+  });
+
+  it('falls back to 17420 when get_local_api_base_url IPC rejects', async () => {
+    window.__TAURI_INTERNALS__ = {
+      invoke: vi.fn(async () => {
+        throw new Error('command not found');
+      }),
+    };
+
+    const resolved = await initDesktopLocalApiBaseUrl();
+    expect(resolved).toBe('http://127.0.0.1:17420');
+    expect(getLocalDesktopApiBaseUrl()).toBe('http://127.0.0.1:17420');
   });
 });

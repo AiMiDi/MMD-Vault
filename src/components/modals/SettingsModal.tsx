@@ -442,7 +442,7 @@ export function SettingsModal({
                       本机 HTTP 服务暂未连通，仍可通过桌面端 IPC 直接修改并保存本机配置
                     </div>
                     <div className="text-[11.5px] text-amber-100/85">
-                      点击「保存设置」将直接写入本机桌面端 SQLite 配置，无需等待 17420 端口启动。
+                      点击「保存设置」将直接写入本机桌面端 SQLite 配置，无需等待本机 HTTP 端口启动。
                     </div>
                   </>
                 ) : offlineMode ? (
@@ -604,6 +604,7 @@ export function SettingsModal({
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 value={form.workspaceRoot}
                 readOnly={isDesktopNasMode}
                 disabled={!isDesktopNasMode && !localPathsEditable}
@@ -623,6 +624,7 @@ export function SettingsModal({
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 value={form.vaultRoot}
                 readOnly={isDesktopNasMode}
                 disabled={!isDesktopNasMode && !localPathsEditable}
@@ -783,6 +785,7 @@ export function SettingsModal({
                   </label>
                   <input
                     type="text"
+                    autoComplete="off"
                     value={form.remoteVaultUrl ?? ''}
                     disabled={!allowRemoteSaveWhenNasMode && (offlineMode || !settingsLoaded || loadingSettings)}
                     onChange={(e) => {
@@ -802,6 +805,7 @@ export function SettingsModal({
                   <div className="relative">
                     <input
                       type={showToken ? 'text' : 'password'}
+                      autoComplete="new-password"
                       value={form.remoteApiToken ?? ''}
                       disabled={!allowRemoteSaveWhenNasMode && (offlineMode || !settingsLoaded || loadingSettings)}
                       onChange={(e) => {
@@ -851,6 +855,7 @@ export function SettingsModal({
                         </span>
                         <input
                           type="text"
+                          autoComplete="off"
                           value={cfClientId}
                           onChange={(e) => {
                             userEditedRef.current = true;
@@ -871,6 +876,7 @@ export function SettingsModal({
                         </span>
                         <input
                           type="password"
+                          autoComplete="new-password"
                           value={cfClientSecret}
                           onChange={(e) => {
                             userEditedRef.current = true;

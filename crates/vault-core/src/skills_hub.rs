@@ -11,6 +11,10 @@ use uuid::Uuid;
 pub const SKILL_FILE_BYTE_LIMIT: u64 = 24_000;
 pub const SKILL_AGGREGATE_TOKEN_LIMIT: u64 = 20_000;
 pub const SKILL_BUDGET_WARN_RATIO: f64 = 0.80;
+const MAX_RATING_TEXT_CHARS: usize = 4_000;
+const MAX_RATER_NAME_CHARS: usize = 128;
+const VALID_RATING_OUTCOMES: &[&str] = &["success", "partial", "failed", "outdated"];
+const VALID_RATER_KINDS: &[&str] = &["ai", "human"];
 
 // -----------------------------------------------------------------------------
 // Enums & Core Models (camelCase JSON, snake_case enums per frozen spec #191)
@@ -139,6 +143,16 @@ pub struct SkillSummary {
     pub match_type: Option<SkillMatchType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    #[serde(default)]
+    pub avg_score: f64,
+    #[serde(default)]
+    pub rating_count: u64,
+    #[serde(default)]
+    pub latest_revision_avg_score: f64,
+    #[serde(default)]
+    pub latest_revision_rating_count: u64,
+    #[serde(default)]
+    pub needs_iteration: bool,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +193,106 @@ pub struct SkillDetail {
     pub skill_md: String,
     pub files: Vec<SkillRevisionFileRecord>,
     pub revisions: Vec<SkillRevisionRecord>,
+    #[serde(default)]
+    pub recent_ratings: Vec<SkillRatingRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRatingRecord {
+    pub id: String,
+    pub skill_slug: String,
+    pub revision_no: u64,
+    pub score: u8,
+    pub outcome: String,
+    pub rater_kind: String,
+    pub rater_name: String,
+    pub feedback: String,
+    pub suggested_changes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSkillRatingInput {
+    pub slug: String,
+    #[serde(default)]
+    pub revision_no: Option<u64>,
+    pub score: u8,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub rater_kind: Option<String>,
+    #[serde(default)]
+    pub rater_name: Option<String>,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub suggested_changes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpdateItem {
+    pub slug: String,
+    pub name: String,
+    pub scope: String,
+    pub revision_no: u64,
+    pub previous_revision_no: Option<u64>,
+    pub changelog: String,
+    pub changed_files_summary: String,
+    pub added_files: Vec<String>,
+    pub modified_files: Vec<String>,
+    pub removed_files: Vec<String>,
+    pub source_node: String,
+    pub updated_at: String,
+    pub avg_score: f64,
+    pub rating_count: u64,
+    pub needs_iteration: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LowScoreSkillItem {
+    pub slug: String,
+    pub name: String,
+    pub scope: String,
+    pub revision_no: u64,
+    pub avg_score: f64,
+    pub rating_count: u64,
+    pub latest_outcome: String,
+    pub latest_feedback: String,
+    pub suggested_changes: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpdatesSummary {
+    pub updates: Vec<SkillUpdateItem>,
+    pub low_score_skills: Vec<LowScoreSkillItem>,
+    pub total_skills: u64,
+    pub rated_skills: u64,
+    pub needs_iteration_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ChangedFilesDiff {
+    #[serde(default)]
+    added: Vec<String>,
+    #[serde(default)]
+    modified: Vec<String>,
+    #[serde(default)]
+    removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SkillRatingAggregate {
+    avg_score: f64,
+    rating_count: u64,
+    latest_revision_avg_score: f64,
+    latest_revision_rating_count: u64,
+    needs_iteration: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +394,10 @@ pub struct SkillBudgetItem {
     pub title: String,
     pub bytes: u64,
     pub estimated_tokens: u64,
+    #[serde(default)]
+    pub on_demand_bytes: u64,
+    #[serde(default)]
+    pub on_demand_tokens: u64,
     pub over_file_limit: bool,
 }
 
@@ -292,6 +410,10 @@ pub struct SkillBudgetSummary {
     pub warn_ratio: f64,
     pub total_bytes: u64,
     pub total_estimated_tokens: u64,
+    #[serde(default)]
+    pub on_demand_total_bytes: u64,
+    #[serde(default)]
+    pub on_demand_total_tokens: u64,
     pub warn: bool,
     pub over_budget: bool,
     pub items: Vec<SkillBudgetItem>,
@@ -1079,6 +1201,147 @@ fn tokenize_search_query(query: &str) -> Vec<String> {
     tokens
 }
 
+fn round_2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn apply_rating_aggregate(summary: &mut SkillSummary, agg: SkillRatingAggregate) {
+    summary.avg_score = agg.avg_score;
+    summary.rating_count = agg.rating_count;
+    summary.latest_revision_avg_score = agg.latest_revision_avg_score;
+    summary.latest_revision_rating_count = agg.latest_revision_rating_count;
+    summary.needs_iteration = agg.needs_iteration;
+}
+
+fn compute_changed_files_diff(
+    parent_files: Option<&[(String, String)]>,
+    current_files: &[(String, String)],
+) -> ChangedFilesDiff {
+    let Some(parent) = parent_files else {
+        let mut added: Vec<String> = current_files.iter().map(|(p, _)| p.clone()).collect();
+        added.sort();
+        return ChangedFilesDiff {
+            added,
+            modified: Vec::new(),
+            removed: Vec::new(),
+        };
+    };
+
+    let parent_map: HashMap<&str, &str> =
+        parent.iter().map(|(p, h)| (p.as_str(), h.as_str())).collect();
+    let cur_map: HashMap<&str, &str> = current_files
+        .iter()
+        .map(|(p, h)| (p.as_str(), h.as_str()))
+        .collect();
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+
+    for (path, cur_hash) in &cur_map {
+        match parent_map.get(path) {
+            None => added.push((*path).to_string()),
+            Some(parent_hash) => {
+                if !cur_hash.eq_ignore_ascii_case(parent_hash) {
+                    modified.push((*path).to_string());
+                }
+            }
+        }
+    }
+    for path in parent_map.keys() {
+        if !cur_map.contains_key(path) {
+            removed.push((*path).to_string());
+        }
+    }
+    added.sort();
+    modified.sort();
+    removed.sort();
+    ChangedFilesDiff {
+        added,
+        modified,
+        removed,
+    }
+}
+
+fn format_changed_files_summary(
+    is_initial: bool,
+    total_files: u64,
+    diff: &ChangedFilesDiff,
+) -> String {
+    if is_initial {
+        return format!("首次入库 ({total_files} 文件)");
+    }
+    let a = diff.added.len();
+    let m = diff.modified.len();
+    let r = diff.removed.len();
+    let total_changed = a + m + r;
+    let counts = format!("(+{a} ~{m} -{r})");
+    if total_changed == 0 {
+        return format!("无文件变更 {counts}");
+    }
+    let verb = if a > 0 {
+        "新增"
+    } else if m > 0 {
+        "修改"
+    } else {
+        "删除"
+    };
+    if total_changed > 3 {
+        let first = diff
+            .added
+            .first()
+            .or_else(|| diff.modified.first())
+            .or_else(|| diff.removed.first())
+            .map(String::as_str)
+            .unwrap_or("");
+        return format!("{verb} {first} 等 {counts}");
+    }
+    let non_empty_buckets = (a > 0) as u8 + (m > 0) as u8 + (r > 0) as u8;
+    if non_empty_buckets == 1 {
+        let list = if a > 0 {
+            &diff.added
+        } else if m > 0 {
+            &diff.modified
+        } else {
+            &diff.removed
+        };
+        format!("{verb} {} {counts}", list.join(", "))
+    } else {
+        let mut parts = Vec::new();
+        if !diff.added.is_empty() {
+            parts.push(format!("新增 {}", diff.added.join(", ")));
+        }
+        if !diff.modified.is_empty() {
+            parts.push(format!("修改 {}", diff.modified.join(", ")));
+        }
+        if !diff.removed.is_empty() {
+            parts.push(format!("删除 {}", diff.removed.join(", ")));
+        }
+        format!("{} {counts}", parts.join(", "))
+    }
+}
+
+fn load_revision_file_hashes(
+    conn: &rusqlite::Connection,
+    revision_id: &str,
+) -> VaultResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT rel_path, blake3_hash FROM skill_revision_files WHERE revision_id = ?1 ORDER BY rel_path ASC",
+    )?;
+    let rows = stmt.query_map(params![revision_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
+}
+
 fn norm_scope(scope: Option<&str>) -> String {
     let s = scope.map(str::trim).unwrap_or("");
     if s.is_empty() {
@@ -1257,22 +1520,6 @@ pub fn upsert_skill_revision(
     let file_count = prepared.len() as u64;
     let total_bytes: u64 = prepared.iter().map(|f| f.raw_size).sum();
 
-    // Short-circuit unchanged active skill (no duplicate revision created)
-    if let Some(ref s) = existing {
-        if s.deleted_at.is_none() && s.content_hash == content_hash && s.scope == scope {
-            return Ok(SkillPushResult {
-                slug,
-                status: SkillPushStatus::Unchanged,
-                revision_id: s.current_revision_id.clone(),
-                revision_no: s.current_revision_no,
-                content_hash,
-                file_count: s.file_count,
-                total_bytes: s.total_bytes,
-                missing_blobs: Vec::new(),
-            });
-        }
-    }
-
     let parsed = skill_md_raw
         .as_deref()
         .map(parse_skill_frontmatter)
@@ -1289,6 +1536,28 @@ pub fn upsert_skill_revision(
         .filter(|s| !s.is_empty())
         .or(parsed.description)
         .unwrap_or_default();
+
+    // Short-circuit unchanged active skill (no duplicate revision created)
+    if let Some(ref s) = existing {
+        if s.deleted_at.is_none()
+            && s.content_hash == content_hash
+            && s.scope == scope
+            && s.name == name
+            && s.description == description
+        {
+            return Ok(SkillPushResult {
+                slug,
+                status: SkillPushStatus::Unchanged,
+                revision_id: s.current_revision_id.clone(),
+                revision_no: s.current_revision_no,
+                content_hash,
+                file_count: s.file_count,
+                total_bytes: s.total_bytes,
+                missing_blobs: Vec::new(),
+            });
+        }
+    }
+
     let tags = parsed.tags;
     let tags_json = serde_json::to_string(&tags)?;
     let tags_text = tags.join(" ");
@@ -1304,9 +1573,22 @@ pub fn upsert_skill_revision(
         .map(|s| s.created_at.clone())
         .unwrap_or_else(|| now.clone());
 
+    let current_file_hashes: Vec<(String, String)> = prepared
+        .iter()
+        .map(|f| (f.rel_path.clone(), f.blake3_hash.clone()))
+        .collect();
+
     let conn = db.connection();
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let tx_res: VaultResult<()> = (|| {
+        let parent_file_hashes = match parent_rev_id.as_deref() {
+            Some(pid) => Some(load_revision_file_hashes(conn, pid)?),
+            None => None,
+        };
+        let changed_files_diff =
+            compute_changed_files_diff(parent_file_hashes.as_deref(), &current_file_hashes);
+        let changed_files_json = serde_json::to_string(&changed_files_diff)?;
+
         conn.execute(
             "INSERT INTO skills (
                 slug, name, description, scope, current_revision_id, current_revision_no,
@@ -1352,8 +1634,8 @@ pub fn upsert_skill_revision(
         conn.execute(
             "INSERT INTO skill_revisions (
                 id, skill_slug, revision_no, parent_revision_id, content_hash,
-                changelog, source_node, file_count, total_bytes, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                changelog, source_node, file_count, total_bytes, changed_files_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rev_id,
                 slug,
@@ -1364,6 +1646,7 @@ pub fn upsert_skill_revision(
                 source_node,
                 file_count as i64,
                 total_bytes as i64,
+                changed_files_json,
                 now,
             ],
         )?;
@@ -1445,6 +1728,7 @@ pub fn get_skill_detail(
         None => Vec::new(),
     };
     let revisions = db.list_skill_revisions(slug)?;
+    let recent_ratings = db.list_skill_ratings(slug, None, 20)?;
     let skill_md = files
         .iter()
         .find(|f| f.rel_path.eq_ignore_ascii_case("SKILL.md"))
@@ -1460,6 +1744,7 @@ pub fn get_skill_detail(
         skill_md,
         files,
         revisions,
+        recent_ratings,
     })
 }
 
@@ -1482,6 +1767,89 @@ fn insert_skill_audit_row(
 }
 
 impl VaultDb {
+    fn load_skill_rating_aggregates(
+        &self,
+        slug_filter: Option<&str>,
+    ) -> VaultResult<HashMap<String, SkillRatingAggregate>> {
+        let mut out = HashMap::new();
+        let mapper = |row: &rusqlite::Row<'_>| {
+            let slug: String = row.get(0)?;
+            let total_count = row.get::<_, i64>(1)?.max(0) as u64;
+            let total_avg: Option<f64> = row.get(2)?;
+            let latest_count = row.get::<_, i64>(3)?.max(0) as u64;
+            let latest_avg: Option<f64> = row.get(4)?;
+            let latest_flagged = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
+
+            let avg_score = if total_count > 0 {
+                round_2(total_avg.unwrap_or(0.0))
+            } else {
+                0.0
+            };
+            let latest_revision_avg_score = if latest_count > 0 {
+                round_2(latest_avg.unwrap_or(0.0))
+            } else {
+                0.0
+            };
+            let needs_iteration =
+                (latest_count > 0 && latest_revision_avg_score < 3.5) || latest_flagged != 0;
+
+            Ok((
+                slug,
+                SkillRatingAggregate {
+                    avg_score,
+                    rating_count: total_count,
+                    latest_revision_avg_score,
+                    latest_revision_rating_count: latest_count,
+                    needs_iteration,
+                },
+            ))
+        };
+
+        if let Some(slug) = slug_filter {
+            let mut stmt = self.connection().prepare(
+                "SELECT
+                     r.skill_slug,
+                     COUNT(*),
+                     AVG(r.score),
+                     SUM(CASE WHEN r.revision_no = s.current_revision_no THEN 1 ELSE 0 END),
+                     AVG(CASE WHEN r.revision_no = s.current_revision_no THEN r.score ELSE NULL END),
+                     MAX(CASE WHEN r.revision_no = s.current_revision_no
+                               AND (r.score <= 2 OR r.outcome IN ('failed', 'outdated'))
+                          THEN 1 ELSE 0 END)
+                 FROM skill_ratings r
+                 JOIN skills s ON s.slug = r.skill_slug
+                 WHERE r.skill_slug = ?1
+                 GROUP BY r.skill_slug",
+            )?;
+            let rows = stmt.query_map(params![slug], mapper)?;
+            for row in rows {
+                let (k, v) = row?;
+                out.insert(k, v);
+            }
+        } else {
+            let mut stmt = self.connection().prepare(
+                "SELECT
+                     r.skill_slug,
+                     COUNT(*),
+                     AVG(r.score),
+                     SUM(CASE WHEN r.revision_no = s.current_revision_no THEN 1 ELSE 0 END),
+                     AVG(CASE WHEN r.revision_no = s.current_revision_no THEN r.score ELSE NULL END),
+                     MAX(CASE WHEN r.revision_no = s.current_revision_no
+                               AND (r.score <= 2 OR r.outcome IN ('failed', 'outdated'))
+                          THEN 1 ELSE 0 END)
+                 FROM skill_ratings r
+                 JOIN skills s ON s.slug = r.skill_slug
+                 GROUP BY r.skill_slug",
+            )?;
+            let rows = stmt.query_map([], mapper)?;
+            for row in rows {
+                let (k, v) = row?;
+                out.insert(k, v);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_skill_summary(
         &self,
         slug: &str,
@@ -1498,10 +1866,20 @@ impl VaultDb {
                     source_node, created_at, updated_at, deleted_at
              FROM skills WHERE slug = ?1 AND deleted_at IS NULL"
         };
-        self.connection()
+        let Some(mut summary) = self
+            .connection()
             .query_row(sql, params![slug], map_skill_summary)
-            .optional()
-            .map_err(Into::into)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if let Some(agg) = self
+            .load_skill_rating_aggregates(Some(&summary.slug))?
+            .remove(&summary.slug)
+        {
+            apply_rating_aggregate(&mut summary, agg);
+        }
+        Ok(Some(summary))
     }
 
     pub fn list_skills(
@@ -1531,13 +1909,23 @@ impl VaultDb {
         sql.push_str(" ORDER BY updated_at DESC, slug ASC");
 
         let mut stmt = self.connection().prepare(&sql)?;
-        let rows: Vec<SkillSummary> = if let Some(sc) = scope_clean {
+        let mut rows: Vec<SkillSummary> = if let Some(sc) = scope_clean {
             stmt.query_map(params![sc], map_skill_summary)?
                 .collect::<Result<_, _>>()?
         } else {
             stmt.query_map([], map_skill_summary)?
                 .collect::<Result<_, _>>()?
         };
+        drop(stmt);
+
+        if !rows.is_empty() {
+            let aggs = self.load_skill_rating_aggregates(None)?;
+            for s in &mut rows {
+                if let Some(agg) = aggs.get(&s.slug) {
+                    apply_rating_aggregate(s, *agg);
+                }
+            }
+        }
         Ok(rows)
     }
 
@@ -1680,6 +2068,11 @@ impl VaultDb {
         }
 
         // 3. Merge scores with +1000.0 exact scope boost
+        let aggs = if !by_slug.is_empty() {
+            self.load_skill_rating_aggregates(None)?
+        } else {
+            HashMap::new()
+        };
         let mut results: Vec<SkillSummary> = Vec::with_capacity(by_slug.len());
         for (slug, mut summary) in by_slug {
             let fts_s = fts_scores.get(&slug).copied();
@@ -1697,6 +2090,9 @@ impl VaultDb {
             }
             summary.match_type = Some(match_type);
             summary.score = Some(total_score);
+            if let Some(agg) = aggs.get(&slug) {
+                apply_rating_aggregate(&mut summary, *agg);
+            }
             results.push(summary);
         }
 
@@ -1852,6 +2248,424 @@ impl VaultDb {
             set.insert(r?);
         }
         Ok(set)
+    }
+
+    // -------------------------------------------------------------------------
+    // Skill Quality Ratings & Compact Recently-Updated Skills Feed
+    // -------------------------------------------------------------------------
+
+    pub fn create_skill_rating(
+        &self,
+        input: CreateSkillRatingInput,
+    ) -> VaultResult<SkillRatingRecord> {
+        let slug = input.slug.trim().to_string();
+        let skill = self
+            .get_skill_summary(&slug, false)?
+            .ok_or_else(|| VaultError::NotFound(format!("Skill not found: {slug}")))?;
+
+        if !(1..=5).contains(&input.score) {
+            return Err(VaultError::InvalidArgument(format!(
+                "Invalid rating score {}: must be between 1 and 5",
+                input.score
+            )));
+        }
+
+        let outcome = input
+            .outcome
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "success".to_string());
+        if !VALID_RATING_OUTCOMES.contains(&outcome.as_str()) {
+            return Err(VaultError::InvalidArgument(format!(
+                "Invalid rating outcome '{outcome}': must be one of success, partial, failed, outdated"
+            )));
+        }
+
+        let rater_kind = input
+            .rater_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "ai".to_string());
+        if !VALID_RATER_KINDS.contains(&rater_kind.as_str()) {
+            return Err(VaultError::InvalidArgument(format!(
+                "Invalid raterKind '{rater_kind}': must be 'ai' or 'human'"
+            )));
+        }
+
+        let revision_no = input.revision_no.unwrap_or(skill.current_revision_no);
+        if revision_no == 0 {
+            return Err(VaultError::InvalidArgument(
+                "Invalid revisionNo 0: must be >= 1".to_string(),
+            ));
+        }
+        if revision_no > skill.current_revision_no {
+            return Err(VaultError::InvalidArgument(format!(
+                "Invalid revisionNo {revision_no}: exceeds current revision r{}",
+                skill.current_revision_no
+            )));
+        }
+
+        let rater_name = truncate_chars(
+            input.rater_name.as_deref().map(str::trim).unwrap_or(""),
+            MAX_RATER_NAME_CHARS,
+        );
+        let feedback_redacted = redact_secrets(
+            input.feedback.as_deref().map(str::trim).unwrap_or(""),
+        );
+        let feedback = truncate_chars(&feedback_redacted, MAX_RATING_TEXT_CHARS);
+        let suggested_redacted = redact_secrets(
+            input
+                .suggested_changes
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(""),
+        );
+        let suggested_changes = truncate_chars(&suggested_redacted, MAX_RATING_TEXT_CHARS);
+
+        let id = Uuid::new_v4().to_string();
+        let created_at = Utc::now().to_rfc3339();
+
+        let conn = self.connection();
+        conn.execute(
+            "INSERT INTO skill_ratings (
+                id, skill_slug, revision_no, score, outcome, rater_kind,
+                rater_name, feedback, suggested_changes, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                slug,
+                revision_no as i64,
+                input.score as i64,
+                outcome,
+                rater_kind,
+                rater_name,
+                feedback,
+                suggested_changes,
+                created_at,
+            ],
+        )?;
+        let detail = serde_json::json!({
+            "ratingId": id,
+            "revisionNo": revision_no,
+            "score": input.score,
+            "outcome": outcome,
+            "raterKind": rater_kind,
+        });
+        insert_skill_audit_row(
+            conn,
+            &skill.scope,
+            "skill_rated",
+            &slug,
+            &rater_name,
+            &detail,
+            &created_at,
+        )?;
+
+        Ok(SkillRatingRecord {
+            id,
+            skill_slug: slug,
+            revision_no,
+            score: input.score,
+            outcome,
+            rater_kind,
+            rater_name,
+            feedback,
+            suggested_changes,
+            created_at,
+        })
+    }
+
+    pub fn list_skill_ratings(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        limit: usize,
+    ) -> VaultResult<Vec<SkillRatingRecord>> {
+        let slug_clean = slug.trim();
+        let max_rows = limit.clamp(1, 200) as i64;
+        if let Some(rev) = revision_no {
+            let mut stmt = self.connection().prepare(
+                "SELECT id, skill_slug, revision_no, score, outcome, rater_kind,
+                        rater_name, feedback, suggested_changes, created_at
+                 FROM skill_ratings
+                 WHERE skill_slug = ?1 AND revision_no = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![slug_clean, rev as i64, max_rows], map_skill_rating)?;
+            rows.collect::<Result<_, _>>().map_err(Into::into)
+        } else {
+            let mut stmt = self.connection().prepare(
+                "SELECT id, skill_slug, revision_no, score, outcome, rater_kind,
+                        rater_name, feedback, suggested_changes, created_at
+                 FROM skill_ratings
+                 WHERE skill_slug = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![slug_clean, max_rows], map_skill_rating)?;
+            rows.collect::<Result<_, _>>().map_err(Into::into)
+        }
+    }
+
+    pub fn list_skill_updates(
+        &self,
+        scope_filter: Option<&str>,
+        limit: usize,
+    ) -> VaultResult<SkillUpdatesSummary> {
+        let all_skills = self.list_skills(None, scope_filter, false)?;
+        let total_skills = all_skills.len() as u64;
+        let rated_skills = all_skills.iter().filter(|s| s.rating_count > 0).count() as u64;
+        let needs_iteration_count = all_skills.iter().filter(|s| s.needs_iteration).count() as u64;
+
+        let max_updates = limit.clamp(1, 200);
+        let selected_skills: Vec<&SkillSummary> = all_skills.iter().take(max_updates).collect();
+
+        // Batch-load current revision metadata + parent revision number for selected skills
+        struct RevMeta {
+            parent_revision_id: Option<String>,
+            previous_revision_no: Option<u64>,
+            changelog: String,
+            source_node: String,
+            changed_files_json: String,
+        }
+
+        let rev_ids: Vec<String> = selected_skills
+            .iter()
+            .filter_map(|s| s.current_revision_id.clone())
+            .collect();
+        let mut rev_meta_by_id: HashMap<String, RevMeta> = HashMap::new();
+        if !rev_ids.is_empty() {
+            let placeholders = (1..=rev_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT r.id, r.parent_revision_id, p.revision_no, r.changelog, r.source_node, r.changed_files_json
+                 FROM skill_revisions r
+                 LEFT JOIN skill_revisions p ON p.id = r.parent_revision_id
+                 WHERE r.id IN ({placeholders})"
+            );
+            let mut stmt = self.connection().prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> =
+                rev_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let id: String = row.get(0)?;
+                let parent_revision_id: Option<String> = row.get(1)?;
+                let previous_revision_no: Option<i64> = row.get(2)?;
+                let changelog: String = row.get(3)?;
+                let source_node: String = row.get(4)?;
+                let changed_files_json: String = row.get(5)?;
+                Ok((
+                    id,
+                    RevMeta {
+                        parent_revision_id,
+                        previous_revision_no: previous_revision_no.map(|n| n.max(0) as u64),
+                        changelog,
+                        source_node,
+                        changed_files_json,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (id, meta) = row?;
+                rev_meta_by_id.insert(id, meta);
+            }
+        }
+
+        // Batch-load file hashes only for legacy revisions missing valid changed_files_json
+        let mut legacy_rev_ids: HashSet<String> = HashSet::new();
+        for rev_id in &rev_ids {
+            if let Some(meta) = rev_meta_by_id.get(rev_id) {
+                let has_valid_json = !meta.changed_files_json.trim().is_empty()
+                    && serde_json::from_str::<ChangedFilesDiff>(&meta.changed_files_json).is_ok();
+                if !has_valid_json {
+                    legacy_rev_ids.insert(rev_id.clone());
+                    if let Some(ref pid) = meta.parent_revision_id {
+                        legacy_rev_ids.insert(pid.clone());
+                    }
+                }
+            }
+        }
+
+        let mut legacy_files_by_rev: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        if !legacy_rev_ids.is_empty() {
+            let ids_vec: Vec<String> = legacy_rev_ids.into_iter().collect();
+            let placeholders = (1..=ids_vec.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT revision_id, rel_path, blake3_hash
+                 FROM skill_revision_files
+                 WHERE revision_id IN ({placeholders})
+                 ORDER BY revision_id ASC, rel_path ASC"
+            );
+            let mut stmt = self.connection().prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> =
+                ids_vec.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (rid, rel_path, hash) = row?;
+                legacy_files_by_rev
+                    .entry(rid)
+                    .or_default()
+                    .push((rel_path, hash));
+            }
+        }
+
+        let mut updates = Vec::with_capacity(selected_skills.len());
+        for s in selected_skills {
+            let (previous_revision_no, changelog, source_node, is_initial, diff) =
+                match s.current_revision_id.as_deref().and_then(|id| rev_meta_by_id.get(id)) {
+                    Some(meta) => {
+                        let rev_id = s.current_revision_id.as_deref().unwrap_or("");
+                        let parsed_diff = if !meta.changed_files_json.trim().is_empty() {
+                            serde_json::from_str::<ChangedFilesDiff>(&meta.changed_files_json).ok()
+                        } else {
+                            None
+                        };
+                        let diff = parsed_diff.unwrap_or_else(|| {
+                            let cur_files = legacy_files_by_rev
+                                .get(rev_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let parent_files = meta
+                                .parent_revision_id
+                                .as_deref()
+                                .and_then(|pid| legacy_files_by_rev.get(pid))
+                                .map(Vec::as_slice);
+                            compute_changed_files_diff(parent_files, cur_files)
+                        });
+                        let src = if meta.source_node.is_empty() {
+                            s.source_node.clone()
+                        } else {
+                            meta.source_node.clone()
+                        };
+                        (
+                            meta.previous_revision_no,
+                            meta.changelog.clone(),
+                            src,
+                            meta.parent_revision_id.is_none(),
+                            diff,
+                        )
+                    }
+                    None => (
+                        None,
+                        String::new(),
+                        s.source_node.clone(),
+                        true,
+                        ChangedFilesDiff::default(),
+                    ),
+                };
+
+            let changed_files_summary =
+                format_changed_files_summary(is_initial, s.file_count, &diff);
+
+            updates.push(SkillUpdateItem {
+                slug: s.slug.clone(),
+                name: s.name.clone(),
+                scope: s.scope.clone(),
+                revision_no: s.current_revision_no,
+                previous_revision_no,
+                changelog,
+                changed_files_summary,
+                added_files: diff.added,
+                modified_files: diff.modified,
+                removed_files: diff.removed,
+                source_node,
+                updated_at: s.updated_at.clone(),
+                avg_score: s.avg_score,
+                rating_count: s.rating_count,
+                needs_iteration: s.needs_iteration,
+            });
+        }
+
+        // Batch-load latest ratings for low-score / needs_iteration skills
+        let flagged_skills: Vec<&SkillSummary> =
+            all_skills.iter().filter(|s| s.needs_iteration).collect();
+        let mut latest_feedback_by_slug: HashMap<String, (String, String, String)> = HashMap::new();
+        if !flagged_skills.is_empty() {
+            let slugs: Vec<String> = flagged_skills.iter().map(|s| s.slug.clone()).collect();
+            let placeholders = (1..=slugs.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT r.skill_slug, r.outcome, r.feedback, r.suggested_changes
+                 FROM skill_ratings r
+                 JOIN skills s ON s.slug = r.skill_slug
+                 WHERE r.revision_no = s.current_revision_no
+                   AND r.skill_slug IN ({placeholders})
+                 ORDER BY r.created_at DESC, r.rowid DESC"
+            );
+            let mut stmt = self.connection().prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> =
+                slugs.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (slug, outcome, feedback, suggested_changes) = row?;
+                let entry = latest_feedback_by_slug
+                    .entry(slug)
+                    .or_insert_with(|| (outcome, feedback, String::new()));
+                if entry.2.is_empty() && !suggested_changes.trim().is_empty() {
+                    entry.2 = suggested_changes;
+                }
+            }
+        }
+
+        let mut low_score_skills: Vec<LowScoreSkillItem> = flagged_skills
+            .into_iter()
+            .map(|s| {
+                let (latest_outcome, latest_feedback, suggested_changes) = latest_feedback_by_slug
+                    .remove(&s.slug)
+                    .unwrap_or_else(|| (String::new(), String::new(), String::new()));
+                LowScoreSkillItem {
+                    slug: s.slug.clone(),
+                    name: s.name.clone(),
+                    scope: s.scope.clone(),
+                    revision_no: s.current_revision_no,
+                    avg_score: s.latest_revision_avg_score,
+                    rating_count: s.latest_revision_rating_count,
+                    latest_outcome,
+                    latest_feedback,
+                    suggested_changes,
+                    updated_at: s.updated_at.clone(),
+                }
+            })
+            .collect();
+        low_score_skills.sort_by(|a, b| {
+            a.avg_score
+                .partial_cmp(&b.avg_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+
+        Ok(SkillUpdatesSummary {
+            updates,
+            low_score_skills,
+            total_skills,
+            rated_skills,
+            needs_iteration_count,
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -2518,7 +3332,8 @@ impl VaultDb {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
-    /// Computes CJK-aware token budget across active skills and active `rule` lessons.
+    /// Computes CJK-aware always-loaded token budget (skill frontmatter indexes,
+    /// always-on workspace rules, and active `rule` lessons) plus on-demand skill body totals.
     pub fn compute_skill_budget(&self, scope: Option<&str>) -> VaultResult<SkillBudgetSummary> {
         let scope_label = norm_scope(scope);
         let scope_clean = scope.map(str::trim).filter(|s| !s.is_empty());
@@ -2526,40 +3341,72 @@ impl VaultDb {
         let mut items: Vec<SkillBudgetItem> = Vec::new();
         let mut total_bytes: u64 = 0;
         let mut total_tokens: u64 = 0;
+        let mut on_demand_total_bytes: u64 = 0;
+        let mut on_demand_total_tokens: u64 = 0;
 
         // Active skills
         let mut sql_skills = String::from(
-            "SELECT slug, name, description, skill_md_body FROM skills WHERE deleted_at IS NULL",
+            "SELECT slug, name, description, skill_md_body, scope FROM skills WHERE deleted_at IS NULL",
         );
         let mut skill_params: Vec<String> = Vec::new();
         if let Some(sc) = scope_clean {
             skill_params.push(sc.to_string());
-            sql_skills.push_str(" AND (scope = ?1 OR scope = 'global')");
+            sql_skills.push_str(" AND (scope = ?1 OR scope = 'global' OR scope = 'always')");
         }
         sql_skills.push_str(" ORDER BY slug ASC");
         let mut stmt = self.connection().prepare(&sql_skills)?;
         let skill_param_refs: Vec<&dyn rusqlite::ToSql> =
             skill_params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let skill_rows: Vec<(String, String, String, String)> = stmt
+        let skill_rows: Vec<(String, String, String, String, String)> = stmt
             .query_map(skill_param_refs.as_slice(), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<Result<_, _>>()?;
         drop(stmt);
 
-        for (slug, name, desc, body) in skill_rows {
-            let combined = if body.is_empty() { desc } else { body };
-            let bytes = combined.len() as u64;
-            let tokens = estimate_cjk_tokens(&combined);
+        for (slug, name, desc, body, skill_scope) in skill_rows {
+            let is_always_loaded = slug == "workspace-agents-md" || skill_scope == "always";
+            let (bytes, tokens, item_on_demand_bytes, item_on_demand_tokens, full_body_bytes) =
+                if is_always_loaded {
+                    let full = if body.is_empty() { &desc } else { &body };
+                    let full_bytes = full.len() as u64;
+                    let full_tokens = estimate_cjk_tokens(full);
+                    (full_bytes, full_tokens, 0, 0, full_bytes)
+                } else {
+                    let index_text = if desc.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {desc}")
+                    };
+                    let body_bytes = body.len() as u64;
+                    let body_tokens = estimate_cjk_tokens(&body);
+                    (
+                        index_text.len() as u64,
+                        estimate_cjk_tokens(&index_text),
+                        body_bytes,
+                        body_tokens,
+                        body_bytes,
+                    )
+                };
             total_bytes += bytes;
             total_tokens += tokens;
+            on_demand_total_bytes += item_on_demand_bytes;
+            on_demand_total_tokens += item_on_demand_tokens;
             items.push(SkillBudgetItem {
                 kind: "skill".to_string(),
                 slug,
                 title: name,
                 bytes,
                 estimated_tokens: tokens,
-                over_file_limit: bytes > SKILL_FILE_BYTE_LIMIT,
+                on_demand_bytes: item_on_demand_bytes,
+                on_demand_tokens: item_on_demand_tokens,
+                over_file_limit: full_body_bytes > SKILL_FILE_BYTE_LIMIT,
             });
         }
 
@@ -2595,6 +3442,8 @@ impl VaultDb {
                 title,
                 bytes,
                 estimated_tokens: tokens,
+                on_demand_bytes: 0,
+                on_demand_tokens: 0,
                 over_file_limit: bytes > SKILL_FILE_BYTE_LIMIT,
             });
         }
@@ -2607,6 +3456,8 @@ impl VaultDb {
             warn_ratio: SKILL_BUDGET_WARN_RATIO,
             total_bytes,
             total_estimated_tokens: total_tokens,
+            on_demand_total_bytes,
+            on_demand_total_tokens,
             warn: total_tokens >= warn_threshold,
             over_budget: total_tokens > SKILL_AGGREGATE_TOKEN_LIMIT,
             items,
@@ -2634,9 +3485,29 @@ fn map_skill_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillSummary> 
         source_node: row.get(11)?,
         match_type: None,
         score: None,
+        avg_score: 0.0,
+        rating_count: 0,
+        latest_revision_avg_score: 0.0,
+        latest_revision_rating_count: 0,
+        needs_iteration: false,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
         deleted_at: row.get(14)?,
+    })
+}
+
+fn map_skill_rating(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRatingRecord> {
+    Ok(SkillRatingRecord {
+        id: row.get(0)?,
+        skill_slug: row.get(1)?,
+        revision_no: row.get::<_, i64>(2)?.max(0) as u64,
+        score: row.get::<_, i64>(3)?.clamp(1, 5) as u8,
+        outcome: row.get(4)?,
+        rater_kind: row.get(5)?,
+        rater_name: row.get(6)?,
+        feedback: row.get(7)?,
+        suggested_changes: row.get(8)?,
+        created_at: row.get(9)?,
     })
 }
 
@@ -3212,5 +4083,794 @@ mod tests {
         assert_eq!(cands.len(), 1);
         let budget = engine.compute_skill_budget(Some(tricky_scope)).unwrap();
         assert_eq!(budget.items.len(), 1);
+    }
+
+    #[test]
+    fn compute_skill_budget_separates_always_loaded_and_on_demand_context() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let body_4k = "a".repeat(4096);
+        let mut expected_on_demand_bytes = 0u64;
+        let mut expected_on_demand_tokens = 0u64;
+        let mut expected_always_bytes = 0u64;
+        let mut expected_always_tokens = 0u64;
+
+        // 10 large on-demand skills (4 KB body each, short description)
+        for i in 0..10 {
+            let slug = format!("on-demand-skill-{i:02}");
+            let name = format!("Skill {i:02}");
+            let desc = format!("Short description {i:02}");
+            let md = format!("---\nname: {name}\ndescription: {desc}\n---\n\n{body_4k}");
+            engine
+                .upsert_skill_revision(UpsertSkillRevisionInput {
+                    slug,
+                    scope: Some("blender-workspace".into()),
+                    name: None,
+                    description: None,
+                    changelog: None,
+                    expected_revision_no: None,
+                    expected_content_hash: None,
+                    force: false,
+                    source_node: None,
+                    files: vec![SkillFileInput {
+                        rel_path: "SKILL.md".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some(md),
+                        content_bytes: None,
+                        mime_type: None,
+                        is_text: Some(true),
+                        is_executable: false,
+                    }],
+                })
+                .unwrap();
+            let index = format!("{name}: {desc}");
+            expected_always_bytes += index.len() as u64;
+            expected_always_tokens += estimate_cjk_tokens(&index);
+            expected_on_demand_bytes += body_4k.len() as u64;
+            expected_on_demand_tokens += estimate_cjk_tokens(&body_4k);
+        }
+
+        // 1 oversized >24 KB on-demand SKILL.md (must still flag over_file_limit)
+        let oversized_body = "x".repeat(SKILL_FILE_BYTE_LIMIT as usize + 1000);
+        let oversized_index = "Oversized Skill: Huge body loaded on demand";
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "oversized-skill".into(),
+                scope: Some("global".into()),
+                name: None,
+                description: None,
+                changelog: None,
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: false,
+                source_node: None,
+                files: vec![SkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some(format!(
+                        "---\nname: Oversized Skill\ndescription: Huge body loaded on demand\n---\n\n{oversized_body}"
+                    )),
+                    content_bytes: None,
+                    mime_type: None,
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            })
+            .unwrap();
+        expected_always_bytes += oversized_index.len() as u64;
+        expected_always_tokens += estimate_cjk_tokens(oversized_index);
+        expected_on_demand_bytes += oversized_body.len() as u64;
+        expected_on_demand_tokens += estimate_cjk_tokens(&oversized_body);
+
+        // On-demand budget alone must stay small and not trigger over_budget
+        let on_demand_only = engine
+            .compute_skill_budget(Some("blender-workspace"))
+            .unwrap();
+        assert!(!on_demand_only.warn);
+        assert!(!on_demand_only.over_budget);
+        assert_eq!(on_demand_only.total_bytes, expected_always_bytes);
+        assert_eq!(on_demand_only.total_estimated_tokens, expected_always_tokens);
+        assert_eq!(on_demand_only.on_demand_total_bytes, expected_on_demand_bytes);
+        assert_eq!(
+            on_demand_only.on_demand_total_tokens,
+            expected_on_demand_tokens
+        );
+        assert!(on_demand_only.total_estimated_tokens < 500);
+
+        let oversized_item = on_demand_only
+            .items
+            .iter()
+            .find(|it| it.slug == "oversized-skill")
+            .unwrap();
+        assert!(oversized_item.over_file_limit);
+        assert_eq!(oversized_item.bytes, oversized_index.len() as u64);
+        assert_eq!(oversized_item.on_demand_bytes, oversized_body.len() as u64);
+        assert_eq!(
+            oversized_item.on_demand_tokens,
+            estimate_cjk_tokens(&oversized_body)
+        );
+        for i in 0..10 {
+            let item = on_demand_only
+                .items
+                .iter()
+                .find(|it| it.slug == format!("on-demand-skill-{i:02}"))
+                .unwrap();
+            assert!(!item.over_file_limit);
+        }
+
+        // Always-loaded workspace-agents-md skill counts full body toward total_estimated_tokens
+        let agents_body = "始终加载的工作区规则内容。\n".repeat(40);
+        let agents_body_trimmed = agents_body.trim_end().to_string();
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "workspace-agents-md".into(),
+                scope: Some("blender-workspace".into()),
+                name: None,
+                description: None,
+                changelog: None,
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: false,
+                source_node: None,
+                files: vec![SkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some(format!(
+                        "---\nname: AGENTS.md\ndescription: Workspace rules\n---\n\n{agents_body_trimmed}"
+                    )),
+                    content_bytes: None,
+                    mime_type: None,
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            })
+            .unwrap();
+        expected_always_bytes += agents_body_trimmed.len() as u64;
+        expected_always_tokens += estimate_cjk_tokens(&agents_body_trimmed);
+
+        // scope == "always" skill is always included and counts full body toward always-loaded budget
+        let always_scope_body = "Always-on cross-workspace rule body.";
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "team-always-rule".into(),
+                scope: Some("always".into()),
+                name: Some("Team Always Rule".into()),
+                description: Some("Always loaded".into()),
+                changelog: None,
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: false,
+                source_node: None,
+                files: vec![SkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some(always_scope_body.into()),
+                    content_bytes: None,
+                    mime_type: None,
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            })
+            .unwrap();
+        expected_always_bytes += always_scope_body.len() as u64;
+        expected_always_tokens += estimate_cjk_tokens(always_scope_body);
+
+        // Active rule lesson counts full content toward always-loaded budget
+        let rule_title = "导出前检查骨骼命名";
+        let rule_problem = "日文骨名缺失导致 MMD 足 IK 失效";
+        let rule_solution = "运行骨名映射校验脚本并重新导出 PMX";
+        let cand = engine
+            .record_lesson(RecordLessonInput {
+                title: rule_title.into(),
+                problem: rule_problem.into(),
+                solution: rule_solution.into(),
+                error_signature: "MISSING_JP_BONE".into(),
+                tags: vec!["pmx".into()],
+                scope: Some("blender-workspace".into()),
+                tier: LessonTier::Rule,
+                signal_type: "manual".into(),
+                confidence: 0.95,
+                slug: String::new(),
+                target_path: String::new(),
+                evidence: None,
+                source_node: "node-a".into(),
+            })
+            .unwrap()
+            .candidate
+            .unwrap();
+        engine
+            .review_lesson_candidate(
+                &cand.id,
+                ReviewLessonCandidateInput {
+                    action: LessonReviewAction::Approve,
+                    target_tier: Some(LessonTier::Rule),
+                    note: "approved".into(),
+                    actor_node: "lead".into(),
+                },
+            )
+            .unwrap();
+        let rule_combined = format!("{rule_title}\n{rule_problem}\n{rule_solution}");
+        expected_always_bytes += rule_combined.len() as u64;
+        expected_always_tokens += estimate_cjk_tokens(&rule_combined);
+
+        let full_budget = engine
+            .compute_skill_budget(Some("blender-workspace"))
+            .unwrap();
+        assert!(!full_budget.over_budget);
+        assert_eq!(full_budget.total_bytes, expected_always_bytes);
+        assert_eq!(full_budget.total_estimated_tokens, expected_always_tokens);
+        assert_eq!(full_budget.on_demand_total_bytes, expected_on_demand_bytes);
+        assert_eq!(
+            full_budget.on_demand_total_tokens,
+            expected_on_demand_tokens
+        );
+
+        let agents_item = full_budget
+            .items
+            .iter()
+            .find(|it| it.slug == "workspace-agents-md")
+            .unwrap();
+        assert_eq!(agents_item.bytes, agents_body_trimmed.len() as u64);
+        assert_eq!(
+            agents_item.estimated_tokens,
+            estimate_cjk_tokens(&agents_body_trimmed)
+        );
+        assert_eq!(agents_item.on_demand_bytes, 0);
+        assert_eq!(agents_item.on_demand_tokens, 0);
+
+        let always_item = full_budget
+            .items
+            .iter()
+            .find(|it| it.slug == "team-always-rule")
+            .unwrap();
+        assert_eq!(always_item.bytes, always_scope_body.len() as u64);
+        assert_eq!(always_item.on_demand_bytes, 0);
+        assert_eq!(always_item.on_demand_tokens, 0);
+
+        let rule_item = full_budget
+            .items
+            .iter()
+            .find(|it| it.kind == "rule")
+            .unwrap();
+        assert_eq!(rule_item.bytes, rule_combined.len() as u64);
+        assert_eq!(rule_item.estimated_tokens, estimate_cjk_tokens(&rule_combined));
+        assert_eq!(rule_item.on_demand_bytes, 0);
+        assert_eq!(rule_item.on_demand_tokens, 0);
+
+        // Verify camelCase JSON fields expected by the frontend
+        let json = serde_json::to_value(&full_budget).unwrap();
+        assert_eq!(
+            json["onDemandTotalBytes"].as_u64(),
+            Some(expected_on_demand_bytes)
+        );
+        assert_eq!(
+            json["onDemandTotalTokens"].as_u64(),
+            Some(expected_on_demand_tokens)
+        );
+        assert!(json["items"][0].get("onDemandBytes").is_some());
+        assert!(json["items"][0].get("onDemandTokens").is_some());
+    }
+
+    #[test]
+    fn skill_rating_validation_redaction_and_iteration_clearing() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let r1 = engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "rated-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Rated Skill".into()),
+                description: Some("Initial skill description".into()),
+                changelog: Some("init".into()),
+                expected_revision_no: Some(0),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("pc-1".into()),
+                files: vec![SkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some("# v1\nInitial content".into()),
+                    content_bytes: None,
+                    mime_type: None,
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            })
+            .unwrap();
+        assert_eq!(r1.revision_no, 1);
+
+        // Validation errors: missing skill, score out of range, bad outcome, bad rater_kind, rev 0
+        assert!(matches!(
+            engine.create_skill_rating(CreateSkillRatingInput {
+                slug: "no-such-skill".into(),
+                revision_no: None,
+                score: 5,
+                outcome: None,
+                rater_kind: None,
+                rater_name: None,
+                feedback: None,
+                suggested_changes: None,
+            }),
+            Err(VaultError::NotFound(_))
+        ));
+        assert!(matches!(
+            engine.create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: None,
+                score: 0,
+                outcome: None,
+                rater_kind: None,
+                rater_name: None,
+                feedback: None,
+                suggested_changes: None,
+            }),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            engine.create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: None,
+                score: 6,
+                outcome: None,
+                rater_kind: None,
+                rater_name: None,
+                feedback: None,
+                suggested_changes: None,
+            }),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            engine.create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: None,
+                score: 4,
+                outcome: Some("bogus".into()),
+                rater_kind: None,
+                rater_name: None,
+                feedback: None,
+                suggested_changes: None,
+            }),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            engine.create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: None,
+                score: 4,
+                outcome: None,
+                rater_kind: Some("robot".into()),
+                rater_name: None,
+                feedback: None,
+                suggested_changes: None,
+            }),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            engine.create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: Some(0),
+                score: 4,
+                outcome: None,
+                rater_kind: None,
+                rater_name: None,
+                feedback: None,
+                suggested_changes: None,
+            }),
+            Err(VaultError::InvalidArgument(_))
+        ));
+
+        // Low score rating with secrets in feedback/suggested_changes & oversized fields
+        let long_name = "编".repeat(160);
+        let long_tail = "x".repeat(4500);
+        let rating1 = engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: None,
+                score: 2,
+                outcome: Some("failed".into()),
+                rater_kind: Some("ai".into()),
+                rater_name: Some(long_name),
+                feedback: Some(format!("Failed with sk-1234567890abcdefghijklmnop {long_tail}")),
+                suggested_changes: Some(
+                    "Fix API usage, remove Bearer secret-bearer-token-999".into(),
+                ),
+            })
+            .unwrap();
+        assert_eq!(rating1.revision_no, 1);
+        assert_eq!(rating1.rater_name.chars().count(), 128);
+        assert_eq!(rating1.feedback.chars().count(), 4000);
+        assert!(!rating1.feedback.contains("sk-1234567890"));
+        assert!(!rating1.suggested_changes.contains("secret-bearer-token-999"));
+        assert!(rating1.feedback.contains("[REDACTED]"));
+        assert!(rating1.suggested_changes.contains("Bearer [REDACTED]"));
+
+        // Verify list/search/detail aggregate scoring & needs_iteration == true
+        let listed = engine
+            .list_skills(None, Some("blender-workspace"), false)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].avg_score, 2.0);
+        assert_eq!(listed[0].rating_count, 1);
+        assert_eq!(listed[0].latest_revision_avg_score, 2.0);
+        assert_eq!(listed[0].latest_revision_rating_count, 1);
+        assert!(listed[0].needs_iteration);
+
+        let searched = engine
+            .search_skills("rated", Some("blender-workspace"), false)
+            .unwrap();
+        assert_eq!(searched[0].avg_score, 2.0);
+        assert!(searched[0].needs_iteration);
+
+        // Even high average on r1 stays flagged if a rating is score <= 2 or outdated
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: Some(1),
+                score: 5,
+                outcome: Some("success".into()),
+                rater_kind: Some("human".into()),
+                rater_name: Some("reviewer".into()),
+                feedback: Some("Mostly fine".into()),
+                suggested_changes: None,
+            })
+            .unwrap();
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: Some(1),
+                score: 5,
+                outcome: Some("success".into()),
+                rater_kind: Some("human".into()),
+                rater_name: Some("reviewer".into()),
+                feedback: Some("Still good".into()),
+                suggested_changes: None,
+            })
+            .unwrap();
+        let detail_r1 = engine.get_skill_detail("rated-skill", false).unwrap();
+        assert_eq!(detail_r1.skill.avg_score, 4.0);
+        assert_eq!(detail_r1.skill.rating_count, 3);
+        assert_eq!(detail_r1.skill.latest_revision_avg_score, 4.0);
+        assert!(detail_r1.skill.needs_iteration);
+        assert_eq!(detail_r1.recent_ratings.len(), 3);
+        assert_eq!(detail_r1.recent_ratings[0].rater_kind, "human");
+
+        // `outdated` outcome alone with score 4 must also set needs_iteration = true
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "outdated-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Outdated Skill".into()),
+                description: Some("Docs drift".into()),
+                changelog: Some("init".into()),
+                expected_revision_no: Some(0),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("pc-1".into()),
+                files: vec![SkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some("# outdated".into()),
+                    content_bytes: None,
+                    mime_type: None,
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            })
+            .unwrap();
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "outdated-skill".into(),
+                revision_no: None,
+                score: 4,
+                outcome: Some("outdated".into()),
+                rater_kind: Some("ai".into()),
+                rater_name: Some("auditor".into()),
+                feedback: Some("Blender API changed".into()),
+                suggested_changes: Some("Update bpy flag name".into()),
+            })
+            .unwrap();
+        let outdated_detail = engine.get_skill_detail("outdated-skill", false).unwrap();
+        assert!(outdated_detail.skill.needs_iteration);
+
+        // Iterating rated-skill r1 -> r2 clears needs_iteration immediately on fresh unrated r2
+        let r2 = engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "rated-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Rated Skill".into()),
+                description: Some("Updated skill".into()),
+                changelog: Some("fix api".into()),
+                expected_revision_no: Some(1),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("pc-2".into()),
+                files: vec![SkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some("# v2\nFixed content".into()),
+                    content_bytes: None,
+                    mime_type: None,
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            })
+            .unwrap();
+        assert_eq!(r2.revision_no, 2);
+
+        let detail_r2_unrated = engine.get_skill_detail("rated-skill", false).unwrap();
+        assert_eq!(detail_r2_unrated.skill.rating_count, 3);
+        assert_eq!(detail_r2_unrated.skill.avg_score, 4.0);
+        assert_eq!(detail_r2_unrated.skill.latest_revision_rating_count, 0);
+        assert_eq!(detail_r2_unrated.skill.latest_revision_avg_score, 0.0);
+        assert!(!detail_r2_unrated.skill.needs_iteration);
+
+        // Good rating on r2 keeps needs_iteration == false
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "rated-skill".into(),
+                revision_no: Some(2),
+                score: 5,
+                outcome: Some("success".into()),
+                rater_kind: Some("ai".into()),
+                rater_name: Some("tester".into()),
+                feedback: Some("Clean fix".into()),
+                suggested_changes: None,
+            })
+            .unwrap();
+        let detail_r2_rated = engine.get_skill_detail("rated-skill", false).unwrap();
+        assert_eq!(detail_r2_rated.skill.rating_count, 4);
+        assert_eq!(detail_r2_rated.skill.avg_score, 4.25);
+        assert_eq!(detail_r2_rated.skill.latest_revision_avg_score, 5.0);
+        assert_eq!(detail_r2_rated.skill.latest_revision_rating_count, 1);
+        assert!(!detail_r2_rated.skill.needs_iteration);
+
+        // Filtering ratings by revision_no returns only matching rows
+        let r1_ratings = engine.list_skill_ratings("rated-skill", Some(1), 20).unwrap();
+        assert_eq!(r1_ratings.len(), 3);
+        let r2_ratings = engine.list_skill_ratings("rated-skill", Some(2), 20).unwrap();
+        assert_eq!(r2_ratings.len(), 1);
+    }
+
+    #[test]
+    fn list_skill_updates_diff_summaries_legacy_fallback_and_low_scores() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let text_file = |rel: &str, body: &str| SkillFileInput {
+            rel_path: rel.into(),
+            blake3_hash: None,
+            raw_size: None,
+            content_text: Some(body.into()),
+            content_bytes: None,
+            mime_type: None,
+            is_text: Some(true),
+            is_executable: false,
+        };
+
+        // 1. Initial skill (5 files)
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "alpha-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Alpha".into()),
+                description: Some("First skill".into()),
+                changelog: Some("initial import".into()),
+                expected_revision_no: Some(0),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("node-a".into()),
+                files: vec![
+                    text_file("SKILL.md", "# Alpha v1"),
+                    text_file("references/a.md", "ref a"),
+                    text_file("references/b.md", "ref b"),
+                    text_file("references/c.md", "ref c"),
+                    text_file("references/old.md", "old"),
+                ],
+            })
+            .unwrap();
+
+        let init_summary = engine
+            .list_skill_updates(Some("blender-workspace"), 10)
+            .unwrap();
+        assert_eq!(init_summary.total_skills, 1);
+        assert_eq!(init_summary.rated_skills, 0);
+        assert_eq!(init_summary.needs_iteration_count, 0);
+        let u0 = &init_summary.updates[0];
+        assert_eq!(u0.revision_no, 1);
+        assert_eq!(u0.previous_revision_no, None);
+        assert_eq!(u0.added_files.len(), 5);
+        assert!(u0.modified_files.is_empty());
+        assert!(u0.removed_files.is_empty());
+        assert_eq!(u0.changed_files_summary, "首次入库 (5 文件)");
+
+        // 2. r2 modifies SKILL.md & references/a.md (keeps b, c, old)
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "alpha-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Alpha".into()),
+                description: Some("First skill".into()),
+                changelog: Some("tighten docs".into()),
+                expected_revision_no: Some(1),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("node-b".into()),
+                files: vec![
+                    text_file("SKILL.md", "# Alpha v2"),
+                    text_file("references/a.md", "ref a updated"),
+                    text_file("references/b.md", "ref b"),
+                    text_file("references/c.md", "ref c"),
+                    text_file("references/old.md", "old"),
+                ],
+            })
+            .unwrap();
+
+        let r2_summary = engine
+            .list_skill_updates(Some("blender-workspace"), 10)
+            .unwrap();
+        let u2 = &r2_summary.updates[0];
+        assert_eq!(u2.revision_no, 2);
+        assert_eq!(u2.previous_revision_no, Some(1));
+        assert!(u2.added_files.is_empty());
+        assert_eq!(u2.modified_files, vec!["SKILL.md", "references/a.md"]);
+        assert!(u2.removed_files.is_empty());
+        assert_eq!(
+            u2.changed_files_summary,
+            "修改 SKILL.md, references/a.md (+0 ~2 -0)"
+        );
+        assert_eq!(u2.source_node, "node-b");
+
+        // 3. Simulate legacy revision by clearing changed_files_json; diff must compute on the fly
+        engine
+            .db()
+            .connection()
+            .execute(
+                "UPDATE skill_revisions SET changed_files_json = '' WHERE skill_slug = 'alpha-skill' AND revision_no = 2",
+                [],
+            )
+            .unwrap();
+        let legacy_summary = engine
+            .list_skill_updates(Some("blender-workspace"), 10)
+            .unwrap();
+        let u2_legacy = &legacy_summary.updates[0];
+        assert_eq!(u2_legacy.modified_files, vec!["SKILL.md", "references/a.md"]);
+        assert_eq!(
+            u2_legacy.changed_files_summary,
+            "修改 SKILL.md, references/a.md (+0 ~2 -0)"
+        );
+
+        // 4. r3 adds 3 files, modifies 1, removes 1 (> 3 total changed -> capped summary)
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "alpha-skill".into(),
+                scope: Some("blender-workspace".into()),
+                name: Some("Alpha".into()),
+                description: Some("First skill".into()),
+                changelog: Some("major expansion".into()),
+                expected_revision_no: Some(2),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("node-c".into()),
+                files: vec![
+                    text_file("SKILL.md", "# Alpha v3"),
+                    text_file("a.md", "new a"),
+                    text_file("d.md", "new d"),
+                    text_file("e.md", "new e"),
+                    text_file("references/a.md", "ref a updated"),
+                    text_file("references/b.md", "ref b"),
+                    text_file("references/c.md", "ref c"),
+                ],
+            })
+            .unwrap();
+
+        // Add low-score rating on alpha-skill r3 (suggested changes on earlier rating preserved)
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "alpha-skill".into(),
+                revision_no: Some(3),
+                score: 2,
+                outcome: Some("partial".into()),
+                rater_kind: Some("ai".into()),
+                rater_name: Some("eval-bot".into()),
+                feedback: Some("Too verbose".into()),
+                suggested_changes: Some("Split references into smaller files".into()),
+            })
+            .unwrap();
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "alpha-skill".into(),
+                revision_no: Some(3),
+                score: 3,
+                outcome: Some("partial".into()),
+                rater_kind: Some("human".into()),
+                rater_name: Some("alice".into()),
+                feedback: Some("Still needs cleanup".into()),
+                suggested_changes: None,
+            })
+            .unwrap();
+
+        // Add a global skill rated 5 (should count in scope query, not in low_score_skills)
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "beta-global".into(),
+                scope: Some("global".into()),
+                name: Some("Beta".into()),
+                description: Some("Healthy skill".into()),
+                changelog: Some("init".into()),
+                expected_revision_no: Some(0),
+                expected_content_hash: None,
+                force: false,
+                source_node: Some("node-g".into()),
+                files: vec![text_file("SKILL.md", "# Beta")],
+            })
+            .unwrap();
+        engine
+            .create_skill_rating(CreateSkillRatingInput {
+                slug: "beta-global".into(),
+                revision_no: None,
+                score: 5,
+                outcome: Some("success".into()),
+                rater_kind: Some("human".into()),
+                rater_name: Some("bob".into()),
+                feedback: Some("Great".into()),
+                suggested_changes: None,
+            })
+            .unwrap();
+
+        let final_summary = engine
+            .list_skill_updates(Some("blender-workspace"), 10)
+            .unwrap();
+        assert_eq!(final_summary.total_skills, 2);
+        assert_eq!(final_summary.rated_skills, 2);
+        assert_eq!(final_summary.needs_iteration_count, 1);
+
+        let alpha_u = final_summary
+            .updates
+            .iter()
+            .find(|u| u.slug == "alpha-skill")
+            .unwrap();
+        assert_eq!(alpha_u.revision_no, 3);
+        assert_eq!(alpha_u.previous_revision_no, Some(2));
+        assert_eq!(alpha_u.added_files, vec!["a.md", "d.md", "e.md"]);
+        assert_eq!(alpha_u.modified_files, vec!["SKILL.md"]);
+        assert_eq!(alpha_u.removed_files, vec!["references/old.md"]);
+        assert_eq!(alpha_u.changed_files_summary, "新增 a.md 等 (+3 ~1 -1)");
+        assert_eq!(alpha_u.avg_score, 2.5);
+        assert_eq!(alpha_u.rating_count, 2);
+        assert!(alpha_u.needs_iteration);
+
+        assert_eq!(final_summary.low_score_skills.len(), 1);
+        let low = &final_summary.low_score_skills[0];
+        assert_eq!(low.slug, "alpha-skill");
+        assert_eq!(low.revision_no, 3);
+        assert_eq!(low.avg_score, 2.5);
+        assert_eq!(low.rating_count, 2);
+        assert_eq!(low.latest_outcome, "partial");
+        assert_eq!(low.latest_feedback, "Still needs cleanup");
+        assert_eq!(
+            low.suggested_changes,
+            "Split references into smaller files"
+        );
+
+        // Verify camelCase serialization matches contract
+        let json = serde_json::to_value(&final_summary).unwrap();
+        assert!(json.get("lowScoreSkills").is_some());
+        assert!(json.get("totalSkills").is_some());
+        assert!(json.get("ratedSkills").is_some());
+        assert!(json.get("needsIterationCount").is_some());
+        assert!(json["updates"][0].get("changedFilesSummary").is_some());
+        assert!(json["updates"][0].get("previousRevisionNo").is_some());
+        assert!(json["lowScoreSkills"][0].get("latestOutcome").is_some());
+        assert!(json["lowScoreSkills"][0].get("latestFeedback").is_some());
+        assert!(json["lowScoreSkills"][0].get("suggestedChanges").is_some());
     }
 }

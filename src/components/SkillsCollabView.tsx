@@ -29,6 +29,7 @@ import {
   Search,
   Server,
   Sparkles,
+  Star,
   Trash2,
   Wrench,
   X,
@@ -57,6 +58,7 @@ import type {
   EdgeMirrorConfig,
   EdgeMirrorMode,
   EdgeMirrorStatus,
+  KnownMirrorNode,
   LiveTransferStatus,
   McpToolDescriptor,
   MirrorEvictResult,
@@ -71,8 +73,10 @@ import type {
   SkillLesson,
   SkillLessonCandidate,
   SkillLessonTier,
+  SkillRatingOutcome,
   SkillSummary,
   SkillSyncTarget,
+  SkillUpdatesSummary,
 } from '../types/collab';
 import type { HealthInfo } from '../types/models';
 import { copyTextToClipboard } from '../utils/aiRef';
@@ -124,6 +128,7 @@ const FROZEN_MCP_TOOLS: McpToolDescriptor[] = [
 function errMessage(err: unknown): string {
   const cfMsg = formatCfAccessError(err);
   if (cfMsg) return cfMsg;
+  if (typeof err === 'string' && err.trim()) return err.trim();
   if (err instanceof ApiHttpError) return err.message;
   if (err instanceof Error) return err.message;
   return '操作失败，请稍后重试';
@@ -190,6 +195,50 @@ function matchTypeBadge(matchType?: string) {
       {label}
     </span>
   );
+}
+
+function ratingOutcomeMeta(outcome: string): { label: string; cls: string } {
+  switch (outcome) {
+    case 'partial':
+      return {
+        label: '部分有效',
+        cls: 'bg-sky-500/15 border-sky-400/35 text-sky-200',
+      };
+    case 'failed':
+      return {
+        label: '有错误',
+        cls: 'bg-rose-500/15 border-rose-400/35 text-rose-200',
+      };
+    case 'outdated':
+      return {
+        label: '已过时',
+        cls: 'bg-amber-500/15 border-amber-400/35 text-amber-200',
+      };
+    default:
+      return {
+        label: '顺手可用',
+        cls: 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200',
+      };
+  }
+}
+
+function mirrorRoleMeta(mode: string): { label: string; cls: string } {
+  if (mode === 'primary') {
+    return {
+      label: '主服务端',
+      cls: 'bg-[#1C2D47] border-[#335382] text-[#B8D5FF]',
+    };
+  }
+  if (mode === 'edge_mirror' || mode === 'edge') {
+    return {
+      label: '边缘镜像',
+      cls: 'bg-violet-500/15 border-violet-400/35 text-violet-200',
+    };
+  }
+  return {
+    label: '独立节点',
+    cls: 'bg-slate-500/15 border-slate-400/30 text-slate-200',
+  };
 }
 
 export function parsePinTargets(config: EdgeMirrorConfig): MirrorPinTarget[] {
@@ -315,6 +364,8 @@ export function SkillsCollabView({
   const [skillQuery, setSkillQuery] = useState('');
   const [skillScope, setSkillScope] = useState('');
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const selectedSlugRef = useRef<string | null>(null);
+  selectedSlugRef.current = selectedSlug;
   const [selectedDetail, setSelectedDetail] = useState<SkillDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [activeFilePath, setActiveFilePath] = useState<string>('SKILL.md');
@@ -345,6 +396,21 @@ export function SkillsCollabView({
   const [editChangelog, setEditChangelog] = useState('');
   const [editSkillMd, setEditSkillMd] = useState('');
   const [savingSkill, setSavingSkill] = useState(false);
+
+  const [skillUpdates, setSkillUpdates] = useState<SkillUpdatesSummary | null>(null);
+  const [updatesExpanded, setUpdatesExpanded] = useState(true);
+  const [updatesShowAll, setUpdatesShowAll] = useState(false);
+
+  const [rateScore, setRateScore] = useState(5);
+  const [rateOutcome, setRateOutcome] = useState<SkillRatingOutcome>('success');
+  const [rateFeedback, setRateFeedback] = useState('');
+  const [rateSuggestedChanges, setRateSuggestedChanges] = useState('');
+  const [submittingRating, setSubmittingRating] = useState(false);
+
+  const [iterateOpen, setIterateOpen] = useState(false);
+  const [iterateChangelog, setIterateChangelog] = useState('');
+  const [iterateSkillMd, setIterateSkillMd] = useState('');
+  const [submittingIterate, setSubmittingIterate] = useState(false);
 
   // ---------- Tab 2: Lessons (Auto-Skill) ----------
   const [lessons, setLessons] = useState<SkillLesson[]>([]);
@@ -384,6 +450,7 @@ export function SkillsCollabView({
   const [savingMirror, setSavingMirror] = useState(false);
   const [syncingMirror, setSyncingMirror] = useState(false);
   const [evictingMirror, setEvictingMirror] = useState(false);
+  const [removingNodeId, setRemovingNodeId] = useState<string | null>(null);
   const [lastEvictResult, setLastEvictResult] = useState<MirrorEvictResult | null>(null);
   const [cancelingCommitId, setCancelingCommitId] = useState<string | null>(null);
   const [localVaultRootInput, setLocalVaultRootInput] = useState('');
@@ -466,9 +533,22 @@ export function SkillsCollabView({
   }, [subTab, editorMode, revokeActiveBlobUrl]);
 
   // ---------- Skill Hub Loaders ----------
+  const loadSkillUpdates = useCallback(
+    async (scope = skillScope) => {
+      try {
+        const res = await collabApi.listSkillUpdates({ scope: scope || undefined, limit: 10 });
+        setSkillUpdates(res);
+      } catch {
+        // Non-fatal on older servers without /api/v2/skills/updates
+      }
+    },
+    [skillScope],
+  );
+
   const loadSkills = useCallback(async (q = skillQuery, scope = skillScope) => {
     setSkillsLoading(true);
     setSkillsError(null);
+    void loadSkillUpdates(scope);
     try {
       const res = await collabApi.listSkills({ q, scope: scope || undefined });
       setSkills(res.skills);
@@ -481,7 +561,7 @@ export function SkillsCollabView({
     } finally {
       setSkillsLoading(false);
     }
-  }, [skillQuery, skillScope]);
+  }, [skillQuery, skillScope, loadSkillUpdates]);
 
   const loadSkillDetail = useCallback(async (slug: string) => {
     fileReqSeqRef.current += 1;
@@ -492,6 +572,11 @@ export function SkillsCollabView({
     setSvgSourceLoaded(false);
     setSvgSourceError(null);
     setLightboxOpen(false);
+    setIterateOpen(false);
+    setRateScore(5);
+    setRateOutcome('success');
+    setRateFeedback('');
+    setRateSuggestedChanges('');
     setDetailLoading(true);
     try {
       const detail = await collabApi.getSkill(slug);
@@ -767,6 +852,88 @@ export function SkillsCollabView({
       await loadSkills();
     } catch (err) {
       notify('error', '删除技能失败', errMessage(err));
+    }
+  };
+
+  const handleSubmitSkillRating = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDetail || submittingRating) return;
+    setSubmittingRating(true);
+    try {
+      const slug = selectedDetail.skill.slug;
+      const res = await collabApi.rateSkill(slug, {
+        revisionNo: selectedDetail.skill.currentRevisionNo,
+        score: rateScore,
+        outcome: rateOutcome,
+        raterKind: 'human',
+        feedback: rateFeedback.trim() || undefined,
+        suggestedChanges: rateSuggestedChanges.trim() || undefined,
+      });
+      setSelectedDetail((prev) => {
+        if (!prev || prev.skill.slug !== slug) return prev;
+        return {
+          ...prev,
+          skill: res.skill ?? prev.skill,
+          recentRatings: [res.rating, ...(prev.recentRatings ?? [])].slice(0, 20),
+        };
+      });
+      setRateFeedback('');
+      setRateSuggestedChanges('');
+      notify('success', '评分已提交', `${slug} · ${res.rating.score} 分`);
+      void loadSkills();
+    } catch (err) {
+      notify('error', '提交评分失败', errMessage(err));
+    } finally {
+      setSubmittingRating(false);
+    }
+  };
+
+  const handleToggleIterateDrawer = () => {
+    if (!selectedDetail) return;
+    if (iterateOpen) {
+      setIterateOpen(false);
+      return;
+    }
+    setIterateChangelog('');
+    setIterateSkillMd(selectedDetail.skillMd);
+    setIterateOpen(true);
+  };
+
+  const handleSubmitIterateSkill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDetail || submittingIterate) return;
+    const changelog = iterateChangelog.trim();
+    if (!changelog) {
+      notify('error', '请填写本次迭代备注 (changelog)');
+      return;
+    }
+    setSubmittingIterate(true);
+    try {
+      const slug = selectedDetail.skill.slug;
+      const updated = await collabApi.iterateSkill(slug, {
+        expectedRevisionNo: selectedDetail.skill.currentRevisionNo,
+        changelog,
+        skillMdBody: iterateSkillMd,
+        sourceNode: 'web-ui',
+      });
+      if (selectedSlugRef.current === slug) {
+        setSelectedDetail(updated);
+        if (activeFilePath === 'SKILL.md') {
+          setActiveFileContent(updated.skillMd);
+        }
+        setIterateOpen(false);
+        setIterateChangelog('');
+      }
+      notify(
+        'success',
+        `技能 ${slug} 已迭代至 r${updated.skill.currentRevisionNo}`,
+        changelog,
+      );
+      await loadSkills();
+    } catch (err) {
+      notify('error', '提交技能迭代失败', errMessage(err));
+    } finally {
+      setSubmittingIterate(false);
     }
   };
 
@@ -1214,7 +1381,46 @@ export function SkillsCollabView({
     setNewPinBranch('');
   };
 
+  const handleSaveDockerNodeName = async (e?: React.FormEvent): Promise<boolean> => {
+    e?.preventDefault();
+    setSavingMirror(true);
+    try {
+      const nextNodeName = mirrorConfig.nodeName.trim() || 'vault-node';
+      const updated = await collabApi.saveMirrorConfig({ nodeName: nextNodeName });
+      mirrorConfigDirtyRef.current = false;
+      applyConfigToForm(updated);
+      notify('success', '节点名称已保存');
+      const status = await collabApi.getMirrorStatus();
+      setMirrorStatus(status);
+      await onLocalConfigSaved?.();
+      return true;
+    } catch (err) {
+      notify('error', '保存节点名称失败', errMessage(err));
+      return false;
+    } finally {
+      setSavingMirror(false);
+    }
+  };
+
+  const handleRemoveKnownNode = async (node: KnownMirrorNode) => {
+    if (node.isSelf || removingNodeId) return;
+    setRemovingNodeId(node.nodeId);
+    try {
+      await collabApi.removeKnownMirrorNode(node.nodeId);
+      notify('success', `已移除节点 ${node.nodeName}`);
+      const status = await collabApi.getMirrorStatus();
+      setMirrorStatus(status);
+    } catch (err) {
+      notify('error', `移除节点 ${node.nodeName} 失败`, errMessage(err));
+    } finally {
+      setRemovingNodeId(null);
+    }
+  };
+
   const handleSaveMirrorConfig = async (e?: React.FormEvent): Promise<boolean> => {
+    if (mirrorStatus?.runtimeMode === 'docker') {
+      return handleSaveDockerNodeName(e);
+    }
     e?.preventDefault();
     setSavingMirror(true);
     try {
@@ -1466,6 +1672,26 @@ export function SkillsCollabView({
     (mirrorStatus?.mode || mirrorConfig.mode) === 'primary'
       ? '主服务端 · primary'
       : `主服务端 · ${mirrorStatus?.mode || mirrorConfig.mode || 'primary'}`;
+  const dockerNodes: KnownMirrorNode[] =
+    mirrorStatus?.knownNodes && mirrorStatus.knownNodes.length > 0
+      ? mirrorStatus.knownNodes
+      : [
+          {
+            nodeId: mirrorStatus?.nodeId || mirrorConfig.nodeId || 'self',
+            nodeName: dockerNodeName,
+            mode: mirrorStatus?.mode || mirrorConfig.mode || 'primary',
+            platform: healthInfo?.platform || 'linux',
+            arch: healthInfo?.arch || undefined,
+            version: healthInfo?.version || undefined,
+            lastSeenAt: mirrorStatus?.lastSyncAt || '',
+            lastSyncAt: mirrorStatus?.lastSyncAt ?? null,
+            lastAction: null,
+            cacheBytes: mirrorStatus?.cacheBytes ?? null,
+            pendingPlaceholders: mirrorStatus?.pendingPlaceholders ?? placeholders.length,
+            online: true,
+            isSelf: true,
+          },
+        ];
 
   return (
     <div
@@ -1474,11 +1700,11 @@ export function SkillsCollabView({
     >
       {/* Sub-navigation bar */}
       <div className="shrink-0 px-5 py-3 border-b border-[#222834] bg-[#14171D] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-[#1D2840] border border-[#3B82F6]/35 flex items-center justify-center">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[#1D2840] border border-[#3B82F6]/35 flex items-center justify-center shrink-0">
             <Sparkles className="w-4 h-4 text-[#6EA8FF]" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-[14.5px] font-semibold tracking-tight text-[#F3F6FB]">
               技能与协作中心
             </h1>
@@ -1491,7 +1717,7 @@ export function SkillsCollabView({
         <div
           role="tablist"
           aria-label="技能与协作子视图"
-          className="flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#242B38]"
+          className="flex flex-wrap items-center gap-1 max-w-full bg-[#0F1115] p-1 rounded-lg border border-[#242B38]"
         >
           {(
             [
@@ -1511,7 +1737,7 @@ export function SkillsCollabView({
                 data-testid={`collab-tab-${key}`}
                 aria-selected={active}
                 onClick={() => setSubTab(key)}
-                className={`px-3 py-1.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer ${
                   active
                     ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
                     : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
@@ -1539,7 +1765,130 @@ export function SkillsCollabView({
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
         {/* ==================== SUBTAB 1: SKILLS HUB ==================== */}
         {subTab === 'skills' && (
-          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {skillUpdates &&
+              (skillUpdates.updates.length > 0 || skillUpdates.lowScoreSkills.length > 0) && (
+                <div
+                  data-testid="skills-recent-updates"
+                  className="shrink-0 px-4 py-2 border-b border-[#222834] bg-[#11151D] space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setUpdatesExpanded((v) => !v)}
+                        className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[#DCE6F8] hover:text-white cursor-pointer shrink-0"
+                      >
+                        {updatesExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-[#7FA6E8]" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-[#7FA6E8]" />
+                        )}
+                        <span>近期技能更新 ({skillUpdates.updates.length})</span>
+                      </button>
+
+                      {skillUpdates.lowScoreSkills.length > 0 && (
+                        <span
+                          data-testid="skills-low-score-badge"
+                          className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/40 text-[10.5px] font-medium text-amber-200 shrink-0"
+                        >
+                          待迭代 ({skillUpdates.lowScoreSkills.length})
+                        </span>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {skillUpdates.lowScoreSkills.map((item) => (
+                          <button
+                            key={item.slug}
+                            type="button"
+                            data-testid={`low-score-chip-${item.slug}`}
+                            onClick={() => {
+                              setEditorMode('none');
+                              setSelectedSlug(item.slug);
+                            }}
+                            className="h-5 px-2 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-400/35 text-[10px] font-mono-num text-amber-100 inline-flex items-center gap-1 cursor-pointer transition"
+                          >
+                            <span>{item.slug}</span>
+                            {item.ratingCount > 0 && (
+                              <span className="inline-flex items-center gap-0.5 text-amber-300">
+                                <Star className="w-2.5 h-2.5 fill-amber-300" />
+                                {item.avgScore.toFixed(1)}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {updatesExpanded && skillUpdates.updates.length > 5 && (
+                      <button
+                        type="button"
+                        onClick={() => setUpdatesShowAll((v) => !v)}
+                        className="text-[11px] text-[#8FB7FF] hover:text-white cursor-pointer shrink-0"
+                      >
+                        {updatesShowAll ? '收起' : `查看全部 (${skillUpdates.updates.length})`}
+                      </button>
+                    )}
+                  </div>
+
+                  {updatesExpanded && skillUpdates.updates.length > 0 && (
+                    <div className="flex flex-col gap-1 max-h-[140px] overflow-y-auto">
+                      {(updatesShowAll
+                        ? skillUpdates.updates
+                        : skillUpdates.updates.slice(0, 5)
+                      ).map((u) => (
+                        <button
+                          key={`${u.slug}-r${u.revisionNo}`}
+                          type="button"
+                          data-testid={`skill-update-row-${u.slug}`}
+                          onClick={() => {
+                            setEditorMode('none');
+                            setSelectedSlug(u.slug);
+                          }}
+                          className="w-full text-left px-2.5 py-1 rounded-lg bg-[#0D1118] hover:bg-[#172030] border border-[#1E2636] flex flex-wrap items-center justify-between gap-2 text-[11px] cursor-pointer transition"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="font-mono-num font-semibold text-[#A9C9FF] shrink-0">
+                              {u.slug}
+                            </span>
+                            <span className="px-1.5 py-0.2 rounded bg-[#182234] border border-[#2D3D5A] font-mono-num text-[10px] text-[#CFE0FF] shrink-0">
+                              {u.previousRevisionNo != null
+                                ? `r${u.previousRevisionNo}→r${u.revisionNo}`
+                                : `r${u.revisionNo}`}
+                            </span>
+                            {u.changedFilesSummary && (
+                              <span className="text-[#8FA0BE] truncate max-w-[280px]">
+                                {u.changedFilesSummary}
+                              </span>
+                            )}
+                            {u.changelog && (
+                              <span className="text-[#CBD5E8] truncate max-w-[300px]">
+                                {u.changelog}
+                              </span>
+                            )}
+                            {u.needsIteration && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-400/35 text-[9.5px] font-medium text-amber-200 shrink-0">
+                                待迭代
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono-num text-[#7E8AA0]">
+                            {u.ratingCount > 0 && (
+                              <span className="inline-flex items-center gap-0.5 text-amber-200">
+                                <Star className="w-2.5 h-2.5 fill-amber-300 text-amber-300" />
+                                {u.avgScore.toFixed(1)}
+                              </span>
+                            )}
+                            <span>{formatRelativeTime(u.updatedAt)}</span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-hidden">
             {/* Left List */}
             <div className="border-r border-[#222834] flex flex-col min-h-0 bg-[#12151B]">
               <div className="p-3 border-b border-[#202632] space-y-2">
@@ -1645,8 +1994,21 @@ export function SkillsCollabView({
                               {skill.slug}
                             </div>
                           </div>
-                          <span className="px-1.5 py-0.2 rounded bg-[#182234] border border-[#2D3D5A] text-[10px] font-mono-num text-[#9AC0FF] shrink-0">
-                            r{skill.currentRevisionNo}
+                          <span className="flex items-center gap-1 shrink-0">
+                            {skill.needsIteration && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-400/35 text-[9.5px] font-medium text-amber-200">
+                                待迭代
+                              </span>
+                            )}
+                            {(skill.ratingCount ?? 0) > 0 && (
+                              <span className="px-1.5 py-0.2 rounded bg-[#182234] border border-[#2D3D5A] text-[9.5px] font-mono-num text-amber-200 inline-flex items-center gap-0.5">
+                                <Star className="w-2.5 h-2.5 fill-amber-300 text-amber-300" />
+                                {(skill.avgScore ?? 0).toFixed(1)} ({skill.ratingCount})
+                              </span>
+                            )}
+                            <span className="px-1.5 py-0.2 rounded bg-[#182234] border border-[#2D3D5A] text-[10px] font-mono-num text-[#9AC0FF]">
+                              r{skill.currentRevisionNo}
+                            </span>
                           </span>
                         </div>
                         {skill.description && (
@@ -1827,7 +2189,19 @@ export function SkillsCollabView({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="skill-iterate-toggle-btn"
+                        onClick={handleToggleIterateDrawer}
+                        className={`h-8 px-3 rounded-lg border text-[12px] font-medium cursor-pointer ${
+                          iterateOpen
+                            ? 'bg-[#24437A] border-[#4F8CFF]/70 text-white'
+                            : 'bg-[#1A2942] hover:bg-[#23375A] border-[#355A8E] text-[#CFE0FF]'
+                        }`}
+                      >
+                        迭代修订 SKILL.md
+                      </button>
                       <button
                         type="button"
                         onClick={handleStartEditSkill}
@@ -1845,6 +2219,62 @@ export function SkillsCollabView({
                       </button>
                     </div>
                   </div>
+
+                  {/* Quick Iterate Drawer */}
+                  {iterateOpen && (
+                    <form
+                      data-testid="skill-iterate-drawer"
+                      onSubmit={(e) => void handleSubmitIterateSkill(e)}
+                      className="rounded-xl bg-[#101826] border border-[#355A8E] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[12.5px] font-semibold text-white">
+                          快速迭代修订（r{selectedDetail.skill.currentRevisionNo} → 新修订）
+                        </div>
+                        <span className="text-[10.5px] text-[#9EB7E5]">
+                          仅更新 SKILL.md，其余伴随文件完整保留
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        autoComplete="off"
+                        data-testid="skill-iterate-changelog-input"
+                        value={iterateChangelog}
+                        onChange={(e) => setIterateChangelog(e.target.value)}
+                        placeholder="填写迭代备注（必填，例如：补充 Blender 5.x API 兼容说明）"
+                        className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[12px] text-white"
+                      />
+                      <textarea
+                        data-testid="skill-iterate-md-input"
+                        value={iterateSkillMd}
+                        onChange={(e) => setIterateSkillMd(e.target.value)}
+                        rows={10}
+                        className="w-full p-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[12px] font-mono-num text-[#E2E8F4] leading-relaxed focus:outline-none focus:border-[#4F8CFF]"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIterateOpen(false)}
+                          className="h-8 px-3 rounded-lg bg-[#1A202D] text-[12px] text-[#B4BECE] hover:text-white cursor-pointer"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          data-testid="skill-iterate-submit-btn"
+                          disabled={submittingIterate || !iterateChangelog.trim()}
+                          className="h-8 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-50 text-[12px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {submittingIterate ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Save className="w-3.5 h-3.5" />
+                          )}
+                          <span>发布新修订</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
                   {/* CLI Multi-Client Pull Command */}
                   <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3 space-y-2">
@@ -2136,6 +2566,171 @@ export function SkillsCollabView({
                     </div>
                   </div>
 
+                  {/* Quality Rating & Feedback Panel */}
+                  <div
+                    data-testid="skill-rating-panel"
+                    className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[12px] font-semibold text-[#E8EEF8]">
+                        <Star className="w-3.5 h-3.5 text-amber-300 fill-amber-300" />
+                        <span>技能质量评分与反馈</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-num text-[#9EB0CE]">
+                        <span>
+                          最新 r{selectedDetail.skill.currentRevisionNo} 均分{' '}
+                          {(selectedDetail.skill.latestRevisionRatingCount ?? 0) > 0
+                            ? (selectedDetail.skill.latestRevisionAvgScore ?? 0).toFixed(1)
+                            : '—'}
+                        </span>
+                        <span>·</span>
+                        <span>
+                          总均分{' '}
+                          {(selectedDetail.skill.ratingCount ?? 0) > 0
+                            ? (selectedDetail.skill.avgScore ?? 0).toFixed(1)
+                            : '—'}
+                        </span>
+                        <span>·</span>
+                        <span>共 {selectedDetail.skill.ratingCount ?? 0} 条评分</span>
+                      </div>
+                    </div>
+
+                    {selectedDetail.skill.needsIteration && (
+                      <div className="p-2.5 rounded-lg bg-amber-500/12 border border-amber-400/40 text-[11.5px] text-amber-100 flex items-start gap-2">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+                        <span>
+                          当前版本评分偏低或存在「有错误 / 已过时」反馈，建议点击上方「迭代修订 SKILL.md」发布新版本。
+                        </span>
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={(e) => void handleSubmitSkillRating(e)}
+                      className="rounded-lg bg-[#0F1218] border border-[#212836] p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1" role="group" aria-label="评分星级">
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <button
+                              key={star}
+                              type="button"
+                              data-testid={`skill-rate-star-${star}`}
+                              aria-label={`${star} 星`}
+                              onClick={() => setRateScore(star)}
+                              className="p-1 rounded hover:bg-[#1C2434] cursor-pointer"
+                            >
+                              <Star
+                                className={`w-4 h-4 ${
+                                  star <= rateScore
+                                    ? 'text-amber-300 fill-amber-300'
+                                    : 'text-[#556178]'
+                                }`}
+                              />
+                            </button>
+                          ))}
+                          <span className="ml-1 text-[11px] font-mono-num text-[#DCE6F8]">
+                            {rateScore} / 5
+                          </span>
+                        </div>
+                        <select
+                          aria-label="使用结果"
+                          data-testid="skill-rate-outcome-select"
+                          value={rateOutcome}
+                          onChange={(e) => setRateOutcome(e.target.value as SkillRatingOutcome)}
+                          className="h-7.5 px-2 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[11.5px] text-white"
+                        >
+                          <option value="success">顺手可用 (success)</option>
+                          <option value="partial">部分有效 (partial)</option>
+                          <option value="failed">有错误 (failed)</option>
+                          <option value="outdated">已过时 (outdated)</option>
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          autoComplete="off"
+                          data-testid="skill-rate-feedback-input"
+                          value={rateFeedback}
+                          onChange={(e) => setRateFeedback(e.target.value)}
+                          placeholder="实际使用反馈（可选）"
+                          className="h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[11.5px] text-white"
+                        />
+                        <input
+                          type="text"
+                          autoComplete="off"
+                          data-testid="skill-rate-suggested-input"
+                          value={rateSuggestedChanges}
+                          onChange={(e) => setRateSuggestedChanges(e.target.value)}
+                          placeholder="建议改进内容（可选）"
+                          className="h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#2A3447] text-[11.5px] text-white"
+                        />
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          data-testid="skill-rate-submit-btn"
+                          disabled={submittingRating}
+                          className="h-7.5 px-3 rounded-lg bg-[#24437A] hover:bg-[#2E5496] disabled:opacity-50 border border-[#4572BF] text-[11.5px] font-medium text-[#E0ECFF] inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {submittingRating && <Loader2 className="w-3 h-3 animate-spin" />}
+                          <span>提交评分</span>
+                        </button>
+                      </div>
+                    </form>
+
+                    {(selectedDetail.recentRatings?.length ?? 0) > 0 && (
+                      <div className="space-y-1.5 max-h-[220px] overflow-y-auto">
+                        {selectedDetail.recentRatings!.map((rating) => {
+                          const om = ratingOutcomeMeta(rating.outcome);
+                          return (
+                            <div
+                              key={rating.id}
+                              className="px-3 py-2 rounded-lg bg-[#0F1218] border border-[#212836] space-y-1 text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded border text-[9.5px] font-medium ${
+                                      rating.raterKind === 'human'
+                                        ? 'bg-emerald-500/12 border-emerald-400/35 text-emerald-200'
+                                        : 'bg-sky-500/12 border-sky-400/35 text-sky-200'
+                                    }`}
+                                  >
+                                    {rating.raterKind === 'human' ? '人工' : 'AI'}
+                                    {rating.raterName ? ` · ${rating.raterName}` : ''}
+                                  </span>
+                                  <span className="inline-flex items-center gap-0.5 font-mono-num text-amber-200">
+                                    <Star className="w-3 h-3 fill-amber-300 text-amber-300" />
+                                    {rating.score}
+                                  </span>
+                                  <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${om.cls}`}>
+                                    {om.label}
+                                  </span>
+                                  <span className="font-mono-num text-[10px] text-[#8E9BB2]">
+                                    r{rating.revisionNo}
+                                  </span>
+                                </div>
+                                <span className="font-mono-num text-[10px] text-[#778296]">
+                                  {formatRelativeTime(rating.createdAt)}
+                                </span>
+                              </div>
+                              {rating.feedback && (
+                                <div className="text-[#CBD5E8] break-words">{rating.feedback}</div>
+                              )}
+                              {rating.suggestedChanges && (
+                                <div className="text-[#9AB5E2] break-words">
+                                  建议：{rating.suggestedChanges}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Revision History */}
                   <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-3.5 space-y-2">
                     <div className="text-[11.5px] font-semibold text-[#C8D4EA] flex items-center gap-1.5">
@@ -2168,6 +2763,7 @@ export function SkillsCollabView({
                 </div>
               )}
             </div>
+            </div>
           </div>
         )}
 
@@ -2188,7 +2784,7 @@ export function SkillsCollabView({
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {budget.overBudget || budget.warn ? (
                         <AlertTriangle
                           className={`w-4 h-4 ${budget.overBudget ? 'text-rose-300' : 'text-amber-300'}`}
@@ -2197,12 +2793,20 @@ export function SkillsCollabView({
                         <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                       )}
                       <span className="text-[12.5px] font-semibold text-white">
-                        CJK Token 预算监控
+                        常驻上下文预算
                       </span>
                       <span className="text-[11px] font-mono-num text-[#8A96AC]">
                         单文件上限 {Math.round(budget.fileByteLimit / 1000)} KB · 总量上限{' '}
                         {budget.aggregateTokenLimit.toLocaleString()} tokens
                       </span>
+                      {(budget.onDemandTotalTokens ?? 0) > 0 && (
+                        <span
+                          data-testid="lesson-budget-ondemand-summary"
+                          className="text-[11px] font-mono-num text-[#7E899E]"
+                        >
+                          · 按需技能正文总计 {budget.onDemandTotalTokens!.toLocaleString()} tokens
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-[12px] font-mono-num text-[#DCE4F2]">
@@ -2234,21 +2838,36 @@ export function SkillsCollabView({
                   </div>
                   {showBudgetDetails && (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5 pt-1">
-                      {budget.items.map((item) => (
-                        <div
-                          key={`${item.kind}-${item.slug}`}
-                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
-                            item.overFileLimit
-                              ? 'bg-rose-500/12 border-rose-400/40 text-rose-200'
-                              : 'bg-[#0F1218] border-[#222938] text-[#C5CFE0]'
-                          }`}
-                        >
-                          <span className="truncate">{item.title || item.slug}</span>
-                          <span className="font-mono-num shrink-0 text-[10px]">
-                            {item.estimatedTokens.toLocaleString()}t · {formatBytes(item.bytes)}
-                          </span>
-                        </div>
-                      ))}
+                      {budget.items.map((item) => {
+                        const displayBytes =
+                          (item.onDemandBytes ?? 0) > 0 ? item.onDemandBytes! : item.bytes;
+                        return (
+                          <div
+                            key={`${item.kind}-${item.slug}`}
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                              item.overFileLimit
+                                ? 'bg-rose-500/12 border-rose-400/40 text-rose-200'
+                                : 'bg-[#0F1218] border-[#222938] text-[#C5CFE0]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex items-center gap-1.5">
+                              <span className="truncate">{item.title || item.slug}</span>
+                              {item.overFileLimit && (
+                                <span className="px-1 py-0.2 rounded bg-rose-500/25 border border-rose-400/40 text-[9.5px] font-medium text-rose-100 shrink-0">
+                                  超 {Math.round(budget.fileByteLimit / 1000)} KB
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-mono-num shrink-0 text-[10px]">
+                              常驻 {item.estimatedTokens.toLocaleString()}t
+                              {(item.onDemandTokens ?? 0) > 0
+                                ? ` / 按需 ${item.onDemandTokens!.toLocaleString()}t`
+                                : ''}{' '}
+                              · {formatBytes(displayBytes)}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -2621,6 +3240,7 @@ export function SkillsCollabView({
                     <span>配置模板 Token 占位（仅在本地浏览器生成配置，不会上传）</span>
                     <input
                       type="password"
+                      autoComplete="new-password"
                       value={mcpTokenPreview}
                       onChange={(e) => setMcpTokenPreview(e.target.value)}
                       placeholder="留空则显示 <YOUR_VAULT_TOKEN>"
@@ -2994,13 +3614,14 @@ export function SkillsCollabView({
                       </button>
                       {showDockerAdvanced && (
                         <form
-                          onSubmit={(e) => void handleSaveMirrorConfig(e)}
+                          onSubmit={(e) => void handleSaveDockerNodeName(e)}
                           className="mt-2.5 flex flex-wrap items-end gap-2.5 max-w-md"
                         >
                           <label className="flex-1 min-w-[200px] space-y-1 text-[11px] text-[#9BA6BC]">
                             <span>节点名称 (nodeName)</span>
                             <input
                               type="text"
+                              autoComplete="off"
                               data-testid="mirror-docker-nodename-input"
                               value={mirrorConfig.nodeName}
                               onChange={(e) => {
@@ -3025,6 +3646,117 @@ export function SkillsCollabView({
                           </button>
                         </form>
                       )}
+                    </div>
+                  </div>
+
+                  {/* Cluster Known Nodes Overview Card */}
+                  <div
+                    data-testid="mirror-docker-nodes-card"
+                    className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <HardDrive className="w-4 h-4 text-emerald-300" />
+                        <h2 className="text-[13px] font-semibold text-white">
+                          集群全部节点 ({dockerNodes.length})
+                        </h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void loadMirrorTab()}
+                        className="h-7 px-2 rounded-lg bg-[#1A202D] hover:bg-[#232C3E] text-[11px] text-[#AEB9CE] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${mirrorLoading ? 'animate-spin' : ''}`} />
+                        <span>刷新节点</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      {dockerNodes.map((node) => {
+                        const role = mirrorRoleMeta(node.mode);
+                        const envParts = [
+                          [node.platform, node.arch].filter(Boolean).join(' '),
+                          node.version || null,
+                        ].filter(Boolean);
+                        return (
+                          <div
+                            key={node.nodeId}
+                            data-testid={`mirror-node-row-${node.nodeId}`}
+                            className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 space-y-1 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    node.online ? 'bg-emerald-400' : 'bg-slate-500'
+                                  }`}
+                                />
+                                <span className="text-[12.5px] font-semibold text-white truncate">
+                                  {node.nodeName}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.2 rounded-full border text-[10px] font-medium ${role.cls}`}
+                                >
+                                  {role.label}
+                                </span>
+                                {node.isSelf && (
+                                  <span className="px-1.5 py-0.2 rounded-full bg-sky-500/15 border border-sky-400/35 text-[10px] font-medium text-sky-200">
+                                    本机
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-1.5 py-0.2 rounded-full border text-[10px] font-medium ${
+                                    node.online
+                                      ? 'bg-emerald-500/12 border-emerald-400/35 text-emerald-200'
+                                      : 'bg-slate-500/12 border-slate-400/30 text-slate-300'
+                                  }`}
+                                >
+                                  {node.online ? '在线' : '离线'}
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num text-[#8794AC]">
+                                {envParts.length > 0 && <span>{envParts.join(' · ')}</span>}
+                                {node.cacheBytes != null && (
+                                  <span>缓存 {formatBytes(node.cacheBytes)}</span>
+                                )}
+                                {node.pendingPlaceholders != null && node.pendingPlaceholders > 0 && (
+                                  <span className="text-amber-300">
+                                    待上传 {node.pendingPlaceholders}
+                                  </span>
+                                )}
+                                {node.lastSeenAt && (
+                                  <span>活跃 {formatRelativeTime(node.lastSeenAt)}</span>
+                                )}
+                                {node.lastSyncAt && (
+                                  <span>同步 {formatRelativeTime(node.lastSyncAt)}</span>
+                                )}
+                                {node.lastAction && (
+                                  <span className="font-sans text-[#A6B4CD]">{node.lastAction}</span>
+                                )}
+                              </div>
+                            </div>
+
+                            {!node.isSelf && (
+                              <button
+                                type="button"
+                                data-testid={`mirror-node-remove-${node.nodeId}`}
+                                disabled={removingNodeId === node.nodeId}
+                                onClick={() => void handleRemoveKnownNode(node)}
+                                title={`移除节点 ${node.nodeName}`}
+                                aria-label={`移除节点 ${node.nodeName}`}
+                                className="h-7 w-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/25 border border-rose-400/30 disabled:opacity-45 text-rose-200 inline-flex items-center justify-center cursor-pointer shrink-0 transition"
+                              >
+                                {removingNodeId === node.nodeId ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -3253,6 +3985,7 @@ export function SkillsCollabView({
                     </span>
                     <input
                       type="text"
+                      autoComplete="off"
                       data-testid="mirror-vault-root-input"
                       value={localVaultRootInput}
                       readOnly={mirrorStatus?.runtimeMode === 'docker'}
@@ -3282,6 +4015,7 @@ export function SkillsCollabView({
                     </span>
                     <input
                       type="text"
+                      autoComplete="off"
                       data-testid="mirror-workspace-root-input"
                       value={localWorkspaceRootInput}
                       readOnly={mirrorStatus?.runtimeMode === 'docker'}
@@ -3629,6 +4363,7 @@ export function SkillsCollabView({
                       <span>节点名称 (nodeName)</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={mirrorConfig.nodeName}
                         onChange={(e) => {
                           mirrorConfigDirtyRef.current = true;
@@ -3663,6 +4398,7 @@ export function SkillsCollabView({
                       <span>远端 NAS URL</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={mirrorConfig.remoteUrl}
                         onChange={(e) => {
                           mirrorConfigDirtyRef.current = true;
@@ -3692,6 +4428,7 @@ export function SkillsCollabView({
                       </span>
                       <input
                         type="password"
+                        autoComplete="new-password"
                         value={tokenInput}
                         disabled={clearToken}
                         onChange={(e) => {
@@ -3725,6 +4462,7 @@ export function SkillsCollabView({
                       <span>CF-Access-Client-Id（可选）</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={cfClientIdInput}
                         onChange={(e) => {
                           mirrorConfigDirtyRef.current = true;
@@ -3746,6 +4484,7 @@ export function SkillsCollabView({
                       </span>
                       <input
                         type="password"
+                        autoComplete="new-password"
                         value={cfSecretInput}
                         disabled={clearCfSecret}
                         onChange={(e) => {

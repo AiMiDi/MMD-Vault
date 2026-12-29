@@ -53,7 +53,8 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_core::Stream;
 use serde::Deserialize;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::HashSet;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,6 +63,15 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use vault_core::{AppSettings, MergeCommitInput, SyncReceiveVersionPayload};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const MAX_BLOB_PACK_ENTRIES: usize = 4_096;
+const MAX_BLOB_PACK_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BLOB_UPLOAD_BUNDLE_WIRE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BLOB_DOWNLOAD_BUNDLE_HASHES: usize = 512;
+const MAX_BLOB_DOWNLOAD_BUNDLE_UNCOMPRESSED_BYTES: u64 = 48 * 1024 * 1024;
 
 /// Skips gzip compression for already-compressed or binary streaming MIME types while
 /// allowing JS/CSS/HTML/JSON/WASM to be compressed via `DefaultPredicate`.
@@ -84,6 +94,8 @@ impl Predicate for VaultCompressionPredicate {
                     mime.as_str(),
                     "text/event-stream"
                         | "application/octet-stream"
+                        // Covers /api/blobs/download-bundle, /api/v2/tools/blobs/download-bundle,
+                        // and /api/v2/skills/sync/bundle (all emit application/zip).
                         | "application/zip"
                         | "application/zstd"
                         | "application/x-zstd"
@@ -104,6 +116,33 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+struct GuardedFileReader {
+    file: std::fs::File,
+    // Declared after `file` so Windows closes the OS handle before TempFileGuard removes the file.
+    _guard: TempFileGuard,
+}
+
+impl Read for GuardedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlobDownloadBundleRequest {
+    hashes: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BlobUploadBundleResponse {
+    ok: bool,
+    stored_blobs: u64,
+    skipped_blobs: u64,
+    total_bytes: u64,
 }
 
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
@@ -255,6 +294,12 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/files/raw", get(handle_raw_file))
         // NAS Git-style Deduplicated Sync Endpoints
         .route("/api/blobs/check", post(handle_check_blobs))
+        .route(
+            "/api/blobs/upload-bundle",
+            post(handle_upload_blob_bundle)
+                .layer(DefaultBodyLimit::max(MAX_BLOB_UPLOAD_BUNDLE_WIRE_BYTES as usize)),
+        )
+        .route("/api/blobs/download-bundle", post(handle_download_blob_bundle))
         .route("/api/sync/receive-version", post(handle_receive_version))
         .route("/api/sync/test", post(handle_sync_test))
         .route("/api/sync/push", post(handle_sync_push))
@@ -425,6 +470,10 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .route("/api/v2/jobs/:id", get(handle_v2_get_job))
         .route("/api/v2/jobs/:id/cancel", post(handle_v2_cancel_job))
         .route("/api/v2/transfers/live", get(handle_v2_live_transfers))
+        .route(
+            "/api/v2/transfers/:task_id/cancel",
+            post(handle_v2_cancel_transfer),
+        )
         // Custom Library Groups / Categories & Asset Types (#108)
         .route(
             "/api/v2/categories",
@@ -499,28 +548,70 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
     api.layer(compression)
 }
 
-pub async fn serve_http_api(
-    state: Arc<AppState>,
+pub async fn bind_http_listener(
     host: &str,
     port: u16,
+    allow_ephemeral_fallback: bool,
+) -> Result<(tokio::net::TcpListener, u16), String> {
+    let addr = parse_bind_socket_addr(host, port)?;
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AddrInUse
+                && allow_ephemeral_fallback
+                && port != 0 =>
+        {
+            tracing::warn!(
+                "Port {addr} is already in use; falling back to an ephemeral port on {host}"
+            );
+            let fallback_addr = parse_bind_socket_addr(host, 0)?;
+            tokio::net::TcpListener::bind(fallback_addr)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed to bind HTTP API on {addr} (and ephemeral fallback {fallback_addr}): {e}"
+                    )
+                })?
+        }
+        Err(e) => return Err(format!("Failed to bind HTTP API on {addr}: {e}")),
+    };
+    let actual_port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read bound HTTP listener address: {e}"))?
+        .port();
+    Ok((listener, actual_port))
+}
+
+pub async fn serve_http_on_listener(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
     static_dir: Option<PathBuf>,
 ) -> Result<(), String> {
-    let addr = parse_bind_socket_addr(host, port)?;
-
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read bound HTTP listener address: {e}"))?;
     let mirror_state = Arc::clone(&state);
     let router = build_router(state, static_dir);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("Failed to bind HTTP API on {addr}: {e}"))?;
 
     crate::v2_mirror::spawn_edge_mirror_scheduler(mirror_state);
-    tracing::info!("Model Manager HTTP API listening on http://{addr}");
+    tracing::info!("Model Manager HTTP API listening on http://{bound_addr}");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
     .map_err(|e| format!("HTTP server error: {e}"))
+}
+
+pub async fn serve_http_api(
+    state: Arc<AppState>,
+    host: &str,
+    port: u16,
+    static_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let (listener, actual_port) = bind_http_listener(host, port, false).await?;
+    state.set_actual_http_port(actual_port);
+    serve_http_on_listener(listener, state, static_dir).await
 }
 
 async fn maybe_auto_hydrate_remote_stub(
@@ -567,6 +658,14 @@ async fn handle_v2_live_transfers(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || Ok(state.live_transfer_status())).await?;
+    Ok(Json(res))
+}
+
+async fn handle_v2_cancel_transfer(
+    State(state): State<Arc<AppState>>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = crate::v2_tools::cancel_transfer_task_by_id(&state, &task_id).await?;
     Ok(Json(res))
 }
 
@@ -901,6 +1000,351 @@ async fn handle_put_blob(
     })
     .await?;
     Ok(Json(res))
+}
+
+async fn handle_upload_blob_bundle(
+    State(state): State<Arc<AppState>>,
+    body: Body,
+) -> Result<Json<BlobUploadBundleResponse>, ApiError> {
+    let staging_dir = {
+        let s = Arc::clone(&state);
+        run_blocking(move || Ok(s.cas_snapshot()?.staging_dir())).await?
+    };
+    let tmp_zip_path = staging_dir.join(format!(".tmp-upload-blob-bundle-{}.zip", uuid::Uuid::new_v4()));
+    let tmp_zip_guard = Arc::new(TempFileGuard(tmp_zip_path.clone()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let writer_path = tmp_zip_path.clone();
+    let writer_guard = Arc::clone(&tmp_zip_guard);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = writer_guard;
+        if let Some(parent) = writer_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        let file = std::fs::File::create(&writer_path)
+            .map_err(|e| ApiError::internal(format!("Create upload bundle temp zip failed: {e}")))?;
+        let mut writer = BufWriter::with_capacity(128 * 1024, file);
+        while let Some(chunk) = rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| ApiError::internal(format!("Write upload bundle temp zip failed: {e}")))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Flush upload bundle temp zip failed: {e}")))?;
+        Ok(())
+    });
+
+    let mut stream = std::pin::pin!(body.into_data_stream());
+    let mut wire_bytes: u64 = 0;
+    let mut stream_err: Option<ApiError> = None;
+    while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match next {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    wire_bytes = wire_bytes.saturating_add(chunk.len() as u64);
+                    if wire_bytes > MAX_BLOB_UPLOAD_BUNDLE_WIRE_BYTES {
+                        stream_err = Some(ApiError {
+                            status: StatusCode::PAYLOAD_TOO_LARGE,
+                            message: format!(
+                                "Blob upload bundle exceeds {} MiB limit",
+                                MAX_BLOB_UPLOAD_BUNDLE_WIRE_BYTES / (1024 * 1024)
+                            ),
+                            error_code: Some("PAYLOAD_TOO_LARGE"),
+                            extra: None,
+                        });
+                        break;
+                    }
+                    state.transfers.record_upload_bytes(chunk.len() as u64);
+                    if tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                stream_err = Some(ApiError::bad_request(format!(
+                    "Blob upload bundle stream error: {err}"
+                )));
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| ApiError::internal(format!("Upload bundle writer join error: {e}")))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    writer_res?;
+
+    let st_proc = Arc::clone(&state);
+    let zip_path_proc = tmp_zip_path.clone();
+    let stg_proc = staging_dir.clone();
+    let keep_zip_guard = tmp_zip_guard;
+    let resp = run_blocking(move || {
+        let _zip_guard = keep_zip_guard;
+        unpack_and_store_blob_bundle(&st_proc, &zip_path_proc, &stg_proc)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+fn unpack_and_store_blob_bundle(
+    state: &AppState,
+    zip_path: &std::path::Path,
+    staging_dir: &std::path::Path,
+) -> Result<BlobUploadBundleResponse, ApiError> {
+    let cas = state.cas_snapshot()?;
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| ApiError::bad_request(format!("Invalid blob bundle ZIP: {e}")))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| ApiError::bad_request(format!("Invalid blob bundle ZIP archive: {e}")))?;
+    if archive.len() > MAX_BLOB_PACK_ENTRIES {
+        return Err(ApiError::bad_request(format!(
+            "Blob bundle contains too many entries ({}); max {}",
+            archive.len(),
+            MAX_BLOB_PACK_ENTRIES
+        )));
+    }
+
+    let mut seen_hashes: HashSet<String> = HashSet::with_capacity(archive.len());
+    let mut stored_blobs: u64 = 0;
+    let mut skipped_blobs: u64 = 0;
+    let mut total_extracted: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| ApiError::bad_request(format!("Read bundle entry #{idx} failed: {e}")))?;
+        if entry.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "Blob bundle entry '{}' must be a file",
+                entry.name()
+            )));
+        }
+        let raw_name = entry.name().trim();
+        let hash = raw_name.to_ascii_lowercase();
+        if !crate::v2_preview3d::is_valid_blake3_hex(&hash) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid blake3 hash entry name in blob bundle: '{raw_name}'"
+            )));
+        }
+        if !seen_hashes.insert(hash.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "Duplicate blake3 hash entry in blob bundle: '{hash}'"
+            )));
+        }
+
+        // Skip blobs already present both in CAS on disk and in SQLite `blobs` index.
+        let already_in_cas = cas.locate_existing_blob(&hash).ok().flatten().is_some();
+        let already_in_db = if already_in_cas {
+            state
+                .lock_engine()
+                .ok()
+                .and_then(|e| e.db().get_blob(&hash).ok().flatten())
+                .is_some()
+        } else {
+            false
+        };
+        if already_in_cas && already_in_db {
+            skipped_blobs += 1;
+            continue;
+        }
+
+        let remaining = MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
+        if remaining == 0 {
+            return Err(ApiError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: format!(
+                    "Blob bundle uncompressed payload exceeds {} MiB limit",
+                    MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+                ),
+                error_code: Some("PAYLOAD_TOO_LARGE"),
+                extra: None,
+            });
+        }
+        let entry_cap = remaining.min(MAX_BLOB_PACK_ENTRY_BYTES);
+        let read_limit = entry_cap.saturating_add(1);
+
+        let part_path = staging_dir.join(format!(".tmp-unpack-blob-{}.part", uuid::Uuid::new_v4()));
+        let part_guard = TempFileGuard(part_path.clone());
+        let mut part_file = BufWriter::with_capacity(
+            64 * 1024,
+            std::fs::File::create(&part_path)
+                .map_err(|e| ApiError::internal(format!("Create unpack temp file failed: {e}")))?,
+        );
+
+        let mut limited = entry.take(read_limit);
+        let mut entry_bytes: u64 = 0;
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| {
+                ApiError::bad_request(format!("Decompress blob bundle entry '{hash}' failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(n as u64);
+            total_extracted = total_extracted.saturating_add(n as u64);
+            if entry_bytes > MAX_BLOB_PACK_ENTRY_BYTES {
+                return Err(ApiError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: format!(
+                        "Blob bundle entry '{hash}' exceeds {} MiB limit",
+                        MAX_BLOB_PACK_ENTRY_BYTES / (1024 * 1024)
+                    ),
+                    error_code: Some("PAYLOAD_TOO_LARGE"),
+                    extra: None,
+                });
+            }
+            if total_extracted > MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES {
+                return Err(ApiError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: format!(
+                        "Blob bundle uncompressed payload exceeds {} MiB limit",
+                        MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+                    ),
+                    error_code: Some("PAYLOAD_TOO_LARGE"),
+                    extra: None,
+                });
+            }
+            part_file
+                .write_all(&buf[..n])
+                .map_err(|e| ApiError::internal(format!("Write unpack temp file failed: {e}")))?;
+        }
+        part_file
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Flush unpack temp file failed: {e}")))?;
+        drop(part_file);
+
+        state.put_verified_blob_file_with_codec(&hash, &part_path, false, None)?;
+        drop(part_guard);
+        stored_blobs += 1;
+    }
+
+    Ok(BlobUploadBundleResponse {
+        ok: true,
+        stored_blobs,
+        skipped_blobs,
+        total_bytes: total_extracted,
+    })
+}
+
+async fn handle_download_blob_bundle(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BlobDownloadBundleRequest>,
+) -> Result<Response, ApiError> {
+    if body.hashes.is_empty() {
+        return Err(ApiError::bad_request("hashes must not be empty"));
+    }
+    if body.hashes.len() > MAX_BLOB_DOWNLOAD_BUNDLE_HASHES {
+        return Err(ApiError::bad_request(format!(
+            "Too many hashes requested ({}); max {}",
+            body.hashes.len(),
+            MAX_BLOB_DOWNLOAD_BUNDLE_HASHES
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(body.hashes.len());
+    let mut requested = Vec::with_capacity(body.hashes.len());
+    for raw in body.hashes {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !crate::v2_preview3d::is_valid_blake3_hex(&norm) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid blake3 hash in bundle request: '{raw}'"
+            )));
+        }
+        if seen.insert(norm.clone()) {
+            requested.push(norm);
+        }
+    }
+
+    let st_build = Arc::clone(&state);
+    let (file, tmp_guard, zip_len, included_count, omitted_count) = run_blocking(move || {
+        let io_read = st_build.acquire_storage_read()?;
+        let staging_dir = st_build.cas_snapshot()?.staging_dir();
+        std::fs::create_dir_all(&staging_dir)
+            .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
+
+        let tmp_path =
+            staging_dir.join(format!(".tmp-dl-blob-bundle-{}.zip", uuid::Uuid::new_v4()));
+        let tmp_guard = TempFileGuard(tmp_path.clone());
+        let out_file = std::fs::File::create(&tmp_path)
+            .map_err(|e| ApiError::internal(format!("Create blob bundle temp zip failed: {e}")))?;
+        let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut total_uncompressed: u64 = 0;
+        let mut included_count: usize = 0;
+        let mut omitted_count: usize = 0;
+
+        for hash in requested {
+            let handle = match st_build.open_blob_handle(&hash) {
+                Ok(h) => h,
+                Err(e) if e.status == StatusCode::NOT_FOUND => {
+                    omitted_count += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if total_uncompressed.saturating_add(handle.raw_size)
+                > MAX_BLOB_DOWNLOAD_BUNDLE_UNCOMPRESSED_BYTES
+            {
+                omitted_count += 1;
+                continue;
+            }
+            zip.start_file(&hash, opts)
+                .map_err(|e| ApiError::internal(format!("Blob bundle ZIP start_file failed: {e}")))?;
+            handle.stream_to_writer(&mut zip)?;
+            total_uncompressed = total_uncompressed.saturating_add(handle.raw_size);
+            included_count += 1;
+        }
+
+        let mut buf_writer = zip
+            .finish()
+            .map_err(|e| ApiError::internal(format!("Blob bundle ZIP finish failed: {e}")))?;
+        buf_writer
+            .flush()
+            .map_err(|e| ApiError::internal(format!("Blob bundle ZIP flush failed: {e}")))?;
+        drop(buf_writer);
+        drop(io_read);
+
+        let read_file = std::fs::File::open(&tmp_path)
+            .map_err(|e| ApiError::internal(format!("Open blob bundle temp zip failed: {e}")))?;
+        let zip_len = read_file
+            .metadata()
+            .map_err(|e| ApiError::internal(format!("Stat blob bundle temp zip failed: {e}")))?
+            .len();
+        Ok((read_file, tmp_guard, zip_len, included_count, omitted_count))
+    })
+    .await?;
+
+    let reader = crate::transfer_telemetry::CountingDownloadReader::new(
+        GuardedFileReader {
+            file,
+            _guard: tmp_guard,
+        },
+        Arc::clone(&state.transfers),
+    );
+    let body = body_from_blocking_reader(reader);
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Ok(val) = HeaderValue::from_str(&zip_len.to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&included_count.to_string()) {
+        builder = builder.header("x-vault-bundle-count", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&omitted_count.to_string()) {
+        builder = builder.header("x-vault-bundle-omitted", val);
+    }
+    builder
+        .body(body)
+        .map_err(|e| ApiError::internal(format!("Failed to build blob bundle response: {e}")))
 }
 
 async fn handle_receive_version(
@@ -2392,4 +2836,253 @@ async fn handle_v2_update_reference_type_labels(
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.update_reference_type_labels_v2(req)).await?;
     Ok(Json(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_http_listener_respects_ephemeral_fallback_flag() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dummy listener");
+        let occupied_port = occupied.local_addr().expect("dummy local addr").port();
+
+        assert!(
+            bind_http_listener("127.0.0.1", occupied_port, false)
+                .await
+                .is_err(),
+            "server mode must fail when requested port is already occupied"
+        );
+
+        let (_fallback_listener, fallback_port) =
+            bind_http_listener("127.0.0.1", occupied_port, true)
+                .await
+                .expect("desktop mode must fall back to an ephemeral port");
+        assert_ne!(fallback_port, 0);
+        assert_ne!(fallback_port, occupied_port);
+    }
+
+    #[tokio::test]
+    async fn blob_upload_and_download_bundles_roundtrip_skip_dupes_and_enforce_bounds() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tempfile::TempDir;
+        use tower::ServiceExt;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "server",
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = build_router(Arc::clone(&state), None);
+
+        let blob_a = b"alpha repetitive content ".repeat(40);
+        let blob_b = b"beta binary\x00\xffpayload".to_vec();
+        let hash_a = vault_core::CasStore::hash_bytes(&blob_a);
+        let hash_b = vault_core::CasStore::hash_bytes(&blob_b);
+        let missing_hash = "d".repeat(64);
+
+        let mut upload_zip = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut upload_zip));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file(&hash_a, opts).unwrap();
+            zw.write_all(&blob_a).unwrap();
+            zw.start_file(&hash_b, opts).unwrap();
+            zw.write_all(&blob_b).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // First upload stores both blobs
+        let up_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(upload_zip.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status(), StatusCode::OK);
+        let up_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(up_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(up_json["ok"], true);
+        assert_eq!(up_json["storedBlobs"], 2);
+        assert_eq!(up_json["skippedBlobs"], 0);
+
+        // Repeat upload skips both already-present blobs
+        let up_resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(upload_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_resp2.status(), StatusCode::OK);
+        let up_json2: serde_json::Value =
+            serde_json::from_slice(&to_bytes(up_resp2.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(up_json2["storedBlobs"], 0);
+        assert_eq!(up_json2["skippedBlobs"], 2);
+
+        // Reject invalid hash entry name on upload-bundle
+        let mut bad_zip = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut bad_zip));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(bad_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Reject duplicate case-variant entry names on upload-bundle
+        let mut dup_zip = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut dup_zip));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file(&hash_a, opts).unwrap();
+            zw.write_all(&blob_a).unwrap();
+            zw.start_file(hash_a.to_ascii_uppercase(), opts).unwrap();
+            zw.write_all(&blob_a).unwrap();
+            zw.finish().unwrap();
+        }
+        let dup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(dup_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Reject oversized entry (> 32 MiB) zip-bomb on upload-bundle
+        let bomb_path = tmp.path().join("bomb_upload.zip");
+        {
+            let file = std::fs::File::create(&bomb_path).unwrap();
+            let mut zw = ZipWriter::new(BufWriter::new(file));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let bomb_hash = "e".repeat(64);
+            let zeros_1m = vec![0u8; 1024 * 1024];
+            zw.start_file(&bomb_hash, opts).unwrap();
+            for _ in 0..33 {
+                zw.write_all(&zeros_1m).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let bomb_bytes = std::fs::read(&bomb_path).unwrap();
+        let bomb_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(bomb_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Download-bundle rejects invalid/empty requests
+        let dl_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/download-bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"hashes":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_empty.status(), StatusCode::BAD_REQUEST);
+
+        let dl_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/download-bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"hashes":["not-hex"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Download-bundle roundtrips present blobs and reports omitted missing blob
+        let dl_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/blobs/download-bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "hashes": [hash_a, hash_b, missing_hash]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(dl_resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/zip");
+        assert_eq!(dl_resp.headers().get("x-vault-bundle-count").unwrap(), "2");
+        assert_eq!(dl_resp.headers().get("x-vault-bundle-omitted").unwrap(), "1");
+        let dl_zip = to_bytes(dl_resp.into_body(), 10 * 1024 * 1024).await.unwrap();
+        let mut archive = ZipArchive::new(std::io::Cursor::new(&dl_zip)).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut got_a = Vec::new();
+        archive.by_name(&hash_a).unwrap().read_to_end(&mut got_a).unwrap();
+        let mut got_b = Vec::new();
+        archive.by_name(&hash_b).unwrap().read_to_end(&mut got_b).unwrap();
+        assert_eq!(got_a, blob_a);
+        assert_eq!(got_b, blob_b);
+    }
 }

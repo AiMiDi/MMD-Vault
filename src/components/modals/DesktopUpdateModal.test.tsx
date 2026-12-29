@@ -203,4 +203,34 @@ describe('DesktopUpdateModal', () => {
     );
     expect(screen.getByTestId('desktop-update-start-btn')).toBeDisabled();
   });
+
+  it('shows failure state instead of up-to-date label when remote update check fails', async () => {
+    mockedApi.checkDesktopUpdate.mockResolvedValueOnce({
+      ...NSIS_UPDATE_INFO,
+      updateAvailable: false,
+      selectedAsset: null,
+      latestVersion: null,
+      latestTag: null,
+      latestCommit: null,
+      latestCommitFull: null,
+      publishedAt: null,
+      releaseNotes: null,
+      checksumVerifiedSource: null,
+      error: 'GitHub 检查失败: GitHub API 返回 HTTP 403',
+    });
+
+    render(<DesktopUpdateModal open onClose={() => undefined} />);
+
+    expect(await screen.findByTestId('desktop-update-error')).toHaveTextContent(
+      'GitHub 检查失败: GitHub API 返回 HTTP 403',
+    );
+    expect(screen.getByTestId('desktop-update-status-label')).toHaveTextContent(
+      '检查更新失败（无法获取远端版本）',
+    );
+    expect(screen.getByTestId('desktop-update-failure-hint')).toHaveTextContent(
+      '请稍后重试，或点击左下角「前往 GitHub Releases 手动下载」',
+    );
+    expect(screen.queryByText('当前已是最新版本')).not.toBeInTheDocument();
+    expect(screen.getByTestId('desktop-update-start-btn')).toBeDisabled();
+  });
 });

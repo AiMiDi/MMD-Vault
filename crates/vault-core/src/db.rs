@@ -615,6 +615,7 @@ impl VaultDb {
                 source_node TEXT NOT NULL DEFAULT '',
                 file_count INTEGER NOT NULL DEFAULT 0,
                 total_bytes INTEGER NOT NULL DEFAULT 0,
+                changed_files_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 UNIQUE(skill_slug, revision_no)
             );
@@ -729,6 +730,21 @@ impl VaultDb {
             );
             CREATE INDEX IF NOT EXISTS idx_skill_audit_created ON skill_audit_log(created_at DESC);
 
+            CREATE TABLE IF NOT EXISTS skill_ratings (
+                id TEXT PRIMARY KEY,
+                skill_slug TEXT NOT NULL,
+                revision_no INTEGER NOT NULL DEFAULT 1,
+                score INTEGER NOT NULL CHECK (score >= 1 AND score <= 5),
+                outcome TEXT NOT NULL DEFAULT 'success',
+                rater_kind TEXT NOT NULL DEFAULT 'ai',
+                rater_name TEXT NOT NULL DEFAULT '',
+                feedback TEXT NOT NULL DEFAULT '',
+                suggested_changes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_ratings_slug_created ON skill_ratings(skill_slug, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_skill_ratings_slug_rev ON skill_ratings(skill_slug, revision_no);
+
             -- Placeholder Commits & Multi-Site Edge Mirror DDL (100% additive)
             CREATE TABLE IF NOT EXISTS pending_commit_files (
                 commit_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
@@ -815,6 +831,11 @@ impl VaultDb {
         self.ensure_column("versions", "uploaded_bytes", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("versions", "total_bytes", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("versions", "sync_updated_at", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column(
+            "skill_revisions",
+            "changed_files_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_versions_sync_state ON versions(sync_state)",
             [],

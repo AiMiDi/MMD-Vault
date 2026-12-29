@@ -1,3 +1,4 @@
+use crate::api_types::SyncPushRequest;
 use crate::service::{ApiError, AppState};
 use crate::sync_client::{
     apply_remote_auth, detect_cloudflare_access_block,
@@ -5,7 +6,7 @@ use crate::sync_client::{
     hydrate_single_commit_from_remote_with_auth_opt, is_cf_access_url, preview_utf8,
     push_version_to_nas, RemoteAuthHeaders,
 };
-use crate::api_types::SyncPushRequest;
+use crate::v2_preview3d::is_valid_blake3_hex;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -16,24 +17,38 @@ use chrono::Utc;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 use vault_core::{
     is_valid_skill_slug, CasStore, CatalogDeltaSummary, CommitSyncState,
     CreatePlaceholderCommitInput, EdgeMirrorConfig, EdgeMirrorMode, EdgeMirrorState,
     MirrorLogEntry, PendingCommitFileRecord, PlaceholderFileInput, PlaceholderProgressUpdate,
-    RemoteStubCommitInput, SkillFileInput, UpsertSkillRevisionInput,
+    RemoteStubCommitInput, SkillFileInput, SkillPushStatus, UpsertSkillRevisionInput,
 };
+use zip::ZipArchive;
 
 const EDGE_MIRROR_PREFS_KEY: &str = "edge_mirror_prefs";
 const MAX_LOG_ENTRIES: usize = 120;
+const MAX_KNOWN_MIRROR_NODES: usize = 64;
+const KNOWN_NODE_ONLINE_WINDOW_SECS: i64 = 15 * 60;
+const PROXY_CHECKIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const SKILL_PULL_BUNDLE_MAX_HASHES: usize = 200;
+const SKILL_PULL_BUNDLE_MAX_RAW_BYTES: u64 = 24 * 1024 * 1024;
+const SKILL_PULL_BUNDLE_MAX_ZIP_BYTES: u64 = 40 * 1024 * 1024;
+const SKILL_PULL_BUNDLE_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const SKILL_PULL_BUNDLE_MAX_TOTAL_EXTRACTED_BYTES: u64 = 36 * 1024 * 1024;
+const SKILL_PULL_FALLBACK_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const SKILL_PULL_FALLBACK_CONCURRENCY: usize = 8;
+const GLB_PREVIEW_PULL_CONCURRENCY: usize = 6;
 
 // -----------------------------------------------------------------------------
 // Runtime State & Scheduler
@@ -44,6 +59,7 @@ pub struct EdgeMirrorRuntime {
     running: AtomicBool,
     last_check: Mutex<Option<Instant>>,
     hydrate_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    last_proxy_checkin: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for EdgeMirrorRuntime {
@@ -59,6 +75,7 @@ impl EdgeMirrorRuntime {
             running: AtomicBool::new(false),
             last_check: Mutex::new(None),
             hydrate_locks: Mutex::new(HashMap::new()),
+            last_proxy_checkin: Mutex::new(HashMap::new()),
         }
     }
 
@@ -119,6 +136,435 @@ struct EdgeMirrorPrefs {
     /// so bidirectional sync never overwrites newer Primary NAS skills with stale Edge copies.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     synced_skill_baselines: HashMap<String, HashMap<String, SyncedSkillBaseline>>,
+    /// Cluster registry of known mirror/desktop nodes that have checked in or synced with this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known_nodes: Vec<KnownMirrorNodeRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownMirrorNodeRecord {
+    pub node_id: String,
+    pub node_name: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_placeholders: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownMirrorNode {
+    pub node_id: String,
+    pub node_name: String,
+    pub mode: String,
+    pub platform: String,
+    pub arch: String,
+    pub version: String,
+    pub last_seen_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_placeholders: Option<u64>,
+    pub online: bool,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorNodeCheckinRequest {
+    pub node_id: String,
+    pub node_name: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub last_sync_at: Option<String>,
+    #[serde(default)]
+    pub last_action: Option<String>,
+    #[serde(default)]
+    pub cache_bytes: Option<u64>,
+    #[serde(default)]
+    pub pending_placeholders: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalNodeIdentity {
+    node_id: String,
+    node_name: String,
+    mode: String,
+    platform: String,
+    arch: String,
+    version: String,
+}
+
+struct MirrorTempFileGuard(PathBuf);
+
+impl Drop for MirrorTempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn current_node_version_label() -> String {
+    format!(
+        "{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        crate::desktop_updater::current_build_commit_short()
+    )
+}
+
+fn edge_mirror_mode_str(mode: EdgeMirrorMode) -> String {
+    serde_json::to_value(mode)
+        .ok()
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "standalone".to_string())
+}
+
+fn build_local_node_identity(cfg: &EdgeMirrorConfig) -> LocalNodeIdentity {
+    LocalNodeIdentity {
+        node_id: cfg.node_id.trim().to_string(),
+        node_name: cfg.node_name.trim().to_string(),
+        mode: edge_mirror_mode_str(cfg.mode),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        version: current_node_version_label(),
+    }
+}
+
+fn apply_node_identity_headers(
+    mut req: reqwest::RequestBuilder,
+    node: &LocalNodeIdentity,
+) -> reqwest::RequestBuilder {
+    if !node.node_id.is_empty() && node.node_id.len() <= 128 {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&urlencoded(&node.node_id)) {
+            req = req.header("x-vault-node-id", val);
+        }
+    }
+    if !node.node_name.is_empty() && node.node_name.len() <= 128 {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&urlencoded(&node.node_name)) {
+            req = req.header("x-vault-node-name", val);
+        }
+    }
+    if !node.mode.is_empty() {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&urlencoded(&node.mode)) {
+            req = req.header("x-vault-node-mode", val);
+        }
+    }
+    if !node.platform.is_empty() {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&urlencoded(&node.platform)) {
+            req = req.header("x-vault-node-platform", val);
+        }
+    }
+    if !node.arch.is_empty() {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&urlencoded(&node.arch)) {
+            req = req.header("x-vault-node-arch", val);
+        }
+    }
+    req
+}
+
+fn sanitize_node_field(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_node_identity_from_headers(
+    headers: &HeaderMap,
+    action: &str,
+) -> Option<KnownMirrorNodeRecord> {
+    let read_hdr = |key: &str| -> Option<String> {
+        headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .map(decode_percent_once_lossy)
+            .and_then(|s| sanitize_node_field(&s, 128))
+    };
+    let node_id = read_hdr("x-vault-node-id")?;
+    let node_name = read_hdr("x-vault-node-name").unwrap_or_else(|| node_id.clone());
+    Some(KnownMirrorNodeRecord {
+        node_id,
+        node_name,
+        mode: read_hdr("x-vault-node-mode").unwrap_or_default(),
+        platform: read_hdr("x-vault-node-platform").unwrap_or_default(),
+        arch: read_hdr("x-vault-node-arch").unwrap_or_default(),
+        version: String::new(),
+        last_seen_at: Utc::now().to_rfc3339(),
+        last_sync_at: None,
+        last_action: Some(action.to_string()),
+        cache_bytes: None,
+        pending_placeholders: None,
+    })
+}
+
+fn is_node_online(last_seen_at: &str) -> bool {
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(last_seen_at.trim()) else {
+        return false;
+    };
+    let elapsed = Utc::now().signed_duration_since(dt.with_timezone(&Utc));
+    elapsed <= chrono::Duration::seconds(KNOWN_NODE_ONLINE_WINDOW_SECS)
+}
+
+fn upsert_known_mirror_node(
+    engine: &vault_core::VaultEngine,
+    incoming: KnownMirrorNodeRecord,
+) -> bool {
+    let Some(node_id) = sanitize_node_field(&incoming.node_id, 128) else {
+        return false;
+    };
+    let Some(node_name) = sanitize_node_field(&incoming.node_name, 128) else {
+        return false;
+    };
+    let cfg = match engine.get_edge_mirror_config() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if !cfg.node_id.trim().is_empty() && cfg.node_id.trim() == node_id {
+        return false;
+    }
+
+    let now_str = if incoming.last_seen_at.trim().is_empty() {
+        Utc::now().to_rfc3339()
+    } else {
+        incoming.last_seen_at.trim().to_string()
+    };
+
+    let mut prefs = load_mirror_prefs(engine);
+    if let Some(existing) = prefs.known_nodes.iter_mut().find(|n| n.node_id == node_id) {
+        existing.node_name = node_name;
+        if let Some(m) = sanitize_node_field(&incoming.mode, 64) {
+            existing.mode = m;
+        }
+        if let Some(p) = sanitize_node_field(&incoming.platform, 64) {
+            existing.platform = p;
+        }
+        if let Some(a) = sanitize_node_field(&incoming.arch, 64) {
+            existing.arch = a;
+        }
+        if let Some(v) = sanitize_node_field(&incoming.version, 64) {
+            existing.version = v;
+        }
+        existing.last_seen_at = now_str;
+        if let Some(ls) = incoming
+            .last_sync_at
+            .as_deref()
+            .and_then(|s| sanitize_node_field(s, 64))
+        {
+            existing.last_sync_at = Some(ls);
+        }
+        if let Some(act) = incoming
+            .last_action
+            .as_deref()
+            .and_then(|s| sanitize_node_field(s, 128))
+        {
+            existing.last_action = Some(act);
+        }
+        if incoming.cache_bytes.is_some() {
+            existing.cache_bytes = incoming.cache_bytes;
+        }
+        if incoming.pending_placeholders.is_some() {
+            existing.pending_placeholders = incoming.pending_placeholders;
+        }
+    } else {
+        prefs.known_nodes.push(KnownMirrorNodeRecord {
+            node_id,
+            node_name,
+            mode: sanitize_node_field(&incoming.mode, 64).unwrap_or_default(),
+            platform: sanitize_node_field(&incoming.platform, 64).unwrap_or_default(),
+            arch: sanitize_node_field(&incoming.arch, 64).unwrap_or_default(),
+            version: sanitize_node_field(&incoming.version, 64).unwrap_or_default(),
+            last_seen_at: now_str,
+            last_sync_at: incoming
+                .last_sync_at
+                .as_deref()
+                .and_then(|s| sanitize_node_field(s, 64)),
+            last_action: incoming
+                .last_action
+                .as_deref()
+                .and_then(|s| sanitize_node_field(s, 128)),
+            cache_bytes: incoming.cache_bytes,
+            pending_placeholders: incoming.pending_placeholders,
+        });
+    }
+
+    prefs
+        .known_nodes
+        .sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at).then_with(|| a.node_id.cmp(&b.node_id)));
+    prefs.known_nodes.truncate(MAX_KNOWN_MIRROR_NODES);
+    save_mirror_prefs(engine, &prefs);
+    true
+}
+
+fn build_known_nodes_list(
+    cfg: &EdgeMirrorConfig,
+    ms: &EdgeMirrorState,
+    prefs: &EdgeMirrorPrefs,
+    cache_bytes: u64,
+    pending_placeholders: u64,
+) -> Vec<KnownMirrorNode> {
+    let self_id = cfg.node_id.trim().to_string();
+    let mut result = Vec::with_capacity(1 + prefs.known_nodes.len());
+    result.push(KnownMirrorNode {
+        node_id: self_id.clone(),
+        node_name: cfg.node_name.trim().to_string(),
+        mode: edge_mirror_mode_str(cfg.mode),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        version: current_node_version_label(),
+        last_seen_at: Utc::now().to_rfc3339(),
+        last_sync_at: ms.last_sync_at.clone(),
+        last_action: Some("self".to_string()),
+        cache_bytes: Some(cache_bytes),
+        pending_placeholders: Some(pending_placeholders),
+        online: true,
+        is_self: true,
+    });
+
+    let mut peers: Vec<KnownMirrorNode> = prefs
+        .known_nodes
+        .iter()
+        .filter(|n| n.node_id.trim() != self_id && !n.node_id.trim().is_empty())
+        .map(|n| KnownMirrorNode {
+            node_id: n.node_id.clone(),
+            node_name: n.node_name.clone(),
+            mode: if n.mode.trim().is_empty() {
+                "edge".to_string()
+            } else {
+                n.mode.clone()
+            },
+            platform: n.platform.clone(),
+            arch: n.arch.clone(),
+            version: n.version.clone(),
+            last_seen_at: n.last_seen_at.clone(),
+            last_sync_at: n.last_sync_at.clone(),
+            last_action: n.last_action.clone(),
+            cache_bytes: n.cache_bytes,
+            pending_placeholders: n.pending_placeholders,
+            online: is_node_online(&n.last_seen_at),
+            is_self: false,
+        })
+        .collect();
+    peers.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    result.extend(peers);
+    result
+}
+
+async fn send_node_checkin_nonfatal(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    remote_url: &str,
+    auth: &RemoteAuthHeaders,
+    last_action: &str,
+) -> bool {
+    let st = Arc::clone(state);
+    let action_owned = last_action.to_string();
+    let payload_opt = run_blocking(move || {
+        let engine = st.lock_engine()?;
+        let cfg = engine.get_edge_mirror_config()?;
+        let ms = engine.get_edge_mirror_state()?;
+        let pending_placeholders = engine
+            .list_placeholder_commits()
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        let cache_bytes = vault_core::compute_storage_stats_db_part(engine.db())
+            .map(|s| s.compressed_payload_bytes)
+            .unwrap_or(0);
+        let node = build_local_node_identity(&cfg);
+        if node.node_id.is_empty() || node.node_name.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            node.clone(),
+            serde_json::json!({
+                "nodeId": node.node_id,
+                "nodeName": node.node_name,
+                "mode": node.mode,
+                "platform": node.platform,
+                "arch": node.arch,
+                "version": node.version,
+                "lastSyncAt": ms.last_sync_at,
+                "lastAction": action_owned,
+                "cacheBytes": cache_bytes,
+                "pendingPlaceholders": pending_placeholders,
+            }),
+        )))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((node, payload)) = payload_opt else {
+        return false;
+    };
+    let req = apply_node_identity_headers(
+        apply_mirror_auth(
+            client
+                .post(format!("{remote_url}/api/v2/mirror/nodes/checkin"))
+                .timeout(Duration::from_secs(6))
+                .json(&payload),
+            auth,
+        ),
+        &node,
+    );
+    match req.send().await {
+        Ok(resp) => resp.status().is_success() && !is_cf_access_url(resp.url().as_str()),
+        Err(_) => false,
+    }
+}
+
+fn should_trigger_proxy_checkin(
+    runtime_mode: &str,
+    status_ok: bool,
+    clean_path: &str,
+    is_html: bool,
+    final_is_cf_url: bool,
+) -> bool {
+    runtime_mode == "desktop"
+        && status_ok
+        && !is_html
+        && !final_is_cf_url
+        && !matches!(
+            clean_path,
+            "api/health"
+                | "api/v2/capabilities"
+                | "api/auth/status"
+                | "api/auth/logout"
+                | "api/v2/mirror/nodes/checkin"
+        )
 }
 
 /// Reads the mirror remote URL, token, and Cloudflare Access Service Token values
@@ -995,9 +1441,14 @@ async fn handle_remote_proxy(
 
     let has_incoming_token = incoming_token.is_some();
     let st_cfg = Arc::clone(&state);
-    let (base_url, auth) = run_blocking(move || {
+    let (base_url, auth, local_node) = run_blocking(move || {
         let settings = st_cfg.get_settings()?;
         let (mirror_url, _, _, _) = load_mirror_remote_auth(&st_cfg);
+        let local_node = st_cfg
+            .lock_engine()
+            .ok()
+            .and_then(|e| e.get_edge_mirror_config().ok())
+            .map(|cfg| build_local_node_identity(&cfg));
         let raw_url = {
             let s_url = settings.remote_vault_url.trim();
             if !s_url.is_empty() {
@@ -1020,7 +1471,7 @@ async fn handle_remote_proxy(
             incoming_cf_secret.as_deref(),
         )?
         .with_session_for_url(&st_cfg, &validated);
-        Ok((validated, auth))
+        Ok((validated, auth, local_node))
     })
     .await?;
 
@@ -1063,6 +1514,9 @@ async fn handle_remote_proxy(
         }
     }
     req_builder = apply_remote_auth(req_builder, &auth);
+    if let Some(ref node) = local_node {
+        req_builder = apply_node_identity_headers(req_builder, node);
+    }
 
     if !matches!(method, Method::GET | Method::HEAD) {
         let req_bytes = axum::body::to_bytes(body, MAX_PROXY_REQUEST_BODY_BYTES)
@@ -1139,6 +1593,13 @@ async fn handle_remote_proxy(
         }
     } else if status.is_success() && clean_path == "api/auth/logout" {
         state.clear_remote_session_cookie(&base_url);
+        let origin_key = normalize_remote_key(&base_url);
+        state
+            .mirror_runtime
+            .last_proxy_checkin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&origin_key);
     } else if status_u16 == 401
         && clean_path != "api/auth/login"
         && clean_path != "api/auth/setup"
@@ -1172,6 +1633,55 @@ async fn handle_remote_proxy(
 
     let is_html = resp_ct.to_ascii_lowercase().contains("text/html");
     let final_is_cf_url = is_cf_access_url(&final_url);
+
+    // Lightweight throttled checkin so Desktop clients browsing NAS appear online in `knownNodes`.
+    // Skips public probe routes, HTML/CF-Access responses, and refreshes session cookies post-login.
+    if should_trigger_proxy_checkin(
+        state.runtime_mode(),
+        status.is_success(),
+        &clean_path,
+        is_html,
+        final_is_cf_url,
+    ) {
+        let origin_key = normalize_remote_key(&base_url);
+        let should_checkin = {
+            let mut map = state
+                .mirror_runtime
+                .last_proxy_checkin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let due = map
+                .get(&origin_key)
+                .map(|t| t.elapsed() >= PROXY_CHECKIN_INTERVAL)
+                .unwrap_or(true);
+            if due {
+                map.insert(origin_key.clone(), Instant::now());
+            }
+            due
+        };
+        if should_checkin {
+            let st_ci = Arc::clone(&state);
+            let url_ci = base_url.clone();
+            let auth_ci = auth.clone().with_session_for_url(&state, &base_url);
+            tokio::spawn(async move {
+                let ok = match build_mirror_http_client() {
+                    Ok(c) => {
+                        send_node_checkin_nonfatal(&st_ci, &c, &url_ci, &auth_ci, "remote_browse")
+                            .await
+                    }
+                    Err(_) => false,
+                };
+                if !ok {
+                    st_ci
+                        .mirror_runtime
+                        .last_proxy_checkin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&origin_key);
+                }
+            });
+        }
+    }
     if final_is_cf_url || (is_html && !is_skill_file_proxy_path(&clean_path)) {
         let bytes = upstream_resp
             .bytes()
@@ -1250,6 +1760,14 @@ pub fn mirror_routes() -> Router<Arc<AppState>> {
         .route("/api/v2/mirror/status", get(handle_get_mirror_status))
         .route("/api/v2/mirror/sync", post(handle_trigger_mirror_sync))
         .route(
+            "/api/v2/mirror/nodes/checkin",
+            post(handle_mirror_node_checkin),
+        )
+        .route(
+            "/api/v2/mirror/nodes/:node_id",
+            delete(handle_delete_mirror_node),
+        )
+        .route(
             "/api/v2/mirror/hydrate/:commit_id",
             post(handle_hydrate_commit),
         )
@@ -1259,6 +1777,79 @@ pub fn mirror_routes() -> Router<Arc<AppState>> {
             "/api/v2/mirror/detect-local-env",
             post(handle_detect_local_env),
         )
+}
+
+async fn handle_mirror_node_checkin(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MirrorNodeCheckinRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let node_id = sanitize_node_field(&req.node_id, 128).ok_or_else(|| {
+        ApiError::bad_request("nodeId must be non-empty, <= 128 chars, and free of control chars")
+    })?;
+    let node_name = sanitize_node_field(&req.node_name, 128).ok_or_else(|| {
+        ApiError::bad_request("nodeName must be non-empty, <= 128 chars, and free of control chars")
+    })?;
+    let now_str = Utc::now().to_rfc3339();
+    let rec = KnownMirrorNodeRecord {
+        node_id: node_id.clone(),
+        node_name,
+        mode: req.mode,
+        platform: req.platform.unwrap_or_default(),
+        arch: req.arch.unwrap_or_default(),
+        version: req.version.unwrap_or_default(),
+        last_seen_at: now_str.clone(),
+        last_sync_at: req.last_sync_at,
+        last_action: req.last_action.or_else(|| Some("checkin".to_string())),
+        cache_bytes: req.cache_bytes,
+        pending_placeholders: req.pending_placeholders,
+    };
+
+    let st = Arc::clone(&state);
+    let node_id_out = node_id.clone();
+    run_blocking(move || {
+        let engine = st.lock_engine()?;
+        let _ = upsert_known_mirror_node(&engine, rec);
+        Ok(())
+    })
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nodeId": node_id_out,
+        "lastSeenAt": now_str,
+    })))
+}
+
+async fn handle_delete_mirror_node(
+    State(state): State<Arc<AppState>>,
+    Path(raw_node_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let node_id = sanitize_node_field(&raw_node_id, 128).ok_or_else(|| {
+        ApiError::bad_request("nodeId must be non-empty, <= 128 chars, and free of control chars")
+    })?;
+    let node_id_chk = node_id.clone();
+    let removed = run_blocking(move || {
+        let engine = state.lock_engine()?;
+        let cfg = engine.get_edge_mirror_config()?;
+        if cfg.node_id.trim() == node_id_chk {
+            return Err(ApiError::bad_request("不能移除当前本机节点"));
+        }
+        let mut prefs = load_mirror_prefs(&engine);
+        let before = prefs.known_nodes.len();
+        prefs.known_nodes.retain(|n| n.node_id != node_id_chk);
+        let removed = prefs.known_nodes.len() < before;
+        if removed {
+            save_mirror_prefs(&engine, &prefs);
+        }
+        Ok(removed)
+    })
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nodeId": node_id,
+        "removed": removed,
+    })))
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, ApiError>
@@ -1279,9 +1870,28 @@ async fn handle_create_placeholder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreatePlaceholderCommitInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let origin_node_id = req.origin_node_id.clone();
+    let origin_node_name = req.origin_node_name.clone();
     let res = run_blocking(move || {
         let engine = state.lock_engine()?;
         let out = engine.create_placeholder_commit(req)?;
+        if !origin_node_id.trim().is_empty() {
+            let name = if origin_node_name.trim().is_empty() {
+                origin_node_id.clone()
+            } else {
+                origin_node_name
+            };
+            let _ = upsert_known_mirror_node(
+                &engine,
+                KnownMirrorNodeRecord {
+                    node_id: origin_node_id,
+                    node_name: name,
+                    last_seen_at: Utc::now().to_rfc3339(),
+                    last_action: Some("create_placeholder".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
         Ok(serde_json::to_value(out).map_err(|e| ApiError::internal(e.to_string()))?)
     })
     .await?;
@@ -1329,10 +1939,15 @@ async fn handle_list_placeholders(
 
 async fn handle_catalog_delta(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<CatalogDeltaQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller_node = extract_node_identity_from_headers(&headers, "catalog_delta");
     let res = run_blocking(move || {
         let engine = state.lock_engine()?;
+        if let Some(node) = caller_node {
+            let _ = upsert_known_mirror_node(&engine, node);
+        }
         let cfg = engine.get_edge_mirror_config()?;
         let mut delta = engine.get_catalog_delta_since(
             query.since.as_deref(),
@@ -1866,6 +2481,9 @@ pub async fn get_mirror_status_json(
         };
 
         let local_env = build_local_env_info(&settings);
+        let pending_placeholders = placeholders.len() as u64;
+        let known_nodes =
+            build_known_nodes_list(&cfg, &ms, &prefs, cache_bytes, pending_placeholders);
 
         Ok(serde_json::json!({
             "nodeId": cfg.node_id,
@@ -1884,7 +2502,7 @@ pub async fn get_mirror_status_json(
             "lastSyncOk": ms.last_sync_ok,
             "lastSyncError": ms.last_sync_error,
             "nextSyncAt": next_sync_at,
-            "pendingPlaceholders": placeholders.len() as u64,
+            "pendingPlaceholders": pending_placeholders,
             "remoteStubs": remote_stubs,
             "cachedBlobs": cached_blobs,
             "cacheBytes": cache_bytes,
@@ -1892,6 +2510,7 @@ pub async fn get_mirror_status_json(
             "pinnedCount": pinned_count,
             "skillSyncSummary": ms.skill_sync_summary,
             "recentLog": ms.recent_log,
+            "knownNodes": known_nodes,
         }))
     })
     .await
@@ -1975,6 +2594,7 @@ pub async fn trigger_mirror_sync_json(
         dir_label,
         include_skills,
         hydrate_pinned.unwrap_or(true),
+        Some(sync_tid.as_str()),
     )
     .await;
     match &run_res {
@@ -2025,6 +2645,7 @@ async fn execute_mirror_sync_inner(
     direction_raw: String,
     include_skills_opt: Option<bool>,
     hydrate_pinned: bool,
+    sync_tid: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     let dir = direction_raw.trim().to_ascii_lowercase();
     if !matches!(dir.as_str(), "both" | "push" | "pull") {
@@ -2061,6 +2682,7 @@ async fn execute_mirror_sync_inner(
     }
     let auth = resolve_mirror_auth_headers(&state, &cfg, &prefs, settings.as_ref(), &remote_url);
     check_docker_self_sync_guard(&state, &remote_url, true)?;
+    let local_node = build_local_node_identity(&cfg);
     let remote_key = normalize_remote_key(&remote_url);
     let include_skills = include_skills_opt.unwrap_or(cfg.sync_skills);
     let client = build_mirror_http_client()?;
@@ -2084,7 +2706,8 @@ async fn execute_mirror_sync_inner(
     // Fetch fresh remote skill manifest BEFORE deciding pushes so stale Edge skills NEVER overwrite newer Primary NAS skills.
     let mut remote_skill_manifest_opt: Option<Vec<vault_core::SkillManifestEntry>> =
         if include_skills && do_push {
-            fetch_remote_skill_manifest(&client, &remote_url, &auth, &mut logs).await
+            fetch_remote_skill_manifest(&client, &remote_url, &auth, Some(&local_node), &mut logs)
+                .await
         } else {
             None
         };
@@ -2109,9 +2732,12 @@ async fn execute_mirror_sync_inner(
         .await?;
 
         // Ask remote catalog delta to skip commits already complete remotely
-        let remote_complete_ids: HashSet<String> = match apply_mirror_auth(
-            client.get(format!("{remote_url}/api/v2/sync/catalog-delta?includeThumbnails=false&includeGlbPreviews=false")),
-            &auth,
+        let remote_complete_ids: HashSet<String> = match apply_node_identity_headers(
+            apply_mirror_auth(
+                client.get(format!("{remote_url}/api/v2/sync/catalog-delta?includeThumbnails=false&includeGlbPreviews=false")),
+                &auth,
+            ),
+            &local_node,
         )
         .send()
         .await
@@ -2165,6 +2791,7 @@ async fn execute_mirror_sync_inner(
                     &remote_url,
                     &auth,
                     &cfg.node_name,
+                    Some(&local_node),
                     remote_manifest,
                     &mut skill_baselines,
                     &mut logs,
@@ -2185,6 +2812,7 @@ async fn execute_mirror_sync_inner(
             &client,
             &remote_url,
             &auth,
+            Some(&local_node),
             prev_state.last_catalog_delta_at.as_deref(),
             cfg.sync_thumbnails,
             cfg.sync_glb_previews,
@@ -2199,14 +2827,16 @@ async fn execute_mirror_sync_inner(
         pulled_commits = applied.stubs_written;
         let thumb_paths = applied.thumb_paths;
 
-        // Non-fatal: pull GLB preview sidecars
+        // Non-fatal: pull GLB preview sidecars concurrently with download byte telemetry
         if cfg.sync_glb_previews && !preview_glbs.is_empty() {
             pull_preview_glbs_nonfatal(
                 &state,
                 &client,
                 &remote_url,
                 &auth,
+                Some(&local_node),
                 preview_glbs,
+                sync_tid,
             )
             .await;
         }
@@ -2217,9 +2847,15 @@ async fn execute_mirror_sync_inner(
         if include_skills {
             let remote_manifest_for_pull = match remote_skill_manifest_opt.take() {
                 Some(m) if !m.is_empty() => m,
-                _ => fetch_remote_skill_manifest(&client, &remote_url, &auth, &mut logs)
-                    .await
-                    .unwrap_or_default(),
+                _ => fetch_remote_skill_manifest(
+                    &client,
+                    &remote_url,
+                    &auth,
+                    Some(&local_node),
+                    &mut logs,
+                )
+                .await
+                .unwrap_or_default(),
             };
             if !remote_manifest_for_pull.is_empty() {
                 let (cnt, changed) = sync_pull_skills_nonfatal(
@@ -2228,8 +2864,10 @@ async fn execute_mirror_sync_inner(
                     &remote_url,
                     &auth,
                     &cfg.node_name,
+                    Some(&local_node),
                     remote_manifest_for_pull,
                     !do_push,
+                    sync_tid,
                     &mut skill_baselines,
                     &mut logs,
                 )
@@ -2350,6 +2988,9 @@ async fn execute_mirror_sync_inner(
     })
     .await?;
 
+    // Best-effort non-fatal checkin so Primary NAS shows fresh online/cache/sync telemetry.
+    send_node_checkin_nonfatal(&state, &client, &remote_url, &auth, &format!("sync:{dir}")).await;
+
     Ok(serde_json::json!({
         "ok": true,
         "direction": dir,
@@ -2382,11 +3023,13 @@ struct AppliedCatalogDelta {
     skill_manifest: Vec<vault_core::SkillManifestEntry>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pull_and_apply_remote_catalog_delta(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     remote_url: &str,
     auth: &RemoteAuthHeaders,
+    local_node: Option<&LocalNodeIdentity>,
     since: Option<&str>,
     include_thumbnails: bool,
     include_glb_previews: bool,
@@ -2399,13 +3042,17 @@ async fn pull_and_apply_remote_catalog_delta(
             qs.push_str(&format!("&since={}", urlencoded(s)));
         }
     }
-    let delta_resp = apply_mirror_auth(
+    let mut delta_req = apply_mirror_auth(
         client.get(format!("{remote_url}/api/v2/sync/catalog-delta?{qs}")),
         auth,
-    )
-    .send()
-    .await
-    .map_err(|e| ApiError::internal(format!("拉取远端 catalog-delta 失败: {e}")))?;
+    );
+    if let Some(node) = local_node {
+        delta_req = apply_node_identity_headers(delta_req, node);
+    }
+    let delta_resp = delta_req
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("拉取远端 catalog-delta 失败: {e}")))?;
 
     let delta_status = delta_resp.status();
     let delta_code = delta_status.as_u16();
@@ -2743,15 +3390,17 @@ async fn fetch_remote_skill_manifest(
     client: &reqwest::Client,
     remote_url: &str,
     auth: &RemoteAuthHeaders,
+    local_node: Option<&LocalNodeIdentity>,
     logs: &mut Vec<(String, String)>,
 ) -> Option<Vec<vault_core::SkillManifestEntry>> {
-    match apply_mirror_auth(
+    let mut req = apply_mirror_auth(
         client.get(format!("{remote_url}/api/v2/skills/manifest")),
         auth,
-    )
-    .send()
-    .await
-    {
+    );
+    if let Some(node) = local_node {
+        req = apply_node_identity_headers(req, node);
+    }
+    match req.send().await {
         Ok(r) => {
             let status = r.status();
             let code = status.as_u16();
@@ -2794,12 +3443,14 @@ async fn fetch_remote_skill_manifest(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_push_skills_nonfatal(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     remote_url: &str,
     auth: &RemoteAuthHeaders,
     node_name: &str,
+    local_node: Option<&LocalNodeIdentity>,
     remote_manifest: &[vault_core::SkillManifestEntry],
     baselines: &mut HashMap<String, SyncedSkillBaseline>,
     logs: &mut Vec<(String, String)>,
@@ -2942,7 +3593,7 @@ async fn sync_push_skills_nonfatal(
             }
         }
 
-        match apply_mirror_auth(
+        let mut push_req = apply_mirror_auth(
             client
                 .post(format!("{remote_url}/api/v2/skills/sync/push"))
                 .json(&serde_json::json!({
@@ -2951,10 +3602,11 @@ async fn sync_push_skills_nonfatal(
                     "skills": [skill_item],
                 })),
             auth,
-        )
-        .send()
-        .await
-        {
+        );
+        if let Some(node) = local_node {
+            push_req = apply_node_identity_headers(push_req, node);
+        }
+        match push_req.send().await {
             Ok(r) if r.status().is_success() => {
                 if let Ok(val) = r.json::<serde_json::Value>().await {
                     if let Some(item) = val
@@ -3018,6 +3670,45 @@ async fn sync_push_skills_nonfatal(
     (pushed, baselines_changed)
 }
 
+fn record_dl_bytes(state: &AppState, sync_tid: Option<&str>, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    if let Some(tid) = sync_tid {
+        state.transfers.record_task_download_bytes(tid, bytes);
+    } else {
+        state.transfers.record_download_bytes(bytes);
+    }
+}
+
+fn update_skill_pull_progress(
+    state: &AppState,
+    sync_tid: Option<&str>,
+    completed_files: u64,
+    total_files: u64,
+    total_bytes: u64,
+    msg: &str,
+) {
+    let Some(tid) = sync_tid else {
+        return;
+    };
+    let progress = if total_files == 0 {
+        1.0
+    } else {
+        (completed_files as f64 / total_files as f64).clamp(0.0, 1.0)
+    };
+    state.transfers.update_task(
+        tid,
+        Some("skills"),
+        Some(msg),
+        Some(progress),
+        None,
+        Some(Some(total_bytes)),
+        Some(completed_files),
+        Some(Some(total_files)),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_pull_skills_nonfatal(
     state: &Arc<AppState>,
@@ -3025,25 +3716,39 @@ async fn sync_pull_skills_nonfatal(
     remote_url: &str,
     auth: &RemoteAuthHeaders,
     node_name: &str,
+    local_node: Option<&LocalNodeIdentity>,
     remote_manifest: Vec<vault_core::SkillManifestEntry>,
     pull_only_mode: bool,
+    sync_tid: Option<&str>,
     baselines: &mut HashMap<String, SyncedSkillBaseline>,
     logs: &mut Vec<(String, String)>,
 ) -> (u64, bool) {
     let st_local = Arc::clone(state);
-    let local_hashes: HashMap<String, String> = run_blocking(move || {
+    let (local_hashes, cas) = match run_blocking(move || {
+        let cas = st_local.cas_snapshot()?;
         let engine = st_local.lock_engine()?;
         let m = engine.get_skills_manifest(None)?;
-        Ok(m.skills
+        let hashes: HashMap<String, String> = m
+            .skills
             .into_iter()
             .map(|s| (s.slug, s.content_hash))
-            .collect())
+            .collect();
+        Ok((hashes, cas))
     })
     .await
-    .unwrap_or_default();
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            logs.push((
+                "warn".to_string(),
+                format!("读取本地技能清单失败，跳过拉取: {}", e.message),
+            ));
+            return (0, false);
+        }
+    };
 
-    let mut pulled: u64 = 0;
     let mut baselines_changed = false;
+    let mut skills_to_pull: Vec<vault_core::SkillManifestEntry> = Vec::new();
 
     for entry in remote_manifest {
         let local_hash_opt = local_hashes.get(&entry.slug);
@@ -3084,52 +3789,375 @@ async fn sync_pull_skills_nonfatal(
             }
         }
 
-        let mut files: Vec<SkillFileInput> = Vec::new();
-        let mut failed = false;
+        if !is_valid_skill_slug(&entry.slug) {
+            logs.push((
+                "warn".to_string(),
+                format!("技能清单包含非法 slug '{}'，已跳过拉取", entry.slug),
+            ));
+            continue;
+        }
+        if entry.files.is_empty() {
+            continue;
+        }
+        if entry.files.iter().any(|f| !is_valid_blake3_hex(&f.blake3_hash)) {
+            logs.push((
+                "warn".to_string(),
+                format!("技能 {} 清单包含非法 BLAKE3 哈希，已跳过拉取", entry.slug),
+            ));
+            continue;
+        }
+        skills_to_pull.push(entry);
+    }
+
+    if skills_to_pull.is_empty() {
+        return (0, baselines_changed);
+    }
+
+    // Deduplicate all unique file hashes across skills to pull and check local CAS FIRST.
+    let mut unique_refs: HashMap<String, (String, String, u64)> = HashMap::new();
+    for entry in &skills_to_pull {
         for f in &entry.files {
-            let qpath = urlencoded(&f.rel_path);
-            let resp = match apply_mirror_auth(
-                client.get(format!("{remote_url}/api/v2/skills/{}/file?path={qpath}", entry.slug)),
-                auth,
-            )
-            .send()
-            .await
+            let h = f.blake3_hash.trim().to_ascii_lowercase();
+            unique_refs
+                .entry(h)
+                .or_insert_with(|| (entry.slug.clone(), f.rel_path.clone(), f.raw_size));
+        }
+    }
+
+    let candidate_hashes: Vec<String> = unique_refs.keys().cloned().collect();
+    let cas_check = cas.clone();
+    let cached_hashes: HashSet<String> = run_blocking(move || {
+        let mut present = HashSet::new();
+        for h in candidate_hashes {
+            if cas_check.locate_existing_blob(&h).ok().flatten().is_some() {
+                present.insert(h);
+            }
+        }
+        Ok(present)
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut remaining_missing: HashMap<String, (String, String, u64)> = unique_refs
+        .into_iter()
+        .filter(|(h, _)| !cached_hashes.contains(h))
+        .collect();
+
+    let total_missing_files = remaining_missing.len() as u64;
+    let total_missing_bytes: u64 = remaining_missing.values().map(|(_, _, sz)| *sz).sum();
+    let mut completed_files: u64 = 0;
+
+    if total_missing_files > 0 {
+        update_skill_pull_progress(
+            state,
+            sync_tid,
+            0,
+            total_missing_files,
+            total_missing_bytes,
+            &format!(
+                "正在批量拉取 {} 个技能文件（{} 个技能，本地已命中 {} 块）...",
+                total_missing_files,
+                skills_to_pull.len(),
+                cached_hashes.len()
+            ),
+        );
+
+        // Build bounded batches (<= 200 hashes and <= 24 MiB raw payload) for fast ZIP bundle endpoint.
+        let mut batches: Vec<Vec<String>> = Vec::new();
+        let mut cur_batch: Vec<String> = Vec::new();
+        let mut cur_raw_bytes: u64 = 0;
+        let mut missing_sorted: Vec<(String, u64)> = remaining_missing
+            .iter()
+            .map(|(h, (_, _, sz))| (h.clone(), *sz))
+            .collect();
+        missing_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (hash, raw_sz) in missing_sorted {
+            if raw_sz > SKILL_PULL_BUNDLE_MAX_RAW_BYTES {
+                // Large single files bypass ZIP bundle and stream directly in concurrent fallback.
+                continue;
+            }
+            if !cur_batch.is_empty()
+                && (cur_batch.len() >= SKILL_PULL_BUNDLE_MAX_HASHES
+                    || cur_raw_bytes.saturating_add(raw_sz) > SKILL_PULL_BUNDLE_MAX_RAW_BYTES)
             {
-                Ok(r) if r.status().is_success() => r,
-                _ => {
-                    failed = true;
+                batches.push(std::mem::take(&mut cur_batch));
+                cur_raw_bytes = 0;
+            }
+            cur_batch.push(hash);
+            cur_raw_bytes = cur_raw_bytes.saturating_add(raw_sz);
+        }
+        if !cur_batch.is_empty() {
+            batches.push(cur_batch);
+        }
+
+        // Fast Path: POST /api/v2/skills/sync/bundle
+        for batch in batches {
+            let expected_set: HashSet<String> = batch.iter().cloned().collect();
+            let mut req = apply_mirror_auth(
+                client
+                    .post(format!("{remote_url}/api/v2/skills/sync/bundle"))
+                    .json(&serde_json::json!({ "hashes": batch })),
+                auth,
+            );
+            if let Some(node) = local_node {
+                req = apply_node_identity_headers(req, node);
+            }
+            let mut resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    logs.push((
+                        "warn".to_string(),
+                        format!("批量技能包请求失败，回退至并发单文件拉取: {e}"),
+                    ));
                     break;
                 }
             };
-            let Ok(bytes) = resp.bytes().await else {
-                failed = true;
+            let code = resp.status().as_u16();
+            if matches!(code, 404 | 405 | 501) {
                 break;
+            }
+            let resp_ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let final_url = resp.url().to_string();
+            if !resp.status().is_success()
+                || resp_ct.to_ascii_lowercase().contains("text/html")
+                || is_cf_access_url(&final_url)
+            {
+                logs.push((
+                    "warn".to_string(),
+                    format!("批量技能包返回 HTTP {code}，回退至并发单文件拉取"),
+                ));
+                break;
+            }
+
+            let staging_dir = cas.staging_dir();
+            if fs::create_dir_all(&staging_dir).is_err() {
+                break;
+            }
+            let tmp_path =
+                staging_dir.join(format!(".tmp-skill-pull-{}.zip", Uuid::new_v4()));
+            let tmp_guard = MirrorTempFileGuard(tmp_path.clone());
+            let mut zip_writer = match File::create(&tmp_path) {
+                Ok(f) => BufWriter::with_capacity(128 * 1024, f),
+                Err(_) => break,
             };
-            files.push(SkillFileInput {
+            let mut dl_ok = true;
+            let mut zip_written: u64 = 0;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        zip_written = zip_written.saturating_add(chunk.len() as u64);
+                        if zip_written > SKILL_PULL_BUNDLE_MAX_ZIP_BYTES {
+                            dl_ok = false;
+                            logs.push((
+                                "warn".to_string(),
+                                "批量技能包超过大小上限，已中断并回退".to_string(),
+                            ));
+                            break;
+                        }
+                        record_dl_bytes(state, sync_tid, chunk.len() as u64);
+                        if zip_writer.write_all(&chunk).is_err() {
+                            dl_ok = false;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        dl_ok = false;
+                        logs.push((
+                            "warn".to_string(),
+                            format!("批量技能包下载中断，回退至并发单文件拉取: {e}"),
+                        ));
+                        break;
+                    }
+                }
+            }
+            if !dl_ok || zip_writer.flush().is_err() {
+                drop(zip_writer);
+                drop(tmp_guard);
+                break;
+            }
+            drop(zip_writer);
+
+            // Extract & strictly verify BLAKE3 for every entry before writing to local CAS.
+            let st_extract = Arc::clone(state);
+            let extract_path = tmp_path.clone();
+            let extract_res = run_blocking(move || {
+                extract_verified_skill_bundle_zip(&st_extract, &extract_path, expected_set)
+            })
+            .await;
+            drop(tmp_guard);
+
+            match extract_res {
+                Ok((verified, warnings)) => {
+                    for w in warnings {
+                        logs.push(("warn".to_string(), w));
+                    }
+                    for h in verified {
+                        if remaining_missing.remove(&h).is_some() {
+                            completed_files = completed_files.saturating_add(1);
+                        }
+                    }
+                    update_skill_pull_progress(
+                        state,
+                        sync_tid,
+                        completed_files,
+                        total_missing_files,
+                        total_missing_bytes,
+                        &format!(
+                            "正在拉取技能文件 ({completed_files}/{total_missing_files})..."
+                        ),
+                    );
+                }
+                Err(e) => {
+                    logs.push((
+                        "warn".to_string(),
+                        format!("解包批量技能包失败，回退至并发单文件拉取: {}", e.message),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        // Graceful Concurrent Fallback: Semaphore(8) + JoinSet for 404/405 servers or omitted/oversized blobs.
+        if !remaining_missing.is_empty() {
+            let sem = Arc::new(Semaphore::new(SKILL_PULL_FALLBACK_CONCURRENCY));
+            let completed_atomic = Arc::new(AtomicU64::new(completed_files));
+            let mut join_set: JoinSet<Result<String, String>> = JoinSet::new();
+
+            for (hash, (slug, rel_path, _raw_sz)) in remaining_missing.drain() {
+                let st_one = Arc::clone(state);
+                let client_one = client.clone();
+                let url_base = remote_url.to_string();
+                let auth_one = auth.clone();
+                let node_one = local_node.cloned();
+                let sem_one = Arc::clone(&sem);
+                let tid_one = sync_tid.map(ToOwned::to_owned);
+                let comp_one = Arc::clone(&completed_atomic);
+
+                join_set.spawn(async move {
+                    let _permit = sem_one
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| format!("技能并发拉取信号量关闭 ({hash})"))?;
+                    let qpath = urlencoded(&rel_path);
+                    let mut req = apply_mirror_auth(
+                        client_one.get(format!("{url_base}/api/v2/skills/{slug}/file?path={qpath}")),
+                        &auth_one,
+                    );
+                    if let Some(ref node) = node_one {
+                        req = apply_node_identity_headers(req, node);
+                    }
+                    let mut resp = req
+                        .send()
+                        .await
+                        .map_err(|e| format!("拉取技能文件 {slug}/{rel_path} 失败: {e}"))?;
+                    let final_url = resp.url().to_string();
+                    if !resp.status().is_success() || is_cf_access_url(&final_url) {
+                        return Err(format!(
+                            "拉取技能文件 {slug}/{rel_path} 返回 HTTP {}",
+                            resp.status().as_u16()
+                        ));
+                    }
+
+                    let mut bytes: Vec<u8> = Vec::new();
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                if bytes.len() as u64 + chunk.len() as u64
+                                    > SKILL_PULL_FALLBACK_MAX_FILE_BYTES
+                                {
+                                    return Err(format!(
+                                        "技能文件 {slug}/{rel_path} 超过单文件大小上限"
+                                    ));
+                                }
+                                record_dl_bytes(&st_one, tid_one.as_deref(), chunk.len() as u64);
+                                bytes.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                return Err(format!("读取技能文件 {slug}/{rel_path} 失败: {e}"));
+                            }
+                        }
+                    }
+
+                    let st_put = Arc::clone(&st_one);
+                    let h_put = hash.clone();
+                    let put_res = run_blocking(move || {
+                        let _ = st_put.put_verified_blob(&h_put, &bytes)?;
+                        Ok(())
+                    })
+                    .await;
+                    match put_res {
+                        Ok(()) => {
+                            let done = comp_one.fetch_add(1, Ordering::Relaxed) + 1;
+                            update_skill_pull_progress(
+                                &st_one,
+                                tid_one.as_deref(),
+                                done,
+                                total_missing_files,
+                                total_missing_bytes,
+                                &format!(
+                                    "正在并发拉取技能文件 ({done}/{total_missing_files})..."
+                                ),
+                            );
+                            Ok(hash)
+                        }
+                        Err(e) => Err(format!(
+                            "技能文件 {slug}/{rel_path} ({hash}) BLAKE3 校验失败: {}",
+                            e.message
+                        )),
+                    }
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok(_hash)) => {}
+                    Ok(Err(warn_msg)) => logs.push(("warn".to_string(), warn_msg)),
+                    Err(e) => logs.push(("warn".to_string(), format!("技能拉取任务异常: {e}"))),
+                }
+            }
+            completed_files = completed_atomic.load(Ordering::Relaxed);
+        }
+    }
+
+    // Commit each skill strictly referencing verified blobs in local CAS (zero redundant RAM copies!).
+    let mut pulled: u64 = 0;
+    for entry in skills_to_pull {
+        let files: Vec<SkillFileInput> = entry
+            .files
+            .iter()
+            .map(|f| SkillFileInput {
                 rel_path: f.rel_path.clone(),
-                blake3_hash: None,
-                raw_size: Some(bytes.len() as u64),
-                content_text: if f.is_text {
-                    String::from_utf8(bytes.to_vec()).ok()
-                } else {
-                    None
-                },
-                content_bytes: if f.is_text { None } else { Some(bytes.to_vec()) },
+                blake3_hash: Some(f.blake3_hash.trim().to_ascii_lowercase()),
+                raw_size: Some(f.raw_size),
+                content_text: None,
+                content_bytes: None,
                 mime_type: Some(f.mime_type.clone()),
                 is_text: Some(f.is_text),
                 is_executable: f.is_executable,
-            });
-        }
-        if failed || files.is_empty() {
-            continue;
-        }
+            })
+            .collect();
+
         let st_put = Arc::clone(state);
         let slug = entry.slug.clone();
         let scope = entry.scope.clone();
         let nn = node_name.to_string();
         match run_blocking(move || {
             let engine = st_put.lock_engine()?;
-            let _ = engine.upsert_skill_revision(UpsertSkillRevisionInput {
+            let res = engine.upsert_skill_revision(UpsertSkillRevisionInput {
                 slug,
                 scope: Some(scope),
                 name: None,
@@ -3141,12 +4169,24 @@ async fn sync_pull_skills_nonfatal(
                 force: true,
                 files,
             })?;
-            Ok(())
+            Ok(res)
         })
         .await
         {
-            Ok(()) => {
-                pulled += 1;
+            Ok(res) if res.status == SkillPushStatus::NeedsBlobs => {
+                logs.push((
+                    "warn".to_string(),
+                    format!(
+                        "拉取技能 {} 缺少 {} 个已校验文件块，已跳过提交",
+                        entry.slug,
+                        res.missing_blobs.len()
+                    ),
+                ));
+            }
+            Ok(res) => {
+                if res.status == SkillPushStatus::Pushed {
+                    pulled += 1;
+                }
                 baselines.insert(
                     entry.slug.clone(),
                     SyncedSkillBaseline {
@@ -3162,7 +4202,80 @@ async fn sync_pull_skills_nonfatal(
             )),
         }
     }
+    let _ = completed_files;
     (pulled, baselines_changed)
+}
+
+fn extract_verified_skill_bundle_zip(
+    state: &AppState,
+    zip_path: &FsPath,
+    mut expected_set: HashSet<String>,
+) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let file =
+        File::open(zip_path).map_err(|e| ApiError::internal(format!("打开技能包失败: {e}")))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| ApiError::internal(format!("解析技能 ZIP 包失败: {e}")))?;
+    let mut verified: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut total_extracted: u64 = 0;
+
+    for idx in 0..archive.len() {
+        if expected_set.is_empty() {
+            break;
+        }
+        let remaining = SKILL_PULL_BUNDLE_MAX_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
+        if remaining == 0 {
+            warnings.push("技能 ZIP 解压总量达到保护上限，其余文件改由并发回退拉取".to_string());
+            break;
+        }
+        let entry = match archive.by_index(idx) {
+            Ok(e) => e,
+            Err(e) => {
+                warnings.push(format!("读取技能 ZIP 条目 #{idx} 失败: {e}"));
+                continue;
+            }
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().trim().to_ascii_lowercase();
+        // Remove immediately so duplicate entries reusing the same hash cannot amplify extraction.
+        if !expected_set.remove(&name) {
+            continue;
+        }
+        let entry_cap = remaining.min(SKILL_PULL_BUNDLE_MAX_ENTRY_BYTES);
+        let read_limit = entry_cap.saturating_add(1);
+        let mut buf = Vec::new();
+        let read_res = entry.take(read_limit).read_to_end(&mut buf);
+        total_extracted = total_extracted.saturating_add(buf.len() as u64);
+        if let Err(e) = read_res {
+            warnings.push(format!("解压技能文件块 {name} 失败: {e}"));
+            if total_extracted >= SKILL_PULL_BUNDLE_MAX_TOTAL_EXTRACTED_BYTES {
+                warnings.push("技能 ZIP 解压总量达到保护上限，其余文件改由并发回退拉取".to_string());
+                break;
+            }
+            continue;
+        }
+        if buf.len() as u64 > entry_cap {
+            if buf.len() as u64 > SKILL_PULL_BUNDLE_MAX_ENTRY_BYTES {
+                warnings.push(format!("技能文件块 {name} 解压体积超出上限，已跳过"));
+            } else {
+                warnings.push("技能 ZIP 解压总量达到保护上限，其余文件改由并发回退拉取".to_string());
+            }
+            if total_extracted >= SKILL_PULL_BUNDLE_MAX_TOTAL_EXTRACTED_BYTES {
+                break;
+            }
+            continue;
+        }
+        match state.put_verified_blob(&name, &buf) {
+            Ok(_) => verified.push(name),
+            Err(e) => warnings.push(format!(
+                "技能文件块 {name} BLAKE3 校验失败（可能被篡改或损坏）: {}",
+                e.message
+            )),
+        }
+    }
+    Ok((verified, warnings))
 }
 
 async fn pull_preview_glbs_nonfatal(
@@ -3170,55 +4283,113 @@ async fn pull_preview_glbs_nonfatal(
     client: &reqwest::Client,
     remote_url: &str,
     auth: &RemoteAuthHeaders,
+    local_node: Option<&LocalNodeIdentity>,
     preview_glbs: Vec<vault_core::BlobPreviewGlbRecord>,
+    sync_tid: Option<&str>,
 ) {
     let cas = match state.cas_snapshot() {
         Ok(c) => c,
         Err(_) => return,
     };
+
+    // Deduplicate identical GLB blob downloads while preserving all metadata records referencing each hash.
+    let mut records_by_hash: HashMap<String, Vec<vault_core::BlobPreviewGlbRecord>> =
+        HashMap::new();
     for p in preview_glbs {
         let glb_hash = p.glb_blake3_hash.trim().to_ascii_lowercase();
-        if glb_hash.is_empty() {
+        if glb_hash.is_empty() || !is_valid_blake3_hex(&glb_hash) {
             continue;
         }
-        if cas.locate_existing_blob(&glb_hash).ok().flatten().is_none() {
-            let Ok(resp) = apply_mirror_auth(
-                client.get(format!("{remote_url}/api/blobs/{glb_hash}")),
-                auth,
-            )
-            .send()
-            .await
-            else {
-                continue;
+        records_by_hash.entry(glb_hash).or_default().push(p);
+    }
+
+    let sem = Arc::new(Semaphore::new(GLB_PREVIEW_PULL_CONCURRENCY));
+    let mut join_set = JoinSet::new();
+
+    for (glb_hash, records) in records_by_hash {
+        let st_one = Arc::clone(state);
+        let cas_one = cas.clone();
+        let client_one = client.clone();
+        let url_base = remote_url.to_string();
+        let auth_one = auth.clone();
+        let node_one = local_node.cloned();
+        let sem_one = Arc::clone(&sem);
+        let tid_one = sync_tid.map(ToOwned::to_owned);
+
+        join_set.spawn(async move {
+            let _permit = match sem_one.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => return,
             };
-            if !resp.status().is_success() {
-                continue;
+            if cas_one.locate_existing_blob(&glb_hash).ok().flatten().is_none() {
+                let mut req = apply_mirror_auth(
+                    client_one.get(format!("{url_base}/api/blobs/{glb_hash}")),
+                    &auth_one,
+                );
+                if let Some(ref node) = node_one {
+                    req = apply_node_identity_headers(req, node);
+                }
+                let Ok(mut resp) = req.send().await else {
+                    return;
+                };
+                if !resp.status().is_success() || is_cf_access_url(resp.url().as_str()) {
+                    return;
+                }
+                if let Some(len) = resp.content_length() {
+                    if len > crate::v2_preview3d::MAX_PREVIEW_GLB_BYTES {
+                        return;
+                    }
+                }
+                let mut bytes = Vec::new();
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if (bytes.len() as u64).saturating_add(chunk.len() as u64)
+                                > crate::v2_preview3d::MAX_PREVIEW_GLB_BYTES
+                            {
+                                return;
+                            }
+                            record_dl_bytes(&st_one, tid_one.as_deref(), chunk.len() as u64);
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => return,
+                    }
+                }
+                let st_put = Arc::clone(&st_one);
+                let h_put = glb_hash.clone();
+                if run_blocking(move || {
+                    let _ = st_put.put_verified_blob(&h_put, &bytes)?;
+                    Ok(())
+                })
+                .await
+                .is_err()
+                {
+                    return;
+                }
             }
-            let Ok(bytes) = resp.bytes().await else {
-                continue;
-            };
-            let st_put = Arc::clone(state);
-            let h_put = glb_hash.clone();
+            let st_rec = Arc::clone(&st_one);
             let _ = run_blocking(move || {
-                let _ = st_put.put_verified_blob(&h_put, &bytes)?;
+                for p in records {
+                    let _ = st_rec.record_synced_blob_preview_glb(
+                        &p.source_blake3_hash,
+                        &glb_hash,
+                        p.vertex_count,
+                        p.face_count,
+                        p.file_size,
+                        &p.generator,
+                    );
+                }
                 Ok(())
             })
             .await;
-        }
-        let st_rec = Arc::clone(state);
-        let _ = run_blocking(move || {
-            let _ = st_rec.record_synced_blob_preview_glb(
-                &p.source_blake3_hash,
-                &glb_hash,
-                p.vertex_count,
-                p.face_count,
-                p.file_size,
-                &p.generator,
-            );
-            Ok(())
-        })
-        .await;
+        });
     }
+
+    while join_set.join_next().await.is_some() {}
 }
 
 pub async fn hydrate_commit_from_remote(
@@ -3608,6 +4779,7 @@ pub async fn pin_and_cache_to_local(
                     &client,
                     &bg_url,
                     &bg_auth,
+                    None,
                     None,
                     false,
                     false,
@@ -4539,4 +5711,661 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn make_test_state(tmp: &TempDir, name: &str, mode: &str) -> Arc<AppState> {
+        let vault_root = tmp.path().join(format!("{name}-vault"));
+        let workspace = tmp.path().join(format!("{name}-ws"));
+        fs::create_dir_all(&workspace).unwrap();
+        Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                mode,
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    async fn spawn_axum_server(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn seed_test_skills(server_state: &Arc<AppState>) -> (Vec<vault_core::SkillManifestEntry>, String, String, Vec<u8>) {
+        let md_a = "---\nname: Alpha Skill\ndescription: alpha\n---\n# Alpha\n".to_string()
+            + &"alpha line content for compression\n".repeat(20);
+        let shared_ref = "# Shared reference markdown\nUsed by both alpha and beta.\n".to_string();
+        let md_b = "---\nname: Beta Skill\ndescription: beta\n---\n# Beta\n".to_string()
+            + &"beta line content for compression\n".repeat(20);
+        let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 10, 0, 255];
+
+        let engine = server_state.lock_engine().unwrap();
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "alpha-skill".into(),
+                scope: Some("global".into()),
+                name: None,
+                description: None,
+                changelog: Some("v1".into()),
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: true,
+                source_node: Some("nas".into()),
+                files: vec![
+                    SkillFileInput {
+                        rel_path: "SKILL.md".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some(md_a),
+                        content_bytes: None,
+                        mime_type: Some("text/markdown".into()),
+                        is_text: Some(true),
+                        is_executable: false,
+                    },
+                    SkillFileInput {
+                        rel_path: "references/shared.md".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some(shared_ref.clone()),
+                        content_bytes: None,
+                        mime_type: Some("text/markdown".into()),
+                        is_text: Some(true),
+                        is_executable: false,
+                    },
+                    SkillFileInput {
+                        rel_path: "assets/icon.png".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: None,
+                        content_bytes: Some(png_bytes.clone()),
+                        mime_type: Some("image/png".into()),
+                        is_text: Some(false),
+                        is_executable: false,
+                    },
+                ],
+            })
+            .unwrap();
+        engine
+            .upsert_skill_revision(UpsertSkillRevisionInput {
+                slug: "beta-skill".into(),
+                scope: Some("global".into()),
+                name: None,
+                description: None,
+                changelog: Some("v1".into()),
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: true,
+                source_node: Some("nas".into()),
+                files: vec![
+                    SkillFileInput {
+                        rel_path: "SKILL.md".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some(md_b),
+                        content_bytes: None,
+                        mime_type: Some("text/markdown".into()),
+                        is_text: Some(true),
+                        is_executable: false,
+                    },
+                    SkillFileInput {
+                        rel_path: "references/shared.md".into(),
+                        blake3_hash: None,
+                        raw_size: None,
+                        content_text: Some(shared_ref.clone()),
+                        content_bytes: None,
+                        mime_type: Some("text/markdown".into()),
+                        is_text: Some(true),
+                        is_executable: false,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let manifest = engine.get_skills_manifest(None).unwrap().skills;
+        let shared_hash = CasStore::hash_bytes(shared_ref.as_bytes());
+        (manifest, shared_ref, shared_hash, png_bytes)
+    }
+
+    #[tokio::test]
+    async fn pull_skills_fast_bundle_dedup_and_transfer_telemetry() {
+        let tmp = TempDir::new().unwrap();
+        let server_state = make_test_state(&tmp, "srv", "server");
+        let client_state = make_test_state(&tmp, "cli", "desktop");
+        let (manifest, shared_ref, shared_hash, png_bytes) = seed_test_skills(&server_state);
+
+        // Pre-populate shared_ref blob in client CAS so it must NOT be downloaded.
+        client_state
+            .put_verified_blob(&shared_hash, shared_ref.as_bytes())
+            .unwrap();
+
+        let bundle_hits = Arc::new(AtomicUsize::new(0));
+        let file_hits = Arc::new(AtomicUsize::new(0));
+        let last_bundle_hashes = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let bh = Arc::clone(&bundle_hits);
+        let fh = Arc::clone(&file_hits);
+        let lbh = Arc::clone(&last_bundle_hashes);
+
+        let app = crate::http_server::build_router(Arc::clone(&server_state), None).layer(
+            axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
+                let bh = Arc::clone(&bh);
+                let fh = Arc::clone(&fh);
+                let lbh = Arc::clone(&lbh);
+                async move {
+                    let path = req.uri().path().to_string();
+                    if path == "/api/v2/skills/sync/bundle" {
+                        bh.fetch_add(1, Ordering::Relaxed);
+                        let (parts, body) = req.into_parts();
+                        let bytes = to_bytes(body, 1024 * 1024).await.unwrap_or_default();
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            if let Some(arr) = v.get("hashes").and_then(|a| a.as_array()) {
+                                let hs: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                                    .collect();
+                                *lbh.lock().unwrap() = hs;
+                            }
+                        }
+                        return next.run(Request::from_parts(parts, Body::from(bytes))).await;
+                    } else if path.contains("/file") {
+                        fh.fetch_add(1, Ordering::Relaxed);
+                    }
+                    next.run(req).await
+                }
+            }),
+        );
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+
+        let client = build_mirror_http_client().unwrap();
+        let auth = RemoteAuthHeaders::default();
+        let mut baselines = HashMap::new();
+        let mut logs = Vec::new();
+        let tid = "test-skill-pull-bundle";
+        client_state.transfers.start_task(
+            tid,
+            "mirror_sync",
+            "test sync",
+            "sync",
+            None,
+            None,
+            None,
+            false,
+        );
+
+        let (pulled, changed) = sync_pull_skills_nonfatal(
+            &client_state,
+            &client,
+            &remote_url,
+            &auth,
+            "edge-pc",
+            None,
+            manifest.clone(),
+            true,
+            Some(tid),
+            &mut baselines,
+            &mut logs,
+        )
+        .await;
+
+        assert_eq!(pulled, 2, "logs: {logs:?}");
+        assert!(changed);
+        assert_eq!(bundle_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(file_hits.load(Ordering::Relaxed), 0);
+
+        let requested = last_bundle_hashes.lock().unwrap().clone();
+        assert!(
+            !requested.contains(&shared_hash),
+            "cached blob {shared_hash} should NOT be re-downloaded: {requested:?}"
+        );
+        assert_eq!(requested.len(), 3); // alpha SKILL.md, alpha icon.png, beta SKILL.md
+
+        let snap = client_state.transfers.snapshot_with_jobs(&[]);
+        let task = snap.tasks.iter().find(|t| t.id == tid).unwrap();
+        assert!(task.transferred_bytes > 0, "expected recorded download bytes > 0");
+
+        let engine = client_state.lock_engine().unwrap();
+        let local_manifest = engine.get_skills_manifest(None).unwrap().skills;
+        for rem in &manifest {
+            let loc = local_manifest.iter().find(|s| s.slug == rem.slug).unwrap();
+            assert_eq!(loc.content_hash, rem.content_hash);
+        }
+        let (_, pulled_png) = engine
+            .read_skill_file_bytes("alpha-skill", "assets/icon.png")
+            .unwrap();
+        assert_eq!(pulled_png, png_bytes);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_skills_falls_back_to_concurrent_file_downloads_on_404() {
+        let tmp = TempDir::new().unwrap();
+        let server_state = make_test_state(&tmp, "srv", "server");
+        let client_state = make_test_state(&tmp, "cli", "desktop");
+        let (manifest, shared_ref, shared_hash, png_bytes) = seed_test_skills(&server_state);
+
+        // Pre-populate shared_ref blob locally.
+        client_state
+            .put_verified_blob(&shared_hash, shared_ref.as_bytes())
+            .unwrap();
+
+        let bundle_hits = Arc::new(AtomicUsize::new(0));
+        let file_hits = Arc::new(AtomicUsize::new(0));
+        let bh = Arc::clone(&bundle_hits);
+        let fh = Arc::clone(&file_hits);
+
+        let app = crate::http_server::build_router(Arc::clone(&server_state), None).layer(
+            axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
+                let bh = Arc::clone(&bh);
+                let fh = Arc::clone(&fh);
+                async move {
+                    let path = req.uri().path().to_string();
+                    if path == "/api/v2/skills/sync/bundle" {
+                        bh.fetch_add(1, Ordering::Relaxed);
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::from("not found"))
+                            .unwrap();
+                    }
+                    if path.contains("/file") {
+                        fh.fetch_add(1, Ordering::Relaxed);
+                    }
+                    next.run(req).await
+                }
+            }),
+        );
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+
+        let client = build_mirror_http_client().unwrap();
+        let auth = RemoteAuthHeaders::default();
+        let mut baselines = HashMap::new();
+        let mut logs = Vec::new();
+        let tid = "test-skill-pull-fallback";
+        client_state.transfers.start_task(
+            tid,
+            "mirror_sync",
+            "test fallback",
+            "sync",
+            None,
+            None,
+            None,
+            false,
+        );
+
+        let (pulled, changed) = sync_pull_skills_nonfatal(
+            &client_state,
+            &client,
+            &remote_url,
+            &auth,
+            "edge-pc",
+            None,
+            manifest.clone(),
+            true,
+            Some(tid),
+            &mut baselines,
+            &mut logs,
+        )
+        .await;
+
+        assert_eq!(pulled, 2, "logs: {logs:?}");
+        assert!(changed);
+        assert_eq!(bundle_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(file_hits.load(Ordering::Relaxed), 3); // shared_ref skipped!
+
+        let snap = client_state.transfers.snapshot_with_jobs(&[]);
+        let task = snap.tasks.iter().find(|t| t.id == tid).unwrap();
+        assert!(task.transferred_bytes > 0);
+
+        let engine = client_state.lock_engine().unwrap();
+        let local_manifest = engine.get_skills_manifest(None).unwrap().skills;
+        for rem in &manifest {
+            let loc = local_manifest.iter().find(|s| s.slug == rem.slug).unwrap();
+            assert_eq!(loc.content_hash, rem.content_hash);
+        }
+        let (_, pulled_png) = engine
+            .read_skill_file_bytes("alpha-skill", "assets/icon.png")
+            .unwrap();
+        assert_eq!(pulled_png, png_bytes);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_skills_rejects_tampered_blob_bytes_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let client_state = make_test_state(&tmp, "cli", "desktop");
+
+        let real_bytes = b"--- \nname: Tampered\n---\nAuthentic body";
+        let real_hash = CasStore::hash_bytes(real_bytes);
+
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file(&real_hash, opts).unwrap();
+            zw.write_all(b"TAMPERED_BYTES_DIFFERENT_HASH").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = Arc::new(zip_buf);
+        let zip_for_route = Arc::clone(&zip_bytes);
+
+        let app = Router::new()
+            .route(
+                "/api/v2/skills/sync/bundle",
+                post(move || {
+                    let zb = Arc::clone(&zip_for_route);
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/zip")
+                            .body(Body::from(zb.as_ref().clone()))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/skills/:slug/file",
+                get(|| async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from("ALSO_TAMPERED_FALLBACK"))
+                        .unwrap()
+                }),
+            );
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+
+        let manifest = vec![vault_core::SkillManifestEntry {
+            slug: "tampered-skill".into(),
+            scope: "global".into(),
+            current_revision_no: 1,
+            content_hash: "a".repeat(64),
+            updated_at: Utc::now().to_rfc3339(),
+            files: vec![vault_core::SkillManifestFileEntry {
+                rel_path: "SKILL.md".into(),
+                blake3_hash: real_hash.clone(),
+                raw_size: real_bytes.len() as u64,
+                mime_type: "text/markdown".into(),
+                is_text: true,
+                is_executable: false,
+            }],
+        }];
+
+        let client = build_mirror_http_client().unwrap();
+        let mut baselines = HashMap::new();
+        let mut logs = Vec::new();
+        let (pulled, changed) = sync_pull_skills_nonfatal(
+            &client_state,
+            &client,
+            &remote_url,
+            &RemoteAuthHeaders::default(),
+            "edge-pc",
+            None,
+            manifest,
+            true,
+            None,
+            &mut baselines,
+            &mut logs,
+        )
+        .await;
+
+        assert_eq!(pulled, 0);
+        assert!(!changed);
+        assert!(
+            logs.iter().any(|(lvl, msg)| lvl == "warn" && msg.contains("BLAKE3")),
+            "expected BLAKE3 warning in logs, got {logs:?}"
+        );
+        let cas = client_state.cas_snapshot().unwrap();
+        assert!(cas.locate_existing_blob(&real_hash).unwrap().is_none());
+        let engine = client_state.lock_engine().unwrap();
+        assert!(engine.list_skills(None, None, false).unwrap().is_empty());
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn known_mirror_nodes_checkin_status_and_delete() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_test_state(&tmp, "nas", "server");
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        // Invalid checkin (empty nodeId) -> 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/mirror/nodes/checkin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nodeId":"","nodeName":"edge"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid explicit checkin
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/mirror/nodes/checkin")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "nodeId": "edge-node-1",
+                            "nodeName": "workstation-a",
+                            "mode": "edge",
+                            "platform": "windows",
+                            "arch": "x86_64",
+                            "version": "0.1.0 (abc1234)",
+                            "lastAction": "sync:both",
+                            "cacheBytes": 123456,
+                            "pendingPlaceholders": 2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Passive checkin via catalog-delta headers (including UTF-8 percent-encoded node name)
+        let delta_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/sync/catalog-delta")
+                    .header("x-vault-node-id", "edge-node-utf8")
+                    .header("x-vault-node-name", urlencoded("主力机"))
+                    .header("x-vault-node-mode", "edge")
+                    .header("x-vault-node-platform", "windows")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delta_resp.status(), StatusCode::OK);
+
+        // GET /api/v2/mirror/status returns [self, remote_edge...]
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/mirror/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(status_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let nodes = status_json["knownNodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0]["isSelf"], true);
+        assert_eq!(nodes[0]["online"], true);
+        assert!(nodes.iter().any(|n| n["nodeId"] == "edge-node-1"
+            && n["nodeName"] == "workstation-a"
+            && n["cacheBytes"] == 123456
+            && n["pendingPlaceholders"] == 2
+            && n["online"] == true));
+        assert!(nodes.iter().any(|n| n["nodeId"] == "edge-node-utf8"
+            && n["nodeName"] == "主力机"
+            && n["lastAction"] == "catalog_delta"));
+
+        // Refuse deleting self node
+        let self_id = nodes[0]["nodeId"].as_str().unwrap().to_string();
+        let del_self = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v2/mirror/nodes/{self_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_self.status(), StatusCode::BAD_REQUEST);
+
+        // Delete remote node cleanly
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v2/mirror/nodes/edge-node-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(del_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(del_json["ok"], true);
+        assert_eq!(del_json["nodeId"], "edge-node-1");
+
+        // Confirm edge-node-1 removed from status
+        let status_after = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/mirror/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(status_after.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let after_nodes = after_json["knownNodes"].as_array().unwrap();
+        assert_eq!(after_nodes.len(), 2);
+        assert!(!after_nodes.iter().any(|n| n["nodeId"] == "edge-node-1"));
+    }
+
+    #[test]
+    fn extract_verified_skill_bundle_zip_blocks_duplicate_and_oversized_zip_bombs() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_test_state(&tmp, "bomb", "desktop");
+
+        let ok_bytes = b"authentic small skill file";
+        let ok_hash = CasStore::hash_bytes(ok_bytes);
+        let bomb_hash = "b".repeat(64);
+        let after_hash = "c".repeat(64);
+
+        let zip_path = tmp.path().join("bomb.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(BufWriter::new(file));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            // 1. Valid entry
+            zw.start_file(&ok_hash, opts).unwrap();
+            zw.write_all(ok_bytes).unwrap();
+
+            // 2. Duplicate oversized zip-bomb entries using case-variant names
+            // (ZipWriter rejects identical raw names, while extractor normalizes to lowercase).
+            let zeros_1m = vec![0u8; 1024 * 1024];
+            for name in [bomb_hash.clone(), bomb_hash.to_ascii_uppercase()] {
+                zw.start_file(&name, opts).unwrap();
+                for _ in 0..33 {
+                    zw.write_all(&zeros_1m).unwrap();
+                }
+            }
+
+            // 3. Entry past the 36 MiB total budget (5 MiB of zeros)
+            zw.start_file(&after_hash, opts).unwrap();
+            for _ in 0..5 {
+                zw.write_all(&zeros_1m).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let expected: HashSet<String> = [ok_hash.clone(), bomb_hash.clone(), after_hash.clone()]
+            .into_iter()
+            .collect();
+        let (verified, warnings) =
+            extract_verified_skill_bundle_zip(&state, &zip_path, expected).unwrap();
+
+        assert_eq!(verified, vec![ok_hash.clone()]);
+        assert!(
+            warnings.iter().any(|w| w.contains("上限")),
+            "expected size-cap warning, got {warnings:?}"
+        );
+        let cas = state.cas_snapshot().unwrap();
+        assert!(cas.locate_existing_blob(&ok_hash).unwrap().is_some());
+        assert!(cas.locate_existing_blob(&bomb_hash).unwrap().is_none());
+        assert!(cas.locate_existing_blob(&after_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn proxy_checkin_filters_public_probes_cf_and_html() {
+        assert!(should_trigger_proxy_checkin("desktop", true, "api/library", false, false));
+        assert!(should_trigger_proxy_checkin("desktop", true, "api/auth/login", false, false));
+        assert!(should_trigger_proxy_checkin("desktop", true, "api/auth/setup", false, false));
+
+        assert!(!should_trigger_proxy_checkin("server", true, "api/library", false, false));
+        assert!(!should_trigger_proxy_checkin("desktop", false, "api/library", false, false));
+        assert!(!should_trigger_proxy_checkin("desktop", true, "api/library", true, false));
+        assert!(!should_trigger_proxy_checkin("desktop", true, "api/library", false, true));
+        assert!(!should_trigger_proxy_checkin("desktop", true, "api/health", false, false));
+        assert!(!should_trigger_proxy_checkin("desktop", true, "api/v2/capabilities", false, false));
+        assert!(!should_trigger_proxy_checkin("desktop", true, "api/auth/status", false, false));
+        assert!(!should_trigger_proxy_checkin("desktop", true, "api/auth/logout", false, false));
+        assert!(!should_trigger_proxy_checkin(
+            "desktop",
+            true,
+            "api/v2/mirror/nodes/checkin",
+            false,
+            false
+        ));
+    }
 }

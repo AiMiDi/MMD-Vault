@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 320" width="1080" height="320" role="img" aria-labelledby="title desc">
+  <title id="title">BL/MD Source Trunk, Modular Assembly, and Folded PMX Shadows</title>
+  <desc id="desc">Edit the source body and base rig once, compose modular parts with exact restore or free compose modes, auto-sync downstream derived branches with folded PMX export shadows, and generate CAS .glb files from .blend for cross-device 3D preview.</desc>
+  <rect width="1080" height="320" rx="18" fill="#11151d"/>
+
+  <!-- Top bypass lane: trunk edit auto-links derived branches -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M158 44V22Q158 17 165 17H880Q887 17 887 22V39" stroke="#70d5b9" stroke-width="2" stroke-dasharray="6 4"/>
+    <path d="M880 33L887 41 894 33" stroke="#70d5b9" stroke-width="2.2"/>
+  </g>
+  <rect x="372" y="6" width="266" height="22" rx="11" fill="#15282c" stroke="#70d5b9" stroke-width="1.3"/>
+  <text x="505" y="21" text-anchor="middle" fill="#8ae1c8" font-size="11.5" font-weight="500" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif">Edit trunk once → auto-syncs branches</text>
+
+  <!-- Card 1: Source Trunk -->
+  <rect x="32" y="44" width="252" height="256" rx="14" fill="#1c2b43" stroke="#7eacfb" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(64 72)">
+      <path d="M0-15L13-8V7L0 14-13 7V-8ZM-13-8L0-1 13-8M0-1V14" stroke="#78acff" stroke-width="2.2"/>
+      <circle cy="-1" r="2.8" fill="#ffc25c" stroke="none"/>
+    </g>
+    <path d="M46 99H270" stroke="#3b5677" stroke-width="1.2"/>
+  </g>
+
+  <!-- Card 1 inner source block -->
+  <rect x="46" y="114" width="224" height="88" rx="10" fill="#233957" stroke="#5a86c5" stroke-width="1.4"/>
+  <g transform="translate(76 158)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <circle cy="-22" r="7.5" stroke="#9bc3ff" stroke-width="2"/>
+    <path d="M0-14V8M-15-4H15M0 8L-10 28M0 8L10 28" stroke="#9bc3ff" stroke-width="2.2"/>
+    <circle cy="-4" r="2.5" fill="#ffcc7b" stroke="none"/>
+    <circle cx="-15" cy="-4" r="2.2" fill="#ffcc7b" stroke="none"/>
+    <circle cx="15" cy="-4" r="2.2" fill="#ffcc7b" stroke="none"/>
+    <circle cy="8" r="2.5" fill="#78e0c0" stroke="none"/>
+    <circle cx="-10" cy="28" r="2.2" fill="#9bc3ff" stroke="none"/>
+    <circle cx="10" cy="28" r="2.2" fill="#9bc3ff" stroke="none"/>
+  </g>
+
+  <!-- Card 1 version rail -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M84 224H232" stroke="#6e98d0" stroke-width="2.5"/>
+    <circle cx="84" cy="224" r="4.5" fill="#1c2b43" stroke="#accbfc" stroke-width="2"/>
+    <circle cx="158" cy="224" r="4.5" fill="#1c2b43" stroke="#accbfc" stroke-width="2"/>
+    <circle cx="232" cy="224" r="6" fill="#78e0c0" stroke="#15282c" stroke-width="1.5"/>
+  </g>
+
+  <!-- Card 1 bottom amber callout -->
+  <rect x="46" y="259" width="224" height="27" rx="13.5" fill="#2c261c" stroke="#ffc25c" stroke-width="1.2"/>
+
+  <!-- Connector 1 -> 2 -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M291 158H337" stroke="#85b6ff" stroke-width="2.5"/>
+    <path d="M329 150L338 158 329 166" stroke="#85b6ff" stroke-width="2.5"/>
+  </g>
+
+  <!-- Card 2: Part Wardrobe & Custom Slots -->
+  <rect x="346" y="44" width="318" height="256" rx="14" fill="#1c2b43" stroke="#8eb7fa" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(376 72)">
+      <rect x="-12" y="-12" width="10" height="10" rx="2.5" stroke="#85b6ff" stroke-width="2"/>
+      <rect x="2" y="-12" width="10" height="10" rx="2.5" stroke="#78e0c0" stroke-width="2"/>
+      <rect x="-12" y="2" width="10" height="10" rx="2.5" stroke="#ffcc7b" stroke-width="2"/>
+      <rect x="2" y="2" width="10" height="10" rx="2.5" stroke="#accbfc" stroke-width="2" stroke-dasharray="3 2"/>
+    </g>
+    <path d="M360 99H650" stroke="#3b5677" stroke-width="1.2"/>
+  </g>
+
+  <!-- 2x2 Slot tiles -->
+  <rect x="360" y="114" width="138" height="47" rx="8" fill="#233957" stroke="#4f76ad" stroke-width="1.3"/>
+  <g transform="translate(378 137.5)" fill="none" stroke="#ffcc7b" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <circle r="8"/>
+    <circle cx="-2.6" cy="-1.2" r="0.9" fill="#ffcc7b" stroke="none"/>
+    <circle cx="2.6" cy="-1.2" r="0.9" fill="#ffcc7b" stroke="none"/>
+    <path d="M-2.8 3.2Q0 5.2 2.8 3.2"/>
+  </g>
+
+  <rect x="512" y="114" width="138" height="47" rx="8" fill="#1a3038" stroke="#78e0c0" stroke-width="1.4"/>
+  <g transform="translate(530 137.5)" fill="none" stroke="#78e0c0" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M-7 8C-7-5-1-9 0-9C1-9 7-5 7 8"/>
+    <path d="M-3-6C-4 1-2 4-4 9M3-6C4 1 2 4 4 9"/>
+  </g>
+
+  <rect x="360" y="171" width="138" height="47" rx="8" fill="#233957" stroke="#4f76ad" stroke-width="1.3"/>
+  <g transform="translate(378 194.5)" fill="none" stroke="#85b6ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M-4-8L0-5L4-8L9-4L6 0L4-2V8H-4V-2L-6 0L-9-4Z"/>
+  </g>
+
+  <rect x="512" y="171" width="138" height="47" rx="8" fill="#233957" stroke="#4f76ad" stroke-width="1.3"/>
+  <g transform="translate(530 194.5)" fill="none" stroke="#c2d8fc" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0-8L7 0L0 8L-7 0Z"/>
+    <circle r="2" fill="#ffcc7b" stroke="none"/>
+  </g>
+
+  <path d="M360 229H650" stroke="#3b5677" stroke-width="1.2" stroke-dasharray="4 3" fill="none"/>
+
+  <!-- Dual Assembly Modes -->
+  <rect x="360" y="239" width="138" height="47" rx="9" fill="#16322f" stroke="#70d5b9" stroke-width="1.3"/>
+  <rect x="512" y="239" width="138" height="47" rx="9" fill="#2c261c" stroke="#ffc25c" stroke-width="1.3"/>
+
+  <!-- Connector 2 -> 3 -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M671 158H717" stroke="#70d5b9" stroke-width="2.5"/>
+    <path d="M709 150L718 158 709 166" stroke="#70d5b9" stroke-width="2.5"/>
+  </g>
+
+  <!-- Card 3: Derived Branches & PMX Shadows -->
+  <rect x="726" y="44" width="322" height="256" rx="14" fill="#1c2b43" stroke="#78e0c0" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(756 72)">
+      <path d="M-8-11V11M-8-3H2Q8-3 8 3V6" stroke="#78e0c0" stroke-width="2.2"/>
+      <circle cx="-8" cy="-11" r="3" fill="#85b6ff" stroke="none"/>
+      <circle cx="-8" cy="11" r="3" fill="#78e0c0" stroke="none"/>
+      <circle cx="8" cy="8" r="3" fill="#ffcc7b" stroke="none"/>
+    </g>
+    <path d="M740 99H1034" stroke="#3b5677" stroke-width="1.2"/>
+  </g>
+
+  <!-- Derived branch 1 -->
+  <rect x="742" y="114" width="290" height="47" rx="9" fill="#233957" stroke="#7eacfb" stroke-width="1.3"/>
+  <path d="M759 143V188" fill="none" stroke="#5e87be" stroke-width="1.6" stroke-dasharray="3 3"/>
+  <circle cx="759" cy="137.5" r="4.8" fill="#7eacfb"/>
+  <rect x="920" y="124.5" width="102" height="26" rx="6" fill="#182436" stroke="#6c83a6" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M932 133.5L936 137.5L932 141.5" fill="none" stroke="#8ea4c4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Derived branch 2 -->
+  <rect x="742" y="171" width="290" height="47" rx="9" fill="#233957" stroke="#7eacfb" stroke-width="1.3"/>
+  <circle cx="759" cy="194.5" r="4.8" fill="#78e0c0"/>
+  <rect x="920" y="181.5" width="102" height="26" rx="6" fill="#182436" stroke="#6c83a6" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M932 190.5L936 194.5L932 198.5" fill="none" stroke="#8ea4c4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <path d="M742 229H1032" stroke="#3b5677" stroke-width="1.2" stroke-dasharray="4 3" fill="none"/>
+
+  <!-- CAS .glb preview strip -->
+  <rect x="742" y="239" width="290" height="47" rx="9" fill="#2b261d" stroke="#ffcc7b" stroke-width="1.4"/>
+  <g transform="translate(766 262.5)" fill="none" stroke="#ffcc7b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0-11L10-5.5V5.5L0 11-10 5.5V-5.5ZM-10-5.5L0 0 10-5.5M0 0V11"/>
+  </g>
+
+  <!-- Typography -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif">
+    <!-- Card 1 Header -->
+    <text x="88" y="70" fill="#edf3ff" font-size="16.5" font-weight="600">Source Trunk</text>
+    <text x="88" y="88" fill="#85b6ff" font-size="11.5">BL / MD master project</text>
+
+    <!-- Card 1 Inner Block -->
+    <text x="114" y="140" fill="#edf3ff" font-size="13.5" font-weight="600">Base Body + Rig</text>
+    <text x="114" y="161" fill="#acbbd2" font-size="11.5">.blend / .zprj source</text>
+    <text x="114" y="180" fill="#85b6ff" font-size="11">Shared scale &amp; weights</text>
+
+    <!-- Card 1 Version Rail -->
+    <g text-anchor="middle" font-size="10.5" fill="#9eb2ce">
+      <text x="84" y="244">v1</text>
+      <text x="158" y="244">v2</text>
+      <text x="232" y="244" fill="#8ae1c8">v3</text>
+    </g>
+
+    <!-- Card 1 Pill -->
+    <text x="158" y="276.5" text-anchor="middle" fill="#ffd996" font-size="11.5" font-weight="500">Edit once · shared baseline</text>
+
+    <!-- Connector Labels -->
+    <g text-anchor="middle" font-size="10.5" font-weight="500">
+      <text x="315" y="141" fill="#abcaff">Base ref</text>
+      <text x="695" y="141" fill="#8ae1c8">Compose</text>
+    </g>
+
+    <!-- Card 2 Header -->
+    <text x="400" y="70" fill="#edf3ff" font-size="16.5" font-weight="600">Part Wardrobe &amp; Slots</text>
+    <text x="400" y="88" fill="#8ae1c8" font-size="11.5">Built-in + custom · remote sync</text>
+
+    <!-- Card 2 Slots -->
+    <text x="396" y="134" fill="#edf3ff" font-size="13" font-weight="600">Head</text>
+    <text x="396" y="150" fill="#acbbd2" font-size="10.5">Face / morphs</text>
+
+    <text x="548" y="134" fill="#edf3ff" font-size="13" font-weight="600">Hair</text>
+    <text x="548" y="150" fill="#8ae1c8" font-size="10.2">+ rig &amp; physics</text>
+
+    <text x="396" y="191" fill="#edf3ff" font-size="13" font-weight="600">Outfit</text>
+    <text x="396" y="207" fill="#acbbd2" font-size="10.5">Top / skirt / shoes</text>
+
+    <text x="548" y="191" fill="#edf3ff" font-size="13" font-weight="600">Accessories</text>
+    <text x="548" y="207" fill="#acbbd2" font-size="10.5">Custom slot ext.</text>
+
+    <!-- Card 2 Modes -->
+    <g text-anchor="middle">
+      <text x="429" y="259" fill="#8ae1c8" font-size="11.5" font-weight="600">exact_restore</text>
+      <text x="429" y="276" fill="#acbbd2" font-size="10.5">Byte-exact restore</text>
+
+      <text x="581" y="259" fill="#ffd996" font-size="11.5" font-weight="600">free_compose</text>
+      <text x="581" y="276" fill="#acbbd2" font-size="10.5">Mix &amp; merge rigs</text>
+    </g>
+
+    <!-- Card 3 Header -->
+    <text x="780" y="70" fill="#edf3ff" font-size="16.5" font-weight="600">Derived &amp; Shadows</text>
+    <text x="780" y="88" fill="#8ae1c8" font-size="11.5">Auto-linked · folded PMX</text>
+
+    <!-- Card 3 Branches -->
+    <text x="774" y="134" fill="#edf3ff" font-size="13" font-weight="600">Long-hair branch</text>
+    <text x="774" y="150" fill="#acbbd2" font-size="10.2">Auto-synced from trunk</text>
+    <text x="974" y="141" text-anchor="middle" fill="#b7c6dc" font-size="10.2">PMX shadow</text>
+
+    <text x="774" y="191" fill="#edf3ff" font-size="13" font-weight="600">Twintail branch</text>
+    <text x="774" y="207" fill="#acbbd2" font-size="10.2">Auto-synced from trunk</text>
+    <text x="974" y="198" text-anchor="middle" fill="#b7c6dc" font-size="10.2">PMX shadow</text>
+
+    <!-- Card 3 GLB strip -->
+    <text x="788" y="259" fill="#ffd996" font-size="12.5" font-weight="600">.blend → CAS .glb preview</text>
+    <text x="788" y="276" fill="#d8cdb9" font-size="10.5">Web 3D view without Blender</text>
+  </g>
+</svg>

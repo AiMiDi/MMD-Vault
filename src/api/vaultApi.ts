@@ -413,12 +413,62 @@ export function isUsingRemoteNasSource(): boolean {
   return isTauriRuntime() && runtimeDataSource === 'nas' && runtimeRemoteUrl.length > 0;
 }
 
+const DEFAULT_LOCAL_DESKTOP_API_BASE_URL = 'http://127.0.0.1:17420';
+let resolvedLocalDesktopApiBaseUrl = DEFAULT_LOCAL_DESKTOP_API_BASE_URL;
+let initLocalDesktopBaseUrlPromise: Promise<string> | null = null;
+let initLocalDesktopBaseUrlInvokeRef:
+  | ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>)
+  | null = null;
+
+function isValidLoopbackBaseUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const match = /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(trimmed);
+  if (!match) return false;
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export function resetDesktopLocalApiBaseUrlForTests(): void {
+  resolvedLocalDesktopApiBaseUrl = DEFAULT_LOCAL_DESKTOP_API_BASE_URL;
+  initLocalDesktopBaseUrlPromise = null;
+  initLocalDesktopBaseUrlInvokeRef = null;
+}
+
+export function initDesktopLocalApiBaseUrl(): Promise<string> {
+  const envBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
+  if (envBase && envBase.trim().length > 0) {
+    return Promise.resolve(envBase.replace(/\/+$/, ''));
+  }
+  if (!isTauriRuntime()) {
+    return Promise.resolve(DEFAULT_LOCAL_DESKTOP_API_BASE_URL);
+  }
+  const invokeFn = window.__TAURI_INTERNALS__!.invoke;
+  if (initLocalDesktopBaseUrlPromise && initLocalDesktopBaseUrlInvokeRef === invokeFn) {
+    return initLocalDesktopBaseUrlPromise;
+  }
+  initLocalDesktopBaseUrlInvokeRef = invokeFn;
+  resolvedLocalDesktopApiBaseUrl = DEFAULT_LOCAL_DESKTOP_API_BASE_URL;
+  initLocalDesktopBaseUrlPromise = (async () => {
+    try {
+      const raw = await invokeFn<string>('get_local_api_base_url', undefined);
+      resolvedLocalDesktopApiBaseUrl = isValidLoopbackBaseUrl(raw)
+        ? raw.trim().replace(/\/+$/, '')
+        : DEFAULT_LOCAL_DESKTOP_API_BASE_URL;
+    } catch {
+      resolvedLocalDesktopApiBaseUrl = DEFAULT_LOCAL_DESKTOP_API_BASE_URL;
+    }
+    return resolvedLocalDesktopApiBaseUrl;
+  })();
+  return initLocalDesktopBaseUrlPromise;
+}
+
 export function getLocalDesktopApiBaseUrl(): string {
   const envBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
   if (envBase && envBase.trim().length > 0) {
     return envBase.replace(/\/+$/, '');
   }
-  return 'http://127.0.0.1:17420';
+  return isTauriRuntime() ? resolvedLocalDesktopApiBaseUrl : DEFAULT_LOCAL_DESKTOP_API_BASE_URL;
 }
 
 export function getApiBaseUrl(): string {
@@ -526,6 +576,9 @@ export async function fetchBlobArrayBuffer(
   if (!trimmed) {
     throw new Error('缺少有效的 GLB 资源地址或哈希');
   }
+  if (isTauriRuntime()) {
+    await initDesktopLocalApiBaseUrl();
+  }
   const isHash = /^[0-9a-f]{64}$/i.test(trimmed);
   const base = getApiBaseUrl();
   let url: string;
@@ -584,6 +637,9 @@ async function callBackend<T>(
     }
   }
 
+  if (isTauriRuntime()) {
+    await initDesktopLocalApiBaseUrl();
+  }
   const url = `${getApiBaseUrl()}${httpPath}`;
   const headers: Record<string, string> = { ...getActiveCfAccessHeaders() };
   if (httpBody !== undefined) {
@@ -604,7 +660,9 @@ async function callBackend<T>(
     });
   } catch (err) {
     throw new ApiUnavailableError(
-      err instanceof Error ? err.message : '无法连接到本地后端服务 (127.0.0.1:17420)',
+      err instanceof Error
+        ? err.message
+        : `无法连接到本地后端服务 (${getLocalDesktopApiBaseUrl().replace(/^https?:\/\//, '')})`,
     );
   }
 
@@ -621,7 +679,9 @@ async function callBackend<T>(
       !ct.includes('application/json') &&
       rawText.trim().length === 0
     ) {
-      throw new ApiUnavailableError('无法连接到本地后端服务 (127.0.0.1:17420)');
+      throw new ApiUnavailableError(
+        `无法连接到本地后端服务 (${getLocalDesktopApiBaseUrl().replace(/^https?:\/\//, '')})`,
+      );
     }
     let message = `请求失败 (HTTP ${response.status})`;
     let errorCode: string | undefined;
@@ -1654,6 +1714,9 @@ export const vaultApi = {
     file: Blob,
     slot: 0 | 1 = 0,
   ): Promise<UploadThumbnailResponse> {
+    if (isTauriRuntime()) {
+      await initDesktopLocalApiBaseUrl();
+    }
     const url = `${getApiBaseUrl()}/api/variants/${encodeURIComponent(variantId)}/thumbnail?slot=${slot}`;
     const headers: Record<string, string> = {
       'Content-Type': file.type || 'image/png',
@@ -3837,6 +3900,9 @@ export const vaultApi = {
     if (opts.message?.trim()) qs.set('message', opts.message.trim());
     if (opts.versionLabel?.trim()) qs.set('versionLabel', opts.versionLabel.trim());
     if (opts.replaceExisting) qs.set('replaceExisting', 'true');
+    if (isTauriRuntime()) {
+      await initDesktopLocalApiBaseUrl();
+    }
     const url = `${getApiBaseUrl()}/api/v2/references/${encodeURIComponent(assetId)}/images?${qs.toString()}`;
     const headers: Record<string, string> = {
       'Content-Type': file.type || 'image/png',

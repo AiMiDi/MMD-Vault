@@ -2,8 +2,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use vault_core::JobRecord;
 
 const BUCKET_COUNT: usize = 20;
@@ -95,6 +97,8 @@ struct TaskEntry {
     down_meter: RollingRateMeter,
     started_instant: Instant,
     finished_at: Option<Instant>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    cancel_notify: Option<Arc<Notify>>,
 }
 
 struct InnerState {
@@ -221,11 +225,126 @@ impl TransferTelemetryHub {
                     down_meter: RollingRateMeter::new(tick),
                     started_instant: Instant::now(),
                     finished_at: None,
+                    cancel_flag: None,
+                    cancel_notify: None,
                 },
             );
             guard.prune_finished();
         }
         task_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_cancellable_task(
+        &self,
+        id: impl Into<String>,
+        kind: impl Into<String>,
+        title: impl Into<String>,
+        direction: impl Into<String>,
+        total_bytes: Option<u64>,
+        total_items: Option<u64>,
+        job_id: Option<String>,
+    ) -> (String, Arc<AtomicBool>) {
+        let task_id = id.into();
+        let flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let now_str = Utc::now().to_rfc3339();
+        if let Ok(mut guard) = self.inner.lock() {
+            let tick = guard.current_tick();
+            let item = TransferTaskItem {
+                id: task_id.clone(),
+                kind: kind.into(),
+                title: title.into(),
+                direction: direction.into(),
+                status: "running".to_string(),
+                stage: "starting".to_string(),
+                message: "准备中...".to_string(),
+                progress: 0.0,
+                transferred_bytes: 0,
+                total_bytes,
+                upload_bytes_per_sec: 0,
+                download_bytes_per_sec: 0,
+                eta_seconds: None,
+                completed_items: total_items.map(|_| 0),
+                total_items,
+                started_at: now_str.clone(),
+                updated_at: now_str,
+                cancellable: true,
+                job_id,
+            };
+            guard.tasks.insert(
+                task_id.clone(),
+                TaskEntry {
+                    item,
+                    up_meter: RollingRateMeter::new(tick),
+                    down_meter: RollingRateMeter::new(tick),
+                    started_instant: Instant::now(),
+                    finished_at: None,
+                    cancel_flag: Some(Arc::clone(&flag)),
+                    cancel_notify: Some(Arc::clone(&notify)),
+                },
+            );
+            guard.prune_finished();
+        }
+        (task_id, flag)
+    }
+
+    pub fn cancel_notify_for_task(&self, id: &str) -> Option<Arc<Notify>> {
+        if let Ok(guard) = self.inner.lock() {
+            return guard
+                .tasks
+                .get(id)
+                .and_then(|e| e.cancel_notify.as_ref().map(Arc::clone));
+        }
+        None
+    }
+
+    pub fn job_id_for_task(&self, id: &str) -> Option<String> {
+        if let Ok(guard) = self.inner.lock() {
+            return guard.tasks.get(id).and_then(|e| e.item.job_id.clone());
+        }
+        None
+    }
+
+    pub fn cancel_task(&self, id: &str) -> bool {
+        let notify_to_wake = {
+            if let Ok(mut guard) = self.inner.lock() {
+                if let Some(entry) = guard.tasks.get_mut(id) {
+                    if entry.item.status == "running" {
+                        if let Some(ref flag) = entry.cancel_flag {
+                            flag.store(true, Ordering::SeqCst);
+                            entry.item.stage = "cancelling".to_string();
+                            entry.item.message = "正在取消任务...".to_string();
+                            entry.item.updated_at = Utc::now().to_rfc3339();
+                            entry.cancel_notify.as_ref().map(Arc::clone)
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        };
+        if let Some(notify) = notify_to_wake {
+            notify.notify_waiters();
+        }
+        true
+    }
+
+    pub fn is_task_cancelled(&self, id: &str) -> bool {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(entry) = guard.tasks.get(id) {
+                if let Some(ref flag) = entry.cancel_flag {
+                    return flag.load(Ordering::SeqCst);
+                }
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -550,5 +669,48 @@ mod tests {
         assert_eq!(after.tasks[0].status, "succeeded");
         assert_eq!(after.tasks[0].progress, 1.0);
         assert!(!after.tasks[0].cancellable);
+    }
+
+    #[test]
+    fn cancellable_task_flag_transitions_and_finishes_cleanly() {
+        let hub = TransferTelemetryHub::new();
+        let (task_id, flag) = hub.start_cancellable_task(
+            "tool_upload:abc",
+            "tool_upload",
+            "打包入库：PE 插件",
+            "upload",
+            Some(4096),
+            Some(4),
+            None,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!hub.is_task_cancelled(&task_id));
+        assert!(!hub.cancel_task("nonexistent"));
+
+        let snap_before = hub.snapshot_with_jobs(&[]);
+        assert_eq!(snap_before.active_count, 1);
+        assert!(snap_before.tasks[0].cancellable);
+
+        assert!(hub.cancel_task(&task_id));
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(hub.is_task_cancelled(&task_id));
+
+        let snap_cancelling = hub.snapshot_with_jobs(&[]);
+        assert_eq!(snap_cancelling.tasks[0].stage, "cancelling");
+        assert_eq!(snap_cancelling.tasks[0].message, "正在取消任务...");
+
+        hub.finish_task(&task_id, "cancelled", "已取消打包上传");
+        assert!(!hub.cancel_task(&task_id));
+        assert!(hub.is_task_cancelled(&task_id));
+
+        let snap_after = hub.snapshot_with_jobs(&[]);
+        assert_eq!(snap_after.active_count, 0);
+        assert_eq!(snap_after.tasks[0].status, "cancelled");
+        assert!(!snap_after.tasks[0].cancellable);
+
+        // Non-cancellable start_task remains unaffected
+        hub.start_task("plain", "nas_push", "普通任务", "upload", None, None, None, true);
+        assert!(!hub.cancel_task("plain"));
+        assert!(!hub.is_task_cancelled("plain"));
     }
 }

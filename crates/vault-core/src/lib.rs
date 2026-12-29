@@ -1279,6 +1279,30 @@ impl VaultEngine {
         self.db.compute_skill_budget(scope)
     }
 
+    pub fn create_skill_rating(
+        &self,
+        input: CreateSkillRatingInput,
+    ) -> VaultResult<SkillRatingRecord> {
+        self.db.create_skill_rating(input)
+    }
+
+    pub fn list_skill_ratings(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        limit: usize,
+    ) -> VaultResult<Vec<SkillRatingRecord>> {
+        self.db.list_skill_ratings(slug, revision_no, limit)
+    }
+
+    pub fn list_skill_updates(
+        &self,
+        scope_filter: Option<&str>,
+        limit: usize,
+    ) -> VaultResult<SkillUpdatesSummary> {
+        self.db.list_skill_updates(scope_filter, limit)
+    }
+
     // -------------------------------------------------------------------------
     // PE & Blender Tool/Plugin Bundles
     // -------------------------------------------------------------------------

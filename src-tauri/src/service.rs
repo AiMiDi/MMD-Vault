@@ -495,6 +495,8 @@ pub struct AppState {
     pub transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
     /// Per-origin remote `mv_session` cookies (desktop mode, persisted atomically).
     remote_sessions: RwLock<HashMap<String, String>>,
+    /// Actual bound local HTTP server port (0 until bound; defaults to `DEFAULT_API_PORT`).
+    actual_http_port: std::sync::atomic::AtomicU16,
 }
 
 impl AppState {
@@ -616,7 +618,24 @@ impl AppState {
             mirror_runtime: Arc::new(crate::v2_mirror::EdgeMirrorRuntime::new()),
             transfers: Arc::new(crate::transfer_telemetry::TransferTelemetryHub::new()),
             remote_sessions: RwLock::new(initial_remote_sessions),
+            actual_http_port: std::sync::atomic::AtomicU16::new(0),
         })
+    }
+
+    pub fn set_actual_http_port(&self, port: u16) {
+        self.actual_http_port
+            .store(port, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn actual_http_port(&self) -> u16 {
+        let port = self
+            .actual_http_port
+            .load(std::sync::atomic::Ordering::Acquire);
+        if port == 0 {
+            crate::http_server::DEFAULT_API_PORT
+        } else {
+            port
+        }
     }
 
     fn verify_any_api_token(
