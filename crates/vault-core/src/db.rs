@@ -829,7 +829,8 @@ impl VaultDb {
                 metadata_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                deleted_at TEXT
+                deleted_at TEXT,
+                active_branch TEXT NOT NULL DEFAULT 'main'
             );
             CREATE TABLE IF NOT EXISTS project_revisions (
                 id TEXT PRIMARY KEY,
@@ -843,6 +844,10 @@ impl VaultDb {
                 total_bytes INTEGER NOT NULL DEFAULT 0,
                 changed_files_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
+                branch_name TEXT NOT NULL DEFAULT 'main',
+                version_label TEXT NOT NULL DEFAULT '',
+                is_release INTEGER NOT NULL DEFAULT 0,
+                references_snapshot_json TEXT NOT NULL DEFAULT '',
                 UNIQUE(project_slug, revision_no)
             );
             CREATE TABLE IF NOT EXISTS project_revision_files (
@@ -873,6 +878,21 @@ impl VaultDb {
             CREATE INDEX IF NOT EXISTS idx_project_revs_slug ON project_revisions(project_slug, revision_no DESC);
             CREATE INDEX IF NOT EXISTS idx_project_rev_files_hash ON project_revision_files(blake3_hash);
             CREATE INDEX IF NOT EXISTS idx_project_refs_slug_updated ON project_references(project_slug, updated_at DESC);
+
+            -- v0.4.0 Project Version Management (branches & tags)
+            CREATE TABLE IF NOT EXISTS project_refs (
+                id TEXT PRIMARY KEY,
+                project_slug TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                target_revision_id TEXT NOT NULL,
+                is_protected INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_slug, kind, name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_refs_slug_kind ON project_refs(project_slug, kind, name);
+            CREATE INDEX IF NOT EXISTS idx_project_refs_target ON project_refs(target_revision_id);
             ",
         )?;
 
@@ -898,6 +918,27 @@ impl VaultDb {
         self.ensure_column(
             "skill_revisions",
             "changed_files_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column("projects", "active_branch", "TEXT NOT NULL DEFAULT 'main'")?;
+        self.ensure_column(
+            "project_revisions",
+            "branch_name",
+            "TEXT NOT NULL DEFAULT 'main'",
+        )?;
+        self.ensure_column(
+            "project_revisions",
+            "version_label",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "project_revisions",
+            "is_release",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "project_revisions",
+            "references_snapshot_json",
             "TEXT NOT NULL DEFAULT ''",
         )?;
         self.conn.execute(
@@ -1033,6 +1074,53 @@ impl VaultDb {
                     params![ref_id, asset_id, branch_name, tid, now, now],
                 )?;
             }
+        }
+
+        // 5. Backfill default branch ref for existing v0.3.0 projects that already have revisions
+        let mut proj_stmt = self.conn.prepare(
+            "SELECT slug, current_revision_id, COALESCE(NULLIF(TRIM(active_branch), ''), 'main')
+             FROM projects
+             WHERE current_revision_id IS NOT NULL",
+        )?;
+        let proj_rows: Vec<(String, String, String)> = proj_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(proj_stmt);
+
+        for (slug, cur_rev_id, branch_name) in proj_rows {
+            let rev_exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM project_revisions WHERE id = ?1 AND project_slug = ?2",
+                    params![cur_rev_id, slug],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !rev_exists {
+                continue;
+            }
+            let ref_exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM project_refs WHERE project_slug = ?1 AND kind = 'branch' AND name = ?2",
+                    params![slug, branch_name],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if ref_exists {
+                continue;
+            }
+            let now = Utc::now().to_rfc3339();
+            let ref_id = Uuid::new_v4().to_string();
+            let is_protected = if branch_name == "main" { 1 } else { 0 };
+            self.conn.execute(
+                "INSERT OR IGNORE INTO project_refs (
+                    id, project_slug, kind, name, target_revision_id, is_protected, created_at, updated_at
+                 ) VALUES (?1, ?2, 'branch', ?3, ?4, ?5, ?6, ?7)",
+                params![ref_id, slug, branch_name, cur_rev_id, is_protected, now, now],
+            )?;
         }
 
         Ok(())

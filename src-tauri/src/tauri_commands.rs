@@ -1614,3 +1614,87 @@ pub async fn apply_project_restore_v2(
         .await
         .map_err(|e| e.message)
 }
+
+#[tauri::command]
+pub async fn compare_local_project_revisions_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    from_revision_no: u64,
+    to_revision_no: u64,
+) -> Result<vault_core::ProjectRevisionDiff, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        crate::v2_projects::compare_project_revisions_sync(
+            &s,
+            &slug,
+            from_revision_no,
+            to_revision_no,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_local_project_ref_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    request: vault_core::CreateProjectRefInput,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::create_project_ref_sync(&s, &slug, request)).await
+}
+
+#[tauri::command]
+pub async fn delete_local_project_ref_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    kind: String,
+    name: String,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::delete_project_ref_sync(&s, &slug, &kind, &name)).await
+}
+
+#[tauri::command]
+pub async fn switch_local_project_branch_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    branch_name: String,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::switch_project_branch_sync(&s, &slug, &branch_name)).await
+}
+
+#[tauri::command]
+pub async fn update_local_project_revision_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    revision_no: u64,
+    request: vault_core::UpdateProjectRevisionInput,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || {
+        crate::v2_projects::update_project_revision_sync(&s, &slug, revision_no, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rollback_local_project_revision_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    request: vault_core::RollbackProjectRevisionInput,
+) -> Result<vault_core::ProjectDetail, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::rollback_project_revision_sync(&s, &slug, request)).await
+}
+
+#[tauri::command]
+pub async fn prune_local_project_revisions_v2(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    request: vault_core::PruneProjectRevisionsInput,
+) -> Result<vault_core::PruneProjectRevisionsResult, String> {
+    let s = Arc::clone(state.inner());
+    run_cmd(move || crate::v2_projects::prune_project_revisions_sync(&s, &slug, request)).await
+}

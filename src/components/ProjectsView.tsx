@@ -9,7 +9,9 @@ import {
   Eye,
   FolderKanban,
   FolderOpen,
+  GitBranch,
   HardDrive,
+  History,
   Link2,
   Loader2,
   Package,
@@ -33,16 +35,24 @@ import type {
   VariantSummary,
 } from '../types/models';
 import type {
+  CreateProjectRefInput,
   PackUploadProjectResult,
   ProjectDependencyReport,
   ProjectDetail,
+  ProjectRefKind,
   ProjectRefTargetType,
   ProjectReferenceCheckItem,
   ProjectRestoreApplyResult,
   ProjectRestorePreview,
+  ProjectRevisionDiff,
   ProjectStatus,
   ProjectSummary,
+  PruneProjectRevisionsInput,
+  PruneProjectRevisionsResult,
+  RollbackProjectRevisionInput,
+  UpdateProjectRevisionInput,
 } from '../types/projects';
+import { ProjectVersionTimeline } from './ProjectVersionTimeline';
 import { formatBytes, formatRelativeTime, shortHash } from '../utils/format';
 
 export interface ProjectsViewProps {
@@ -301,10 +311,21 @@ export function ProjectsView({
 
   // ---------- Snapshot Pack/Upload & Cross-Machine Restore ----------
   const [packSourceDir, setPackSourceDir] = useState('');
+  const [packBranchName, setPackBranchName] = useState('main');
+  const [packVersionLabel, setPackVersionLabel] = useState('');
+  const [packIsRelease, setPackIsRelease] = useState(false);
   const [packChangelog, setPackChangelog] = useState('');
   const [packPushToNas, setPackPushToNas] = useState(true);
   const [packingUpload, setPackingUpload] = useState(false);
   const [lastPackResult, setLastPackResult] = useState<PackUploadProjectResult | null>(null);
+
+  // ---------- Version Management (Branches, Tags, Diff, Rollback, Prune) ----------
+  const [diffResult, setDiffResult] = useState<ProjectRevisionDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [versionBusy, setVersionBusy] = useState(false);
+  const [lastPruneResult, setLastPruneResult] = useState<PruneProjectRevisionsResult | null>(null);
+  const [refViewMode, setRefViewMode] = useState<'snapshot' | 'current'>('snapshot');
 
   const [restoreTargetDir, setRestoreTargetDir] = useState('');
   const [restoreBackup, setRestoreBackup] = useState(true);
@@ -326,11 +347,16 @@ export function ProjectsView({
   const packSeqRef = useRef(0);
   const metaSeqRef = useRef(0);
   const refSeqRef = useRef(0);
+  const diffSeqRef = useRef(0);
+  const versionSeqRef = useRef(0);
+  const syncSectionRef = useRef<HTMLElement | null>(null);
   const skipDetailFetchKeyRef = useRef<string | null>(null);
   const selectedSlugRef = useRef<string | null>(null);
   selectedSlugRef.current = selectedSlug;
   const effectiveScopeRef = useRef<ProjectScopeSource>(effectiveScope);
   effectiveScopeRef.current = effectiveScope;
+  const selectedRevisionNoRef = useRef<number | undefined>(undefined);
+  selectedRevisionNoRef.current = selectedRevisionNo;
 
   // Flatten variants for smart reference picker & 1-click locate
   const allVariants = useMemo<VariantSummary[]>(() => {
@@ -482,6 +508,8 @@ export function ProjectsView({
     packSeqRef.current += 1;
     metaSeqRef.current += 1;
     refSeqRef.current += 1;
+    diffSeqRef.current += 1;
+    versionSeqRef.current += 1;
     setDepReport(null);
     setCheckingDeps(false);
     setShowEditForm(false);
@@ -491,25 +519,39 @@ export function ProjectsView({
     setSavingRef(false);
     setRemovingRefId(null);
     setPackingUpload(false);
+    setPackVersionLabel('');
+    setPackIsRelease(false);
     setLastPackResult(null);
     setRestorePreview(null);
     setRestoreResult(null);
     setPreviewingRestore(false);
     setApplyingRestore(false);
+    setDiffResult(null);
+    setDiffLoading(false);
+    setDiffError(null);
+    setVersionBusy(false);
+    setLastPruneResult(null);
+    setRefViewMode('snapshot');
     setFileFilter('');
   }, [selectedSlug, effectiveScope]);
 
-  // Sync pack/restore dirs when selected project changes
+  // Sync pack/restore dirs and branch when selected project changes
   const selectedProject = selectedDetail?.project ?? null;
   useEffect(() => {
     if (!selectedProject) {
       setPackSourceDir('');
       setRestoreTargetDir('');
+      setPackBranchName('main');
       return;
     }
     setPackSourceDir(selectedProject.localDir || '');
     setRestoreTargetDir(selectedProject.localDir || '');
   }, [selectedProject?.slug, selectedProject?.localDir]);
+
+  useEffect(() => {
+    if (!selectedProject) return;
+    setPackBranchName(selectedProject.activeBranch || 'main');
+  }, [selectedProject?.slug, selectedProject?.activeBranch]);
 
   // ---------- Handlers ----------
 
@@ -626,7 +668,10 @@ export function ProjectsView({
       ) {
         return;
       }
-      setSelectedDetail(detail);
+      detailReqSeqRef.current += 1;
+      setSelectedDetail((prev) =>
+        applyDetailPreservingHistoricalView(prev, detail, slug, selectedRevisionNoRef.current),
+      );
       setShowEditForm(false);
       notify('success', '已保存工程信息', detail.project.name);
       await loadProjects({ preferredSlug: detail.project.slug, keepDetail: true });
@@ -678,9 +723,432 @@ export function ProjectsView({
     setPreviewingRestore(false);
     setApplyingRestore(false);
     setSelectedRevisionNo(nextRev);
+    setRefViewMode('snapshot');
     setRestorePreview(null);
     setRestoreResult(null);
     void loadProjectDetail(selectedSlug, nextRev);
+  };
+
+  const handleReturnToHead = () => {
+    if (!selectedProject || selectedProject.currentRevisionNo <= 0) return;
+    handleRevisionChange(selectedProject.currentRevisionNo);
+  };
+
+  const applyDetailPreservingHistoricalView = (
+    prev: ProjectDetail | null,
+    next: ProjectDetail,
+    slug: string,
+    viewedRevNo: number | undefined,
+  ): ProjectDetail => {
+    if (
+      prev &&
+      prev.project.slug === slug &&
+      viewedRevNo !== undefined &&
+      viewedRevNo !== prev.project.currentRevisionNo &&
+      viewedRevNo !== next.project.currentRevisionNo &&
+      (prev.viewedRevisionNo == null || prev.viewedRevisionNo === viewedRevNo) &&
+      next.revisions.some((r) => r.revisionNo === viewedRevNo)
+    ) {
+      return {
+        ...next,
+        files: prev.files,
+        viewedRevisionNo: prev.viewedRevisionNo ?? viewedRevNo,
+        viewedReferences: prev.viewedReferences,
+      };
+    }
+    return next;
+  };
+
+  const handleSwitchBranch = async (branchName: string): Promise<boolean> => {
+    if (!selectedProject || !branchName.trim()) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++versionSeqRef.current;
+    setVersionBusy(true);
+    try {
+      const detail = await projectsApi.switchBranch(slug, branchName.trim(), scope);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      diffSeqRef.current += 1;
+      setDiffResult(null);
+      setDiffLoading(false);
+      setDiffError(null);
+      setDepReport(null);
+      setRestorePreview(null);
+      setRestoreResult(null);
+      detailReqSeqRef.current += 1;
+      setSelectedDetail(detail);
+      setSelectedRevisionNo(
+        detail.project.currentRevisionNo > 0 ? detail.project.currentRevisionNo : undefined,
+      );
+      setPackBranchName(detail.project.activeBranch || branchName.trim());
+      setRefViewMode('current');
+      notify('success', `已切换分支至 ${detail.project.activeBranch || branchName.trim()}`);
+      await loadProjects({ preferredSlug: slug, keepDetail: true });
+      return true;
+    } catch (err) {
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      notify('error', `切换分支 ${branchName} 失败`, errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === versionSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setVersionBusy(false);
+      }
+    }
+  };
+
+  const handleCreateRef = async (input: CreateProjectRefInput): Promise<boolean> => {
+    if (!selectedProject) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++versionSeqRef.current;
+    setVersionBusy(true);
+    try {
+      const detail = await projectsApi.createRef(slug, input, scope);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      detailReqSeqRef.current += 1;
+      const prevRev = selectedRevisionNoRef.current;
+      setSelectedDetail((prev) =>
+        applyDetailPreservingHistoricalView(prev, detail, slug, prevRev),
+      );
+      if (
+        prevRev === undefined ||
+        prevRev === selectedProject.currentRevisionNo ||
+        !detail.revisions.some((r) => r.revisionNo === prevRev)
+      ) {
+        setSelectedRevisionNo(
+          detail.project.currentRevisionNo > 0 ? detail.project.currentRevisionNo : undefined,
+        );
+      }
+      notify(
+        'success',
+        input.kind === 'branch' ? `已创建分支 ${input.name}` : `已添加标签 ${input.name}`,
+        `指向 r${input.targetRevisionNo}`,
+      );
+      await loadProjects({ preferredSlug: slug, keepDetail: true });
+      return true;
+    } catch (err) {
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      notify('error', input.kind === 'branch' ? '创建分支失败' : '添加标签失败', errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === versionSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setVersionBusy(false);
+      }
+    }
+  };
+
+  const handleDeleteRef = async (kind: ProjectRefKind, name: string): Promise<boolean> => {
+    if (!selectedProject) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++versionSeqRef.current;
+    setVersionBusy(true);
+    try {
+      const detail = await projectsApi.deleteRef(slug, kind, name, scope);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      detailReqSeqRef.current += 1;
+      setSelectedDetail((prev) =>
+        applyDetailPreservingHistoricalView(prev, detail, slug, selectedRevisionNoRef.current),
+      );
+      notify('success', kind === 'branch' ? `已删除分支 ${name}` : `已删除标签 ${name}`);
+      await loadProjects({ preferredSlug: slug, keepDetail: true });
+      return true;
+    } catch (err) {
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      notify('error', kind === 'branch' ? '删除分支失败' : '删除标签失败', errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === versionSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setVersionBusy(false);
+      }
+    }
+  };
+
+  const handleUpdateRevision = async (
+    revisionNo: number,
+    input: UpdateProjectRevisionInput,
+  ): Promise<boolean> => {
+    if (!selectedProject) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++versionSeqRef.current;
+    setVersionBusy(true);
+    try {
+      const detail = await projectsApi.updateRevision(slug, revisionNo, input, scope);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      detailReqSeqRef.current += 1;
+      setSelectedDetail((prev) =>
+        applyDetailPreservingHistoricalView(prev, detail, slug, selectedRevisionNoRef.current),
+      );
+      notify('success', `已更新修订 r${revisionNo}`);
+      return true;
+    } catch (err) {
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      notify('error', `更新修订 r${revisionNo} 失败`, errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === versionSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setVersionBusy(false);
+      }
+    }
+  };
+
+  const handleCompareRevisions = async (
+    fromRevisionNo: number,
+    toRevisionNo: number,
+  ): Promise<boolean> => {
+    if (!selectedProject) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++diffSeqRef.current;
+    setDiffLoading(true);
+    setDiffError(null);
+    try {
+      const diff = await projectsApi.compareRevisions(
+        slug,
+        fromRevisionNo,
+        toRevisionNo,
+        scope,
+      );
+      if (
+        reqId !== diffSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      setDiffResult(diff);
+      return true;
+    } catch (err) {
+      if (
+        reqId !== diffSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      setDiffResult(null);
+      setDiffError(errMessage(err));
+      notify('error', '对比修订差异失败', errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === diffSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setDiffLoading(false);
+      }
+    }
+  };
+
+  const handleClearCompare = () => {
+    diffSeqRef.current += 1;
+    setDiffResult(null);
+    setDiffLoading(false);
+    setDiffError(null);
+  };
+
+  const handleRollbackRevision = async (
+    input: RollbackProjectRevisionInput,
+  ): Promise<boolean> => {
+    if (!selectedProject) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++versionSeqRef.current;
+    setVersionBusy(true);
+    try {
+      const detail = await projectsApi.rollbackRevision(slug, input, scope);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      diffSeqRef.current += 1;
+      setDiffResult(null);
+      setDiffLoading(false);
+      setDiffError(null);
+      setDepReport(null);
+      setRestorePreview(null);
+      setRestoreResult(null);
+      detailReqSeqRef.current += 1;
+      setSelectedDetail(detail);
+      setSelectedRevisionNo(
+        detail.project.currentRevisionNo > 0 ? detail.project.currentRevisionNo : undefined,
+      );
+      setRefViewMode('current');
+      notify(
+        'success',
+        `已回滚至 r${input.targetRevisionNo}`,
+        `生成新修订 r${detail.project.currentRevisionNo}`,
+      );
+      await loadProjects({ preferredSlug: slug, keepDetail: true });
+      return true;
+    } catch (err) {
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      notify('error', `回滚至 r${input.targetRevisionNo} 失败`, errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === versionSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setVersionBusy(false);
+      }
+    }
+  };
+
+  const handlePruneRevisions = async (
+    input: PruneProjectRevisionsInput,
+  ): Promise<boolean> => {
+    if (!selectedProject) return false;
+    const slug = selectedProject.slug;
+    const scope = effectiveScope;
+    const reqId = ++versionSeqRef.current;
+    setVersionBusy(true);
+    try {
+      const res = await projectsApi.pruneRevisions(slug, input, scope);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      setLastPruneResult(res);
+      diffSeqRef.current += 1;
+      setDiffResult(null);
+      setDiffLoading(false);
+      setDiffError(null);
+      notify(
+        'success',
+        '旧历史清理完成',
+        `删除 ${res.deletedRevisionNos.length} 个修订 · 跳过受保护 ${res.skippedProtected.length} 项 · 可回收对象 ${res.freedBlobCandidates}`,
+      );
+      const currentViewed = selectedRevisionNoRef.current;
+      const prunedCurrentViewed =
+        currentViewed !== undefined && res.deletedRevisionNos.includes(currentViewed);
+      const keepRev =
+        currentViewed !== undefined && !prunedCurrentViewed
+          ? currentViewed
+          : undefined;
+      if (prunedCurrentViewed) {
+        restoreSeqRef.current += 1;
+        setPreviewingRestore(false);
+        setApplyingRestore(false);
+        setRestorePreview(null);
+        setRestoreResult(null);
+        setRefViewMode('current');
+      }
+      await loadProjectDetail(slug, keepRev);
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      await loadProjects({ preferredSlug: slug, keepDetail: true });
+      return true;
+    } catch (err) {
+      if (
+        reqId !== versionSeqRef.current ||
+        selectedSlugRef.current !== slug ||
+        effectiveScopeRef.current !== scope
+      ) {
+        return false;
+      }
+      notify('error', '清理旧历史失败', errMessage(err));
+      return false;
+    } finally {
+      if (
+        reqId === versionSeqRef.current &&
+        selectedSlugRef.current === slug &&
+        effectiveScopeRef.current === scope
+      ) {
+        setVersionBusy(false);
+      }
+    }
+  };
+
+  const handleRestoreToDisk = (revNo: number) => {
+    if (selectedRevisionNoRef.current !== revNo) {
+      handleRevisionChange(revNo);
+    }
+    syncSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   };
 
   const handleCheckDependencies = async () => {
@@ -780,7 +1248,11 @@ export function ProjectsView({
       ) {
         return;
       }
-      setSelectedDetail(res.project);
+      detailReqSeqRef.current += 1;
+      setSelectedDetail((prev) =>
+        applyDetailPreservingHistoricalView(prev, res.project, slug, selectedRevisionNoRef.current),
+      );
+      setRefViewMode('current');
       setDepReport(null);
       setShowAddRefForm(false);
       setRefTargetId('');
@@ -827,6 +1299,7 @@ export function ProjectsView({
       ) {
         return;
       }
+      detailReqSeqRef.current += 1;
       setSelectedDetail((prev) => {
         if (!prev || prev.project.slug !== slug) return prev;
         const nextRefs = prev.references.filter((r) => r.id !== refId);
@@ -886,6 +1359,9 @@ export function ProjectsView({
         coverPath: selectedProject.coverPath || undefined,
         changelog: packChangelog.trim() || undefined,
         pushToNas: packPushToNas,
+        branchName: packBranchName.trim() || undefined,
+        versionLabel: packVersionLabel.trim() || undefined,
+        isRelease: packIsRelease ? true : undefined,
       });
       if (
         reqId !== packSeqRef.current ||
@@ -896,6 +1372,9 @@ export function ProjectsView({
       }
       setLastPackResult(result);
       setPackChangelog('');
+      setPackVersionLabel('');
+      setPackIsRelease(false);
+      setRefViewMode('current');
       const revNo =
         result.localProject.project.currentRevisionNo > 0
           ? result.localProject.project.currentRevisionNo
@@ -904,6 +1383,7 @@ export function ProjectsView({
         // Re-fetch active NAS copy so remote-only references never disappear after pack/upload
         await loadProjectDetail(slug, revNo);
       } else {
+        detailReqSeqRef.current += 1;
         setSelectedDetail(result.localProject);
         setSelectedRevisionNo(revNo);
       }
@@ -1061,7 +1541,54 @@ export function ProjectsView({
     );
   }, [selectedDetail, fileFilter]);
 
-  const nextRevNo = (selectedProject?.currentRevisionNo ?? 0) + 1;
+  const nextRevNo = useMemo(() => {
+    if (!selectedProject) return 1;
+    const revNos = (selectedDetail?.revisions ?? []).map((r) => r.revisionNo);
+    return Math.max(selectedProject.currentRevisionNo, ...revNos, 0) + 1;
+  }, [selectedProject, selectedDetail?.revisions]);
+
+  const activeBranch = selectedProject?.activeBranch || 'main';
+
+  const liveBranches = useMemo(() => {
+    const set = new Set<string>();
+    if (selectedProject) {
+      set.add(selectedProject.activeBranch || 'main');
+    }
+    for (const r of selectedDetail?.refs ?? []) {
+      if (r.kind === 'branch' && r.name) set.add(r.name);
+    }
+    for (const rev of selectedDetail?.revisions ?? []) {
+      for (const b of rev.branches ?? []) {
+        if (b) set.add(b);
+      }
+    }
+    return Array.from(set).sort((a, b) => {
+      if (a === 'main') return -1;
+      if (b === 'main') return 1;
+      return a.localeCompare(b);
+    });
+  }, [selectedProject, selectedDetail?.refs, selectedDetail?.revisions]);
+
+  const isViewingHistory = Boolean(
+    selectedProject &&
+      selectedRevisionNo !== undefined &&
+      selectedProject.currentRevisionNo > 0 &&
+      selectedRevisionNo !== selectedProject.currentRevisionNo,
+  );
+
+  const hasSnapshotRefs = Boolean(
+    isViewingHistory && selectedDetail?.viewedReferences !== undefined,
+  );
+
+  const showSnapshotRefs = hasSnapshotRefs && refViewMode === 'snapshot';
+
+  const displayedReferences = useMemo(() => {
+    if (!selectedDetail) return [];
+    if (showSnapshotRefs && selectedDetail.viewedReferences !== undefined) {
+      return selectedDetail.viewedReferences;
+    }
+    return selectedDetail.references;
+  }, [selectedDetail, showSnapshotRefs]);
 
   return (
     <div
@@ -1466,6 +1993,13 @@ export function ProjectsView({
                       >
                         {projectStatusMeta(selectedProject.status).label}
                       </span>
+                      <span
+                        data-testid="project-active-branch-badge"
+                        className="px-2 py-0.5 rounded-full bg-[#162235] border border-[#2E466E] text-[11px] font-mono-num text-[#A8CCFF] inline-flex items-center gap-1"
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        <span>{activeBranch}</span>
+                      </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num text-[#8793A9]">
                       <span>{selectedProject.slug}</span>
@@ -1501,6 +2035,22 @@ export function ProjectsView({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {liveBranches.length > 1 && (
+                      <select
+                        aria-label="切换工程分支"
+                        data-testid="project-branch-select"
+                        disabled={versionBusy}
+                        value={activeBranch}
+                        onChange={(e) => void handleSwitchBranch(e.target.value)}
+                        className="h-8 px-2 rounded-lg bg-[#0B0E13] border border-[#2E466E] text-[12px] font-mono-num text-[#BBD7FF] focus:outline-none focus:border-[#4F8CFF] disabled:opacity-50"
+                      >
+                        {liveBranches.map((b) => (
+                          <option key={b} value={b}>
+                            分支: {b}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     {selectedDetail.revisions.length > 0 && (
                       <select
                         aria-label="选择工程修订版本"
@@ -1670,7 +2220,64 @@ export function ProjectsView({
                 )}
               </section>
 
-              {/* Section 1: Extensible References & Dependency Check */}
+              {/* Historical Revision Banner */}
+              {isViewingHistory && selectedRevisionNo !== undefined && (
+                <div
+                  data-testid="project-historical-banner"
+                  className="px-4 py-2.5 rounded-xl bg-amber-500/12 border border-amber-400/40 flex flex-wrap items-center justify-between gap-2 text-[12px] text-amber-100"
+                >
+                  <div className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-amber-300 shrink-0" />
+                    <span>
+                      正在查看历史修订{' '}
+                      <span className="font-mono-num font-semibold text-white">
+                        r{selectedRevisionNo}
+                      </span>
+                      （当前分支 <span className="font-mono-num">{activeBranch}</span> HEAD 为{' '}
+                      <span className="font-mono-num font-semibold text-white">
+                        r{selectedProject.currentRevisionNo}
+                      </span>
+                      ）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="project-return-head-btn"
+                    onClick={handleReturnToHead}
+                    className="h-7 px-3 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/50 text-[11.5px] font-semibold text-amber-50 cursor-pointer"
+                  >
+                    返回当前 HEAD
+                  </button>
+                </div>
+              )}
+
+              {/* Section 1: Version History & Branch Management */}
+              <ProjectVersionTimeline
+                projectSlug={selectedProject.slug}
+                activeBranch={activeBranch}
+                currentRevisionNo={selectedProject.currentRevisionNo}
+                selectedRevisionNo={selectedRevisionNo}
+                revisions={selectedDetail.revisions}
+                refs={selectedDetail.refs ?? []}
+                isDockerServer={isDockerServer}
+                diffResult={diffResult}
+                diffLoading={diffLoading}
+                diffError={diffError}
+                busy={versionBusy}
+                lastPruneResult={lastPruneResult}
+                onSelectRevision={handleRevisionChange}
+                onSwitchBranch={handleSwitchBranch}
+                onCreateRef={handleCreateRef}
+                onDeleteRef={handleDeleteRef}
+                onUpdateRevision={handleUpdateRevision}
+                onCompare={handleCompareRevisions}
+                onClearCompare={handleClearCompare}
+                onRollback={handleRollbackRevision}
+                onPrune={handlePruneRevisions}
+                onRestoreToDisk={!isDockerServer ? handleRestoreToDisk : undefined}
+              />
+
+              {/* Section 2: Extensible References & Dependency Check */}
               <section
                 data-testid="project-references-section"
                 className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
@@ -1679,9 +2286,53 @@ export function ProjectsView({
                   <div className="flex items-center gap-2">
                     <Link2 className="w-4 h-4 text-[#6EA8FF]" />
                     <div>
-                      <h3 className="text-[13.5px] font-semibold text-white">
-                        关联引用资产（支持 PMX / BL / VMD / 音频 / 场景 / 参考图 / 工具包 / 任意自定义）
-                      </h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-[13.5px] font-semibold text-white">
+                          关联引用资产（支持 PMX / BL / VMD / 音频 / 场景 / 参考图 / 工具包 / 任意自定义）
+                        </h3>
+                        {hasSnapshotRefs && (
+                          <span
+                            data-testid="project-refs-mode-badge"
+                            className={`px-2 py-0.5 rounded-full border text-[10px] font-medium ${
+                              showSnapshotRefs
+                                ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                                : 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+                            }`}
+                          >
+                            {showSnapshotRefs
+                              ? `历史快照引用 r${selectedRevisionNo}`
+                              : '当前工程引用'}
+                          </span>
+                        )}
+                      </div>
+                      {hasSnapshotRefs && (
+                        <div className="mt-1 flex items-center gap-1.5 text-[10.5px]">
+                          <button
+                            type="button"
+                            data-testid="project-refs-toggle-snapshot"
+                            onClick={() => setRefViewMode('snapshot')}
+                            className={`px-2 py-0.5 rounded border cursor-pointer ${
+                              showSnapshotRefs
+                                ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
+                                : 'bg-[#0F1218] border-[#273041] text-[#8FA0BC] hover:text-white'
+                            }`}
+                          >
+                            查看快照 r{selectedRevisionNo}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="project-refs-toggle-current"
+                            onClick={() => setRefViewMode('current')}
+                            className={`px-2 py-0.5 rounded border cursor-pointer ${
+                              !showSnapshotRefs
+                                ? 'bg-sky-500/20 border-sky-400/50 text-sky-100'
+                                : 'bg-[#0F1218] border-[#273041] text-[#8FA0BC] hover:text-white'
+                            }`}
+                          >
+                            查看/编辑当前工程 ({selectedDetail.references.length})
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1702,7 +2353,15 @@ export function ProjectsView({
                     <button
                       type="button"
                       data-testid="project-add-ref-btn"
-                      onClick={() => setShowAddRefForm((v) => !v)}
+                      onClick={() => {
+                        setShowAddRefForm((v) => {
+                          const next = !v;
+                          if (next && hasSnapshotRefs) {
+                            setRefViewMode('current');
+                          }
+                          return next;
+                        });
+                      }}
                       className="h-7.5 px-3 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] text-[11.5px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -1949,9 +2608,11 @@ export function ProjectsView({
                 )}
 
                 {/* References Table */}
-                {selectedDetail.references.length === 0 ? (
+                {displayedReferences.length === 0 ? (
                   <div className="py-6 text-center text-[12px] text-[#788296] rounded-lg bg-[#0F1218] border border-[#202735]">
-                    暂未关联任何引用资产。点击「+ 添加引用」登记 PMX / BL / VMD / 工具包或自定义引用。
+                    {showSnapshotRefs
+                      ? `历史修订 r${selectedRevisionNo} 当时未记录关联引用。`
+                      : '暂未关联任何引用资产。点击「+ 添加引用」登记 PMX / BL / VMD / 工具包或自定义引用。'}
                   </div>
                 ) : (
                   <div className="overflow-x-auto rounded-lg border border-[#222938]">
@@ -1967,8 +2628,8 @@ export function ProjectsView({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1C222E] bg-[#0D1015]">
-                        {selectedDetail.references.map((r) => {
-                          const dep = depByRefId.get(r.id);
+                        {displayedReferences.map((r) => {
+                          const dep = showSnapshotRefs ? undefined : depByRefId.get(r.id);
                           const matchedVariant =
                             (r.targetType === 'asset' || r.targetType === 'version') &&
                             r.targetId
@@ -2028,7 +2689,9 @@ export function ProjectsView({
                                     )}
                                   </div>
                                 ) : (
-                                  <span className="text-[10.5px] text-[#667085]">未检查</span>
+                                  <span className="text-[10.5px] text-[#667085]">
+                                    {showSnapshotRefs ? '快照记录' : '未检查'}
+                                  </span>
                                 )}
                               </td>
                               <td className="py-2 px-3 whitespace-nowrap text-right">
@@ -2051,16 +2714,20 @@ export function ProjectsView({
                                         <span>定位资产</span>
                                       </button>
                                     )}
-                                  <button
-                                    type="button"
-                                    data-testid={`project-ref-remove-${r.id}`}
-                                    disabled={removingRefId === r.id}
-                                    onClick={() => void handleDeleteReference(r.id)}
-                                    title="移除此引用"
-                                    className="h-6.5 w-6.5 rounded bg-rose-500/12 hover:bg-rose-500/24 border border-rose-400/30 text-rose-200 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                                  >
-                                    <Trash2 className="w-3 h-3" />
-                                  </button>
+                                  {showSnapshotRefs ? (
+                                    <span className="text-[10px] text-[#7B889E] px-1">只读快照</span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      data-testid={`project-ref-remove-${r.id}`}
+                                      disabled={removingRefId === r.id}
+                                      onClick={() => void handleDeleteReference(r.id)}
+                                      title="移除此引用"
+                                      className="h-6.5 w-6.5 rounded bg-rose-500/12 hover:bg-rose-500/24 border border-rose-400/30 text-rose-200 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -2072,8 +2739,9 @@ export function ProjectsView({
                 )}
               </section>
 
-              {/* Section 2: Directory Snapshot Sync & Cross-Machine Restore */}
+              {/* Section 3: Directory Snapshot Sync & Cross-Machine Restore */}
               <section
+                ref={syncSectionRef}
                 data-testid="project-sync-section"
                 className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
               >
@@ -2114,6 +2782,53 @@ export function ProjectsView({
                           className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-white font-mono-num focus:outline-none focus:border-[#4F8CFF]"
                         />
                       </label>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <div className="space-y-1 text-[#9BA6BC]">
+                          <label htmlFor="project-pack-branch-input" className="block">
+                            提交分支（可输入新分支直接分叉）
+                          </label>
+                          <input
+                            id="project-pack-branch-input"
+                            type="text"
+                            autoComplete="off"
+                            data-testid="project-pack-branch-input"
+                            value={packBranchName}
+                            onChange={(e) => setPackBranchName(e.target.value)}
+                            placeholder={activeBranch}
+                            className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-white font-mono-num focus:outline-none focus:border-[#4F8CFF]"
+                          />
+                          {liveBranches.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {liveBranches.map((b) => (
+                                <button
+                                  key={b}
+                                  type="button"
+                                  onClick={() => setPackBranchName(b)}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num cursor-pointer ${
+                                    packBranchName === b
+                                      ? 'bg-[#24324C] border-[#4F8CFF]/60 text-[#A8C9FF]'
+                                      : 'bg-[#12161E] border-[#252D3D] text-[#8F99AD] hover:text-white'
+                                  }`}
+                                >
+                                  {b}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <label className="block space-y-1 text-[#9BA6BC]">
+                          <span>版本标签（可选）</span>
+                          <input
+                            type="text"
+                            autoComplete="off"
+                            data-testid="project-pack-label-input"
+                            value={packVersionLabel}
+                            onChange={(e) => setPackVersionLabel(e.target.value)}
+                            placeholder="例如：v1.0-rough"
+                            className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-white font-mono-num focus:outline-none focus:border-[#4F8CFF]"
+                          />
+                        </label>
+                      </div>
                       <label className="block space-y-1 text-[#9BA6BC]">
                         <span>修订备注 / Changelog（可选）</span>
                         <input
@@ -2125,16 +2840,28 @@ export function ProjectsView({
                           className="w-full h-8 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-white focus:outline-none focus:border-[#4F8CFF]"
                         />
                       </label>
-                      <label className="inline-flex items-center gap-2 text-[#CBD5E8] cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          data-testid="project-pack-push-nas-checkbox"
-                          checked={packPushToNas}
-                          onChange={(e) => setPackPushToNas(e.target.checked)}
-                          className="rounded border-[#39455D] bg-[#0C0F14] text-[#4F8CFF]"
-                        />
-                        <span>同时增量推送到 NAS</span>
-                      </label>
+                      <div className="flex flex-wrap items-center gap-4 text-[#CBD5E8]">
+                        <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            data-testid="project-pack-push-nas-checkbox"
+                            checked={packPushToNas}
+                            onChange={(e) => setPackPushToNas(e.target.checked)}
+                            className="rounded border-[#39455D] bg-[#0C0F14] text-[#4F8CFF]"
+                          />
+                          <span>同时增量推送到 NAS</span>
+                        </label>
+                        <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            data-testid="project-pack-release-checkbox"
+                            checked={packIsRelease}
+                            onChange={(e) => setPackIsRelease(e.target.checked)}
+                            className="rounded border-[#39455D] bg-[#0C0F14] text-amber-400"
+                          />
+                          <span>标记为正式版</span>
+                        </label>
+                      </div>
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           type="button"
@@ -2390,7 +3117,7 @@ export function ProjectsView({
                 )}
               </section>
 
-              {/* Section 3: Searchable Project File Manifest */}
+              {/* Section 4: Searchable Project File Manifest */}
               <section
                 data-testid="project-files-section"
                 className="rounded-xl bg-[#14171D] border border-[#242B38] overflow-hidden"

@@ -1407,6 +1407,70 @@ impl VaultEngine {
     }
 
     // -------------------------------------------------------------------------
+    // Project Version Management (v0.4.0)
+    // -------------------------------------------------------------------------
+
+    pub fn create_project_ref(
+        &self,
+        slug: &str,
+        input: CreateProjectRefInput,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.create_project_ref(slug, input)
+    }
+
+    pub fn delete_project_ref(
+        &self,
+        slug: &str,
+        kind: &str,
+        name: &str,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.delete_project_ref(slug, kind, name)
+    }
+
+    pub fn switch_project_branch(
+        &self,
+        slug: &str,
+        branch_name: &str,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.switch_project_branch(slug, branch_name)
+    }
+
+    pub fn update_project_revision(
+        &self,
+        slug: &str,
+        revision_no: u64,
+        input: UpdateProjectRevisionInput,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.update_project_revision(slug, revision_no, input)
+    }
+
+    pub fn compare_project_revisions(
+        &self,
+        slug: &str,
+        from_rev_no: u64,
+        to_rev_no: u64,
+    ) -> VaultResult<ProjectRevisionDiff> {
+        self.db
+            .compare_project_revisions(slug, from_rev_no, to_rev_no)
+    }
+
+    pub fn rollback_project_revision(
+        &self,
+        slug: &str,
+        input: RollbackProjectRevisionInput,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.rollback_project_revision(slug, input)
+    }
+
+    pub fn prune_project_revisions(
+        &self,
+        slug: &str,
+        input: PruneProjectRevisionsInput,
+    ) -> VaultResult<PruneProjectRevisionsResult> {
+        self.db.prune_project_revisions(slug, input)
+    }
+
+    // -------------------------------------------------------------------------
     // Placeholder Commits & Multi-Site Edge Mirror
     // -------------------------------------------------------------------------
 

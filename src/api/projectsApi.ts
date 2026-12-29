@@ -10,6 +10,7 @@ import {
   isTauriRuntime,
 } from './vaultApi';
 import type {
+  CreateProjectRefInput,
   DeleteProjectReferenceResponse,
   DeleteProjectResponse,
   PackUploadProjectRequest,
@@ -17,10 +18,16 @@ import type {
   ProjectDependencyReport,
   ProjectDetail,
   ProjectListResponse,
+  ProjectRefKind,
   ProjectRestoreApplyResult,
   ProjectRestorePreview,
   ProjectRestoreRequest,
+  ProjectRevisionDiff,
   ProjectSummary,
+  PruneProjectRevisionsInput,
+  PruneProjectRevisionsResult,
+  RollbackProjectRevisionInput,
+  UpdateProjectRevisionInput,
   UpsertProjectMetaInput,
   UpsertProjectReferenceInput,
   UpsertProjectReferenceResponse,
@@ -71,7 +78,7 @@ async function parseErrorResponse(response: Response): Promise<never> {
 }
 
 async function requestJson<T>(
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
   options?: { useLocalMirrorBase?: boolean },
@@ -265,6 +272,135 @@ export const projectsApi = {
     return requestJson<ProjectDependencyReport>(
       'GET',
       `/api/v2/projects/${encodeURIComponent(slug)}/dependencies`,
+    );
+  },
+
+  async compareRevisions(
+    slug: string,
+    fromRevisionNo: number,
+    toRevisionNo: number,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<ProjectRevisionDiff> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ProjectRevisionDiff>(
+        'compare_local_project_revisions_v2',
+        { slug, fromRevisionNo, toRevisionNo },
+      );
+    }
+    const qs = toQuery({ from: fromRevisionNo, to: toRevisionNo });
+    return requestJson<ProjectRevisionDiff>(
+      'GET',
+      `/api/v2/projects/${encodeURIComponent(slug)}/compare${qs}`,
+    );
+  },
+
+  async createRef(
+    slug: string,
+    input: CreateProjectRefInput,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<ProjectDetail> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ProjectDetail>(
+        'create_local_project_ref_v2',
+        { slug, request: input },
+      );
+    }
+    return requestJson<ProjectDetail>(
+      'POST',
+      `/api/v2/projects/${encodeURIComponent(slug)}/refs`,
+      input,
+    );
+  },
+
+  async deleteRef(
+    slug: string,
+    kind: ProjectRefKind,
+    name: string,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<ProjectDetail> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ProjectDetail>(
+        'delete_local_project_ref_v2',
+        { slug, kind, name },
+      );
+    }
+    const qs = toQuery({ kind, name });
+    return requestJson<ProjectDetail>(
+      'DELETE',
+      `/api/v2/projects/${encodeURIComponent(slug)}/refs${qs}`,
+    );
+  },
+
+  async switchBranch(
+    slug: string,
+    branchName: string,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<ProjectDetail> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ProjectDetail>(
+        'switch_local_project_branch_v2',
+        { slug, branchName },
+      );
+    }
+    return requestJson<ProjectDetail>(
+      'POST',
+      `/api/v2/projects/${encodeURIComponent(slug)}/switch-branch`,
+      { branchName },
+    );
+  },
+
+  async updateRevision(
+    slug: string,
+    revisionNo: number,
+    input: UpdateProjectRevisionInput,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<ProjectDetail> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ProjectDetail>(
+        'update_local_project_revision_v2',
+        { slug, revisionNo, request: input },
+      );
+    }
+    return requestJson<ProjectDetail>(
+      'PATCH',
+      `/api/v2/projects/${encodeURIComponent(slug)}/revisions/${encodeURIComponent(String(revisionNo))}`,
+      input,
+    );
+  },
+
+  async rollbackRevision(
+    slug: string,
+    input: RollbackProjectRevisionInput,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<ProjectDetail> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<ProjectDetail>(
+        'rollback_local_project_revision_v2',
+        { slug, request: input },
+      );
+    }
+    return requestJson<ProjectDetail>(
+      'POST',
+      `/api/v2/projects/${encodeURIComponent(slug)}/rollback`,
+      input,
+    );
+  },
+
+  async pruneRevisions(
+    slug: string,
+    input: PruneProjectRevisionsInput,
+    scopeSource?: ProjectScopeSource,
+  ): Promise<PruneProjectRevisionsResult> {
+    if (scopeSource === 'local' && isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<PruneProjectRevisionsResult>(
+        'prune_local_project_revisions_v2',
+        { slug, request: input },
+      );
+    }
+    return requestJson<PruneProjectRevisionsResult>(
+      'POST',
+      `/api/v2/projects/${encodeURIComponent(slug)}/prune`,
+      input,
     );
   },
 

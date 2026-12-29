@@ -11,7 +11,9 @@ import type {
   ProjectDetail,
   ProjectRestoreApplyResult,
   ProjectRestorePreview,
+  ProjectRevisionDiff,
   ProjectSummary,
+  PruneProjectRevisionsResult,
 } from '../types/projects';
 
 const SAMPLE_LIBRARY: LibraryTreeResponse = {
@@ -593,7 +595,7 @@ describe('ProjectsView', () => {
     };
 
     let resolvePack!: (val: PackUploadProjectResult) => void;
-    const invokeMock = vi.fn(async (cmd: string) => {
+    const invokeMock = vi.fn(async (cmd: string, _args?: unknown) => {
       if (cmd === 'list_references_v2') return { references: [], total: 0 };
       if (cmd === 'pack_and_upload_project_v2') {
         return new Promise<PackUploadProjectResult>((resolve) => {
@@ -712,5 +714,1009 @@ describe('ProjectsView', () => {
     // References & dependency check still available on server
     expect(screen.getByTestId('project-check-deps-btn')).toBeInTheDocument();
     expect(screen.getByTestId('project-add-ref-btn')).toBeInTheDocument();
+  });
+
+  it('renders version timeline with branches/tags/release/changedFiles, switches branches, creates/deletes refs, toggles release, edits metadata, compares diffs, rolls back, prunes, and views historical snapshot refs', async () => {
+    const user = userEvent.setup();
+    const onNotify = vi.fn();
+
+    const makeVersionedDetail = (): ProjectDetail => ({
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        activeBranch: 'main',
+        currentRevisionNo: 2,
+        currentRevisionId: 'rev-proj-2',
+      },
+      files: SAMPLE_PROJECT_DETAIL.files,
+      revisions: [
+        {
+          id: 'rev-proj-3',
+          projectSlug: 'ep01-mv',
+          revisionNo: 3,
+          parentRevisionId: 'rev-proj-2',
+          branchName: 'feat/lighting',
+          versionLabel: 'v1.1-lit',
+          isRelease: false,
+          branches: ['feat/lighting'],
+          tags: [],
+          contentHash: 'cccc3333',
+          changelog: '调整三点布光',
+          sourceNode: 'laptop-win',
+          fileCount: 4,
+          totalBytes: 40960,
+          changedFilesJson: '{"added":["light/rig.blend"],"modified":["scene/main.pmm"],"removed":[]}',
+          createdAt: '2026-12-29T10:00:00Z',
+        },
+        {
+          id: 'rev-proj-2',
+          projectSlug: 'ep01-mv',
+          revisionNo: 2,
+          parentRevisionId: 'rev-proj-1',
+          branchName: 'main',
+          versionLabel: 'v1.0',
+          isRelease: true,
+          branches: ['main'],
+          tags: ['release-1.0'],
+          contentHash: 'bbbb2222',
+          changelog: '主干完成版',
+          sourceNode: 'studio-win',
+          fileCount: 3,
+          totalBytes: 32768,
+          changedFilesJson: '{"added":["audio/bgm.wav"],"modified":["render/lookdev.blend"],"removed":["tmp.txt"]}',
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'rev-proj-1',
+          projectSlug: 'ep01-mv',
+          revisionNo: 1,
+          parentRevisionId: null,
+          branchName: 'main',
+          versionLabel: 'v0.1',
+          isRelease: false,
+          branches: [],
+          tags: [],
+          contentHash: 'aaaa1111',
+          changelog: '初始草稿',
+          sourceNode: 'studio-win',
+          fileCount: 2,
+          totalBytes: 16384,
+          changedFilesJson: '{"added":["scene/main.pmm"],"modified":[],"removed":[]}',
+          createdAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+      references: SAMPLE_PROJECT_DETAIL.references,
+      refs: [
+        {
+          id: 'pref-main',
+          projectSlug: 'ep01-mv',
+          kind: 'branch',
+          name: 'main',
+          targetRevisionId: 'rev-proj-2',
+          targetRevisionNo: 2,
+          isProtected: true,
+          createdAt: '2026-12-29T08:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'pref-feat',
+          projectSlug: 'ep01-mv',
+          kind: 'branch',
+          name: 'feat/lighting',
+          targetRevisionId: 'rev-proj-3',
+          targetRevisionNo: 3,
+          isProtected: false,
+          createdAt: '2026-12-29T10:00:00Z',
+          updatedAt: '2026-12-29T10:00:00Z',
+        },
+        {
+          id: 'pref-tag',
+          projectSlug: 'ep01-mv',
+          kind: 'tag',
+          name: 'release-1.0',
+          targetRevisionId: 'rev-proj-2',
+          targetRevisionNo: 2,
+          isProtected: false,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+    });
+
+    let state = makeVersionedDetail();
+    const diffPayload: ProjectRevisionDiff = {
+      projectSlug: 'ep01-mv',
+      fromRevisionNo: 1,
+      toRevisionNo: 2,
+      fromBranch: 'main',
+      toBranch: 'main',
+      fromLabel: 'v0.1',
+      toLabel: 'v1.0',
+      addedFiles: [
+        {
+          relPath: 'audio/bgm.wav',
+          fileRole: 'audio',
+          oldHash: null,
+          newHash: 'h-new',
+          oldSize: null,
+          newSize: 8192,
+          sizeDelta: 8192,
+        },
+      ],
+      modifiedFiles: [
+        {
+          relPath: 'render/lookdev.blend',
+          fileRole: 'blend',
+          oldHash: 'h-1',
+          newHash: 'h-2',
+          oldSize: 10240,
+          newSize: 12288,
+          sizeDelta: 2048,
+        },
+      ],
+      removedFiles: [
+        {
+          relPath: 'tmp.txt',
+          fileRole: 'other',
+          oldHash: 'h-del',
+          newHash: null,
+          oldSize: 1024,
+          newSize: null,
+          sizeDelta: -1024,
+        },
+      ],
+      unchangedCount: 1,
+      totalSizeDelta: 9216,
+      refDiffs: [
+        {
+          key: 'ref-pmx-1',
+          refKind: 'pmx',
+          displayName: '安克雷奇-睡衣',
+          roleLabel: '主角',
+          change: 'modified',
+          oldTarget: 'asset-anch-pajama',
+          newTarget: 'asset-anch-pajama',
+          oldCommit: 'commit-v1',
+          newCommit: 'commit-v2',
+          oldBranch: 'main',
+          newBranch: 'main',
+        },
+      ],
+    };
+
+    const prunePayload: PruneProjectRevisionsResult = {
+      ok: true,
+      slug: 'ep01-mv',
+      deletedRevisionNos: [1],
+      skippedProtected: ['r2(main,tag:release-1.0,release)', 'r3(feat/lighting)'],
+      freedBlobCandidates: 2,
+    };
+
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+
+      if (url.includes('/api/v2/projects/ep01-mv/compare')) {
+        return makeJsonResponse(diffPayload);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv/switch-branch') && method === 'POST') {
+        const b = String((body as { branchName: string }).branchName);
+        const targetRef = state.refs?.find((r) => r.kind === 'branch' && r.name === b);
+        state = {
+          ...state,
+          project: {
+            ...state.project,
+            activeBranch: b,
+            currentRevisionNo: targetRef?.targetRevisionNo ?? state.project.currentRevisionNo,
+          },
+        };
+        return makeJsonResponse(state);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv/refs') && method === 'POST') {
+        const req = body as { kind: 'branch' | 'tag'; name: string; targetRevisionNo: number };
+        const newRef = {
+          id: `pref-${req.kind}-${req.name}`,
+          projectSlug: 'ep01-mv',
+          kind: req.kind,
+          name: req.name,
+          targetRevisionId: `rev-proj-${req.targetRevisionNo}`,
+          targetRevisionNo: req.targetRevisionNo,
+          isProtected: false,
+          createdAt: '2026-12-29T11:00:00Z',
+          updatedAt: '2026-12-29T11:00:00Z',
+        };
+        state = {
+          ...state,
+          refs: [...(state.refs ?? []), newRef],
+          revisions: state.revisions.map((r) =>
+            r.revisionNo === req.targetRevisionNo
+              ? {
+                  ...r,
+                  branches:
+                    req.kind === 'branch'
+                      ? [...(r.branches ?? []), req.name]
+                      : r.branches,
+                  tags: req.kind === 'tag' ? [...(r.tags ?? []), req.name] : r.tags,
+                }
+              : r,
+          ),
+        };
+        return makeJsonResponse(state);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv/refs?') && method === 'DELETE') {
+        const u = new URL(url, 'http://localhost');
+        const kind = u.searchParams.get('kind');
+        const name = u.searchParams.get('name');
+        state = {
+          ...state,
+          refs: (state.refs ?? []).filter((r) => !(r.kind === kind && r.name === name)),
+          revisions: state.revisions.map((r) => ({
+            ...r,
+            branches: kind === 'branch' ? (r.branches ?? []).filter((b) => b !== name) : r.branches,
+            tags: kind === 'tag' ? (r.tags ?? []).filter((t) => t !== name) : r.tags,
+          })),
+        };
+        return makeJsonResponse(state);
+      }
+      if (url.match(/\/api\/v2\/projects\/ep01-mv\/revisions\/\d+$/) && method === 'PATCH') {
+        const revNo = Number(url.split('/').pop());
+        const patch = body as { versionLabel?: string; changelog?: string; isRelease?: boolean };
+        state = {
+          ...state,
+          revisions: state.revisions.map((r) =>
+            r.revisionNo === revNo
+              ? {
+                  ...r,
+                  versionLabel: patch.versionLabel ?? r.versionLabel,
+                  changelog: patch.changelog ?? r.changelog,
+                  isRelease: patch.isRelease ?? r.isRelease,
+                }
+              : r,
+          ),
+        };
+        return makeJsonResponse(state);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv/rollback') && method === 'POST') {
+        const req = body as { targetRevisionNo: number; restoreReferences?: boolean };
+        const rolledRev = {
+          id: 'rev-proj-4',
+          projectSlug: 'ep01-mv',
+          revisionNo: 4,
+          parentRevisionId: state.project.currentRevisionId,
+          branchName: state.project.activeBranch || 'main',
+          versionLabel: '',
+          isRelease: false,
+          branches: [state.project.activeBranch || 'main'],
+          tags: [],
+          contentHash: 'dddd4444',
+          changelog: `回滚至 r${req.targetRevisionNo}`,
+          sourceNode: 'studio-win',
+          fileCount: 2,
+          totalBytes: 16384,
+          changedFilesJson: '{"added":[],"modified":["scene/main.pmm"],"removed":[]}',
+          createdAt: '2026-12-29T12:00:00Z',
+        };
+        state = {
+          ...state,
+          project: {
+            ...state.project,
+            currentRevisionNo: 4,
+            currentRevisionId: 'rev-proj-4',
+          },
+          revisions: [rolledRev, ...state.revisions],
+        };
+        return makeJsonResponse(state);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv/prune') && method === 'POST') {
+        state = {
+          ...state,
+          revisions: state.revisions.filter((r) => r.revisionNo !== 1),
+        };
+        return makeJsonResponse(prunePayload);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv?revisionNo=1')) {
+        return makeJsonResponse({
+          ...state,
+          viewedRevisionNo: 1,
+          viewedReferences: [
+            {
+              id: 'ref-old-v1',
+              projectSlug: 'ep01-mv',
+              refKind: 'pmx',
+              roleLabel: '主角',
+              targetType: 'asset',
+              targetId: 'asset-anch-pajama',
+              targetCommitId: 'commit-v0',
+              targetBranch: 'main',
+              displayName: '旧版快照引用-r1',
+              notes: '',
+              required: true,
+              createdAt: '2026-12-29T08:00:00Z',
+              updatedAt: '2026-12-29T08:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/v2/projects/ep01-mv')) {
+        return makeJsonResponse(state);
+      }
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [state.project], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} onNotify={onNotify} />);
+
+    // Timeline renders branches, tags, release badge, changedFilesJson counts, and accurate nextRevNo (r4 > r3!)
+    const timeline = await screen.findByTestId('project-version-timeline');
+    expect(within(timeline).getByTestId('project-rev-row-2')).toHaveTextContent('正式版');
+    expect(within(timeline).getByTestId('project-rev-row-2')).toHaveTextContent('release-1.0');
+    expect(within(timeline).getByTestId('project-rev-row-2')).toHaveTextContent('+1');
+    expect(within(timeline).getByTestId('project-rev-row-2')).toHaveTextContent('~1');
+    expect(within(timeline).getByTestId('project-rev-row-2')).toHaveTextContent('-1');
+    expect(screen.getByTestId('project-pack-upload-btn')).toHaveTextContent('→ r4');
+
+    // View historical revision r1 -> amber banner + historical snapshot references badge + toggle
+    await user.click(within(screen.getByTestId('project-rev-row-1')).getByText('初始草稿'));
+    expect(await screen.findByTestId('project-historical-banner')).toHaveTextContent('r1');
+    expect(await screen.findByTestId('project-refs-mode-badge')).toHaveTextContent('历史快照引用 r1');
+    expect(await screen.findByText('旧版快照引用-r1')).toBeInTheDocument();
+    await user.click(screen.getByTestId('project-refs-toggle-current'));
+    expect(screen.getByTestId('project-refs-mode-badge')).toHaveTextContent('当前工程引用');
+    await user.click(screen.getByTestId('project-return-head-btn'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('project-historical-banner')).not.toBeInTheDocument();
+    });
+
+    // Switch branch via header select
+    await user.selectOptions(screen.getByTestId('project-branch-select'), 'feat/lighting');
+    await waitFor(() => {
+      expect(screen.getByTestId('project-active-branch-badge')).toHaveTextContent('feat/lighting');
+    });
+
+    // Switch back to main so feat/lighting becomes deletable later
+    await user.selectOptions(screen.getByTestId('project-branch-select'), 'main');
+    await waitFor(() => {
+      expect(screen.getByTestId('project-active-branch-badge')).toHaveTextContent('main');
+    });
+
+    // Create a branch & tag on r2, then delete tag release-1.0 and branch feat/lighting
+    await user.click(screen.getByTestId('project-rev-branch-2'));
+    await user.type(screen.getByTestId('project-inline-branch-input'), 'exp/color');
+    await user.click(screen.getByTestId('project-inline-branch-submit-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('project-branch-filter-exp/color')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId('project-rev-tag-2'));
+    await user.type(screen.getByTestId('project-inline-tag-input'), 'qa-pass');
+    await user.click(screen.getByTestId('project-inline-tag-submit-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('project-ref-delete-tag-qa-pass')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId('project-ref-delete-tag-qa-pass'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('project-ref-delete-tag-qa-pass')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('project-ref-delete-branch-main')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('project-ref-delete-branch-exp/color'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('project-ref-delete-branch-exp/color')).not.toBeInTheDocument();
+    });
+
+    // Toggle release star & edit revision metadata on r3
+    await user.click(screen.getByTestId('project-rev-release-3'));
+    await waitFor(() => {
+      expect(screen.getByTestId('project-rev-row-3')).toHaveTextContent('正式版');
+    });
+    await user.click(screen.getByTestId('project-rev-edit-3'));
+    fireEvent.change(screen.getByTestId('project-inline-edit-label'), { target: { value: 'v1.2-final' } });
+    fireEvent.change(screen.getByTestId('project-inline-edit-changelog'), { target: { value: '最终灯光' } });
+    await user.click(screen.getByTestId('project-inline-edit-save-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('project-rev-row-3')).toHaveTextContent('v1.2-final');
+      expect(screen.getByTestId('project-rev-row-3')).toHaveTextContent('最终灯光');
+    });
+
+    // Compare r1 and r2 -> renders both file diffs and reference diffs
+    await user.click(screen.getByTestId('project-rev-compare-1'));
+    await user.click(screen.getByTestId('project-rev-compare-2'));
+    await user.click(screen.getByTestId('project-compare-run-btn'));
+    const diffPanel = await screen.findByTestId('project-diff-panel');
+    expect(diffPanel).toHaveTextContent('+新增 1');
+    expect(diffPanel).toHaveTextContent('~修改 1');
+    expect(diffPanel).toHaveTextContent('-删除 1');
+    expect(diffPanel).toHaveTextContent('未变 1');
+    expect(diffPanel).toHaveTextContent('audio/bgm.wav');
+    expect(diffPanel).toHaveTextContent('render/lookdev.blend');
+    expect(diffPanel).toHaveTextContent('tmp.txt');
+    expect(diffPanel).toHaveTextContent('安克雷奇-睡衣');
+    expect(diffPanel).toHaveTextContent('commit-v1');
+    expect(diffPanel).toHaveTextContent('commit-v2');
+
+    // Rollback to r1 (restoreReferences defaults checked)
+    await user.click(screen.getByTestId('project-rev-rollback-1'));
+    expect(screen.getByTestId('project-inline-rollback-refs-checkbox')).toBeChecked();
+    await user.click(screen.getByTestId('project-inline-rollback-confirm-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('project-rev-row-4')).toHaveTextContent('回滚至 r1');
+    });
+    const rollbackCall = calls.find((c) => c.url.includes('/rollback') && c.method === 'POST');
+    expect(rollbackCall?.body).toEqual(
+      expect.objectContaining({ targetRevisionNo: 1, branchName: 'main', restoreReferences: true }),
+    );
+
+    // Prune old history
+    await user.click(screen.getByTestId('project-prune-toggle-btn'));
+    fireEvent.change(screen.getByTestId('project-prune-keep-input'), { target: { value: '2' } });
+    await user.click(screen.getByTestId('project-prune-confirm-btn'));
+    expect(await screen.findByTestId('project-prune-result')).toHaveTextContent('已清理 1 个修订');
+    expect(screen.getByTestId('project-prune-result')).toHaveTextContent('跳过受保护 2 项');
+    expect(screen.getByTestId('project-prune-result')).toHaveTextContent('可回收对象 2 个');
+  });
+
+  it('passes branchName, versionLabel, and isRelease when packing and uploading a snapshot', async () => {
+    const user = userEvent.setup();
+    const invokeMock = vi.fn(async (cmd: string, _args?: unknown) => {
+      if (cmd === 'list_references_v2') return { references: [], total: 0 };
+      if (cmd === 'pack_and_upload_project_v2') {
+        return {
+          ok: true,
+          localProject: {
+            ...SAMPLE_PROJECT_DETAIL,
+            project: {
+              ...SAMPLE_PROJECT_SUMMARY,
+              activeBranch: 'exp/render',
+              currentRevisionNo: 2,
+            },
+          },
+          remoteSynced: true,
+          uploadedBlobs: 1,
+          skippedBlobs: 2,
+          uploadedBytes: 4096,
+          message: 'ok',
+        } satisfies PackUploadProjectResult;
+      }
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    });
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/ep01-mv')) return makeJsonResponse(SAMPLE_PROJECT_DETAIL);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [SAMPLE_PROJECT_SUMMARY], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+
+    const branchInput = await screen.findByTestId('project-pack-branch-input');
+    fireEvent.change(branchInput, { target: { value: 'exp/render' } });
+    fireEvent.change(screen.getByTestId('project-pack-label-input'), { target: { value: 'v1.0-rough' } });
+    await user.click(screen.getByTestId('project-pack-release-checkbox'));
+    await user.click(screen.getByTestId('project-pack-upload-btn'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('pack_and_upload_project_v2', {
+        request: expect.objectContaining({
+          slug: 'ep01-mv',
+          branchName: 'exp/render',
+          versionLabel: 'v1.0-rough',
+          isRelease: true,
+        }),
+      });
+    });
+  });
+
+  it('omits isRelease when unchecked during packAndUploadProject so no-op re-sync cannot clear release flag', async () => {
+    const user = userEvent.setup();
+    const invokeMock = vi.fn(async (cmd: string, _args?: unknown) => {
+      if (cmd === 'list_references_v2') return { references: [], total: 0 };
+      if (cmd === 'pack_and_upload_project_v2') {
+        return {
+          ok: true,
+          localProject: SAMPLE_PROJECT_DETAIL,
+          remoteSynced: false,
+          uploadedBlobs: 0,
+          skippedBlobs: 3,
+          uploadedBytes: 0,
+          message: 'unchanged',
+        } satisfies PackUploadProjectResult;
+      }
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    });
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/ep01-mv')) return makeJsonResponse(SAMPLE_PROJECT_DETAIL);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [SAMPLE_PROJECT_SUMMARY], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+    await screen.findByTestId('project-pack-upload-btn');
+    await user.click(screen.getByTestId('project-pack-upload-btn'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'pack_and_upload_project_v2',
+        expect.objectContaining({
+          request: expect.objectContaining({ slug: 'ep01-mv' }),
+        }),
+      );
+    });
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'pack_and_upload_project_v2');
+    expect(call).toBeDefined();
+    const req = (call![1] as { request: Record<string, unknown> }).request;
+    expect(req.isRelease).toBeUndefined();
+  });
+
+  it('excludes deleted branches with commits from branch switcher and hides switch button on timeline filter', async () => {
+    const user = userEvent.setup();
+
+    let state: ProjectDetail = {
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        activeBranch: 'main',
+        currentRevisionNo: 2,
+        currentRevisionId: 'rev-2',
+      },
+      files: SAMPLE_PROJECT_DETAIL.files,
+      revisions: [
+        {
+          id: 'rev-3',
+          projectSlug: 'ep01-mv',
+          revisionNo: 3,
+          parentRevisionId: 'rev-2',
+          branchName: 'feat/lighting',
+          versionLabel: '',
+          isRelease: false,
+          branches: ['feat/lighting'],
+          tags: [],
+          contentHash: 'cccc',
+          changelog: '灯光分支提交',
+          sourceNode: 'win',
+          fileCount: 3,
+          totalBytes: 1024,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T10:00:00Z',
+        },
+        {
+          id: 'rev-2',
+          projectSlug: 'ep01-mv',
+          revisionNo: 2,
+          parentRevisionId: null,
+          branchName: 'main',
+          versionLabel: '',
+          isRelease: false,
+          branches: ['main'],
+          tags: [],
+          contentHash: 'bbbb',
+          changelog: '主干提交',
+          sourceNode: 'win',
+          fileCount: 3,
+          totalBytes: 1024,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+      references: [],
+      refs: [
+        {
+          id: 'r-main',
+          projectSlug: 'ep01-mv',
+          kind: 'branch',
+          name: 'main',
+          targetRevisionId: 'rev-2',
+          targetRevisionNo: 2,
+          isProtected: true,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'r-feat',
+          projectSlug: 'ep01-mv',
+          kind: 'branch',
+          name: 'feat/lighting',
+          targetRevisionId: 'rev-3',
+          targetRevisionNo: 3,
+          isProtected: false,
+          createdAt: '2026-12-29T10:00:00Z',
+          updatedAt: '2026-12-29T10:00:00Z',
+        },
+      ],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/ep01-mv/refs?') && method === 'DELETE') {
+        state = {
+          ...state,
+          refs: (state.refs ?? []).filter((r) => r.name !== 'feat/lighting'),
+          revisions: state.revisions.map((rev) => ({
+            ...rev,
+            branches: (rev.branches ?? []).filter((b) => b !== 'feat/lighting'),
+          })),
+        };
+        return makeJsonResponse(state);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv')) return makeJsonResponse(state);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [state.project], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+
+    // Before delete: feat/lighting is live in header select and shows switch button when filtered
+    expect(await screen.findByTestId('project-branch-select')).toHaveTextContent('feat/lighting');
+    await user.click(screen.getByTestId('project-branch-filter-feat/lighting'));
+    expect(screen.getByTestId('project-timeline-switch-branch-btn')).toHaveTextContent(
+      '切换至 feat/lighting',
+    );
+
+    // Delete feat/lighting while it still owns historical revision r3
+    await user.click(screen.getByTestId('project-ref-delete-branch-feat/lighting'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('project-timeline-switch-branch-btn')).not.toBeInTheDocument();
+    });
+    // Only main remains live, so branch switcher select hides
+    expect(screen.queryByTestId('project-branch-select')).not.toBeInTheDocument();
+    // Historical commit r3 is still viewable via its filter pill
+    expect(screen.getByTestId('project-rev-row-3')).toBeInTheDocument();
+  });
+
+  it('clears historical banner and restore preview when pruning the currently viewed historical revision', async () => {
+    const user = userEvent.setup();
+    const invokeMock = vi.fn(async (cmd: string) => {
+      if (cmd === 'list_references_v2') return { references: [], total: 0 };
+      if (cmd === 'preview_project_restore_v2') {
+        return {
+          slug: 'ep01-mv',
+          revisionNo: 1,
+          targetDir: 'F:\\Projects\\EP01',
+          targetExists: true,
+          toAddCount: 1,
+          toAddBytes: 1024,
+          toUpdateCount: 0,
+          toUpdateBytes: 0,
+          unchangedCount: 1,
+          localOnlyCount: 0,
+          sampleAdd: ['old.txt'],
+          sampleUpdate: [],
+          sampleLocalOnly: [],
+          sourceUsed: 'nas',
+        } satisfies ProjectRestorePreview;
+      }
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    });
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    let state: ProjectDetail = {
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        activeBranch: 'main',
+        currentRevisionNo: 2,
+        currentRevisionId: 'rev-2',
+      },
+      files: SAMPLE_PROJECT_DETAIL.files,
+      revisions: [
+        {
+          id: 'rev-2',
+          projectSlug: 'ep01-mv',
+          revisionNo: 2,
+          parentRevisionId: 'rev-1',
+          branchName: 'main',
+          versionLabel: 'v2',
+          isRelease: false,
+          branches: ['main'],
+          tags: [],
+          contentHash: 'bbbb',
+          changelog: '最新版本',
+          sourceNode: 'win',
+          fileCount: 3,
+          totalBytes: 32768,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'rev-1',
+          projectSlug: 'ep01-mv',
+          revisionNo: 1,
+          parentRevisionId: null,
+          branchName: 'main',
+          versionLabel: 'v1',
+          isRelease: false,
+          branches: [],
+          tags: [],
+          contentHash: 'aaaa',
+          changelog: '即将被清理的旧版',
+          sourceNode: 'win',
+          fileCount: 1,
+          totalBytes: 1024,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+      references: [],
+      refs: [
+        {
+          id: 'r-main',
+          projectSlug: 'ep01-mv',
+          kind: 'branch',
+          name: 'main',
+          targetRevisionId: 'rev-2',
+          targetRevisionNo: 2,
+          isProtected: true,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/ep01-mv/prune') && method === 'POST') {
+        state = {
+          ...state,
+          revisions: state.revisions.filter((r) => r.revisionNo !== 1),
+        };
+        return makeJsonResponse({
+          ok: true,
+          slug: 'ep01-mv',
+          deletedRevisionNos: [1],
+          skippedProtected: ['r2(main)'],
+          freedBlobCandidates: 1,
+        } satisfies PruneProjectRevisionsResult);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv?revisionNo=1')) {
+        return makeJsonResponse({ ...state, viewedRevisionNo: 1 });
+      }
+      if (url.includes('/api/v2/projects/ep01-mv')) return makeJsonResponse(state);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [state.project], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+
+    // View historical revision r1 and generate a restore preview for it
+    await user.click(await screen.findByText('即将被清理的旧版'));
+    expect(await screen.findByTestId('project-historical-banner')).toHaveTextContent('r1');
+    await user.click(screen.getByTestId('project-restore-preview-btn'));
+    expect(await screen.findByTestId('project-restore-preview')).toHaveTextContent('old.txt');
+
+    // Prune keeping only 1 revision per branch -> deletes r1, clears banner and restore preview
+    await user.click(screen.getByTestId('project-prune-toggle-btn'));
+    fireEvent.change(screen.getByTestId('project-prune-keep-input'), { target: { value: '1' } });
+    await user.click(screen.getByTestId('project-prune-confirm-btn'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('project-historical-banner')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('project-restore-preview')).not.toBeInTheDocument();
+    });
+  });
+
+  it('preserves historical files and snapshot references when adding a reference during historical view and hides live dep badges in snapshot mode', async () => {
+    const user = userEvent.setup();
+
+    const headDetail: ProjectDetail = {
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        activeBranch: 'main',
+        currentRevisionNo: 2,
+        currentRevisionId: 'rev-2',
+      },
+      files: [
+        {
+          relPath: 'head-only.blend',
+          blake3Hash: 'headhash',
+          rawSize: 4096,
+          fileRole: 'blend',
+          isExecutable: false,
+        },
+      ],
+      revisions: [
+        {
+          id: 'rev-2',
+          projectSlug: 'ep01-mv',
+          revisionNo: 2,
+          parentRevisionId: 'rev-1',
+          branchName: 'main',
+          versionLabel: 'v2',
+          isRelease: false,
+          branches: ['main'],
+          tags: [],
+          contentHash: 'bbbb',
+          changelog: 'HEAD 版本',
+          sourceNode: 'win',
+          fileCount: 1,
+          totalBytes: 4096,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'rev-1',
+          projectSlug: 'ep01-mv',
+          revisionNo: 1,
+          parentRevisionId: null,
+          branchName: 'main',
+          versionLabel: 'v1',
+          isRelease: false,
+          branches: [],
+          tags: [],
+          contentHash: 'aaaa',
+          changelog: '历史快照版本',
+          sourceNode: 'win',
+          fileCount: 1,
+          totalBytes: 2048,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+      references: [
+        {
+          id: 'ref-pmx-1',
+          projectSlug: 'ep01-mv',
+          refKind: 'pmx',
+          roleLabel: '主角',
+          targetType: 'asset',
+          targetId: 'asset-anch-pajama',
+          targetCommitId: 'commit-v2',
+          targetBranch: 'main',
+          displayName: 'HEAD 实时引用',
+          notes: '',
+          required: true,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+      refs: [
+        {
+          id: 'r-main',
+          projectSlug: 'ep01-mv',
+          kind: 'branch',
+          name: 'main',
+          targetRevisionId: 'rev-2',
+          targetRevisionNo: 2,
+          isProtected: true,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+    };
+
+    const histDetail: ProjectDetail = {
+      ...headDetail,
+      files: [
+        {
+          relPath: 'history-only.pmm',
+          blake3Hash: 'histhash',
+          rawSize: 2048,
+          fileRole: 'pmm',
+          isExecutable: false,
+        },
+      ],
+      viewedRevisionNo: 1,
+      viewedReferences: [
+        {
+          id: 'ref-pmx-1',
+          projectSlug: 'ep01-mv',
+          refKind: 'pmx',
+          roleLabel: '主角',
+          targetType: 'asset',
+          targetId: 'asset-anch-pajama',
+          targetCommitId: 'commit-v1',
+          targetBranch: 'main',
+          displayName: '历史快照专属引用',
+          notes: '',
+          required: true,
+          createdAt: '2026-12-29T08:00:00Z',
+          updatedAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+    };
+
+    let currentHead = headDetail;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/ep01-mv/dependencies')) {
+        return makeJsonResponse(SAMPLE_DEPS_REPORT);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv/references') && method === 'POST') {
+        const createdRef = {
+          id: 'ref-new-live',
+          projectSlug: 'ep01-mv',
+          refKind: 'vmd',
+          roleLabel: '动作',
+          targetType: 'external',
+          targetId: 'D:\\new.vmd',
+          targetCommitId: '',
+          targetBranch: '',
+          displayName: '新添加实时引用',
+          notes: '',
+          required: true,
+          createdAt: '2026-12-29T10:00:00Z',
+          updatedAt: '2026-12-29T10:00:00Z',
+        };
+        currentHead = {
+          ...currentHead,
+          references: [...currentHead.references, createdRef],
+        };
+        return makeJsonResponse({
+          ok: true,
+          reference: createdRef,
+          project: currentHead,
+        });
+      }
+      if (url.includes('/api/v2/projects/ep01-mv?revisionNo=1')) {
+        return makeJsonResponse(histDetail);
+      }
+      if (url.includes('/api/v2/projects/ep01-mv')) return makeJsonResponse(currentHead);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [currentHead.project], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+
+    // Run dependency check on HEAD so depByRefId has an entry for ref-pmx-1
+    await screen.findByTestId('project-check-deps-btn');
+    await user.click(screen.getByTestId('project-check-deps-btn'));
+    expect(await screen.findByTestId('project-deps-report')).toBeInTheDocument();
+
+    // Switch to historical revision r1: live dep badge must NOT overlay snapshot row
+    await user.click(screen.getByText('历史快照版本'));
+    expect(await screen.findByText('history-only.pmm')).toBeInTheDocument();
+    expect(screen.getByTestId('project-ref-row-ref-pmx-1')).toHaveTextContent('快照记录');
+    expect(screen.getByTestId('project-ref-row-ref-pmx-1')).not.toHaveTextContent('发现更新提交 commit-v2');
+
+    // Add a live reference while viewing r1 -> switches table to current refs, keeps historical files intact
+    await user.click(screen.getByTestId('project-add-ref-btn'));
+    fireEvent.change(screen.getByTestId('project-ref-kind-input'), { target: { value: 'vmd' } });
+    fireEvent.change(screen.getByTestId('project-ref-display-input'), { target: { value: '新添加实时引用' } });
+    await user.click(screen.getByTestId('project-save-ref-btn'));
+
+    expect(await screen.findByText('新添加实时引用')).toBeInTheDocument();
+    // Historical file manifest stays on r1 (NOT overwritten with head-only.blend!)
+    expect(screen.getByText('history-only.pmm')).toBeInTheDocument();
+    expect(screen.queryByText('head-only.blend')).not.toBeInTheDocument();
+    // Toggling back to snapshot r1 still shows original snapshot reference
+    await user.click(screen.getByTestId('project-refs-toggle-snapshot'));
+    expect(screen.getByText('历史快照专属引用')).toBeInTheDocument();
   });
 });

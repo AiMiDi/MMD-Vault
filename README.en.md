@@ -31,12 +31,14 @@ Scanning indexes files in place. Take a snapshot before and after editing, then 
 - **Custom slots with remote sync**　Extend the built-in slots (body, head/face, top, bottom, outfit, shoes, hair, etc.) with custom part slots that sync across devices.
 - **Dual assembly modes**　Support `exact_restore` for lossless PMX reconstruction (byte-for-byte verified) and `free_compose` for mix-and-match outfits with incremental skeleton grafting, Foot IK preservation, and physics rigid-body deduplication.
 
-## Production Projects
+## Production Projects and Version Management (v0.4.0)
 
 Group a local MV, short, or modeling workspace together with its cross-asset manifest in one versioned view. Both files and references are protected from GC and LRU eviction while active (until soft-deleted):
 
-- **Extensible cross-asset references**　Link `pmx`, `blend`, `vmd`, `audio`, `stage`, `tool_bundle`, `reference_set`, `external`, or any custom kind (1–64 chars) with role labels, branches, pinned commits/revisions, and required/optional flags.
-- **Dependency drift and hydration checks**　Audit every reference as `ok`, `outdated` (newer commit/revision available), `not_hydrated` (still a remote stub or missing local CAS blobs), `missing_metadata`, or `external` before starting work on another PC.
+- **Branches, tags, and release milestones**　Create lightweight branches and tags from any revision, switch the active branch (`main` and the active branch are protected from deletion), edit `versionLabel`, `changelog`, and `isRelease` flags, and choose target branch, label, and release status when packing a snapshot.
+- **Per-revision reference snapshots and dual-layer diffs**　Every new revision captures a snapshot of its cross-asset references for accurate historical inspection. Comparing any two revisions shows file additions, modifications, removals, size delta, and reference changes (`added` / `modified` / `removed`).
+- **Non-destructive rollback and safe pruning**　Rolling back creates a new `r(MAX+1)` revision from the target revision's files (optionally restoring its reference snapshot) without erasing history. Pruning supports explicit revision numbers or keeping the latest N revisions per branch while always protecting `HEAD`, branch heads, tags, and releases and re-parenting surviving DAG children.
+- **Extensible cross-asset references and dependency checks**　Link `pmx`, `blend`, `vmd`, `audio`, `stage`, `tool_bundle`, `reference_set`, `external`, or any custom kind (1–64 chars), and audit each reference as `ok`, `outdated`, `not_hydrated`, `missing_metadata`, or `external`.
 - **Cancellable `.zst` packed snapshots and safe restore**　Desktop snapshots skip existing blobs incrementally and upload changes in zero-recompress `.zst` passthrough batches (up to 1024 blobs / 48 MiB raw per batch, end-to-end cancellable with zero partial revisions committed). Restores preview add/update/remove diffs first, back up overwritten files under `.mv-project-backup-<timestamp>`, and support optional `exactMirror`.
 
 ## Multi-site collaboration and edge cache
@@ -51,7 +53,7 @@ Group a local MV, short, or modeling workspace together with its cross-asset man
 ## Tool alignment and AI collaboration
 
 - **PmxEditor and Blender plugin alignment**　Auto-detects local PmxEditor (app binary, `_plugin`, `_data`, `PmxAgent`, and config files) and multiple Blender versions (`scripts/addons`, 4.2+/5.x `extensions/user_default`, and optional user config), deduplicating via BLAKE3 CAS and streaming packed archives to and from the NAS. Transfers support end-to-end cancellation and `rN → rN+1` incremental updates; new machines can preview diffs, auto-backup before overwriting, and align in one click.
-- **AI skill hub and native URL MCP**　Hosts skills and recorded lessons with SQLite FTS5 search and CAS storage. Exposes a built-in `/mcp` (and `/api/mcp`) Streamable HTTP endpoint (**28 tools**, covering skills, lessons, vault, mirror, tool bundles, and `list_projects` / `get_project` / `upsert_project_reference`) for external AI clients, featuring 1–5 star quality ratings (`ai`/`human`, `needsIteration` tracking), a compact recently-updated skills feed (`GET /api/v2/skills/updates` and `list_skill_updates`), and safe AI skill iteration (`iterate_skill` with optimistic concurrency and companion-file preservation). The desktop client syncs skills into `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.cursor/skills`.
+- **AI skill hub and native URL MCP**　Hosts skills and recorded lessons with SQLite FTS5 search and CAS storage. Exposes a built-in `/mcp` (and `/api/mcp`) Streamable HTTP endpoint (**30 tools**, covering skills, lessons, vault, mirror, tool bundles, and project/version tools `list_projects` / `get_project` / `upsert_project_reference` / `compare_project_revisions` / `manage_project_version`) for external AI clients, featuring 1–5 star quality ratings (`ai`/`human`, `needsIteration` tracking), a compact recently-updated skills feed (`GET /api/v2/skills/updates` and `list_skill_updates`), and safe AI skill iteration (`iterate_skill` with optimistic concurrency and companion-file preservation). The desktop client syncs skills into `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.cursor/skills`.
 
 ## Windows
 

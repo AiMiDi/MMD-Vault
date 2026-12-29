@@ -336,6 +336,7 @@ fn is_single_item_miss_tool(tool_name: &str) -> bool {
             | "vault_resolve_ref"
             | "get_tool_bundle"
             | "get_project"
+            | "compare_project_revisions"
     )
 }
 
@@ -348,6 +349,7 @@ fn is_write_through_tool(tool_name: &str) -> bool {
             | "review_lesson_candidate"
             | "skills_upsert"
             | "upsert_project_reference"
+            | "manage_project_version"
     )
 }
 
@@ -445,6 +447,9 @@ fn validate_write_tool_args(tool_name: &str, args: &Value) -> Result<(), (i32, S
                     return Err((-32602, "Invalid 'required': expected boolean".to_string()));
                 }
             }
+        }
+        "manage_project_version" => {
+            let _ = parse_manage_project_version_args(args)?;
         }
         _ => {}
     }
@@ -1046,7 +1051,7 @@ async fn read_skill_resource(state: &Arc<AppState>, uri: &str) -> Result<Value, 
 }
 
 // -----------------------------------------------------------------------------
-// 28 URL MCP Tools (Skills Hub, Ratings/Iteration, Vault, Mirror, Tools & Projects)
+// 30 URL MCP Tools (Skills Hub, Ratings/Iteration, Vault, Mirror, Tools & Projects)
 // -----------------------------------------------------------------------------
 
 fn frozen_tool_definitions() -> Vec<Value> {
@@ -1407,7 +1412,7 @@ fn frozen_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_projects",
-            "description": "列出制作工程（支持按工程类型、状态和关键词筛选）",
+            "description": "列出制作工程（含 activeBranch 与分支/标签 refs；支持按工程类型、状态和关键词筛选）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1424,7 +1429,7 @@ fn frozen_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_project",
-            "description": "获取指定制作工程的详情、文件清单、修订历史、引用及可选依赖体检报告",
+            "description": "获取指定制作工程的详情、文件清单、修订历史（含 branchName、versionLabel、isRelease）、分支/标签 refs、activeBranch、引用及可选依赖体检报告",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1433,6 +1438,59 @@ fn frozen_tool_definitions() -> Vec<Value> {
                     "includeDependencies": { "type": "boolean", "description": "可选：同时返回依赖健康检查报告" }
                 },
                 "required": ["slug"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "compare_project_revisions",
+            "description": "对比制作工程任意两个修订版本之间的文件差异与引用变化（edge 镜像未命中时自动回源主 NAS）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "工程 slug" },
+                    "from_revision_no": { "type": "integer", "minimum": 1, "description": "起始修订号（兼容别名 fromRevisionNo）" },
+                    "to_revision_no": { "type": "integer", "minimum": 1, "description": "目标修订号（兼容别名 toRevisionNo）" },
+                    "fromRevisionNo": { "type": "integer", "minimum": 1, "description": "from_revision_no 的 camelCase 别名" },
+                    "toRevisionNo": { "type": "integer", "minimum": 1, "description": "to_revision_no 的 camelCase 别名" }
+                },
+                "required": ["slug"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "manage_project_version",
+            "description": "管理制作工程版本（创建分支/标签、删除引用、切换分支、更新修订元数据、回滚、清理旧修订；edge 镜像写穿主 NAS）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "工程 slug" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["create_branch", "create_tag", "delete_ref", "switch_branch", "update_revision", "rollback", "prune"],
+                        "description": "版本管理动作"
+                    },
+                    "name": { "type": "string", "description": "分支或标签名" },
+                    "kind": { "type": "string", "enum": ["branch", "tag"], "description": "引用类型（delete_ref 必填）" },
+                    "branch_name": { "type": "string", "description": "分支名（兼容别名 branchName）" },
+                    "branchName": { "type": "string", "description": "branch_name 的 camelCase 别名" },
+                    "target_revision_no": { "type": "integer", "minimum": 1, "description": "目标修订号（兼容别名 targetRevisionNo）" },
+                    "targetRevisionNo": { "type": "integer", "minimum": 1, "description": "target_revision_no 的 camelCase 别名" },
+                    "revision_no": { "type": "integer", "minimum": 1, "description": "要更新的修订号（兼容别名 revisionNo）" },
+                    "revisionNo": { "type": "integer", "minimum": 1, "description": "revision_no 的 camelCase 别名" },
+                    "force": { "type": "boolean", "description": "是否强制移动已存在分支或标签" },
+                    "version_label": { "type": "string", "description": "版本标签（兼容别名 versionLabel）" },
+                    "versionLabel": { "type": "string", "description": "version_label 的 camelCase 别名" },
+                    "changelog": { "type": "string", "description": "修订说明" },
+                    "is_release": { "type": "boolean", "description": "是否标记为发布版（兼容别名 isRelease）" },
+                    "isRelease": { "type": "boolean", "description": "is_release 的 camelCase 别名" },
+                    "restore_references": { "type": "boolean", "description": "回滚时是否同时恢复引用快照（兼容别名 restoreReferences）" },
+                    "restoreReferences": { "type": "boolean", "description": "restore_references 的 camelCase 别名" },
+                    "revision_nos": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "要清理的修订号列表（兼容别名 revisionNos）" },
+                    "revisionNos": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "revision_nos 的 camelCase 别名" },
+                    "keep_latest_per_branch": { "type": "integer", "minimum": 0, "description": "每个分支保留最新 N 个修订（兼容别名 keepLatestPerBranch）" },
+                    "keepLatestPerBranch": { "type": "integer", "minimum": 0, "description": "keep_latest_per_branch 的 camelCase 别名" }
+                },
+                "required": ["slug", "action"],
                 "additionalProperties": false
             }
         }),
@@ -1494,6 +1552,262 @@ fn str_arg(args: &Value, key: &str) -> Option<String> {
 
 fn req_str_arg(args: &Value, key: &str) -> Result<String, (i32, String)> {
     str_arg(args, key).ok_or_else(|| (-32602, format!("Missing required argument '{key}'")))
+}
+
+fn str_arg_alias(args: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(v) = str_arg(args, k) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn opt_str_arg_raw_alias(args: &Value, keys: &[&str]) -> Result<Option<String>, (i32, String)> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if v.is_null() {
+                continue;
+            }
+            let s = v
+                .as_str()
+                .ok_or_else(|| (-32602, format!("Invalid '{k}': expected string")))?;
+            return Ok(Some(s.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn req_str_arg_alias(args: &Value, keys: &[&str]) -> Result<String, (i32, String)> {
+    str_arg_alias(args, keys)
+        .ok_or_else(|| (-32602, format!("Missing required argument '{}'", keys[0])))
+}
+
+fn opt_u64_arg_alias(
+    args: &Value,
+    keys: &[&str],
+    min_val: u64,
+) -> Result<Option<u64>, (i32, String)> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if v.is_null() {
+                continue;
+            }
+            let n = v.as_u64().ok_or_else(|| {
+                (-32602, format!("Invalid '{k}': expected integer >= {min_val}"))
+            })?;
+            if n < min_val {
+                return Err((-32602, format!("Invalid '{k}': expected integer >= {min_val}")));
+            }
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
+}
+
+fn req_u64_arg_alias(args: &Value, keys: &[&str], min_val: u64) -> Result<u64, (i32, String)> {
+    opt_u64_arg_alias(args, keys, min_val)?
+        .ok_or_else(|| (-32602, format!("Missing required argument '{}'", keys[0])))
+}
+
+fn opt_bool_arg_alias(args: &Value, keys: &[&str]) -> Result<Option<bool>, (i32, String)> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if v.is_null() {
+                continue;
+            }
+            let b = v
+                .as_bool()
+                .ok_or_else(|| (-32602, format!("Invalid '{k}': expected boolean")))?;
+            return Ok(Some(b));
+        }
+    }
+    Ok(None)
+}
+
+fn opt_u64_vec_arg_alias(args: &Value, keys: &[&str]) -> Result<Option<Vec<u64>>, (i32, String)> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if v.is_null() {
+                continue;
+            }
+            let arr = v
+                .as_array()
+                .ok_or_else(|| (-32602, format!("Invalid '{k}': expected array of integers")))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item.as_u64().filter(|&x| x >= 1).ok_or_else(|| {
+                    (-32602, format!("Invalid item in '{k}': expected integer >= 1"))
+                })?;
+                out.push(n);
+            }
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+fn validate_version_label_opt(label: Option<&str>) -> Result<(), (i32, String)> {
+    if let Some(raw) = label {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && (trimmed.chars().count() > 64 || trimmed.chars().any(|c| c.is_control()))
+        {
+            return Err((
+                -32602,
+                format!("Invalid 'version_label': '{trimmed}' (must be <= 64 non-control chars)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum ManageProjectVersionAction {
+    CreateRef(vault_core::CreateProjectRefInput),
+    DeleteRef {
+        kind: String,
+        name: String,
+    },
+    SwitchBranch {
+        branch_name: String,
+    },
+    UpdateRevision {
+        revision_no: u64,
+        input: vault_core::UpdateProjectRevisionInput,
+    },
+    Rollback(vault_core::RollbackProjectRevisionInput),
+    Prune(vault_core::PruneProjectRevisionsInput),
+}
+
+fn parse_manage_project_version_args(
+    args: &Value,
+) -> Result<(String, ManageProjectVersionAction), (i32, String)> {
+    let slug = req_str_arg(args, "slug")?;
+    if !vault_core::is_valid_project_slug(&slug) {
+        return Err((-32602, format!("Invalid 'slug': '{slug}'")));
+    }
+    let action = req_str_arg(args, "action")?;
+    let parsed = match action.as_str() {
+        "create_branch" => {
+            let name = req_str_arg_alias(args, &["name", "branch_name", "branchName"])?;
+            if !vault_core::is_valid_project_ref_name(&name) {
+                return Err((-32602, format!("Invalid branch name: '{name}'")));
+            }
+            let target_revision_no =
+                req_u64_arg_alias(args, &["target_revision_no", "targetRevisionNo"], 1)?;
+            let force = opt_bool_arg_alias(args, &["force"])?.unwrap_or(false);
+            ManageProjectVersionAction::CreateRef(vault_core::CreateProjectRefInput {
+                kind: "branch".to_string(),
+                name,
+                target_revision_no,
+                force,
+            })
+        }
+        "create_tag" => {
+            let name = req_str_arg(args, "name")?;
+            if !vault_core::is_valid_project_ref_name(&name) {
+                return Err((-32602, format!("Invalid tag name: '{name}'")));
+            }
+            let target_revision_no =
+                req_u64_arg_alias(args, &["target_revision_no", "targetRevisionNo"], 1)?;
+            let force = opt_bool_arg_alias(args, &["force"])?.unwrap_or(false);
+            ManageProjectVersionAction::CreateRef(vault_core::CreateProjectRefInput {
+                kind: "tag".to_string(),
+                name,
+                target_revision_no,
+                force,
+            })
+        }
+        "delete_ref" => {
+            let kind = req_str_arg(args, "kind")?;
+            if !vault_core::is_valid_project_ref_kind(&kind) {
+                return Err((
+                    -32602,
+                    format!(
+                        "Invalid 'kind': '{kind}' (expected one of {})",
+                        vault_core::PROJECT_REF_KINDS.join(", ")
+                    ),
+                ));
+            }
+            let name = req_str_arg(args, "name")?;
+            ManageProjectVersionAction::DeleteRef { kind, name }
+        }
+        "switch_branch" => {
+            let branch_name =
+                req_str_arg_alias(args, &["branch_name", "branchName", "name"])?;
+            if !vault_core::is_valid_project_ref_name(&branch_name) {
+                return Err((-32602, format!("Invalid branch name: '{branch_name}'")));
+            }
+            ManageProjectVersionAction::SwitchBranch { branch_name }
+        }
+        "update_revision" => {
+            let revision_no = req_u64_arg_alias(args, &["revision_no", "revisionNo"], 1)?;
+            let version_label =
+                opt_str_arg_raw_alias(args, &["version_label", "versionLabel"])?;
+            validate_version_label_opt(version_label.as_deref())?;
+            let changelog = opt_str_arg_raw_alias(args, &["changelog"])?;
+            let is_release = opt_bool_arg_alias(args, &["is_release", "isRelease"])?;
+            ManageProjectVersionAction::UpdateRevision {
+                revision_no,
+                input: vault_core::UpdateProjectRevisionInput {
+                    version_label,
+                    changelog,
+                    is_release,
+                },
+            }
+        }
+        "rollback" => {
+            let target_revision_no =
+                req_u64_arg_alias(args, &["target_revision_no", "targetRevisionNo"], 1)?;
+            let branch_name = opt_str_arg_raw_alias(args, &["branch_name", "branchName"])?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref b) = branch_name {
+                if !vault_core::is_valid_project_ref_name(b) {
+                    return Err((-32602, format!("Invalid branch name: '{b}'")));
+                }
+            }
+            let restore_references =
+                opt_bool_arg_alias(args, &["restore_references", "restoreReferences"])?
+                    .unwrap_or(true);
+            let changelog = opt_str_arg_raw_alias(args, &["changelog"])?;
+            let version_label =
+                opt_str_arg_raw_alias(args, &["version_label", "versionLabel"])?;
+            validate_version_label_opt(version_label.as_deref())?;
+            ManageProjectVersionAction::Rollback(vault_core::RollbackProjectRevisionInput {
+                target_revision_no,
+                branch_name,
+                restore_references,
+                changelog,
+                version_label,
+                source_node: None,
+            })
+        }
+        "prune" => {
+            let revision_nos =
+                opt_u64_vec_arg_alias(args, &["revision_nos", "revisionNos"])?.unwrap_or_default();
+            let keep_latest_per_branch = opt_u64_arg_alias(
+                args,
+                &["keep_latest_per_branch", "keepLatestPerBranch"],
+                0,
+            )?
+            .map(|n| n as usize);
+            if revision_nos.is_empty() && keep_latest_per_branch.is_none() {
+                return Err((
+                    -32602,
+                    "prune requires either 'revision_nos' or 'keep_latest_per_branch'".to_string(),
+                ));
+            }
+            ManageProjectVersionAction::Prune(vault_core::PruneProjectRevisionsInput {
+                revision_nos,
+                keep_latest_per_branch,
+            })
+        }
+        other => {
+            return Err((-32602, format!("Invalid project version action: '{other}'")));
+        }
+    };
+    Ok((slug, parsed))
 }
 
 async fn call_mcp_tool(
@@ -2184,7 +2498,37 @@ async fn call_mcp_tool_local(
                     q.as_deref(),
                     false,
                 )?;
-                Ok(serde_json::to_value(list).unwrap_or(Value::Null))
+                let mut val = serde_json::to_value(&list).unwrap_or(Value::Null);
+                if let Some(arr) = val.get_mut("projects").and_then(Value::as_array_mut) {
+                    for item in arr.iter_mut() {
+                        if let Some(slug) = item
+                            .get("slug")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                        {
+                            if let Ok(detail) =
+                                crate::v2_projects::get_project_sync(&st, &slug, None, false)
+                            {
+                                let compact_refs: Vec<Value> = detail
+                                    .refs
+                                    .into_iter()
+                                    .map(|r| {
+                                        json!({
+                                            "kind": r.kind,
+                                            "name": r.name,
+                                            "targetRevisionNo": r.target_revision_no,
+                                            "isProtected": r.is_protected,
+                                        })
+                                    })
+                                    .collect();
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("refs".to_string(), Value::Array(compact_refs));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(val)
             })
             .await;
             Ok(match res {
@@ -2224,6 +2568,81 @@ async fn call_mcp_tool_local(
                         );
                     }
                 }
+                Ok(val)
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "compare_project_revisions" => {
+            let slug = req_str_arg(&args, "slug")?;
+            if !vault_core::is_valid_project_slug(&slug) {
+                return Err((-32602, format!("Invalid 'slug': '{slug}'")));
+            }
+            let from_rev_no =
+                req_u64_arg_alias(&args, &["from_revision_no", "fromRevisionNo"], 1)?;
+            let to_rev_no = req_u64_arg_alias(&args, &["to_revision_no", "toRevisionNo"], 1)?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let diff = crate::v2_projects::compare_project_revisions_sync(
+                    &st,
+                    &slug,
+                    from_rev_no,
+                    to_rev_no,
+                )?;
+                Ok(serde_json::to_value(diff).unwrap_or(Value::Null))
+            })
+            .await;
+            Ok(match res {
+                Ok(v) => tool_ok_json(&v),
+                Err(e) => tool_err_text(e.message),
+            })
+        }
+        "manage_project_version" => {
+            let (slug, action) = parse_manage_project_version_args(&args)?;
+            let st = Arc::clone(state);
+            let res = run_blocking_skill(move || {
+                let val = match action {
+                    ManageProjectVersionAction::CreateRef(input) => {
+                        let detail =
+                            crate::v2_projects::create_project_ref_sync(&st, &slug, input)?;
+                        serde_json::to_value(detail).unwrap_or(Value::Null)
+                    }
+                    ManageProjectVersionAction::DeleteRef { kind, name } => {
+                        let detail =
+                            crate::v2_projects::delete_project_ref_sync(&st, &slug, &kind, &name)?;
+                        serde_json::to_value(detail).unwrap_or(Value::Null)
+                    }
+                    ManageProjectVersionAction::SwitchBranch { branch_name } => {
+                        let detail = crate::v2_projects::switch_project_branch_sync(
+                            &st,
+                            &slug,
+                            &branch_name,
+                        )?;
+                        serde_json::to_value(detail).unwrap_or(Value::Null)
+                    }
+                    ManageProjectVersionAction::UpdateRevision { revision_no, input } => {
+                        let detail = crate::v2_projects::update_project_revision_sync(
+                            &st,
+                            &slug,
+                            revision_no,
+                            input,
+                        )?;
+                        serde_json::to_value(detail).unwrap_or(Value::Null)
+                    }
+                    ManageProjectVersionAction::Rollback(input) => {
+                        let detail =
+                            crate::v2_projects::rollback_project_revision_sync(&st, &slug, input)?;
+                        serde_json::to_value(detail).unwrap_or(Value::Null)
+                    }
+                    ManageProjectVersionAction::Prune(input) => {
+                        let result =
+                            crate::v2_projects::prune_project_revisions_sync(&st, &slug, input)?;
+                        serde_json::to_value(result).unwrap_or(Value::Null)
+                    }
+                };
                 Ok(val)
             })
             .await;
@@ -2331,7 +2750,7 @@ mod tests {
         )
         .unwrap();
 
-        // tools/list includes all 3 skill tools and 3 project tools (total 28)
+        // tools/list includes all 3 skill tools and 5 project tools (total 30)
         let list_resp = app
             .clone()
             .oneshot(
@@ -2360,7 +2779,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 30);
         for name in [
             "list_skill_updates",
             "rate_skill",
@@ -2368,6 +2787,8 @@ mod tests {
             "list_projects",
             "get_project",
             "upsert_project_reference",
+            "compare_project_revisions",
+            "manage_project_version",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing MCP tool {name}");
         }
@@ -2944,6 +3365,18 @@ mod tests {
                     "servedBy": "upstream_nas",
                     "reference": { "refKind": args["refKind"], "projectSlug": args["projectSlug"] }
                 })),
+                "compare_project_revisions" => tool_ok_json(&json!({
+                    "projectSlug": args["slug"],
+                    "fromRevisionNo": args.get("from_revision_no").or_else(|| args.get("fromRevisionNo")),
+                    "toRevisionNo": args.get("to_revision_no").or_else(|| args.get("toRevisionNo")),
+                    "servedBy": "upstream_nas"
+                })),
+                "manage_project_version" => tool_ok_json(&json!({
+                    "ok": true,
+                    "action": args["action"],
+                    "slug": args["slug"],
+                    "servedBy": "upstream_nas"
+                })),
                 _ => tool_err_text(format!("unexpected tool: {name}")),
             };
             jsonrpc_response(jsonrpc_ok(id, res), None)
@@ -3122,6 +3555,435 @@ mod tests {
         .await;
         assert_eq!(offline_ref["result"]["isError"], true);
         assert!(offline_ref["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MCP_WRITE_THROUGH_ABORT_PREFIX));
+
+        let offline_manage = call_tool(
+            &app,
+            "manage_project_version",
+            json!({
+                "slug": "local-proj",
+                "action": "create_tag",
+                "name": "v1.0",
+                "targetRevisionNo": 1
+            }),
+        )
+        .await;
+        assert_eq!(offline_manage["result"]["isError"], true);
+        assert!(offline_manage["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MCP_WRITE_THROUGH_ABORT_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn mcp_project_version_tools_compare_manage_and_edge_routing() {
+        use axum::extract::State as AxumState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Default)]
+        struct MockState {
+            hits: Arc<AtomicUsize>,
+        }
+
+        async fn mock_nas_mcp(
+            AxumState(ms): AxumState<MockState>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            assert_eq!(
+                headers.get(MCP_HOP_HEADER).and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            ms.hits.fetch_add(1, Ordering::SeqCst);
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let res = match name {
+                "compare_project_revisions" => tool_ok_json(&json!({
+                    "projectSlug": args["slug"],
+                    "fromRevisionNo": args.get("from_revision_no").or_else(|| args.get("fromRevisionNo")),
+                    "toRevisionNo": args.get("to_revision_no").or_else(|| args.get("toRevisionNo")),
+                    "servedBy": "upstream_nas"
+                })),
+                "manage_project_version" => tool_ok_json(&json!({
+                    "ok": true,
+                    "action": args["action"],
+                    "slug": args["slug"],
+                    "servedBy": "upstream_nas"
+                })),
+                _ => tool_err_text(format!("unexpected tool: {name}")),
+            };
+            jsonrpc_response(jsonrpc_ok(id, res), None)
+        }
+
+        async fn call_tool(app: &Router, name: &str, args: Value) -> Value {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": { "name": name, "arguments": args }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+
+        // Part A: standalone local execution of all 7 manage_project_version actions + compare + enriched list/get
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("vault_local")),
+                Some(&tmp.path().join("ws_local")),
+                None,
+                "docker",
+            )
+            .unwrap(),
+        );
+        let b1 = b"SCENE_V1";
+        let b2 = b"SCENE_V2_MOD";
+        let h1 = vault_core::CasStore::hash_bytes(b1);
+        let h2 = vault_core::CasStore::hash_bytes(b2);
+        state.put_verified_blob(&h1, b1).unwrap();
+        state.put_verified_blob(&h2, b2).unwrap();
+        {
+            let eng = state.lock_engine().unwrap();
+            eng.upsert_project_revision(vault_core::UpsertProjectRevisionInput {
+                slug: "ver-mcp".into(),
+                name: "Version MCP".into(),
+                project_type: "mmd_pv".into(),
+                status: "in_progress".into(),
+                description: String::new(),
+                tags: vec![],
+                local_dir: String::new(),
+                cover_path: String::new(),
+                source_node: "nas".into(),
+                metadata: None,
+                changelog: "init".into(),
+                expected_revision_no: None,
+                files: vec![vault_core::ProjectFileRefInput {
+                    rel_path: "main.pmm".into(),
+                    blake3_hash: h1.clone(),
+                    raw_size: b1.len() as u64,
+                    file_role: None,
+                    is_executable: false,
+                }],
+                references: None,
+                branch_name: Some("main".into()),
+                parent_revision_no: None,
+                version_label: Some("v1.0".into()),
+                is_release: Some(true),
+                force_new_revision: false,
+            })
+            .unwrap();
+            eng.upsert_project_revision(vault_core::UpsertProjectRevisionInput {
+                slug: "ver-mcp".into(),
+                name: "Version MCP".into(),
+                project_type: "mmd_pv".into(),
+                status: "in_progress".into(),
+                description: String::new(),
+                tags: vec![],
+                local_dir: String::new(),
+                cover_path: String::new(),
+                source_node: "nas".into(),
+                metadata: None,
+                changelog: "edit".into(),
+                expected_revision_no: None,
+                files: vec![vault_core::ProjectFileRefInput {
+                    rel_path: "main.pmm".into(),
+                    blake3_hash: h2.clone(),
+                    raw_size: b2.len() as u64,
+                    file_role: None,
+                    is_executable: false,
+                }],
+                references: None,
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: false,
+            })
+            .unwrap();
+        }
+        let local_app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        // create_branch & create_tag
+        let br = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({
+                "slug": "ver-mcp",
+                "action": "create_branch",
+                "name": "feat/cam",
+                "targetRevisionNo": 1
+            }),
+        )
+        .await;
+        assert_eq!(br["result"]["isError"], false);
+
+        let tg = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({
+                "slug": "ver-mcp",
+                "action": "create_tag",
+                "name": "v1.0-tag",
+                "target_revision_no": 1
+            }),
+        )
+        .await;
+        assert_eq!(tg["result"]["isError"], false);
+
+        // enriched list_projects & get_project
+        let lp = call_tool(&local_app, "list_projects", json!({})).await;
+        assert_eq!(lp["result"]["structuredContent"]["projects"][0]["activeBranch"], "main");
+        assert!(lp["result"]["structuredContent"]["projects"][0]["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "branch" && r["name"] == "feat/cam"));
+
+        let gp = call_tool(&local_app, "get_project", json!({ "slug": "ver-mcp" })).await;
+        let gp_sc = &gp["result"]["structuredContent"];
+        assert_eq!(gp_sc["project"]["activeBranch"], "main");
+        assert!(gp_sc["refs"].as_array().unwrap().len() >= 3);
+        let r1 = gp_sc["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["revisionNo"] == 1)
+            .unwrap();
+        assert_eq!(r1["branchName"], "main");
+        assert_eq!(r1["versionLabel"], "v1.0");
+        assert_eq!(r1["isRelease"], true);
+
+        // compare_project_revisions with both snake_case and camelCase
+        let cmp_snake = call_tool(
+            &local_app,
+            "compare_project_revisions",
+            json!({ "slug": "ver-mcp", "from_revision_no": 1, "to_revision_no": 2 }),
+        )
+        .await;
+        assert_eq!(cmp_snake["result"]["isError"], false);
+        assert_eq!(
+            cmp_snake["result"]["structuredContent"]["modifiedFiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let cmp_camel = call_tool(
+            &local_app,
+            "compare_project_revisions",
+            json!({ "slug": "ver-mcp", "fromRevisionNo": 1, "toRevisionNo": 2 }),
+        )
+        .await;
+        assert_eq!(cmp_camel["result"]["isError"], false);
+        assert_eq!(
+            cmp_camel["result"]["structuredContent"]["fromLabel"],
+            "v1.0"
+        );
+
+        // switch_branch -> feat/cam, update_revision -> r2, rollback -> main to r1 (creates r3)
+        let sw = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({ "slug": "ver-mcp", "action": "switch_branch", "branchName": "feat/cam" }),
+        )
+        .await;
+        assert_eq!(sw["result"]["structuredContent"]["project"]["activeBranch"], "feat/cam");
+
+        let upd = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({
+                "slug": "ver-mcp",
+                "action": "update_revision",
+                "revisionNo": 2,
+                "versionLabel": "v1.1-wip",
+                "changelog": "updated notes",
+                "isRelease": false
+            }),
+        )
+        .await;
+        assert_eq!(upd["result"]["isError"], false);
+
+        let rb = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({
+                "slug": "ver-mcp",
+                "action": "rollback",
+                "targetRevisionNo": 1,
+                "branchName": "main",
+                "restoreReferences": true,
+                "versionLabel": "v1.0-rb"
+            }),
+        )
+        .await;
+        assert_eq!(rb["result"]["structuredContent"]["project"]["currentRevisionNo"], 3);
+
+        // delete_ref feat/cam (active is now main!)
+        let dr = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({ "slug": "ver-mcp", "action": "delete_ref", "kind": "branch", "name": "feat/cam" }),
+        )
+        .await;
+        assert_eq!(dr["result"]["isError"], false);
+
+        // prune r2 (unreferenced non-release) + try pruning r1 (protected release/tag)
+        let pr = call_tool(
+            &local_app,
+            "manage_project_version",
+            json!({ "slug": "ver-mcp", "action": "prune", "revisionNos": [1, 2] }),
+        )
+        .await;
+        assert_eq!(pr["result"]["isError"], false);
+        assert_eq!(
+            pr["result"]["structuredContent"]["deletedRevisionNos"],
+            json!([2])
+        );
+        assert!(!pr["result"]["structuredContent"]["skippedProtected"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Part B: Edge-mirror routing (compare fallback on miss + manage write-through online/offline)
+        let mock_state = MockState::default();
+        let mock_router = Router::new()
+            .route("/mcp", post(mock_nas_mcp))
+            .with_state(mock_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, mock_router)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let edge_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("vault_edge")),
+                Some(&tmp.path().join("ws_edge")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        {
+            let eng = edge_state.lock_engine().unwrap();
+            let mut cfg = eng.get_edge_mirror_config().unwrap();
+            cfg.mode = vault_core::EdgeMirrorMode::EdgeMirror;
+            cfg.enabled = true;
+            cfg.remote_url = mock_url;
+            eng.db().save_edge_mirror_config(&cfg).unwrap();
+        }
+        let edge_app = crate::http_server::build_router(Arc::clone(&edge_state), None);
+
+        // Miss locally -> compare_project_revisions falls back to Primary NAS (hits == 1)
+        let cmp_miss = call_tool(
+            &edge_app,
+            "compare_project_revisions",
+            json!({ "slug": "nas-proj", "fromRevisionNo": 1, "toRevisionNo": 3 }),
+        )
+        .await;
+        assert_eq!(
+            cmp_miss["result"]["structuredContent"]["servedBy"],
+            "upstream_nas"
+        );
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 1);
+
+        // manage_project_version writes through to Primary NAS first (hits == 2)
+        let wt = call_tool(
+            &edge_app,
+            "manage_project_version",
+            json!({
+                "slug": "nas-proj",
+                "action": "create_branch",
+                "name": "feat/lighting",
+                "targetRevisionNo": 2
+            }),
+        )
+        .await;
+        assert_eq!(wt["result"]["structuredContent"]["servedBy"], "upstream_nas");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 2);
+
+        // Invalid args rejected with JSON-RPC -32602 without forwarding to Primary NAS
+        let bad = call_tool(
+            &edge_app,
+            "manage_project_version",
+            json!({ "slug": "nas-proj", "action": "delete_ref", "name": "oops" }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], -32602);
+        let bad_rb_branch_type = call_tool(
+            &edge_app,
+            "manage_project_version",
+            json!({ "slug": "nas-proj", "action": "rollback", "targetRevisionNo": 1, "branchName": 123 }),
+        )
+        .await;
+        assert_eq!(bad_rb_branch_type["error"]["code"], -32602);
+        let bad_rb_branch_name = call_tool(
+            &edge_app,
+            "manage_project_version",
+            json!({ "slug": "nas-proj", "action": "rollback", "targetRevisionNo": 1, "branchName": "../evil" }),
+        )
+        .await;
+        assert_eq!(bad_rb_branch_name["error"]["code"], -32602);
+        let bad_label = call_tool(
+            &edge_app,
+            "manage_project_version",
+            json!({ "slug": "nas-proj", "action": "update_revision", "revisionNo": 1, "versionLabel": "bad\nlabel" }),
+        )
+        .await;
+        assert_eq!(bad_label["error"]["code"], -32602);
+        let bad_cmp_slug = call_tool(
+            &edge_app,
+            "compare_project_revisions",
+            json!({ "slug": "BAD SLUG", "fromRevisionNo": 1, "toRevisionNo": 2 }),
+        )
+        .await;
+        assert_eq!(bad_cmp_slug["error"]["code"], -32602);
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 2);
+
+        // Offline write-through fails closed
+        let _ = tx.send(());
+        server_task.await.unwrap();
+
+        let offline = call_tool(
+            &edge_app,
+            "manage_project_version",
+            json!({ "slug": "nas-proj", "action": "switch_branch", "branchName": "main" }),
+        )
+        .await;
+        assert_eq!(offline["result"]["isError"], true);
+        assert!(offline["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains(MCP_WRITE_THROUGH_ABORT_PREFIX));

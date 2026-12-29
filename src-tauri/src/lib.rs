@@ -265,6 +265,13 @@ pub fn run_tauri_desktop(
             tauri_commands::pack_and_upload_project_v2,
             tauri_commands::preview_project_restore_v2,
             tauri_commands::apply_project_restore_v2,
+            tauri_commands::compare_local_project_revisions_v2,
+            tauri_commands::create_local_project_ref_v2,
+            tauri_commands::delete_local_project_ref_v2,
+            tauri_commands::switch_local_project_branch_v2,
+            tauri_commands::update_local_project_revision_v2,
+            tauri_commands::rollback_local_project_revision_v2,
+            tauri_commands::prune_local_project_revisions_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -8887,7 +8894,7 @@ mod tests {
             }
         };
 
-        // 4. tools/list returns all 28 frozen tools (20 core + 2 read-only tool bundle tools + 3 skill rating/update/iterate tools + 3 project tools)
+        // 4. tools/list returns all 30 frozen tools (20 core + 2 read-only tool bundle tools + 3 skill rating/update/iterate tools + 5 project tools)
         let (st, tools_list) = mcp_call(json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -8897,7 +8904,13 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let tools = tools_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28, "expected exactly 28 MCP tools, got {}", tools.len());
+        assert_eq!(tools.len(), 30, "expected exactly 30 MCP tools, got {}", tools.len());
+        for required_tool in ["compare_project_revisions", "manage_project_version"] {
+            assert!(
+                tools.iter().any(|t| t["name"] == required_tool),
+                "missing expected MCP tool {required_tool}"
+            );
+        }
 
         // Seed a skill via tools/call skills_upsert so resources/prompts/skills_* have data
         let (st, upsert_res) = mcp_call(json!({

@@ -13,7 +13,7 @@ use crate::v2_tools::normalize_and_check_safe_dir_str;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -26,10 +26,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vault_core::{
-    classify_project_file_role, is_valid_project_slug, is_valid_project_status, normalize_rel_path,
-    CasStore, CompressionKind, ProjectDependencyReport, ProjectDetail, ProjectFileEntry,
-    ProjectFileRefInput, ProjectReferenceRecord, ProjectSummary, UpsertProjectMetaInput,
-    UpsertProjectReferenceInput, UpsertProjectRevisionInput, VaultError, PROJECT_STATUSES,
+    classify_project_file_role, is_valid_project_ref_name, is_valid_project_slug,
+    is_valid_project_status, normalize_rel_path, CasStore, CompressionKind, CreateProjectRefInput,
+    ProjectDependencyReport, ProjectDetail, ProjectFileEntry, ProjectFileRefInput,
+    ProjectReferenceRecord, ProjectRevisionDiff, ProjectSummary, PruneProjectRevisionsInput,
+    PruneProjectRevisionsResult, RollbackProjectRevisionInput, UpdateProjectRevisionInput,
+    UpsertProjectMetaInput, UpsertProjectReferenceInput, UpsertProjectRevisionInput, VaultError,
+    PROJECT_STATUSES,
 };
 use zip::{ZipArchive, ZipWriter};
 
@@ -106,6 +109,30 @@ pub fn project_routes() -> Router<Arc<AppState>> {
             get(handle_check_project_dependencies),
         )
         .route(
+            "/api/v2/projects/:slug/compare",
+            get(handle_compare_project_revisions),
+        )
+        .route(
+            "/api/v2/projects/:slug/refs",
+            post(handle_create_project_ref).delete(handle_delete_project_ref),
+        )
+        .route(
+            "/api/v2/projects/:slug/switch-branch",
+            post(handle_switch_project_branch),
+        )
+        .route(
+            "/api/v2/projects/:slug/revisions/:rev_no",
+            patch(handle_update_project_revision),
+        )
+        .route(
+            "/api/v2/projects/:slug/rollback",
+            post(handle_rollback_project_revision),
+        )
+        .route(
+            "/api/v2/projects/:slug/prune",
+            post(handle_prune_project_revisions),
+        )
+        .route(
             "/api/v2/projects/:slug/files/*rel_path",
             get(handle_get_project_file),
         )
@@ -148,6 +175,29 @@ pub struct GetProjectQuery {
 pub struct GetProjectFileQuery {
     #[serde(default, alias = "revision_no")]
     pub revision_no: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareProjectRevisionsQuery {
+    #[serde(alias = "fromRevisionNo", alias = "from_revision_no")]
+    pub from: u64,
+    #[serde(alias = "toRevisionNo", alias = "to_revision_no")]
+    pub to: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProjectRefQuery {
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchProjectBranchRequest {
+    #[serde(alias = "branch_name")]
+    pub branch_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +243,16 @@ pub struct PackUploadProjectRequest {
     pub changelog: Option<String>,
     #[serde(default)]
     pub push_to_nas: Option<bool>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub parent_revision_no: Option<u64>,
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub is_release: Option<bool>,
+    #[serde(default)]
+    pub force_new_revision: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +356,16 @@ struct HttpUpsertProjectRevisionRequest {
     files: Vec<ProjectFileRefInput>,
     #[serde(default)]
     references: Option<Vec<UpsertProjectReferenceInput>>,
+    #[serde(default)]
+    branch_name: Option<String>,
+    #[serde(default)]
+    parent_revision_no: Option<u64>,
+    #[serde(default)]
+    version_label: Option<String>,
+    #[serde(default)]
+    is_release: Option<bool>,
+    #[serde(default)]
+    force_new_revision: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -977,6 +1047,139 @@ pub(crate) fn check_project_dependencies_sync(
     let engine = state.lock_engine()?;
     engine
         .check_project_dependencies(slug_clean)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn compare_project_revisions_sync(
+    state: &AppState,
+    slug: &str,
+    from_rev_no: u64,
+    to_rev_no: u64,
+) -> Result<ProjectRevisionDiff, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .compare_project_revisions(slug_clean, from_rev_no, to_rev_no)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn create_project_ref_sync(
+    state: &AppState,
+    slug: &str,
+    input: CreateProjectRefInput,
+) -> Result<ProjectDetail, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .create_project_ref(slug_clean, input)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn delete_project_ref_sync(
+    state: &AppState,
+    slug: &str,
+    kind: &str,
+    name: &str,
+) -> Result<ProjectDetail, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .delete_project_ref(slug_clean, kind, name)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn switch_project_branch_sync(
+    state: &AppState,
+    slug: &str,
+    branch_name: &str,
+) -> Result<ProjectDetail, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .switch_project_branch(slug_clean, branch_name)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn update_project_revision_sync(
+    state: &AppState,
+    slug: &str,
+    rev_no: u64,
+    input: UpdateProjectRevisionInput,
+) -> Result<ProjectDetail, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .update_project_revision(slug_clean, rev_no, input)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn rollback_project_revision_sync(
+    state: &AppState,
+    slug: &str,
+    mut input: RollbackProjectRevisionInput,
+) -> Result<ProjectDetail, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let needs_node = input
+        .source_node
+        .as_deref()
+        .map(str::trim)
+        .map(str::is_empty)
+        .unwrap_or(true);
+    if needs_node {
+        // Resolve local node label BEFORE acquiring engine mutex to avoid self-deadlock.
+        let (_, _, local_node) = resolve_remote_tool_endpoint(state);
+        input.source_node = Some(local_node);
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .rollback_project_revision(slug_clean, input)
+        .map_err(map_project_error)
+}
+
+pub(crate) fn prune_project_revisions_sync(
+    state: &AppState,
+    slug: &str,
+    input: PruneProjectRevisionsInput,
+) -> Result<PruneProjectRevisionsResult, ApiError> {
+    let slug_clean = slug.trim();
+    if !is_valid_project_slug(slug_clean) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid project slug '{slug_clean}'"
+        )));
+    }
+    let engine = state.lock_engine()?;
+    engine
+        .prune_project_revisions(slug_clean, input)
         .map_err(map_project_error)
 }
 
@@ -2366,6 +2569,37 @@ pub async fn pack_and_upload_project(
     let source_dir_str = req.source_dir.trim().to_string();
     let changelog = req.changelog.unwrap_or_default().trim().to_string();
     let push_to_nas = req.push_to_nas.unwrap_or(true);
+    let branch_name_clean = req
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref b) = branch_name_clean {
+        if !is_valid_project_ref_name(b) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid branchName '{b}': must be 1..=64 ASCII chars matching ^[A-Za-z0-9][A-Za-z0-9._/-]*$, no '..', no '//', and cannot end with '.' or '/'"
+            )));
+        }
+    }
+    let version_label_clean = req
+        .version_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref lbl) = version_label_clean {
+        if lbl.chars().count() > 64 || lbl.chars().any(|c| c.is_control()) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid versionLabel '{lbl}': must be <= 64 non-control chars"
+            )));
+        }
+    }
+    let requested_parent_rev_no = req.parent_revision_no;
+    // Never pass Some(false) on pack/upload so no-op re-uploads cannot strip an existing release flag;
+    // new revisions still default to false in vault-core and explicit unrelease belongs in PATCH /revisions/:rev_no.
+    let requested_is_release = req.is_release.filter(|&v| v);
+    let force_new_revision = req.force_new_revision.unwrap_or(false);
 
     let (base_url, auth, node_label) = resolve_remote_tool_endpoint(&state);
 
@@ -2392,17 +2626,28 @@ pub async fn pack_and_upload_project(
     );
 
     // Inspect existing local project before staging so we preserve revision info, metadata, and refs.
-    let (previous_revision_no, existing_meta, local_refs): (
+    let (previous_revision_no, existing_meta, local_refs, effective_target_branch): (
         Option<u64>,
         Option<(String, Vec<String>, String)>,
         Vec<UpsertProjectReferenceInput>,
+        String,
     ) = {
         let st_prev = Arc::clone(&state);
         let slug_prev = slug.clone();
+        let req_branch_prev = branch_name_clean.clone();
         run_blocking_project(move || {
             let engine = st_prev.lock_engine()?;
             match engine.get_project(&slug_prev, None, false) {
                 Ok(detail) => {
+                    let target_branch = req_branch_prev
+                        .clone()
+                        .unwrap_or_else(|| detail.project.active_branch.clone());
+                    let branch_prev_rev = detail
+                        .refs
+                        .iter()
+                        .find(|r| r.kind == "branch" && r.name == target_branch)
+                        .map(|r| r.target_revision_no);
+                    let prev_rev = branch_prev_rev.unwrap_or(detail.project.current_revision_no);
                     let meta = (
                         detail.project.description,
                         detail.project.tags,
@@ -2413,9 +2658,14 @@ pub async fn pack_and_upload_project(
                         .into_iter()
                         .map(ref_record_to_input)
                         .collect();
-                    Ok((Some(detail.project.current_revision_no), Some(meta), refs))
+                    Ok((Some(prev_rev), Some(meta), refs, target_branch))
                 }
-                Err(VaultError::NotFound(_)) => Ok((None, None, Vec::new())),
+                Err(VaultError::NotFound(_)) => Ok((
+                    None,
+                    None,
+                    Vec::new(),
+                    req_branch_prev.unwrap_or_else(|| vault_core::DEFAULT_BRANCH.to_string()),
+                )),
                 Err(e) => Err(map_project_error(e)),
             }
         })
@@ -2458,6 +2708,10 @@ pub async fn pack_and_upload_project(
     let tid_c = task_id.clone();
     let cf_pack = Arc::clone(&cancel_flag);
     let source_dir_meta = source_dir_str.clone();
+    // Always transmit the resolved effective target branch to both local SQLite and NAS so
+    // omitted `branchName` never diverges when PC and NAS have different `activeBranch`.
+    let branch_c = Some(effective_target_branch.clone());
+    let label_c = version_label_clean.clone();
 
     let stage_res = run_blocking_project(move || {
         check_cancelled(&cf_pack, CANCEL_UPLOAD_MSG)?;
@@ -2531,6 +2785,11 @@ pub async fn pack_and_upload_project(
             expected_revision_no: None,
             files: file_refs,
             references: None,
+            branch_name: branch_c,
+            parent_revision_no: requested_parent_rev_no,
+            version_label: label_c,
+            is_release: requested_is_release,
+            force_new_revision,
         };
 
         check_cancelled(&cf_pack, CANCEL_UPLOAD_MSG)?;
@@ -2585,6 +2844,9 @@ pub async fn pack_and_upload_project(
             None,
         );
         let mut remote_input = local_input.clone();
+        // Do NOT blindly forward a local `parentRevisionNo` that may not exist on NAS;
+        // let NAS resolve parent from its own branch head / active HEAD for safe multi-PC sync.
+        remote_input.parent_revision_no = None;
         // Keep `references = None` when local has no references so NAS references added via
         // Web UI / CLI / MCP are never wiped on subsequent packs. When local has references,
         // merge them with remote references by `id` (preserving remote-only refs).
@@ -2684,14 +2946,19 @@ pub async fn pack_and_upload_project(
 
     let rev_no = local_project.project.current_revision_no;
     let file_count = local_project.project.file_count;
+    let branch_suffix = if effective_target_branch != vault_core::DEFAULT_BRANCH {
+        format!(" [{effective_target_branch}]")
+    } else {
+        String::new()
+    };
     let action_label = if let Some(prev) = previous_revision_no {
         if prev > 0 && rev_no > prev {
-            format!("已更新工程 {slug} r{prev} → r{rev_no}")
+            format!("已更新工程 {slug}{branch_suffix} r{prev} → r{rev_no}")
         } else {
-            format!("已入库工程 {slug} r{rev_no}")
+            format!("已入库工程 {slug}{branch_suffix} r{rev_no}")
         }
     } else {
-        format!("已入库工程 {slug} r{rev_no}")
+        format!("已入库工程 {slug}{branch_suffix} r{rev_no}")
     };
     let message = if remote_synced {
         if packed_batch_count > 0 {
@@ -3442,6 +3709,11 @@ async fn handle_upsert_project_revision(
         expected_revision_no: body.expected_revision_no,
         files: body.files,
         references: body.references,
+        branch_name: body.branch_name,
+        parent_revision_no: body.parent_revision_no,
+        version_label: body.version_label,
+        is_release: body.is_release,
+        force_new_revision: body.force_new_revision.unwrap_or(false),
     };
 
     let res = run_blocking_project(move || {
@@ -3486,6 +3758,83 @@ async fn handle_check_project_dependencies(
     AxumPath(slug): AxumPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking_project(move || check_project_dependencies_sync(&state, &slug)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_compare_project_revisions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Query(query): Query<CompareProjectRevisionsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking_project(move || {
+        compare_project_revisions_sync(&state, &slug, query.from, query.to)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_create_project_ref(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<CreateProjectRefInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking_project(move || create_project_ref_sync(&state, &slug, body)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_delete_project_ref(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Query(query): Query<DeleteProjectRefQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking_project(move || {
+        delete_project_ref_sync(&state, &slug, &query.kind, &query.name)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_switch_project_branch(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<SwitchProjectBranchRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking_project(move || {
+        switch_project_branch_sync(&state, &slug, &body.branch_name)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_update_project_revision(
+    State(state): State<Arc<AppState>>,
+    AxumPath((slug, rev_no)): AxumPath<(String, u64)>,
+    Json(body): Json<UpdateProjectRevisionInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = run_blocking_project(move || {
+        update_project_revision_sync(&state, &slug, rev_no, body)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+async fn handle_rollback_project_revision(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<RollbackProjectRevisionInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res =
+        run_blocking_project(move || rollback_project_revision_sync(&state, &slug, body)).await?;
+    Ok(Json(res))
+}
+
+async fn handle_prune_project_revisions(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<PruneProjectRevisionsInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res =
+        run_blocking_project(move || prune_project_revisions_sync(&state, &slug, body)).await?;
     Ok(Json(res))
 }
 
@@ -3944,6 +4293,11 @@ mod tests {
                 cover_path: Some("cover.png".into()),
                 changelog: Some("v1".into()),
                 push_to_nas: Some(true),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: None,
             },
         )
         .await
@@ -3979,6 +4333,11 @@ mod tests {
                 cover_path: None,
                 changelog: Some("v2".into()),
                 push_to_nas: Some(true),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: None,
             },
         )
         .await
@@ -4115,6 +4474,11 @@ mod tests {
                     cover_path: None,
                     changelog: Some("should not commit".into()),
                     push_to_nas: Some(true),
+                    branch_name: None,
+                    parent_revision_no: None,
+                    version_label: None,
+                    is_release: None,
+                    force_new_revision: None,
                 },
             )
             .await
@@ -4209,6 +4573,11 @@ mod tests {
                 cover_path: None,
                 changelog: None,
                 push_to_nas: Some(false),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: None,
             },
         )
         .await
@@ -4229,6 +4598,11 @@ mod tests {
                 cover_path: Some("cover.png".into()),
                 changelog: Some("r1".into()),
                 push_to_nas: Some(true),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: None,
             },
         )
         .await
@@ -4271,6 +4645,11 @@ mod tests {
                 cover_path: None,
                 changelog: Some("r2".into()),
                 push_to_nas: Some(true),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: None,
             },
         )
         .await
@@ -4340,6 +4719,11 @@ mod tests {
                 cover_path: None,
                 changelog: Some("r3".into()),
                 push_to_nas: Some(true),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: None,
             },
         )
         .await
@@ -4361,6 +4745,587 @@ mod tests {
             assert!(nas_ids.contains(expected), "NAS missing {expected}: {nas_ids:?}");
             assert!(local_ids.contains(expected), "local missing {expected}: {local_ids:?}");
         }
+
+        nas_task.abort();
+    }
+
+    #[tokio::test]
+    async fn project_version_http_endpoints_compare_refs_branch_rollback_prune() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("vault")),
+                Some(&tmp.path().join("ws")),
+                None,
+                "docker",
+            )
+            .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        let a_v1 = b"A_V1_DATA";
+        let a_v2 = b"A_V2_LONGER_DATA";
+        let b_v1 = b"B_V1_OLD";
+        let c_v2 = b"C_V2_NEW";
+        let h_a1 = CasStore::hash_bytes(a_v1);
+        let h_a2 = CasStore::hash_bytes(a_v2);
+        let h_b1 = CasStore::hash_bytes(b_v1);
+        let h_c2 = CasStore::hash_bytes(c_v2);
+        state.put_verified_blob(&h_a1, a_v1).unwrap();
+        state.put_verified_blob(&h_a2, a_v2).unwrap();
+        state.put_verified_blob(&h_b1, b_v1).unwrap();
+        state.put_verified_blob(&h_c2, c_v2).unwrap();
+
+        // Commit r1 on main with versionLabel & isRelease & one reference
+        let (st1, r1) = json_req(
+            &app,
+            "PUT",
+            "/api/v2/projects/ver-http",
+            Some(serde_json::json!({
+                "name": "Version HTTP",
+                "projectType": "mmd_pv",
+                "status": "in_progress",
+                "changelog": "initial",
+                "branchName": "main",
+                "versionLabel": "v1.0",
+                "isRelease": true,
+                "files": [
+                    { "relPath": "a.pmm", "blake3Hash": h_a1, "rawSize": a_v1.len() },
+                    { "relPath": "b.txt", "blake3Hash": h_b1, "rawSize": b_v1.len() }
+                ],
+                "references": [
+                    {
+                        "id": "ref-r1",
+                        "refKind": "lut",
+                        "targetType": "external",
+                        "targetId": "D:/v1.cube",
+                        "displayName": "LUT v1"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "r1 failed: {r1}");
+        assert_eq!(r1["project"]["currentRevisionNo"], 1);
+        assert_eq!(r1["project"]["activeBranch"], "main");
+        assert_eq!(r1["revisions"][0]["versionLabel"], "v1.0");
+        assert_eq!(r1["revisions"][0]["isRelease"], true);
+
+        // Commit r2 on main: modify a.pmm, remove b.txt, add c.txt, change ref
+        let (st2, r2) = json_req(
+            &app,
+            "PUT",
+            "/api/v2/projects/ver-http",
+            Some(serde_json::json!({
+                "name": "Version HTTP",
+                "projectType": "mmd_pv",
+                "status": "in_progress",
+                "changelog": "rev2",
+                "files": [
+                    { "relPath": "a.pmm", "blake3Hash": h_a2, "rawSize": a_v2.len() },
+                    { "relPath": "c.txt", "blake3Hash": h_c2, "rawSize": c_v2.len() }
+                ],
+                "references": [
+                    {
+                        "id": "ref-r1",
+                        "refKind": "lut",
+                        "targetType": "external",
+                        "targetId": "D:/v2.cube",
+                        "displayName": "LUT v2"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "r2 failed: {r2}");
+        assert_eq!(r2["project"]["currentRevisionNo"], 2);
+
+        // 1. GET /compare?from=1&to=2
+        let (st_cmp, cmp) = json_req(
+            &app,
+            "GET",
+            "/api/v2/projects/ver-http/compare?from=1&to=2",
+            None,
+        )
+        .await;
+        assert_eq!(st_cmp, StatusCode::OK, "compare failed: {cmp}");
+        assert_eq!(cmp["fromLabel"], "v1.0");
+        assert_eq!(cmp["addedFiles"].as_array().unwrap().len(), 1);
+        assert_eq!(cmp["modifiedFiles"].as_array().unwrap().len(), 1);
+        assert_eq!(cmp["removedFiles"].as_array().unwrap().len(), 1);
+        assert_eq!(cmp["refDiffs"].as_array().unwrap().len(), 1);
+
+        // 2. POST /refs create branch `feat/cam` (with `/`) and tag `rel-1`, duplicate -> 409
+        let (st_br, br) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/refs",
+            Some(serde_json::json!({
+                "kind": "branch",
+                "name": "feat/cam",
+                "targetRevisionNo": 1
+            })),
+        )
+        .await;
+        assert_eq!(st_br, StatusCode::OK, "create branch failed: {br}");
+
+        let (st_dup, dup) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/refs",
+            Some(serde_json::json!({
+                "kind": "branch",
+                "name": "feat/cam",
+                "targetRevisionNo": 2
+            })),
+        )
+        .await;
+        assert_eq!(st_dup, StatusCode::CONFLICT, "expected 409: {dup}");
+        assert_eq!(dup["errorCode"], "PROJECT_CONFLICT");
+
+        let (st_tag, _) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/refs",
+            Some(serde_json::json!({
+                "kind": "tag",
+                "name": "rel-1",
+                "targetRevisionNo": 1
+            })),
+        )
+        .await;
+        assert_eq!(st_tag, StatusCode::OK);
+
+        // 3. POST /switch-branch to `feat/cam`, commit r3 with forceNewRevision=true and parentRevisionNo=1
+        let (st_sw, sw) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/switch-branch",
+            Some(serde_json::json!({ "branchName": "feat/cam" })),
+        )
+        .await;
+        assert_eq!(st_sw, StatusCode::OK, "switch failed: {sw}");
+        assert_eq!(sw["project"]["activeBranch"], "feat/cam");
+        assert_eq!(sw["project"]["currentRevisionNo"], 1);
+
+        let (st_r3, r3) = json_req(
+            &app,
+            "PUT",
+            "/api/v2/projects/ver-http",
+            Some(serde_json::json!({
+                "name": "Version HTTP",
+                "projectType": "mmd_pv",
+                "status": "in_progress",
+                "changelog": "branch commit",
+                "branchName": "feat/cam",
+                "parentRevisionNo": 1,
+                "forceNewRevision": true,
+                "files": [
+                    { "relPath": "a.pmm", "blake3Hash": h_a1, "rawSize": a_v1.len() },
+                    { "relPath": "b.txt", "blake3Hash": h_b1, "rawSize": b_v1.len() }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_r3, StatusCode::OK, "r3 failed: {r3}");
+        assert_eq!(r3["project"]["currentRevisionNo"], 3);
+        assert_eq!(r3["project"]["activeBranch"], "feat/cam");
+
+        // 4. PATCH /revisions/3
+        let (st_patch, patched) = json_req(
+            &app,
+            "PATCH",
+            "/api/v2/projects/ver-http/revisions/3",
+            Some(serde_json::json!({
+                "versionLabel": "cam-wip",
+                "changelog": "camera tweak",
+                "isRelease": false
+            })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK, "patch failed: {patched}");
+        let rev3 = patched["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["revisionNo"] == 3)
+            .unwrap();
+        assert_eq!(rev3["versionLabel"], "cam-wip");
+        assert_eq!(rev3["changelog"], "camera tweak");
+
+        // 5. POST /rollback (omitting sourceNode verifies auto-population)
+        let (st_rb, rb) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/rollback",
+            Some(serde_json::json!({
+                "targetRevisionNo": 1,
+                "branchName": "feat/cam",
+                "restoreReferences": true,
+                "versionLabel": "rb-v1"
+            })),
+        )
+        .await;
+        assert_eq!(st_rb, StatusCode::OK, "rollback failed: {rb}");
+        assert_eq!(rb["project"]["currentRevisionNo"], 4);
+        assert!(!rb["project"]["sourceNode"].as_str().unwrap().is_empty());
+        assert_eq!(rb["references"][0]["targetId"], "D:/v1.cube");
+
+        // 6. DELETE /refs?kind=branch&name=feat/cam while active -> 409; switch to main then delete -> 200
+        let (st_del_active, _) = json_req(
+            &app,
+            "DELETE",
+            "/api/v2/projects/ver-http/refs?kind=branch&name=feat%2Fcam",
+            None,
+        )
+        .await;
+        assert_eq!(st_del_active, StatusCode::CONFLICT);
+
+        let (st_sw_main, _) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/switch-branch",
+            Some(serde_json::json!({ "branchName": "main" })),
+        )
+        .await;
+        assert_eq!(st_sw_main, StatusCode::OK);
+
+        let (st_del_main, _) = json_req(
+            &app,
+            "DELETE",
+            "/api/v2/projects/ver-http/refs?kind=branch&name=main",
+            None,
+        )
+        .await;
+        assert_eq!(st_del_main, StatusCode::CONFLICT);
+
+        let (st_del_feat, del_feat) = json_req(
+            &app,
+            "DELETE",
+            "/api/v2/projects/ver-http/refs?kind=branch&name=feat/cam",
+            None,
+        )
+        .await;
+        assert_eq!(st_del_feat, StatusCode::OK, "delete feat/cam failed: {del_feat}");
+        assert!(!del_feat["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "branch" && r["name"] == "feat/cam"));
+
+        // 7. POST /prune: r3 and r4 are unprotected, r1 is release+tag, r2 is main+current
+        let (st_prune, prune) = json_req(
+            &app,
+            "POST",
+            "/api/v2/projects/ver-http/prune",
+            Some(serde_json::json!({ "revisionNos": [1, 2, 3, 4] })),
+        )
+        .await;
+        assert_eq!(st_prune, StatusCode::OK, "prune failed: {prune}");
+        assert_eq!(prune["deletedRevisionNos"], serde_json::json!([3, 4]));
+        assert_eq!(prune["skippedProtected"].as_array().unwrap().len(), 2);
+
+        // Invalid slug -> 400
+        let (st_bad_slug, _) = json_req(
+            &app,
+            "GET",
+            "/api/v2/projects/BAD%20SLUG/compare?from=1&to=2",
+            None,
+        )
+        .await;
+        assert_eq!(st_bad_slug, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn pack_upload_branch_label_release_and_omits_local_parent_on_nas() {
+        let tmp = TempDir::new().unwrap();
+
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("nas_vault")),
+                Some(&tmp.path().join("nas_ws")),
+                None,
+                "docker",
+            )
+            .unwrap(),
+        );
+        let nas_router = crate::http_server::build_router(Arc::clone(&nas_state), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_url = format!("http://{}", listener.local_addr().unwrap());
+        let nas_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, nas_router).await;
+        });
+
+        let pc_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("pc_vault")),
+                Some(&tmp.path().join("pc_ws")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        let mut settings = pc_state.get_settings().unwrap();
+        settings.remote_vault_url = nas_url;
+        pc_state.update_settings(settings).unwrap();
+
+        let src_dir = tmp.path().join("branch_proj");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("main.pmm"), b"PMM_V1").unwrap();
+
+        // First push creates r1 on both PC and NAS
+        let r1 = pack_and_upload_project(
+            Arc::clone(&pc_state),
+            PackUploadProjectRequest {
+                slug: "branch-sync".into(),
+                name: "Branch Sync".into(),
+                project_type: Some("mmd_pv".into()),
+                status: Some("in_progress".into()),
+                description: None,
+                tags: None,
+                source_dir: src_dir.to_string_lossy().to_string(),
+                cover_path: None,
+                changelog: Some("r1 main".into()),
+                push_to_nas: Some(true),
+                branch_name: Some("main".into()),
+                parent_revision_no: None,
+                version_label: Some("v1.0".into()),
+                is_release: Some(true),
+                force_new_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r1.remote_synced, "r1 remote error: {:?}", r1.remote_error);
+        assert_eq!(r1.local_project.revisions[0].version_label, "v1.0");
+        assert!(r1.local_project.revisions[0].is_release);
+
+        // Local-only r2 (push_to_nas = false) so local has r2 while NAS only has r1
+        let r2_local = pack_and_upload_project(
+            Arc::clone(&pc_state),
+            PackUploadProjectRequest {
+                slug: "branch-sync".into(),
+                name: "Branch Sync".into(),
+                project_type: Some("mmd_pv".into()),
+                status: Some("in_progress".into()),
+                description: None,
+                tags: None,
+                source_dir: src_dir.to_string_lossy().to_string(),
+                cover_path: None,
+                changelog: Some("local only force".into()),
+                push_to_nas: Some(false),
+                branch_name: Some("main".into()),
+                parent_revision_no: Some(1),
+                version_label: None,
+                is_release: None,
+                force_new_revision: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r2_local.remote_synced);
+        assert_eq!(r2_local.local_project.project.current_revision_no, 2);
+
+        // Push on branch feat/lighting specifying local parent_revision_no = 2 (which does NOT exist on NAS!)
+        fs::write(src_dir.join("main.pmm"), b"PMM_LIGHTING").unwrap();
+        let r3 = pack_and_upload_project(
+            Arc::clone(&pc_state),
+            PackUploadProjectRequest {
+                slug: "branch-sync".into(),
+                name: "Branch Sync".into(),
+                project_type: Some("mmd_pv".into()),
+                status: Some("rendering".into()),
+                description: None,
+                tags: None,
+                source_dir: src_dir.to_string_lossy().to_string(),
+                cover_path: None,
+                changelog: Some("lighting branch".into()),
+                push_to_nas: Some(true),
+                branch_name: Some("feat/lighting".into()),
+                parent_revision_no: Some(2),
+                version_label: Some("light-v1".into()),
+                is_release: Some(false),
+                force_new_revision: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r3.remote_synced, "NAS must succeed without local parent_revision_no: {:?}", r3.remote_error);
+        assert_eq!(r3.local_project.project.active_branch, "feat/lighting");
+        assert_eq!(r3.local_project.project.current_revision_no, 3);
+        let nas_proj = get_project_sync(&nas_state, "branch-sync", None, false).unwrap();
+        assert_eq!(nas_proj.project.active_branch, "feat/lighting");
+        assert_eq!(nas_proj.project.current_revision_no, 2);
+        let nas_rev = nas_proj
+            .revisions
+            .iter()
+            .find(|r| r.revision_no == 2)
+            .unwrap();
+        assert_eq!(nas_rev.branch_name, "feat/lighting");
+        assert_eq!(nas_rev.version_label, "light-v1");
+
+        nas_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pack_upload_omitted_branch_targets_local_active_branch_and_preserves_release_flag() {
+        let tmp = TempDir::new().unwrap();
+
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("nas_vault")),
+                Some(&tmp.path().join("nas_ws")),
+                None,
+                "docker",
+            )
+            .unwrap(),
+        );
+        let nas_router = crate::http_server::build_router(Arc::clone(&nas_state), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_url = format!("http://{}", listener.local_addr().unwrap());
+        let nas_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, nas_router).await;
+        });
+
+        let pc_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("pc_vault")),
+                Some(&tmp.path().join("pc_ws")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        let mut settings = pc_state.get_settings().unwrap();
+        settings.remote_vault_url = nas_url;
+        pc_state.update_settings(settings).unwrap();
+
+        let src_dir = tmp.path().join("div_proj");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("main.pmm"), b"PMM_MAIN_V1").unwrap();
+
+        // 1. Seed r1 on main (marked release + version label) on both PC and NAS
+        let r1 = pack_and_upload_project(
+            Arc::clone(&pc_state),
+            PackUploadProjectRequest {
+                slug: "div-sync".into(),
+                name: "Div Sync".into(),
+                project_type: Some("mmd_pv".into()),
+                status: Some("in_progress".into()),
+                description: None,
+                tags: None,
+                source_dir: src_dir.to_string_lossy().to_string(),
+                cover_path: None,
+                changelog: Some("r1".into()),
+                push_to_nas: Some(true),
+                branch_name: Some("main".into()),
+                parent_revision_no: None,
+                version_label: Some("v1.0".into()),
+                is_release: Some(true),
+                force_new_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r1.remote_synced, "r1 remote error: {:?}", r1.remote_error);
+        let main_r1_hash = r1.local_project.project.content_hash.clone();
+
+        // 2. No-op re-upload with explicit is_release: Some(false) must NOT strip release flag on PC or NAS
+        let noop = pack_and_upload_project(
+            Arc::clone(&pc_state),
+            PackUploadProjectRequest {
+                slug: "div-sync".into(),
+                name: "Div Sync".into(),
+                project_type: Some("mmd_pv".into()),
+                status: Some("in_progress".into()),
+                description: None,
+                tags: None,
+                source_dir: src_dir.to_string_lossy().to_string(),
+                cover_path: None,
+                changelog: Some("noop".into()),
+                push_to_nas: Some(true),
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: Some("".into()),
+                is_release: Some(false),
+                force_new_revision: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(noop.remote_synced);
+        assert_eq!(noop.local_project.project.current_revision_no, 1);
+        assert!(noop.local_project.revisions[0].is_release);
+        assert_eq!(noop.local_project.revisions[0].version_label, "v1.0");
+        let nas_after_noop = get_project_sync(&nas_state, "div-sync", None, false).unwrap();
+        assert!(nas_after_noop.revisions[0].is_release);
+        assert_eq!(nas_after_noop.revisions[0].version_label, "v1.0");
+
+        // 3. Diverged activeBranch: PC switches to feat/lighting while NAS remains on main
+        create_project_ref_sync(
+            &pc_state,
+            "div-sync",
+            CreateProjectRefInput {
+                kind: "branch".into(),
+                name: "feat/lighting".into(),
+                target_revision_no: 1,
+                force: false,
+            },
+        )
+        .unwrap();
+        switch_project_branch_sync(&pc_state, "div-sync", "feat/lighting").unwrap();
+
+        fs::write(src_dir.join("main.pmm"), b"PMM_LIGHTING_V2").unwrap();
+        let r2 = pack_and_upload_project(
+            Arc::clone(&pc_state),
+            PackUploadProjectRequest {
+                slug: "div-sync".into(),
+                name: "Div Sync".into(),
+                project_type: Some("mmd_pv".into()),
+                status: Some("rendering".into()),
+                description: None,
+                tags: None,
+                source_dir: src_dir.to_string_lossy().to_string(),
+                cover_path: None,
+                changelog: Some("lighting edit".into()),
+                push_to_nas: Some(true),
+                branch_name: None, // Omitted! Must resolve to PC's activeBranch (feat/lighting) on NAS too
+                parent_revision_no: None,
+                version_label: None,
+                is_release: Some(false),
+                force_new_revision: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r2.remote_synced, "r2 remote error: {:?}", r2.remote_error);
+        assert_eq!(r2.local_project.project.active_branch, "feat/lighting");
+        let nas_after_r2 = get_project_sync(&nas_state, "div-sync", None, false).unwrap();
+        assert_eq!(nas_after_r2.project.active_branch, "feat/lighting");
+        let nas_main_ref = nas_after_r2
+            .refs
+            .iter()
+            .find(|r| r.kind == "branch" && r.name == "main")
+            .unwrap();
+        assert_eq!(nas_main_ref.target_revision_no, 1, "NAS main branch must NOT be overwritten");
+        let nas_main_rev = get_project_sync(&nas_state, "div-sync", Some(1), false).unwrap();
+        assert_eq!(nas_main_rev.viewed_revision_no, Some(1));
+        let rev1_meta = nas_main_rev
+            .revisions
+            .iter()
+            .find(|r| r.revision_no == 1)
+            .unwrap();
+        assert_eq!(rev1_meta.content_hash, main_r1_hash);
+        assert_eq!(
+            nas_main_rev.files[0].blake3_hash,
+            CasStore::hash_bytes(b"PMM_MAIN_V1")
+        );
+        let nas_feat_ref = nas_after_r2
+            .refs
+            .iter()
+            .find(|r| r.kind == "branch" && r.name == "feat/lighting")
+            .unwrap();
+        assert_eq!(nas_feat_ref.target_revision_no, 2);
 
         nas_task.abort();
     }

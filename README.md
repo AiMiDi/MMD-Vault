@@ -31,12 +31,14 @@ Blender 和 MMD 的资产库与多端协作工具。按封面管理模型和场�
 - **自定义槽位与跨端同步**　在内置槽位（素体、头/脸、上装、下装、整套服装、鞋履、头发等）之外，支持自定义部件槽位并与远端 NAS 同步。
 - **双模式装配**　支持 `exact_restore` 无损精确还原（校验 PMX 逐字节一致）与 `free_compose` 自由组合装配，自动处理增量骨架、足 IK 保留及物理刚体去重合并。
 
-## 制作工程（`工程`）
+## 制作工程与版本管理（v0.4.0，`工程`）
 
 把一次 MV、短片或建模项目的本地工程目录与所引用的跨资产清单纳入同一个版本化视图，关联关系和文件本体均受 BLAKE3 CAS 去重与 GC/LRU 保护（软删除前不回收）：
 
-- **可扩展跨资产引用**　支持把 `pmx`、`blend`、`vmd`、`audio`、`stage`、`tool_bundle`、`reference_set`、`external` 以及任意自定义类型（1–64 字符）绑定到工程，并标注角色/用途、分支、提交或修订号与必需/可选属性。
-- **依赖漂移与回填体检**　一键扫描全部引用，区分 `ok`、`outdated`（存在新提交/新修订）、`not_hydrated`（仍为远端占位或本地 CAS 缺 blob）、`missing_metadata` 与 `external`，方便跨设备开机前确认素材齐全。
+- **分支、标签与正式版里程碑**　支持从任意历史修订创建轻量分支与标签、一键切换活动分支（`main` 与当前活动分支受保护），编辑修订的 `versionLabel`、`changelog` 与 `isRelease` 正式版标记；打包上传快照时可直接指定目标分支、版本标签与正式版状态。
+- **修订级引用快照与双维差异对比**　每个新修订自动记录当时的跨资产引用快照，查看历史修订时同步呈现对应引用；选择任意两个修订即可对比文件增/改/删、总体积变化以及 PMX/BL/VMD 等引用变更。
+- **非破坏性回滚与安全裁剪**　回滚以创建新修订 `r(MAX+1)` 的方式还原目标版本文件，并可选择同步恢复当时的引用清单，完整保留历史记录；历史裁剪支持按修订号或每分支保留最新 N 版，自动保护当前 `HEAD`、分支头、标签与正式版并维持 DAG 连通。
+- **可扩展跨资产引用与依赖体检**　支持把 `pmx`、`blend`、`vmd`、`audio`、`stage`、`tool_bundle`、`reference_set`、`external` 以及任意自定义类型（1–64 字符）绑定到工程；一键扫描区分 `ok`、`outdated`、`not_hydrated`、`missing_metadata` 与 `external`。
 - **可取消 `.zst` 打包快照与安全恢复**　桌面端按增量跳过已存在 blob，将新增/变更文件以零重压缩 `.zst` 透传批次打包上传（单批最多 1024 个 blob / 48 MiB 原始字节，支持端到端取消且不提交半成品修订）；跨机恢复先预览增删改差异，覆写前自动备份到 `.mv-project-backup-<timestamp>`，并可选 `exactMirror`。
 
 ## 多地协作与边缘缓存
@@ -51,7 +53,7 @@ Blender 和 MMD 的资产库与多端协作工具。按封面管理模型和场�
 ## 工具对齐与 AI 协作
 
 - **PE & Blender 工具插件对齐**　自动探测本机 PmxEditor（本体、`_plugin`、`_data`、`PmxAgent` 与配置文件）及多版本 Blender（`scripts/addons`、4.2+/5.x `extensions/user_default` 与可选用户配置），经 BLAKE3 CAS 去重并压缩打包增量入库到 NAS。上传与对齐下载均支持端到端取消，已归档套件支持 `rN → rN+1` 增量更新；新电脑可先预览文件差异，覆盖前自动备份并一键对齐。
-- **AI 技能库与原生 URL MCP**　通过 SQLite FTS5 + CAS 托管技能包与历史经验，内置 `/mcp`（及 `/api/mcp`）Streamable HTTP 接口（**28 个工具**，涵盖技能、经验、仓库、镜像、工具套件及 `list_projects` / `get_project` / `upsert_project_reference`）供外部 AI 助手直接接入；支持 1–5 星质量评分（区分 `ai` / `human`、`needsIteration` 待迭代预警）、紧凑近期更新动态（`GET /api/v2/skills/updates` / `list_skill_updates`）以及带乐观并发校验与伴随文件无损保留的安全 AI 技能迭代（`iterate_skill`）。桌面端自动同步并按目标落盘到 `.agents/skills`、`.claude/skills`、`.codex/skills` 或 `.cursor/skills`。
+- **AI 技能库与原生 URL MCP**　通过 SQLite FTS5 + CAS 托管技能包与历史经验，内置 `/mcp`（及 `/api/mcp`）Streamable HTTP 接口（**30 个工具**，涵盖技能、经验、仓库、镜像、工具套件及制作工程与版本管理工具 `list_projects` / `get_project` / `upsert_project_reference` / `compare_project_revisions` / `manage_project_version`）供外部 AI 助手直接接入；支持 1–5 星质量评分（区分 `ai` / `human`、`needsIteration` 待迭代预警）、紧凑近期更新动态（`GET /api/v2/skills/updates` / `list_skill_updates`）以及带乐观并发校验与伴随文件无损保留的安全 AI 技能迭代（`iterate_skill`）。桌面端自动同步并按目标落盘到 `.agents/skills`、`.claude/skills`、`.codex/skills` 或 `.cursor/skills`。
 
 ## Windows 桌面端
 
