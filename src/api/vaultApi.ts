@@ -326,6 +326,15 @@ export function getActiveDataSource(): DataSourceMode {
   return isTauriRuntime() ? runtimeDataSource : 'local';
 }
 
+export function hasPersistedDataSourceChoice(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(DATA_SOURCE_STORAGE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function setActiveDataSource(mode: DataSourceMode): void {
   runtimeDataSource = mode === 'nas' ? 'nas' : 'local';
   if (typeof window !== 'undefined') {

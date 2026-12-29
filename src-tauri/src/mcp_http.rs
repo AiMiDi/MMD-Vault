@@ -1,4 +1,5 @@
 use crate::service::{ApiError, AppState};
+use crate::sync_client::RemoteAuthHeaders;
 use crate::v2_parts::SearchPartsQuery;
 use crate::v2_references::ListReferencesQuery;
 use crate::v2_skills::{
@@ -33,6 +34,423 @@ const MCP_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MCP_MAX_SESSIONS: usize = 256;
 const MCP_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const MCP_SSE_KEEPALIVE_SECS: u64 = 25;
+const MCP_HOP_HEADER: &str = "x-vault-mcp-hop";
+const MCP_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MCP_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
+const MCP_UPSTREAM_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MCP_WRITE_THROUGH_ABORT_PREFIX: &str = "边缘节点写穿主 NAS 失败，已中止以防数据冲突";
+
+// -----------------------------------------------------------------------------
+// Edge-Mirror MCP Acceleration & Anti-Loop Forwarding Helpers
+// -----------------------------------------------------------------------------
+
+fn has_mcp_hop_header(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(MCP_HOP_HEADER)
+        .iter()
+        .any(|v| v.to_str().ok().map(|s| !s.trim().is_empty()).unwrap_or(false))
+}
+
+fn is_self_loopback_origin(url: &str, self_port: u16) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((ipv6, tail)) => {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|ps| ps.parse::<u16>().ok())
+                    .unwrap_or(default_port);
+                (ipv6.to_ascii_lowercase(), p)
+            }
+            None => return false,
+        }
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        if let Ok(p) = ps.parse::<u16>() {
+            (h.to_ascii_lowercase(), p)
+        } else {
+            (authority.to_ascii_lowercase(), default_port)
+        }
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0");
+    is_loopback && port == self_port
+}
+
+fn resolve_mcp_edge_upstream(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(String, RemoteAuthHeaders)> {
+    if state.runtime_mode() == "docker" {
+        return None;
+    }
+    // Anti-loop guard: never forward a request that already hopped from another MCP node.
+    if has_mcp_hop_header(headers) {
+        return None;
+    }
+    let cfg = state.lock_engine().ok()?.get_edge_mirror_config().ok()?;
+    if !matches!(cfg.mode, vault_core::EdgeMirrorMode::EdgeMirror) {
+        return None;
+    }
+    let (base_url, auth, _node) = crate::v2_mirror::resolve_remote_tool_endpoint(state);
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_self_loopback_origin(trimmed, state.actual_http_port()) {
+        return None;
+    }
+    Some((trimmed.to_string(), auth))
+}
+
+fn mcp_upstream_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(crate::sync_client::same_origin_redirect_policy())
+                .connect_timeout(MCP_UPSTREAM_CONNECT_TIMEOUT)
+                .timeout(MCP_UPSTREAM_TIMEOUT)
+                .build()
+                .map_err(|e| format!("初始化边缘回源 HTTP 客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn forward_mcp_jsonrpc_to_upstream(
+    base_url: &str,
+    auth: &RemoteAuthHeaders,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let url = format!("{}/mcp", base_url.trim_end_matches('/'));
+    if crate::sync_client::is_cf_access_url(&url) {
+        return Err(
+            "远端 MCP 地址指向 Cloudflare Access 登录页，请配置正确的 NAS 地址与 Service Token。"
+                .to_string(),
+        );
+    }
+    let client = mcp_upstream_client()?;
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": Uuid::new_v4().to_string(),
+        "method": method,
+        "params": params,
+    });
+    let req = crate::sync_client::apply_remote_auth(
+        client
+            .post(&url)
+            .header(MCP_HOP_HEADER, "1")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&payload),
+        auth,
+    );
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接主 NAS MCP 失败: {e}"))?;
+
+    let status = resp.status();
+    let final_url = resp.url().as_str().to_string();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if crate::sync_client::is_cf_access_url(&final_url) {
+        return Err(
+            "远端 MCP 请求被重定向到 Cloudflare Access 登录页，请配置 CF-Access Service Token。"
+                .to_string(),
+        );
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl > MCP_UPSTREAM_MAX_RESPONSE_BYTES as u64 {
+            return Err(format!(
+                "远端 MCP 响应体超过上限 ({cl} bytes > {MCP_UPSTREAM_MAX_RESPONSE_BYTES} bytes)"
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取主 NAS MCP 响应失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MCP_UPSTREAM_MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "远端 MCP 响应体超过上限 ({MCP_UPSTREAM_MAX_RESPONSE_BYTES} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let preview = crate::sync_client::preview_utf8(&buf, 4096);
+    if let Some(cf_msg) = crate::sync_client::detect_cloudflare_access_block(
+        status.as_u16(),
+        &content_type,
+        &final_url,
+        &preview,
+    ) {
+        return Err(cf_msg);
+    }
+
+    if !status.is_success() {
+        let snippet = preview.trim();
+        return Err(if snippet.is_empty() {
+            format!("主 NAS MCP 返回 HTTP {}", status.as_u16())
+        } else {
+            format!("主 NAS MCP 返回 HTTP {}: {snippet}", status.as_u16())
+        });
+    }
+
+    let body_val: Value = serde_json::from_slice(&buf)
+        .map_err(|e| format!("解析主 NAS MCP JSON-RPC 响应失败: {e}"))?;
+    if let Some(err_obj) = body_val.get("error").filter(|v| !v.is_null()) {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知远端 JSON-RPC 错误");
+        return Err(msg.to_string());
+    }
+    body_val
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "主 NAS MCP 响应缺少 result 字段".to_string())
+}
+
+fn is_tool_result_error(val: &Value) -> bool {
+    val.get("isError").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn is_catalog_read_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "list_skill_updates"
+            | "skills_list"
+            | "skills_manifest"
+            | "list_tool_bundles"
+            | "vault_list_assets"
+            | "vault_search_parts"
+            | "vault_list_references"
+            | "search_lessons"
+            | "list_lesson_candidates"
+    )
+}
+
+fn is_empty_catalog_tool_result(tool_name: &str, val: &Value) -> bool {
+    // Only allow fallback for the 9 read-only catalog tools; node-local operational
+    // tools (mirror_trigger_sync, mirror_status, vault_health, etc.) must NEVER forward.
+    if !is_catalog_read_tool(tool_name) {
+        return false;
+    }
+    if is_tool_result_error(val) {
+        return true;
+    }
+    let sc = val.get("structuredContent");
+    match tool_name {
+        "list_skill_updates" => sc
+            .and_then(|v| v.get("totalSkills"))
+            .and_then(Value::as_u64)
+            == Some(0),
+        "skills_list" => sc
+            .map(|v| {
+                v.get("total").and_then(Value::as_u64) == Some(0)
+                    || v.get("skills")
+                        .and_then(Value::as_array)
+                        .map(Vec::is_empty)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false),
+        "skills_manifest" => sc
+            .and_then(|v| v.get("skills"))
+            .and_then(Value::as_array)
+            .map(Vec::is_empty)
+            .unwrap_or(false),
+        "list_tool_bundles" => {
+            if let Some(v) = sc {
+                v.get("total").and_then(Value::as_u64) == Some(0)
+                    || v.get("bundles")
+                        .and_then(Value::as_array)
+                        .map(Vec::is_empty)
+                        .unwrap_or(false)
+                    || v.get("items")
+                        .and_then(Value::as_array)
+                        .map(Vec::is_empty)
+                        .unwrap_or(false)
+            } else if let Some(text) = val
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+            {
+                serde_json::from_str::<Value>(text)
+                    .ok()
+                    .and_then(|parsed| parsed.as_array().map(Vec::is_empty))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        }
+        "vault_list_assets" | "vault_search_parts" | "vault_list_references"
+        | "search_lessons" | "list_lesson_candidates" => sc
+            .and_then(|v| v.get("total"))
+            .and_then(Value::as_u64)
+            == Some(0),
+        _ => false,
+    }
+}
+
+fn is_single_item_miss_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "skills_get"
+            | "skills_read_file"
+            | "vault_get_asset_graph"
+            | "vault_get_commit_manifest"
+            | "vault_resolve_ref"
+            | "get_tool_bundle"
+    )
+}
+
+fn is_write_through_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "record_lesson"
+            | "rate_skill"
+            | "iterate_skill"
+            | "review_lesson_candidate"
+            | "skills_upsert"
+    )
+}
+
+fn validate_write_tool_args(tool_name: &str, args: &Value) -> Result<(), (i32, String)> {
+    match tool_name {
+        "record_lesson" => {
+            let _ = req_str_arg(args, "title")?;
+            let _ = req_str_arg(args, "problem")?;
+            let _ = req_str_arg(args, "solution")?;
+        }
+        "rate_skill" => {
+            let _ = req_str_arg(args, "slug")?;
+            let score_u64 = args
+                .get("score")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    (-32602, "Missing or invalid required argument 'score'".to_string())
+                })?;
+            if !(1..=5).contains(&score_u64) {
+                return Err((-32602, "Invalid 'score': expected integer 1..=5".to_string()));
+            }
+            if let Some(v) = args.get("revisionNo").filter(|v| !v.is_null()) {
+                if !matches!(v.as_u64(), Some(n) if n >= 1) {
+                    return Err((
+                        -32602,
+                        "Invalid 'revisionNo': expected integer >= 1".to_string(),
+                    ));
+                }
+            }
+        }
+        "iterate_skill" => {
+            let _ = req_str_arg(args, "slug")?;
+            let _ = req_str_arg(args, "changelog")?;
+            if let Some(v) = args.get("expectedRevisionNo").filter(|v| !v.is_null()) {
+                if !matches!(v.as_u64(), Some(n) if n >= 1) {
+                    return Err((
+                        -32602,
+                        "Invalid 'expectedRevisionNo': expected integer >= 1".to_string(),
+                    ));
+                }
+            }
+            match args.get("patchFiles") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(arr)) => {
+                    for item in arr {
+                        let _ = req_str_arg(item, "relPath")?;
+                        if item.get("content").and_then(Value::as_str).is_none() {
+                            return Err((
+                                -32602,
+                                "patchFiles item missing string 'content'".to_string(),
+                            ));
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err((-32602, "Invalid 'patchFiles': expected array".to_string()));
+                }
+            }
+        }
+        "review_lesson_candidate" => {
+            let _ = req_str_arg(args, "candidateId")?;
+            let _ = req_str_arg(args, "action")?;
+        }
+        "skills_upsert" => {
+            let _ = req_str_arg(args, "slug")?;
+            let _ = req_str_arg(args, "skillMd")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn attach_mirror_edge_accel_info(
+    state: &AppState,
+    upstream: Option<&(String, RemoteAuthHeaders)>,
+    val: &mut Value,
+) {
+    let Some(map) = val.as_object_mut() else {
+        return;
+    };
+    let local_mcp_url = format!("http://127.0.0.1:{}/mcp", state.actual_http_port());
+    if let Some((remote_base, _)) = upstream {
+        map.insert(
+            "mcpEdgeAcceleration".to_string(),
+            json!({
+                "enabled": true,
+                "localMcpUrl": local_mcp_url,
+                "remoteMcpUrl": format!("{}/mcp", remote_base.trim_end_matches('/')),
+            }),
+        );
+    } else if state.runtime_mode() != "docker" {
+        map.insert(
+            "mcpEdgeAcceleration".to_string(),
+            json!({
+                "enabled": false,
+                "localMcpUrl": local_mcp_url,
+                "remoteMcpUrl": Value::Null,
+            }),
+        );
+    }
+}
+
+fn annotate_local_offline_fallback(tool_res: Value, upstream_err: &str) -> Value {
+    if is_tool_result_error(&tool_res) {
+        return tool_res;
+    }
+    if let Some(mut obj) = tool_res.get("structuredContent").cloned() {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("servedBy".to_string(), json!("local_offline_fallback"));
+            map.insert("upstreamError".to_string(), json!(upstream_err));
+            return tool_ok_json(&obj);
+        }
+    }
+    tool_res
+}
 
 // -----------------------------------------------------------------------------
 // Bounded In-Memory Session Store (safe for 1 GiB RAM NAS)
@@ -190,6 +608,7 @@ async fn handle_mcp_post(
     };
 
     let existing_session = touch_mcp_session(&headers);
+    let upstream = resolve_mcp_edge_upstream(&state, &headers);
 
     if let Some(batch) = payload.as_array() {
         if batch.is_empty() {
@@ -201,7 +620,8 @@ async fn handle_mcp_post(
         let mut out_items = Vec::new();
         let mut issued_session: Option<String> = existing_session;
         for msg in batch {
-            let (resp_opt, sid) = dispatch_single_message(&state, msg.clone()).await;
+            let (resp_opt, sid) =
+                dispatch_single_message(&state, upstream.as_ref(), msg.clone()).await;
             if sid.is_some() {
                 issued_session = sid;
             }
@@ -215,7 +635,8 @@ async fn handle_mcp_post(
         return jsonrpc_response(Value::Array(out_items), issued_session.as_deref());
     }
 
-    let (resp_opt, new_session) = dispatch_single_message(&state, payload).await;
+    let (resp_opt, new_session) =
+        dispatch_single_message(&state, upstream.as_ref(), payload).await;
     match resp_opt {
         Some(resp) => {
             let sid = new_session.as_deref().or(existing_session.as_deref());
@@ -262,6 +683,7 @@ fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
 
 async fn dispatch_single_message(
     state: &Arc<AppState>,
+    upstream: Option<&(String, RemoteAuthHeaders)>,
     msg: Value,
 ) -> (Option<Value>, Option<String>) {
     let Some(obj) = msg.as_object() else {
@@ -334,7 +756,7 @@ async fn dispatch_single_message(
                 );
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_mcp_tool(state, tool_name, args).await {
+            match call_mcp_tool(state, upstream, tool_name, args).await {
                 Ok(tool_res) => (Some(jsonrpc_ok(id, tool_res)), None),
                 Err((code, msg)) => (Some(jsonrpc_error(id, code, msg)), None),
             }
@@ -358,8 +780,43 @@ async fn dispatch_single_message(
             })
             .await;
             match res {
-                Ok(val) => (Some(jsonrpc_ok(id, val)), None),
-                Err(err) => (Some(jsonrpc_error(id, -32603, err.message)), None),
+                Ok(val) => {
+                    let local_empty = val
+                        .get("resources")
+                        .and_then(Value::as_array)
+                        .map(Vec::is_empty)
+                        .unwrap_or(false);
+                    if local_empty {
+                        if let Some((base_url, auth)) = upstream {
+                            if let Ok(remote_val) = forward_mcp_jsonrpc_to_upstream(
+                                base_url,
+                                auth,
+                                "resources/list",
+                                json!({}),
+                            )
+                            .await
+                            {
+                                return (Some(jsonrpc_ok(id, remote_val)), None);
+                            }
+                        }
+                    }
+                    (Some(jsonrpc_ok(id, val)), None)
+                }
+                Err(err) => {
+                    if let Some((base_url, auth)) = upstream {
+                        if let Ok(remote_val) = forward_mcp_jsonrpc_to_upstream(
+                            base_url,
+                            auth,
+                            "resources/list",
+                            json!({}),
+                        )
+                        .await
+                        {
+                            return (Some(jsonrpc_ok(id, remote_val)), None);
+                        }
+                    }
+                    (Some(jsonrpc_error(id, -32603, err.message)), None)
+                }
             }
         }
         "resources/read" => {
@@ -371,7 +828,23 @@ async fn dispatch_single_message(
             };
             match read_skill_resource(state, uri).await {
                 Ok(val) => (Some(jsonrpc_ok(id, val)), None),
-                Err((code, msg)) => (Some(jsonrpc_error(id, code, msg)), None),
+                Err((code, msg)) => {
+                    if uri.starts_with("skill://") && code != -32602 {
+                        if let Some((base_url, auth)) = upstream {
+                            if let Ok(remote_val) = forward_mcp_jsonrpc_to_upstream(
+                                base_url,
+                                auth,
+                                "resources/read",
+                                json!({ "uri": uri }),
+                            )
+                            .await
+                            {
+                                return (Some(jsonrpc_ok(id, remote_val)), None);
+                            }
+                        }
+                    }
+                    (Some(jsonrpc_error(id, code, msg)), None)
+                }
             }
         }
         "prompts/list" => (
@@ -460,7 +933,21 @@ async fn dispatch_single_message(
             .await;
             match res {
                 Ok(val) => (Some(jsonrpc_ok(id, val)), None),
-                Err(err) => (Some(jsonrpc_error(id, -32603, err.message)), None),
+                Err(err) => {
+                    if let Some((base_url, auth)) = upstream {
+                        if let Ok(remote_val) = forward_mcp_jsonrpc_to_upstream(
+                            base_url,
+                            auth,
+                            "prompts/get",
+                            params.clone(),
+                        )
+                        .await
+                        {
+                            return (Some(jsonrpc_ok(id, remote_val)), None);
+                        }
+                    }
+                    (Some(jsonrpc_error(id, -32603, err.message)), None)
+                }
             }
         }
         other => (
@@ -911,6 +1398,64 @@ fn req_str_arg(args: &Value, key: &str) -> Result<String, (i32, String)> {
 
 async fn call_mcp_tool(
     state: &Arc<AppState>,
+    upstream: Option<&(String, RemoteAuthHeaders)>,
+    tool_name: &str,
+    args: Value,
+) -> Result<Value, (i32, String)> {
+    // 1. Write-through tools: forward to Primary NAS FIRST when Edge Mirror is active
+    //    so Primary NAS SQLite stays authoritative with zero silent split-brain.
+    if is_write_through_tool(tool_name) {
+        if let Some((base_url, auth)) = upstream {
+            validate_write_tool_args(tool_name, &args)?;
+            let forward_params = json!({
+                "name": tool_name,
+                "arguments": args.clone(),
+            });
+            match forward_mcp_jsonrpc_to_upstream(base_url, auth, "tools/call", forward_params)
+                .await
+            {
+                Ok(remote_val) => return Ok(remote_val),
+                Err(upstream_err) => {
+                    if tool_name == "record_lesson" {
+                        let local_res = call_mcp_tool_local(state, upstream, tool_name, args).await?;
+                        return Ok(annotate_local_offline_fallback(local_res, &upstream_err));
+                    }
+                    return Ok(tool_err_text(format!(
+                        "{MCP_WRITE_THROUGH_ABORT_PREFIX}: {upstream_err}"
+                    )));
+                }
+            }
+        }
+        return call_mcp_tool_local(state, upstream, tool_name, args).await;
+    }
+
+    // 2. Read / local tools: execute locally FIRST (~1 ms SQLite/CAS).
+    let local_res = call_mcp_tool_local(state, upstream, tool_name, args.clone()).await?;
+
+    // 3. Cache-miss / empty-catalog transparent fallback to Primary NAS.
+    if let Some((base_url, auth)) = upstream {
+        let should_fallback = (is_single_item_miss_tool(tool_name)
+            && is_tool_result_error(&local_res))
+            || is_empty_catalog_tool_result(tool_name, &local_res);
+        if should_fallback {
+            let forward_params = json!({
+                "name": tool_name,
+                "arguments": args,
+            });
+            if let Ok(remote_val) =
+                forward_mcp_jsonrpc_to_upstream(base_url, auth, "tools/call", forward_params).await
+            {
+                return Ok(remote_val);
+            }
+        }
+    }
+
+    Ok(local_res)
+}
+
+async fn call_mcp_tool_local(
+    state: &Arc<AppState>,
+    upstream: Option<&(String, RemoteAuthHeaders)>,
     tool_name: &str,
     args: Value,
 ) -> Result<Value, (i32, String)> {
@@ -1295,7 +1840,10 @@ async fn call_mcp_tool(
             })
         }
         "mirror_status" => match crate::v2_mirror::get_mirror_status_json(state).await {
-            Ok(v) => Ok(tool_ok_json(&v)),
+            Ok(mut v) => {
+                attach_mirror_edge_accel_info(state, upstream, &mut v);
+                Ok(tool_ok_json(&v))
+            }
             Err(e) => Ok(tool_err_text(e.message)),
         },
         "mirror_trigger_sync" => {
@@ -1734,5 +2282,418 @@ mod tests {
         assert_eq!(iter_sc["needsIteration"], false);
         assert_eq!(iter_sc["fileCount"], 2);
         assert!(iter_sc["changedFilesSummary"].as_str().unwrap().contains("SKILL.md"));
+    }
+
+    #[tokio::test]
+    async fn mcp_edge_mirror_read_local_miss_fallback_write_through_and_anti_loop() {
+        use axum::extract::State as AxumState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct MockUpstreamState {
+            hits: Arc<AtomicUsize>,
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+
+        async fn mock_mcp_handler(
+            AxumState(ms): AxumState<MockUpstreamState>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            // Every forwarded edge request MUST carry X-Vault-Mcp-Hop: 1
+            assert_eq!(
+                headers.get(MCP_HOP_HEADER).and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "upstream request missing anti-loop X-Vault-Mcp-Hop: 1 header"
+            );
+            ms.hits.fetch_add(1, Ordering::SeqCst);
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            ms.calls.lock().unwrap().push((method.to_string(), params.clone()));
+
+            let result = match method {
+                "tools/call" => {
+                    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    match name {
+                        "skills_get" => tool_ok_json(&json!({
+                            "skill": {
+                                "slug": args["slug"],
+                                "name": "Upstream Skill",
+                                "currentRevisionNo": 7
+                            },
+                            "servedBy": "upstream_nas"
+                        })),
+                        "list_tool_bundles" => tool_ok_json(&json!({
+                            "bundles": [{ "slug": "upstream-bundle", "name": "Upstream Bundle" }],
+                            "total": 1,
+                            "servedBy": "upstream_nas"
+                        })),
+                        "rate_skill" => tool_ok_json(&json!({
+                            "ok": true,
+                            "servedBy": "upstream_nas",
+                            "score": args["score"]
+                        })),
+                        "iterate_skill" => tool_ok_json(&json!({
+                            "ok": true,
+                            "servedBy": "upstream_nas",
+                            "revisionNo": 8
+                        })),
+                        _ => tool_err_text(format!("unexpected mock tool: {name}")),
+                    }
+                }
+                "resources/read" => json!({
+                    "contents": [{
+                        "uri": params["uri"],
+                        "mimeType": "text/markdown",
+                        "text": "from upstream resource"
+                    }]
+                }),
+                other => {
+                    return jsonrpc_response(
+                        jsonrpc_error(id, -32601, format!("unexpected method: {other}")),
+                        None,
+                    );
+                }
+            };
+            jsonrpc_response(jsonrpc_ok(id, result), None)
+        }
+
+        // Verify loopback self-guard parsing
+        assert!(is_self_loopback_origin("http://127.0.0.1:17420", 17420));
+        assert!(is_self_loopback_origin("http://localhost:17420/mcp", 17420));
+        assert!(is_self_loopback_origin("http://[::1]:17420", 17420));
+        assert!(is_self_loopback_origin("http://user:pass@127.0.0.1:17420", 17420));
+        assert!(!is_self_loopback_origin("http://127.0.0.1:19999", 17420));
+        assert!(!is_self_loopback_origin("https://vault.example.com", 17420));
+
+        // Start mock upstream NAS Axum server on 127.0.0.1:0
+        let mock_state = MockUpstreamState::default();
+        let mock_router = Router::new()
+            .route("/mcp", post(mock_mcp_handler))
+            .with_state(mock_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_url = format!("http://{mock_addr}");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, mock_router)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        // Build local desktop Edge Mirror AppState
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_root), Some(&workspace), None, "desktop")
+                .unwrap(),
+        );
+        {
+            let eng = state.lock_engine().unwrap();
+            let mut cfg = eng.get_edge_mirror_config().unwrap();
+            cfg.mode = vault_core::EdgeMirrorMode::EdgeMirror;
+            cfg.enabled = true;
+            cfg.remote_url = mock_url.clone();
+            eng.db().save_edge_mirror_config(&cfg).unwrap();
+        }
+        // Seed one local skill for cache-hit check
+        crate::v2_skills::push_single_skill_sync(
+            &state,
+            crate::v2_skills::HttpSkillPushItem {
+                slug: "local-hit-skill".into(),
+                scope: Some("global".into()),
+                name: Some("Local Hit Skill".into()),
+                description: Some("Cached locally".into()),
+                changelog: Some("seed".into()),
+                expected_revision_no: None,
+                expected_content_hash: None,
+                force: Some(false),
+                source_node: Some("edge-pc".into()),
+                files: vec![crate::v2_skills::HttpSkillFileInput {
+                    rel_path: "SKILL.md".into(),
+                    blake3_hash: None,
+                    raw_size: None,
+                    content_text: Some("---\nname: Local Hit Skill\ndescription: cached\n---\nLocal body".into()),
+                    content_base64: None,
+                    mime_type: Some("text/markdown; charset=utf-8".into()),
+                    is_text: Some(true),
+                    is_executable: false,
+                }],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        async fn post_mcp(app: &Router, body: Value, hop: Option<&str>) -> Value {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(h) = hop {
+                builder = builder.header(MCP_HOP_HEADER, h);
+            }
+            let resp = app
+                .clone()
+                .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+
+        // 1) Local cache HIT -> upstream_hits == 0
+        let hit_json = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "skills_get", "arguments": { "slug": "local-hit-skill" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(hit_json["result"]["isError"], false);
+        assert_eq!(hit_json["result"]["structuredContent"]["skill"]["slug"], "local-hit-skill");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 0);
+
+        // Local skills_list HIT -> upstream_hits still 0
+        let list_hit = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "skills_list", "arguments": {} }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(list_hit["result"]["structuredContent"]["total"], 1);
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 0);
+
+        // mirror_status reports mcpEdgeAcceleration enabled
+        let status_json = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "mirror_status", "arguments": {} }
+            }),
+            None,
+        )
+        .await;
+        let accel = &status_json["result"]["structuredContent"]["mcpEdgeAcceleration"];
+        assert_eq!(accel["enabled"], true);
+        assert_eq!(accel["remoteMcpUrl"], format!("{mock_url}/mcp"));
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 0);
+
+        // 2) Local cache MISS (skills_get) -> falls back to upstream (hits == 1)
+        let miss_json = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "skills_get", "arguments": { "slug": "upstream-only-skill" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(miss_json["result"]["isError"], false);
+        assert_eq!(miss_json["result"]["structuredContent"]["servedBy"], "upstream_nas");
+        assert_eq!(miss_json["result"]["structuredContent"]["skill"]["slug"], "upstream-only-skill");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 1);
+
+        // Empty catalog fallback (list_tool_bundles) -> hits == 2
+        let bundles_json = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "list_tool_bundles", "arguments": {} }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(bundles_json["result"]["structuredContent"]["servedBy"], "upstream_nas");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 2);
+
+        // resources/read cache miss fallback -> hits == 3
+        let res_miss = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "resources/read",
+                "params": { "uri": "skill://upstream-only-skill/SKILL.md" }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(res_miss["result"]["contents"][0]["text"], "from upstream resource");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 3);
+
+        // 3) Write-through (rate_skill + iterate_skill) -> hits == 5
+        let rate_wt = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "rate_skill",
+                    "arguments": { "slug": "local-hit-skill", "score": 5 }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(rate_wt["result"]["structuredContent"]["servedBy"], "upstream_nas");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 4);
+
+        let iter_wt = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "iterate_skill",
+                    "arguments": { "slug": "local-hit-skill", "changelog": "edge update" }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(iter_wt["result"]["structuredContent"]["servedBy"], "upstream_nas");
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), 5);
+
+        // 4) Anti-loop guard: incoming X-Vault-Mcp-Hop: 1 strictly blocks forwarding!
+        let hits_before_hop = mock_state.hits.load(Ordering::SeqCst);
+        let hop_miss = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "skills_get", "arguments": { "slug": "upstream-only-skill" } }
+            }),
+            Some("1"),
+        )
+        .await;
+        assert_eq!(hop_miss["result"]["isError"], true);
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), hits_before_hop);
+
+        let hop_write = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "rate_skill",
+                    "arguments": { "slug": "local-hit-skill", "score": 4 }
+                }
+            }),
+            Some("1"),
+        )
+        .await;
+        // Executed locally (not upstream) because hop header blocked forwarding
+        assert!(hop_write["result"]["structuredContent"].get("servedBy").is_none());
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), hits_before_hop);
+
+        // Duplicate X-Vault-Mcp-Hop headers where the first value is empty still trip the guard
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.append(MCP_HOP_HEADER, HeaderValue::from_static(""));
+        dup_headers.append(MCP_HOP_HEADER, HeaderValue::from_static("1"));
+        assert!(has_mcp_hop_header(&dup_headers));
+        assert!(resolve_mcp_edge_upstream(&state, &dup_headers).is_none());
+
+        // Node-local operational tool errors (mirror_trigger_sync) MUST NOT forward to Primary NAS
+        let local_sync_err = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "mirror_trigger_sync",
+                    "arguments": { "direction": "invalid_dir" }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(local_sync_err["result"]["isError"], true);
+        assert_eq!(mock_state.hits.load(Ordering::SeqCst), hits_before_hop);
+
+        // Shut down mock server cleanly
+        let _ = tx.send(());
+        server_task.await.unwrap();
+
+        // 5) Offline behavior: rate_skill fails closed, record_lesson falls back locally
+        let offline_rate = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "rate_skill",
+                    "arguments": { "slug": "local-hit-skill", "score": 3 }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(offline_rate["result"]["isError"], true);
+        assert!(offline_rate["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MCP_WRITE_THROUGH_ABORT_PREFIX));
+
+        let offline_lesson = post_mcp(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "record_lesson",
+                    "arguments": {
+                        "title": "Offline test",
+                        "problem": "NAS down",
+                        "solution": "Store locally"
+                    }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(offline_lesson["result"]["isError"], false);
+        assert_eq!(
+            offline_lesson["result"]["structuredContent"]["servedBy"],
+            "local_offline_fallback"
+        );
     }
 }

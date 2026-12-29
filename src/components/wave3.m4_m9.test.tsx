@@ -678,10 +678,6 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
         dataSource="local"
         remoteNasConfigured={true}
         onChangeDataSource={onChangeDataSource}
-        searchQuery=""
-        onSearchChange={vi.fn()}
-        quickFilter="all"
-        onQuickFilterChange={vi.fn()}
         stats={DEMO_LIBRARY.stats}
         scanning={false}
         onScanWorkspace={vi.fn()}
@@ -705,10 +701,6 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
         dataSource="local"
         remoteNasConfigured={false}
         onChangeDataSource={onChangeDataSource}
-        searchQuery=""
-        onSearchChange={vi.fn()}
-        quickFilter="all"
-        onQuickFilterChange={vi.fn()}
         stats={DEMO_LIBRARY.stats}
         scanning={false}
         onScanWorkspace={vi.fn()}
@@ -849,17 +841,13 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
     expect(matchesLibraryScope('reference', 'references')).toBe(true);
     expect(matchesLibraryScope('reference', 'all')).toBe(true);
 
-    // 2. TopHeader renders 参考图 tab cleanly
+    // 2. TopHeader renders 参考图 tab cleanly and no longer embeds library search/filter chips
     const onChangeView = vi.fn();
     render(
       <TopHeader
         activeView="library"
         onChangeView={onChangeView}
         referenceCount={3}
-        searchQuery=""
-        onSearchChange={vi.fn()}
-        quickFilter="all"
-        onQuickFilterChange={vi.fn()}
         stats={DEMO_LIBRARY.stats}
         scanning={false}
         onScanWorkspace={vi.fn()}
@@ -868,6 +856,8 @@ describe('Wave 3 (M4-M9) & Custom Library Groups Workflows', () => {
         canCreateSnapshot={true}
       />,
     );
+    expect(screen.queryByPlaceholderText('搜索模型、角色、标签…')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('library-filter-chips')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /参考图/ }));
     expect(onChangeView).toHaveBeenCalledWith('references');
 

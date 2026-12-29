@@ -7,6 +7,9 @@ use uuid::Uuid;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
+/// Hard ceiling when verifying pre-compressed Zstd payloads without a known `expected_raw_size`.
+/// High enough for multi-GB `.blend` blobs while bounding crafted zstd-bomb streams.
+const MAX_UNBOUNDED_ZSTD_VERIFY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 const ALREADY_COMPRESSED_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "zip", "7z", "rar", "gz", "zst", "bz2", "xz", "mp4", "mkv",
@@ -608,6 +611,26 @@ impl CasStore {
         precompressed_zstd: bool,
         expected_raw_size: Option<u64>,
     ) -> VaultResult<StoredBlobInfo> {
+        self.put_blob_file_verified_capped(
+            expected_hash,
+            source_path,
+            precompressed_zstd,
+            expected_raw_size,
+            None,
+        )
+    }
+
+    /// Same as `put_blob_file_verified`, plus an optional streaming decompression upper bound
+    /// (`max_raw_bytes`) enforced mid-loop alongside `expected_raw_size` and
+    /// `MAX_UNBOUNDED_ZSTD_VERIFY_BYTES`.
+    pub fn put_blob_file_verified_capped(
+        &self,
+        expected_hash: &str,
+        source_path: &Path,
+        precompressed_zstd: bool,
+        expected_raw_size: Option<u64>,
+        max_raw_bytes: Option<u64>,
+    ) -> VaultResult<StoredBlobInfo> {
         let expected_lower = expected_hash.trim().to_ascii_lowercase();
         validate_hash(&expected_lower)?;
 
@@ -616,6 +639,7 @@ impl CasStore {
                 source_path,
                 &expected_lower,
                 expected_raw_size,
+                max_raw_bytes,
                 false,
             )?;
 
@@ -1086,6 +1110,7 @@ fn verify_zstd_stream_blake3(
         io::Cursor::new(zstd_bytes),
         expected_lower,
         expected_raw_size,
+        None,
         as_chunk,
     )
 }
@@ -1094,6 +1119,7 @@ fn verify_zstd_file_blake3(
     path: &Path,
     expected_lower: &str,
     expected_raw_size: Option<u64>,
+    max_raw_bytes: Option<u64>,
     as_chunk: bool,
 ) -> VaultResult<u64> {
     let mut file = File::open(path)?;
@@ -1111,13 +1137,14 @@ fn verify_zstd_file_blake3(
         });
     }
     let chained = io::Cursor::new(magic).chain(BufReader::with_capacity(IO_BUF_SIZE, file));
-    verify_zstd_reader_blake3(chained, expected_lower, expected_raw_size, as_chunk)
+    verify_zstd_reader_blake3(chained, expected_lower, expected_raw_size, max_raw_bytes, as_chunk)
 }
 
 fn verify_zstd_reader_blake3<R: Read>(
     reader: R,
     expected_lower: &str,
     expected_raw_size: Option<u64>,
+    max_raw_bytes: Option<u64>,
     as_chunk: bool,
 ) -> VaultResult<u64> {
     let mut decoder = zstd::stream::read::Decoder::new(reader).map_err(|e| {
@@ -1132,6 +1159,10 @@ fn verify_zstd_reader_blake3<R: Read>(
         }
     })?;
 
+    let effective_max_raw = [expected_raw_size, max_raw_bytes]
+        .into_iter()
+        .flatten()
+        .fold(MAX_UNBOUNDED_ZSTD_VERIFY_BYTES, u64::min);
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; IO_BUF_SIZE];
     let mut raw_size: u64 = 0;
@@ -1151,8 +1182,23 @@ fn verify_zstd_reader_blake3<R: Read>(
         if n == 0 {
             break;
         }
+        raw_size = raw_size.saturating_add(n as u64);
+        if raw_size > effective_max_raw {
+            return Err(if as_chunk {
+                VaultError::CorruptChunk {
+                    hash: expected_lower.to_string(),
+                    reason: format!(
+                        "Zstd decompressed size exceeded limit ({effective_max_raw} bytes) before EOF"
+                    ),
+                }
+            } else {
+                VaultError::IntegrityMismatch {
+                    hash: expected_lower.to_string(),
+                    actual: format!("decompressed-size-exceeded>{effective_max_raw}"),
+                }
+            });
+        }
         hasher.update(&buf[..n]);
-        raw_size += n as u64;
     }
 
     if let Some(exp_len) = expected_raw_size {
@@ -1209,4 +1255,149 @@ fn hash_file_with_head(path: &Path) -> VaultResult<(String, u64, usize, [u8; 16]
         total += n as u64;
     }
     Ok((hasher.finalize().to_hex().to_string(), total, head_len, head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn verify_zstd_aborts_mid_loop_when_exceeding_expected_raw_size() {
+        let tmp = TempDir::new().unwrap();
+        let cas = CasStore::new(tmp.path().join("vault")).unwrap();
+
+        // 16 MiB repetitive payload compresses tiny as a zstd stream
+        let big_zeros = vec![0u8; 16 * 1024 * 1024];
+        let zst_bytes = zstd::stream::encode_all(io::Cursor::new(&big_zeros), 1).unwrap();
+        let big_hash = CasStore::hash_bytes(&big_zeros);
+        let fake_small_hash = CasStore::hash_bytes(&big_zeros[..1024]);
+
+        // Mid-loop abort on `expected_raw_size = Some(1024)` via `put_blob_precompressed_zstd_verified`
+        let err = cas
+            .put_blob_precompressed_zstd_verified(&fake_small_hash, &zst_bytes, Some(1024))
+            .unwrap_err();
+        match err {
+            VaultError::IntegrityMismatch { hash, actual } => {
+                assert_eq!(hash, fake_small_hash);
+                assert_eq!(actual, "decompressed-size-exceeded>1024");
+            }
+            other => panic!("expected IntegrityMismatch, got {other:?}"),
+        }
+        assert!(cas.locate_existing_blob(&fake_small_hash).unwrap().is_none());
+
+        // Mid-loop abort via `put_blob_file_verified`
+        let tmp_zst = tmp.path().join("bomb.zst");
+        fs::write(&tmp_zst, &zst_bytes).unwrap();
+        let err_file = cas
+            .put_blob_file_verified(&fake_small_hash, &tmp_zst, true, Some(1024))
+            .unwrap_err();
+        assert!(matches!(
+            err_file,
+            VaultError::IntegrityMismatch { ref actual, .. } if actual == "decompressed-size-exceeded>1024"
+        ));
+
+        // Prove the reader stops well before EOF on a multi-frame stream larger than zstd's buffer
+        let mut multi_frame = Vec::new();
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..8 {
+            let mut frame_raw = vec![0u8; 64 * 1024];
+            for b in &mut frame_raw {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                *b = (rng_state & 0xFF) as u8;
+            }
+            let frame_zst = zstd::stream::encode_all(io::Cursor::new(&frame_raw), 1).unwrap();
+            multi_frame.extend_from_slice(&frame_zst);
+        }
+        let small_limit = 64u64;
+        let mut counting = CountingReader {
+            inner: io::Cursor::new(&multi_frame),
+            bytes_read: 0,
+        };
+        let err_stream = verify_zstd_reader_blake3(
+            &mut counting,
+            &fake_small_hash,
+            Some(small_limit),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_stream,
+            VaultError::IntegrityMismatch { ref actual, .. } if actual == "decompressed-size-exceeded>64"
+        ));
+        assert!(
+            counting.bytes_read > 0 && counting.bytes_read < multi_frame.len(),
+            "expected early stop before draining {} bytes, read {}",
+            multi_frame.len(),
+            counting.bytes_read
+        );
+
+        // `max_raw_bytes` also bounds calls when `expected_raw_size` is None
+        let err_cap = cas
+            .put_blob_file_verified_capped(&big_hash, &tmp_zst, true, None, Some(2048))
+            .unwrap_err();
+        assert!(matches!(
+            err_cap,
+            VaultError::IntegrityMismatch { ref actual, .. } if actual == "decompressed-size-exceeded>2048"
+        ));
+
+        // Exact `expected_raw_size = Some(0)` rejects a 1-byte zstd stream and accepts empty zstd
+        let empty_hash = CasStore::hash_bytes(b"");
+        let one_byte_zst = zstd::stream::encode_all(io::Cursor::new(b"x"), 1).unwrap();
+        let err_zero = cas
+            .put_blob_precompressed_zstd_verified(&empty_hash, &one_byte_zst, Some(0))
+            .unwrap_err();
+        assert!(matches!(
+            err_zero,
+            VaultError::IntegrityMismatch { ref actual, .. } if actual == "decompressed-size-exceeded>0"
+        ));
+        let empty_zst = zstd::stream::encode_all(io::Cursor::new(b""), 1).unwrap();
+        let ok_empty = cas
+            .put_blob_precompressed_zstd_verified(&empty_hash, &empty_zst, Some(0))
+            .unwrap();
+        assert_eq!(ok_empty.raw_size, 0);
+
+        // Chunk mode reports CorruptChunk on mid-loop overflow
+        let err_chunk = verify_zstd_reader_blake3(
+            io::Cursor::new(&zst_bytes),
+            &fake_small_hash,
+            Some(1024),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_chunk,
+            VaultError::CorruptChunk { ref reason, .. } if reason.contains("exceeded limit (1024 bytes)")
+        ));
+
+        // Valid payload with matching `expected_raw_size` succeeds cleanly
+        let ok_bytes = b"valid zstd payload ".repeat(64);
+        let ok_hash = CasStore::hash_bytes(&ok_bytes);
+        let ok_zst = zstd::stream::encode_all(io::Cursor::new(&ok_bytes), 1).unwrap();
+        let info = cas
+            .put_blob_precompressed_zstd_verified(&ok_hash, &ok_zst, Some(ok_bytes.len() as u64))
+            .unwrap();
+        assert_eq!(info.blake3_hash, ok_hash);
+        assert_eq!(info.raw_size, ok_bytes.len() as u64);
+        assert_eq!(info.compression, CompressionKind::Zstd);
+        assert!(cas.locate_existing_blob(&big_hash).unwrap().is_none());
+        assert_eq!(MAX_UNBOUNDED_ZSTD_VERIFY_BYTES, 4 * 1024 * 1024 * 1024);
+    }
 }

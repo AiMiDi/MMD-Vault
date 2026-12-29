@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ModelGrid } from './ModelGrid';
@@ -141,5 +141,101 @@ describe('ModelGrid thumbnails toggle & pin-to-local-cache controls', () => {
     await user.click(screen.getByTestId('card-pin-cache-var-1'));
     expect(onTogglePinModelCache).toHaveBeenCalledWith(SAMPLE_VARIANT);
     expect(onSelectVariant).not.toHaveBeenCalled();
+  });
+
+  it('renders search box and filter chips inside toolbar with Ctrl+K, Escape, clear, and nowrap chips', async () => {
+    const user = userEvent.setup();
+    const onSearchChange = vi.fn();
+    const onQuickFilterChange = vi.fn();
+
+    const { rerender } = render(
+      <ModelGrid
+        breadcrumb={['全部模型']}
+        variants={[SAMPLE_VARIANT]}
+        selectedVariantId={null}
+        onSelectVariant={() => undefined}
+        sortKey="gallery"
+        onSortChange={() => undefined}
+        cardSize="medium"
+        onCardSizeChange={() => undefined}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        onScanWorkspace={() => undefined}
+        hasActiveSearchOrFilter={false}
+        onResetFilters={() => undefined}
+        searchQuery=""
+        onSearchChange={onSearchChange}
+        quickFilter="all"
+        onQuickFilterChange={onQuickFilterChange}
+      />,
+    );
+
+    const searchInput = screen.getByTestId('library-search-input');
+    expect(searchInput).toHaveAttribute('aria-label', '搜索模型');
+    expect(screen.getByText('Ctrl+K')).toBeInTheDocument();
+
+    // Ctrl+K focuses search input
+    await user.keyboard('{Control>}k{/Control}');
+    expect(searchInput).toHaveFocus();
+
+    // Typing triggers onSearchChange
+    await user.type(searchInput, '大');
+    expect(onSearchChange).toHaveBeenCalledWith('大');
+
+    // Escape blurs when empty
+    await user.keyboard('{Escape}');
+    expect(searchInput).not.toHaveFocus();
+
+    // All 6 filter chips exist with whitespace-nowrap shrink-0 and fire onQuickFilterChange
+    const chipsGroup = screen.getByTestId('library-filter-chips');
+    const expectedLabels = ['全部', '含 PMX', '含 Blend', '待补图', '仅正式版', '含 SavePoints'];
+    for (const label of expectedLabels) {
+      const btn = within(chipsGroup).getByRole('button', { name: label });
+      expect(btn.className).toContain('whitespace-nowrap');
+      expect(btn.className).toContain('shrink-0');
+    }
+    expect(within(chipsGroup).getByRole('button', { name: '全部' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await user.click(within(chipsGroup).getByRole('button', { name: '待补图' }));
+    expect(onQuickFilterChange).toHaveBeenCalledWith('missingCover');
+
+    // Rerender with active searchQuery to test clear button and Escape clearing
+    rerender(
+      <ModelGrid
+        breadcrumb={['全部模型']}
+        variants={[SAMPLE_VARIANT]}
+        selectedVariantId={null}
+        onSelectVariant={() => undefined}
+        sortKey="gallery"
+        onSortChange={() => undefined}
+        cardSize="medium"
+        onCardSizeChange={() => undefined}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        onScanWorkspace={() => undefined}
+        hasActiveSearchOrFilter={true}
+        onResetFilters={() => undefined}
+        searchQuery="大凤"
+        onSearchChange={onSearchChange}
+        quickFilter="missingCover"
+        onQuickFilterChange={onQuickFilterChange}
+      />,
+    );
+
+    expect(within(chipsGroup).getByRole('button', { name: '待补图' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await user.click(screen.getByTestId('library-search-clear-btn'));
+    expect(onSearchChange).toHaveBeenLastCalledWith('');
+
+    onSearchChange.mockClear();
+    await user.keyboard('{Control>}k{/Control}');
+    await user.keyboard('{Escape}');
+    expect(onSearchChange).toHaveBeenCalledWith('');
   });
 });

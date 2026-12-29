@@ -10,7 +10,7 @@ use crate::v2_downloads::build_content_disposition;
 use crate::v2_mirror::{detect_local_software_paths_with_state, resolve_remote_tool_endpoint};
 use crate::v2_streaming::body_from_blocking_reader;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,22 +29,21 @@ use vault_core::{
     ToolBundleDetail, ToolBundleFileEntry, ToolBundleFileRefInput, ToolBundleSummary,
     UpsertToolBundleRevisionInput, VaultError, TOOL_BUNDLE_KINDS,
 };
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{ZipArchive, ZipWriter};
 
 const TOOL_MANIFEST_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const TOOL_BUNDLE_UPLOAD_BODY_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
 const MAX_UPLOAD_BUNDLE_ENTRIES: usize = 4_096;
 const MAX_UPLOAD_BUNDLE_ENTRY_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 const MAX_UPLOAD_BUNDLE_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
-const TOOL_DOWNLOAD_BUNDLE_MAX_HASHES: usize = 512;
+const TOOL_DOWNLOAD_BUNDLE_MAX_HASHES: usize = 1024;
 const TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const TOOL_DOWNLOAD_BUNDLE_MAX_WIRE_BYTES: u64 =
     TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES + 16 * 1024 * 1024;
 const TOOL_UPLOAD_BATCH_MAX_RAW_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB
 const TOOL_UPLOAD_BATCH_MAX_FILES: usize = 1_000;
 const TOOL_UPLOAD_SINGLE_STREAM_THRESHOLD: u64 = 64 * 1024 * 1024; // 64 MiB
-const TOOL_DOWNLOAD_BATCH_MAX_HASHES: usize = 256;
+const TOOL_DOWNLOAD_BATCH_MAX_HASHES: usize = 1024;
 const TOOL_DOWNLOAD_BATCH_MAX_RAW_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const TOOL_UPLOAD_FALLBACK_CONCURRENCY: usize = 4;
 const TOOL_STREAM_IO_BUF_SIZE: usize = 64 * 1024; // 64 KiB
@@ -257,6 +256,8 @@ pub struct ToolUploadBundleResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ToolDownloadBundleRequest {
     pub hashes: Vec<String>,
+    #[serde(default)]
+    pub accept_zstd_entries: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,12 +431,6 @@ fn check_cancelled(cancel_flag: &AtomicBool, msg: &str) -> Result<(), ApiError> 
     } else {
         Ok(())
     }
-}
-
-fn is_strict_blake3_lower_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_valid_blake3_hex(s: &str) -> bool {
@@ -2096,14 +2091,14 @@ fn build_packed_upload_zip(
     state: &Arc<AppState>,
     batch_hashes: &[String],
     cancel_flag: &AtomicBool,
-) -> Result<(Vec<u8>, u64), PushNasError> {
+) -> Result<(Vec<u8>, u64, bool), PushNasError> {
     let io_read = state
         .acquire_storage_read()
         .map_err(|e| PushNasError::Failed(e.message))?;
-    let staging_dir = state
+    let cas = state
         .cas_snapshot()
-        .map_err(|e| PushNasError::Failed(e.message))?
-        .staging_dir();
+        .map_err(|e| PushNasError::Failed(e.message))?;
+    let staging_dir = cas.staging_dir();
     fs::create_dir_all(&staging_dir)
         .map_err(|e| PushNasError::Failed(format!("创建打包临时目录失败: {e}")))?;
 
@@ -2113,7 +2108,7 @@ fn build_packed_upload_zip(
     let out_file = File::create(&tmp_path)
         .map_err(|e| PushNasError::Failed(format!("创建打包临时 ZIP 失败: {e}")))?;
     let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut has_zstd_entry = false;
 
     for (idx, hash) in batch_hashes.iter().enumerate() {
         if idx % 16 == 0 && cancel_flag.load(Ordering::SeqCst) {
@@ -2122,11 +2117,10 @@ fn build_packed_upload_zip(
         let handle = state
             .open_blob_handle(hash)
             .map_err(|e| PushNasError::Failed(format!("打开本地 CAS 块 {hash} 失败: {}", e.message)))?;
-        zip.start_file(hash, opts)
-            .map_err(|e| PushNasError::Failed(format!("写入压缩包条目失败 ({hash}): {e}")))?;
-        handle
-            .stream_to_writer(&mut zip)
-            .map_err(|e| PushNasError::Failed(format!("压缩文件块失败 ({hash}): {e}")))?;
+        let emitted_zstd =
+            crate::http_server::write_blob_handle_to_zip(&mut zip, &cas, hash, &handle, true)
+                .map_err(|e| PushNasError::Failed(format!("写入压缩包条目失败 ({hash}): {}", e.message)))?;
+        has_zstd_entry |= emitted_zstd;
     }
 
     let mut writer = zip
@@ -2170,7 +2164,7 @@ fn build_packed_upload_zip(
         }
         zip_bytes.extend_from_slice(&buf[..n]);
     }
-    Ok((zip_bytes, zip_len))
+    Ok((zip_bytes, zip_len, has_zstd_entry))
 }
 
 async fn push_bundle_to_remote_nas(
@@ -2335,7 +2329,7 @@ async fn push_bundle_to_remote_nas(
         let st_zip = Arc::clone(state);
         let bh_zip = batch_hashes.clone();
         let cf_zip = Arc::clone(cancel_flag);
-        let (zip_bytes, zip_len) = tokio::task::spawn_blocking(move || {
+        let (zip_bytes, zip_len, has_zstd_entry) = tokio::task::spawn_blocking(move || {
             build_packed_upload_zip(&st_zip, &bh_zip, &cf_zip)
         })
         .await
@@ -2403,6 +2397,16 @@ async fn push_bundle_to_remote_nas(
             return Err(PushNasError::Failed(cf_err));
         }
         if !status.is_success() {
+            // Graceful fallback when an older NAS rejects `.zst` bundle entry names with HTTP 400.
+            let is_legacy_zst_reject = has_zstd_entry
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && preview.contains(".zst")
+                && (preview.contains("Invalid blob hash entry name")
+                    || preview.contains("Invalid blake3 hash entry name"));
+            if is_legacy_zst_reject {
+                fallback_hashes.extend(batch_hashes);
+                continue;
+            }
             return Err(PushNasError::Failed(format!(
                 "NAS POST /api/v2/tools/blobs/upload-bundle 失败 (HTTP {}): {}",
                 status.as_u16(),
@@ -2556,14 +2560,23 @@ fn extract_verified_tool_bundle_zip(
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().trim().to_ascii_lowercase();
+        let Some((name, is_zstd)) =
+            crate::http_server::parse_bundle_entry_hash(entry.name(), false)
+        else {
+            continue;
+        };
         let Some(expected_raw_size) = remaining_expected.remove(&name) else {
             continue;
         };
 
-        let read_limit = remaining_budget
-            .min(MAX_UPLOAD_BUNDLE_ENTRY_BYTES)
-            .saturating_add(1);
+        let max_entry_wire = if is_zstd {
+            expected_raw_size
+                .saturating_add(1024)
+                .min(MAX_UPLOAD_BUNDLE_ENTRY_BYTES)
+        } else {
+            expected_raw_size.min(MAX_UPLOAD_BUNDLE_ENTRY_BYTES)
+        };
+        let read_limit = remaining_budget.min(max_entry_wire).saturating_add(1);
         let part_path = staging_dir.join(format!(".tmp-tool-dl-part-{}.part", Uuid::new_v4()));
         let _part_guard = TempFileGuard(part_path.clone());
 
@@ -2593,7 +2606,7 @@ fn extract_verified_tool_bundle_zip(
                 }
                 entry_written = entry_written.saturating_add(n as u64);
                 total_extracted = total_extracted.saturating_add(n as u64);
-                if entry_written > expected_raw_size
+                if entry_written > max_entry_wire
                     || entry_written > MAX_UPLOAD_BUNDLE_ENTRY_BYTES
                     || total_extracted > TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES
                 {
@@ -2609,7 +2622,7 @@ fn extract_verified_tool_bundle_zip(
                 .map_err(|e| ApiError::internal(format!("刷新解压临时文件失败: {e}")))?;
         }
 
-        if exceeded || entry_written != expected_raw_size {
+        if exceeded || (!is_zstd && entry_written != expected_raw_size) {
             if total_extracted >= TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES {
                 break;
             }
@@ -2618,11 +2631,11 @@ fn extract_verified_tool_bundle_zip(
 
         // Fail-closed BLAKE3 & raw size verification into CAS + SQLite index.
         if state
-            .put_verified_blob_file_with_codec(&name, &part_path, false, Some(expected_raw_size))
+            .put_verified_blob_file_with_codec(&name, &part_path, is_zstd, Some(expected_raw_size))
             .is_ok()
         {
             extracted_hashes.push(name);
-            total_verified_bytes = total_verified_bytes.saturating_add(entry_written);
+            total_verified_bytes = total_verified_bytes.saturating_add(expected_raw_size);
         }
 
         if total_extracted >= TOOL_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES {
@@ -2650,11 +2663,13 @@ async fn download_tool_bundle_batch(
 
     let req_body = ToolDownloadBundleRequest {
         hashes: batch.iter().map(|(h, _)| h.clone()).collect(),
+        accept_zstd_entries: true,
     };
     let mut resp = await_cancellable(
         apply_remote_auth(
             client
                 .post(format!("{base_url}/api/v2/tools/blobs/download-bundle"))
+                .header(crate::http_server::ACCEPT_ZSTD_BUNDLE_HEADER, "1")
                 .json(&req_body),
             auth,
         )
@@ -3675,7 +3690,7 @@ pub async fn apply_tool_bundle_align(
         let client = build_tool_http_client()?;
         let total_missing = missing_blobs.len();
 
-        // Partition into packed download-bundle batches (<=256 hashes, <=64 MiB raw) and large singles.
+        // Partition into packed download-bundle batches (<=1024 hashes, <=64 MiB raw) and large singles.
         let mut pack_batches: Vec<Vec<(String, u64)>> = Vec::new();
         let mut cur_batch: Vec<(String, u64)> = Vec::new();
         let mut cur_bytes: u64 = 0;
@@ -4240,6 +4255,7 @@ fn unpack_and_store_upload_bundle_zip(
 
     let mut seen_names: HashSet<String> = HashSet::with_capacity(archive.len());
     let mut total_extracted: u64 = 0;
+    let mut total_decompressed: u64 = 0;
     let mut stored_blobs: usize = 0;
     let mut skipped_blobs: usize = 0;
     let mut total_bytes: u64 = 0;
@@ -4253,12 +4269,14 @@ fn unpack_and_store_upload_bundle_zip(
                 "Upload bundle must not contain directory entries",
             ));
         }
-        let name = entry.name().to_string();
-        if !is_strict_blake3_lower_hex(&name) {
+        let raw_name = entry.name().to_string();
+        let Some((name, is_zstd)) =
+            crate::http_server::parse_bundle_entry_hash(&raw_name, true)
+        else {
             return Err(ApiError::bad_request(format!(
-                "Invalid blob hash entry name in upload bundle: '{name}'"
+                "Invalid blob hash entry name in upload bundle: '{raw_name}'"
             )));
-        }
+        };
         if !seen_names.insert(name.clone()) {
             return Err(ApiError::bad_request(format!(
                 "Duplicate blob hash entry in upload bundle: '{name}'"
@@ -4331,12 +4349,59 @@ fn unpack_and_store_upload_bundle_zip(
                 .map_err(|e| ApiError::internal(format!("Flush temp blob file failed: {e}")))?;
         }
 
-        let put_res = state.put_verified_blob_file_with_codec(&name, &part_path, false, None)?;
+        let zstd_max_raw = if is_zstd {
+            let remaining_decompressed =
+                MAX_UPLOAD_BUNDLE_TOTAL_EXTRACTED_BYTES.saturating_sub(total_decompressed);
+            if remaining_decompressed == 0 {
+                return Err(ApiError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "Upload bundle total decompressed size exceeds 256 MiB limit"
+                        .to_string(),
+                    error_code: Some("PAYLOAD_TOO_LARGE"),
+                    extra: None,
+                });
+            }
+            Some(remaining_decompressed.min(MAX_UPLOAD_BUNDLE_ENTRY_BYTES))
+        } else {
+            None
+        };
+
+        let put_res = state
+            .put_verified_blob_file_with_codec_capped(
+                &name,
+                &part_path,
+                is_zstd,
+                None,
+                zstd_max_raw,
+            )
+            .map_err(|err| {
+                if err.message.contains("decompressed-size-exceeded>") {
+                    ApiError {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: format!(
+                            "Zstd entry '{name}' decompressed size exceeds bundle limit"
+                        ),
+                        error_code: Some("PAYLOAD_TOO_LARGE"),
+                        extra: None,
+                    }
+                } else {
+                    err
+                }
+            })?;
+        total_decompressed = total_decompressed.saturating_add(put_res.raw_size);
+        if total_decompressed > MAX_UPLOAD_BUNDLE_TOTAL_EXTRACTED_BYTES {
+            return Err(ApiError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: "Upload bundle total decompressed size exceeds 256 MiB limit".to_string(),
+                error_code: Some("PAYLOAD_TOO_LARGE"),
+                extra: None,
+            });
+        }
         if put_res.existed {
             skipped_blobs += 1;
         } else {
             stored_blobs += 1;
-            total_bytes = total_bytes.saturating_add(entry_written);
+            total_bytes = total_bytes.saturating_add(put_res.raw_size);
         }
     }
 
@@ -4439,6 +4504,7 @@ async fn handle_upload_bundle(
 
 async fn handle_download_bundle(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<ToolDownloadBundleRequest>,
 ) -> Result<Response, ApiError> {
     if body.hashes.is_empty() {
@@ -4450,6 +4516,8 @@ async fn handle_download_bundle(
             body.hashes.len()
         )));
     }
+    let allow_zstd_entry =
+        crate::http_server::request_accepts_zstd_bundle(&headers, body.accept_zstd_entries);
 
     let mut seen = HashSet::with_capacity(body.hashes.len());
     let mut requested = Vec::with_capacity(body.hashes.len());
@@ -4479,7 +4547,8 @@ async fn handle_download_bundle(
         };
 
         let io_read = st_build.acquire_storage_read()?;
-        let staging_dir = st_build.cas_snapshot()?.staging_dir();
+        let cas = st_build.cas_snapshot()?;
+        let staging_dir = cas.staging_dir();
         fs::create_dir_all(&staging_dir)
             .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
         let tmp_path = staging_dir.join(format!(".tmp-tool-dl-srv-{}.zip", Uuid::new_v4()));
@@ -4488,7 +4557,6 @@ async fn handle_download_bundle(
         let out_file = File::create(&tmp_path)
             .map_err(|e| ApiError::internal(format!("Create tool bundle temp zip failed: {e}")))?;
         let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
         let mut total_uncompressed: u64 = 0;
         let mut included_count: usize = 0;
@@ -4514,9 +4582,13 @@ async fn handle_download_bundle(
                 omitted_count += 1;
                 continue;
             }
-            zip.start_file(&hash, opts)
-                .map_err(|e| ApiError::internal(format!("Tool bundle ZIP start_file failed: {e}")))?;
-            handle.stream_to_writer(&mut zip)?;
+            crate::http_server::write_blob_handle_to_zip(
+                &mut zip,
+                &cas,
+                &hash,
+                &handle,
+                allow_zstd_entry,
+            )?;
             total_uncompressed = total_uncompressed.saturating_add(handle.raw_size);
             included_count += 1;
         }
@@ -4570,6 +4642,8 @@ async fn handle_download_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zip::write::SimpleFileOptions;
+    use zip::CompressionMethod;
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use tempfile::TempDir;
@@ -4776,11 +4850,11 @@ mod tests {
                 .unwrap();
         }
 
-        // Request empty / invalid / >512 rejected with 400
+        // Request empty / invalid / >1024 rejected with 400
         for bad_json in [
             serde_json::json!({ "hashes": [] }),
             serde_json::json!({ "hashes": ["bad"] }),
-            serde_json::json!({ "hashes": (0..513).map(|i| format!("{i:064x}")).collect::<Vec<_>>() }),
+            serde_json::json!({ "hashes": (0..1025).map(|i| format!("{i:064x}")).collect::<Vec<_>>() }),
         ] {
             let r = app
                 .clone()
@@ -4797,8 +4871,9 @@ mod tests {
             assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         }
 
-        // Mixed request serves tool_hash, refuses/omits non_tool_hash
+        // Mixed request serves tool_hash, refuses/omits non_tool_hash (legacy plain mode)
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -4824,9 +4899,207 @@ mod tests {
         assert_eq!(archive.len(), 1);
         let mut entry = archive.by_index(0).unwrap();
         assert_eq!(entry.name(), tool_hash);
+        assert_eq!(entry.compression(), CompressionMethod::Deflated);
         let mut got = Vec::new();
         entry.read_to_end(&mut got).unwrap();
         assert_eq!(got, tool_bytes);
+
+        // Opt-in zero-recompress download-bundle returns `{hash}.zst` Stored and still gates non-tool blob
+        let resp_z = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/download-bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(crate::http_server::ACCEPT_ZSTD_BUNDLE_HEADER, "1")
+                    .body(Body::from(
+                        serde_json::json!({ "hashes": [tool_hash, non_tool_hash] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_z.status(), StatusCode::OK);
+        assert_eq!(resp_z.headers().get("x-vault-bundle-count").unwrap(), "1");
+        assert_eq!(resp_z.headers().get("x-vault-bundle-omitted").unwrap(), "1");
+        let zip_z_bytes = to_bytes(resp_z.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let mut arch_z = ZipArchive::new(std::io::Cursor::new(&zip_z_bytes)).unwrap();
+        assert_eq!(arch_z.len(), 1);
+        let mut raw_zst = Vec::new();
+        {
+            let mut ez = arch_z.by_index(0).unwrap();
+            assert_eq!(ez.name(), format!("{tool_hash}.zst"));
+            assert_eq!(ez.compression(), CompressionMethod::Stored);
+            ez.read_to_end(&mut raw_zst).unwrap();
+        }
+        let (disk_zst, disk_comp) = state.read_raw_blob_on_disk(&tool_hash).unwrap().unwrap();
+        assert_eq!(disk_comp, CompressionKind::Zstd);
+        assert_eq!(raw_zst, disk_zst);
+
+        // Client extractor verifies `{hash}.zst` Stored directly into a clean desktop CAS
+        let tmp_dst = TempDir::new().unwrap();
+        let dst_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp_dst.path().join("vault")),
+                Some(&tmp_dst.path().join("ws")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        let dl_zip_path = tmp_dst.path().join("dl_zst.zip");
+        fs::write(&dl_zip_path, &zip_z_bytes).unwrap();
+        let mut exp_sizes = HashMap::new();
+        exp_sizes.insert(tool_hash.clone(), tool_bytes.len() as u64);
+        let (ex_hashes, ex_bytes) = extract_verified_tool_bundle_zip(
+            &dst_state,
+            &dl_zip_path,
+            &exp_sizes,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(ex_hashes, vec![tool_hash.clone()]);
+        assert_eq!(ex_bytes, tool_bytes.len() as u64);
+        assert_eq!(dst_state.read_blob_bytes(&tool_hash).unwrap(), tool_bytes);
+
+        // Upload-bundle accepts `{hash}.zst` Stored, rejects uppercase `.ZST`/hash, duplicate mix, and bad BLAKE3
+        let reup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(zip_z_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reup.status(), StatusCode::OK);
+
+        let upper_zst = make_zip_bytes(&[(&format!("{}.zst", tool_hash.to_ascii_uppercase()), &raw_zst)]);
+        let resp_uz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(upper_zst))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_uz.status(), StatusCode::BAD_REQUEST);
+
+        let mut dup_mix = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut dup_mix));
+            let st_opt = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file(&tool_hash, st_opt).unwrap();
+            zw.write_all(&tool_bytes).unwrap();
+            zw.start_file(format!("{tool_hash}.zst"), st_opt).unwrap();
+            zw.write_all(&raw_zst).unwrap();
+            zw.finish().unwrap();
+        }
+        let resp_dm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(dup_mix))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_dm.status(), StatusCode::BAD_REQUEST);
+
+        let fake_zst_hash = "d".repeat(64);
+        let mut bad_zst = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut bad_zst));
+            let st_opt = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file(format!("{fake_zst_hash}.zst"), st_opt).unwrap();
+            zw.write_all(&raw_zst).unwrap();
+            zw.finish().unwrap();
+        }
+        let resp_bz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(bad_zst))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bz.status(), StatusCode::BAD_REQUEST);
+        assert!(state.cas_snapshot().unwrap().locate_existing_blob(&fake_zst_hash).unwrap().is_none());
+
+        // Reject internal whitespace before `.zst`
+        let ws_zst = make_zip_bytes(&[(&format!("{tool_hash} .zst"), &raw_zst)]);
+        let resp_ws = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(ws_zst))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ws.status(), StatusCode::BAD_REQUEST);
+
+        // Reject tiny `.zst` bomb expanding past MAX_UPLOAD_BUNDLE_ENTRY_BYTES (128 MiB) with 413
+        let tmp_bomb_src = TempDir::new().unwrap();
+        let st_bomb_src = AppState::initialize_with_options(
+            Some(&tmp_bomb_src.path().join("vault")),
+            Some(&tmp_bomb_src.path().join("ws")),
+            None,
+            "docker",
+        )
+        .unwrap();
+        let bomb_raw = vec![0u8; 129 * 1024 * 1024];
+        let bomb_hash = CasStore::hash_bytes(&bomb_raw);
+        st_bomb_src.put_verified_blob(&bomb_hash, &bomb_raw).unwrap();
+        let (bomb_zst, bomb_comp) = st_bomb_src
+            .read_raw_blob_on_disk(&bomb_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bomb_comp, CompressionKind::Zstd);
+        let mut zst_bomb_zip = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut zst_bomb_zip));
+            let st_opt = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file(format!("{bomb_hash}.zst"), st_opt).unwrap();
+            zw.write_all(&bomb_zst).unwrap();
+            zw.finish().unwrap();
+        }
+        let resp_zb = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/tools/blobs/upload-bundle")
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(Body::from(zst_bomb_zip))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_zb.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(state
+            .cas_snapshot()
+            .unwrap()
+            .locate_existing_blob(&bomb_hash)
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

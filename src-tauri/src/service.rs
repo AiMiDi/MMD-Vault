@@ -2356,14 +2356,34 @@ impl AppState {
         precompressed_zstd: bool,
         expected_raw_size: Option<u64>,
     ) -> Result<PutBlobResponse, ApiError> {
-        let _io_read = self.acquire_storage_read()?;
-        self.pin_cas_hashes([expected_hash]);
-        let cas = self.cas_snapshot()?;
-        let info = cas.put_blob_file_verified(
+        self.put_verified_blob_file_with_codec_capped(
             expected_hash,
             source_path,
             precompressed_zstd,
             expected_raw_size,
+            None,
+        )
+    }
+
+    /// Same as `put_verified_blob_file_with_codec`, plus an optional streaming decompression cap
+    /// (`max_raw_bytes`) enforced mid-loop inside `vault-core` for `.zst` inputs.
+    pub fn put_verified_blob_file_with_codec_capped(
+        &self,
+        expected_hash: &str,
+        source_path: &Path,
+        precompressed_zstd: bool,
+        expected_raw_size: Option<u64>,
+        max_raw_bytes: Option<u64>,
+    ) -> Result<PutBlobResponse, ApiError> {
+        let _io_read = self.acquire_storage_read()?;
+        self.pin_cas_hashes([expected_hash]);
+        let cas = self.cas_snapshot()?;
+        let info = cas.put_blob_file_verified_capped(
+            expected_hash,
+            source_path,
+            precompressed_zstd,
+            expected_raw_size,
+            max_raw_bytes,
         )?;
         let db_existed = {
             let engine = self.lock_engine()?;

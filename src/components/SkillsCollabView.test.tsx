@@ -407,6 +407,21 @@ describe('SkillsCollabView', () => {
     expect(await screen.findByText(/已连接真实 MCP 服务：返回 1 个工具/)).toBeInTheDocument();
   });
 
+  it('shows local edge-cache MCP acceleration card in desktop/local mode and hides it on Docker server', () => {
+    const { rerender } = render(<SkillsCollabView initialTab="mcp" isDockerServer={false} />);
+
+    const card = screen.getByTestId('mcp-local-accel-card');
+    expect(card).toHaveTextContent('本机边缘缓存加速端点');
+    expect(card).toHaveTextContent('model-vault-local-edge');
+    expect(screen.getByTestId('mcp-local-endpoint-url')).toHaveTextContent('http://127.0.0.1:');
+    expect(screen.getByTestId('mcp-local-endpoint-url')).toHaveTextContent('/mcp');
+    expect(screen.getByTestId('copy-mcp-local-edge')).toBeInTheDocument();
+
+    rerender(<SkillsCollabView initialTab="mcp" isDockerServer={true} />);
+    expect(screen.queryByTestId('mcp-local-accel-card')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mcp-endpoint-url')).toHaveTextContent('/mcp');
+  });
+
   it('saves mirror config, triggers sync, and displays placeholder queue', async () => {
     const user = userEvent.setup();
     render(<SkillsCollabView initialTab="mirror" />);

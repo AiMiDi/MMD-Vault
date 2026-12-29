@@ -41,7 +41,7 @@ const MAX_LOG_ENTRIES: usize = 120;
 const MAX_KNOWN_MIRROR_NODES: usize = 64;
 const KNOWN_NODE_ONLINE_WINDOW_SECS: i64 = 15 * 60;
 const PROXY_CHECKIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const SKILL_PULL_BUNDLE_MAX_HASHES: usize = 200;
+const SKILL_PULL_BUNDLE_MAX_HASHES: usize = 1024;
 const SKILL_PULL_BUNDLE_MAX_RAW_BYTES: u64 = 24 * 1024 * 1024;
 const SKILL_PULL_BUNDLE_MAX_ZIP_BYTES: u64 = 40 * 1024 * 1024;
 const SKILL_PULL_BUNDLE_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
@@ -3862,7 +3862,7 @@ async fn sync_pull_skills_nonfatal(
             ),
         );
 
-        // Build bounded batches (<= 200 hashes and <= 24 MiB raw payload) for fast ZIP bundle endpoint.
+        // Build bounded batches (<= 1024 hashes and <= 24 MiB raw payload) for fast ZIP bundle endpoint.
         let mut batches: Vec<Vec<String>> = Vec::new();
         let mut cur_batch: Vec<String> = Vec::new();
         let mut cur_raw_bytes: u64 = 0;
@@ -3894,10 +3894,15 @@ async fn sync_pull_skills_nonfatal(
         // Fast Path: POST /api/v2/skills/sync/bundle
         for batch in batches {
             let expected_set: HashSet<String> = batch.iter().cloned().collect();
+            let expected_sizes: HashMap<String, u64> = batch
+                .iter()
+                .filter_map(|h| remaining_missing.get(h).map(|(_, _, sz)| (h.clone(), *sz)))
+                .collect();
             let mut req = apply_mirror_auth(
                 client
                     .post(format!("{remote_url}/api/v2/skills/sync/bundle"))
-                    .json(&serde_json::json!({ "hashes": batch })),
+                    .header(crate::http_server::ACCEPT_ZSTD_BUNDLE_HEADER, "1")
+                    .json(&serde_json::json!({ "hashes": batch, "acceptZstdEntries": true })),
                 auth,
             );
             if let Some(node) = local_node {
@@ -3991,7 +3996,12 @@ async fn sync_pull_skills_nonfatal(
             let st_extract = Arc::clone(state);
             let extract_path = tmp_path.clone();
             let extract_res = run_blocking(move || {
-                extract_verified_skill_bundle_zip(&st_extract, &extract_path, expected_set)
+                extract_verified_skill_bundle_zip(
+                    &st_extract,
+                    &extract_path,
+                    expected_set,
+                    &expected_sizes,
+                )
             })
             .await;
             drop(tmp_guard);
@@ -4210,6 +4220,7 @@ fn extract_verified_skill_bundle_zip(
     state: &AppState,
     zip_path: &FsPath,
     mut expected_set: HashSet<String>,
+    expected_sizes: &HashMap<String, u64>,
 ) -> Result<(Vec<String>, Vec<String>), ApiError> {
     let file =
         File::open(zip_path).map_err(|e| ApiError::internal(format!("打开技能包失败: {e}")))?;
@@ -4218,6 +4229,7 @@ fn extract_verified_skill_bundle_zip(
     let mut verified: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut total_extracted: u64 = 0;
+    let mut staging_dir: Option<PathBuf> = None;
 
     for idx in 0..archive.len() {
         if expected_set.is_empty() {
@@ -4238,13 +4250,102 @@ fn extract_verified_skill_bundle_zip(
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().trim().to_ascii_lowercase();
-        // Remove immediately so duplicate entries reusing the same hash cannot amplify extraction.
+        let Some((name, is_zstd)) =
+            crate::http_server::parse_bundle_entry_hash(entry.name(), false)
+        else {
+            continue;
+        };
+        // Remove immediately so duplicate entries (including `{hash}` + `{hash}.zst`) cannot amplify extraction.
         if !expected_set.remove(&name) {
             continue;
         }
         let entry_cap = remaining.min(SKILL_PULL_BUNDLE_MAX_ENTRY_BYTES);
         let read_limit = entry_cap.saturating_add(1);
+
+        if is_zstd {
+            let stg = match staging_dir.as_ref() {
+                Some(d) => d.clone(),
+                None => {
+                    let d = state.cas_snapshot()?.staging_dir();
+                    fs::create_dir_all(&d)
+                        .map_err(|e| ApiError::internal(format!("创建解压临时目录失败: {e}")))?;
+                    staging_dir = Some(d.clone());
+                    d
+                }
+            };
+            let part_path = stg.join(format!(".tmp-skill-dl-{}.zst", Uuid::new_v4()));
+            let part_guard = MirrorTempFileGuard(part_path.clone());
+            let mut limited = entry.take(read_limit);
+            let mut buf = [0u8; 64 * 1024];
+            let mut entry_bytes: u64 = 0;
+            let mut read_err: Option<String> = None;
+            {
+                let part_file = File::create(&part_path)
+                    .map_err(|e| ApiError::internal(format!("创建技能临时文件失败: {e}")))?;
+                let mut writer = BufWriter::with_capacity(64 * 1024, part_file);
+                loop {
+                    match limited.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            entry_bytes = entry_bytes.saturating_add(n as u64);
+                            total_extracted = total_extracted.saturating_add(n as u64);
+                            if entry_bytes > entry_cap
+                                || total_extracted > SKILL_PULL_BUNDLE_MAX_TOTAL_EXTRACTED_BYTES
+                            {
+                                break;
+                            }
+                            if let Err(e) = writer.write_all(&buf[..n]) {
+                                read_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            read_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                if let Err(e) = writer.flush() {
+                    if read_err.is_none() {
+                        read_err = Some(e.to_string());
+                    }
+                }
+            }
+            if let Some(e) = read_err {
+                warnings.push(format!("解压技能文件块 {name} 失败: {e}"));
+                drop(part_guard);
+                continue;
+            }
+            if entry_bytes > entry_cap {
+                if entry_bytes > SKILL_PULL_BUNDLE_MAX_ENTRY_BYTES {
+                    warnings.push(format!("技能文件块 {name} 解压体积超出上限，已跳过"));
+                } else {
+                    warnings.push("技能 ZIP 解压总量达到保护上限，其余文件改由并发回退拉取".to_string());
+                }
+                drop(part_guard);
+                if total_extracted >= SKILL_PULL_BUNDLE_MAX_TOTAL_EXTRACTED_BYTES {
+                    break;
+                }
+                continue;
+            }
+            let expected_raw_size = expected_sizes.get(&name).copied();
+            match state.put_verified_blob_file_with_codec_capped(
+                &name,
+                &part_path,
+                true,
+                expected_raw_size,
+                Some(entry_cap),
+            ) {
+                Ok(_) => verified.push(name),
+                Err(e) => warnings.push(format!(
+                    "技能文件块 {name} Zstd/BLAKE3 校验失败（可能被篡改或损坏）: {}",
+                    e.message
+                )),
+            }
+            drop(part_guard);
+            continue;
+        }
+
         let mut buf = Vec::new();
         let read_res = entry.take(read_limit).read_to_end(&mut buf);
         total_extracted = total_extracted.saturating_add(buf.len() as u64);
@@ -6333,7 +6434,7 @@ mod tests {
             .into_iter()
             .collect();
         let (verified, warnings) =
-            extract_verified_skill_bundle_zip(&state, &zip_path, expected).unwrap();
+            extract_verified_skill_bundle_zip(&state, &zip_path, expected, &HashMap::new()).unwrap();
 
         assert_eq!(verified, vec![ok_hash.clone()]);
         assert!(
@@ -6344,6 +6445,46 @@ mod tests {
         assert!(cas.locate_existing_blob(&ok_hash).unwrap().is_some());
         assert!(cas.locate_existing_blob(&bomb_hash).unwrap().is_none());
         assert!(cas.locate_existing_blob(&after_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn extract_verified_skill_bundle_zip_handles_zst_stored_and_rejects_bad_zst() {
+        let tmp = TempDir::new().unwrap();
+        let src = make_test_state(&tmp, "src", "server");
+        let dst = make_test_state(&tmp, "dst", "desktop");
+
+        let ok_bytes = b"reusable skill markdown content ".repeat(40);
+        let ok_hash = CasStore::hash_bytes(&ok_bytes);
+        src.put_verified_blob(&ok_hash, &ok_bytes).unwrap();
+        let (raw_zst, comp) = src.read_raw_blob_on_disk(&ok_hash).unwrap().unwrap();
+        assert_eq!(comp, vault_core::CompressionKind::Zstd);
+
+        let bad_hash = "d".repeat(64);
+        let zip_path = tmp.path().join("zst_skill.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(BufWriter::new(file));
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file(format!("{ok_hash}.zst"), stored).unwrap();
+            zw.write_all(&raw_zst).unwrap();
+            // Duplicate plain entry with same hash must be ignored (deduped by stem)
+            zw.start_file(&ok_hash, stored).unwrap();
+            zw.write_all(b"should-be-ignored-duplicate").unwrap();
+            // Corrupted hash mapping must fail closed
+            zw.start_file(format!("{bad_hash}.zst"), stored).unwrap();
+            zw.write_all(&raw_zst).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let expected: HashSet<String> = [ok_hash.clone(), bad_hash.clone()].into_iter().collect();
+        let mut exp_sizes = HashMap::new();
+        exp_sizes.insert(ok_hash.clone(), ok_bytes.len() as u64);
+        let (verified, warnings) =
+            extract_verified_skill_bundle_zip(&dst, &zip_path, expected, &exp_sizes).unwrap();
+        assert_eq!(verified, vec![ok_hash.clone()]);
+        assert_eq!(dst.read_blob_bytes(&ok_hash).unwrap(), ok_bytes);
+        assert!(dst.cas_snapshot().unwrap().locate_existing_blob(&bad_hash).unwrap().is_none());
+        assert!(warnings.iter().any(|w| w.contains("BLAKE3")));
     }
 
     #[test]

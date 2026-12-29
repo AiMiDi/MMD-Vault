@@ -1295,6 +1295,10 @@ pub async fn start_desktop_self_update(
         s,
         req,
         Box::new(move || {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::process::exit(0);
+            });
             app.exit(0);
         }),
     )

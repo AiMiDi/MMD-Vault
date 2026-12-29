@@ -17,6 +17,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +39,204 @@ from . import __version__
 from .blake3_verify import blake3_hex_file
 
 DEFAULT_API_URL = "http://127.0.0.1:17420"
+DEFAULT_LOCAL_CACHE_URL = "http://127.0.0.1:17420"
+LOCAL_CACHE_PROBE_TIMEOUT_S = 0.35
+LOCAL_CACHE_READ_TIMEOUT_S = 2.0
+LOCAL_CACHE_PROBE_TTL_S = 60.0
+_DISABLE_LOCAL_CACHE_VALUES = frozenset({"1", "true", "yes", "on"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SAFE_LOCAL_CACHE_LIST_PATHS = frozenset({
+    "/api/v2/skills",
+    "/api/v2/skills/search",
+    "/api/v2/tools",
+})
+_RESERVED_SKILL_SLUGS = frozenset({"manifest", "updates", "sync", "search"})
+_RESERVED_TOOL_SLUGS = frozenset({"local", "blobs"})
+_RESERVED_BLOB_NAMES = frozenset({"download-bundle", "upload-bundle", "exists"})
+_RE_SKILL_DETAIL = re.compile(r"^/api/v2/skills/([^/]+)$")
+_RE_SKILL_FILE = re.compile(r"^/api/v2/skills/([^/]+)/file$")
+_RE_TOOL_DETAIL = re.compile(r"^/api/v2/tools/([^/]+)$")
+_RE_BLOB_GET = re.compile(r"^/api/blobs/([^/]+)$")
+
+_LOCAL_CACHE_PROBE_LOCK = threading.Lock()
+_LOCAL_CACHE_PROBE_CACHE: Dict[Tuple[str, str, bool], Tuple[float, Optional[str]]] = {}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent loopback edge-cache requests from following HTTP redirects."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+_LOCAL_CACHE_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _local_cache_disabled() -> bool:
+    return os.environ.get("MODEL_VAULT_DISABLE_LOCAL_CACHE", "").strip().lower() in _DISABLE_LOCAL_CACHE_VALUES
+
+
+def _normalize_origin(raw_url: str) -> Optional[str]:
+    text = (raw_url or "").strip()
+    if not text:
+        return None
+    parts = urllib.parse.urlsplit(text)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    default_port = 80 if scheme == "http" else 443
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None and port != default_port:
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+def _is_loopback_url(raw_url: str) -> bool:
+    text = (raw_url or "").strip()
+    if not text:
+        return False
+    host = (urllib.parse.urlsplit(text).hostname or "").lower().strip("[]")
+    return host in _LOOPBACK_HOSTS
+
+
+def _classify_local_cache_path(method: str, path_or_url: str) -> Optional[str]:
+    """Return 'list', 'item', or None if the request is not safe for local edge-cache reads."""
+    if method.upper() != "GET":
+        return None
+    if not path_or_url.startswith("/") or path_or_url.startswith("//"):
+        return None
+    path_part = urllib.parse.urlsplit(path_or_url).path
+    if "\\" in path_part:
+        return None
+    for seg in path_part.split("/"):
+        if not seg:
+            continue
+        decoded = urllib.parse.unquote(seg)
+        if decoded in (".", "..") or "/" in decoded or "\\" in decoded:
+            return None
+    if path_part in _SAFE_LOCAL_CACHE_LIST_PATHS:
+        return "list"
+    if path_part == "/api/v2/skill-lessons/search":
+        return "item"
+    m = _RE_SKILL_DETAIL.match(path_part)
+    if m and urllib.parse.unquote(m.group(1)).lower() not in _RESERVED_SKILL_SLUGS:
+        return "item"
+    m = _RE_SKILL_FILE.match(path_part)
+    if m and urllib.parse.unquote(m.group(1)).lower() not in _RESERVED_SKILL_SLUGS:
+        return "item"
+    m = _RE_TOOL_DETAIL.match(path_part)
+    if m and urllib.parse.unquote(m.group(1)).lower() not in _RESERVED_TOOL_SLUGS:
+        return "item"
+    m = _RE_BLOB_GET.match(path_part)
+    if m and urllib.parse.unquote(m.group(1)).lower() not in _RESERVED_BLOB_NAMES:
+        return "item"
+    return None
+
+
+def _is_empty_cache_list_payload(path_or_url: str, payload: Any) -> bool:
+    if isinstance(payload, list):
+        return len(payload) == 0
+    if not isinstance(payload, dict):
+        return False
+    path_part = urllib.parse.urlsplit(path_or_url).path
+    if path_part in ("/api/v2/skills", "/api/v2/skills/search"):
+        items = payload.get("skills")
+        return isinstance(items, list) and len(items) == 0
+    if path_part == "/api/v2/tools":
+        bundles = payload.get("bundles")
+        if isinstance(bundles, list):
+            return len(bundles) == 0
+        tools = payload.get("tools")
+        return isinstance(tools, list) and len(tools) == 0
+    return False
+
+
+def _probe_local_json_get(base_url: str, path: str, user_agent: str) -> Optional[Dict[str, Any]]:
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        headers={"Accept": "application/json", "User-Agent": user_agent},
+        method="GET",
+    )
+    try:
+        with _LOCAL_CACHE_OPENER.open(req, timeout=LOCAL_CACHE_PROBE_TIMEOUT_S) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _resolve_local_cache_context(
+    primary_base_url: str,
+    user_agent: str,
+) -> Optional[Tuple[Tuple[str, str, bool], str]]:
+    """Probe and cache (60s TTL) whether a safe local desktop edge cache can accelerate GET reads."""
+    if _local_cache_disabled() or _is_loopback_url(primary_base_url):
+        return None
+    primary_origin = _normalize_origin(primary_base_url)
+    if not primary_origin:
+        return None
+    env_local = os.environ.get("MODEL_VAULT_LOCAL_CACHE_URL", "").strip()
+    explicit_local = bool(env_local)
+    candidate_url = (env_local or DEFAULT_LOCAL_CACHE_URL).rstrip("/")
+    candidate_origin = _normalize_origin(candidate_url)
+    if not candidate_origin or candidate_origin == primary_origin:
+        return None
+
+    cache_key = (primary_origin, candidate_url, explicit_local)
+    now = time.monotonic()
+    with _LOCAL_CACHE_PROBE_LOCK:
+        cached = _LOCAL_CACHE_PROBE_CACHE.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return (cache_key, cached[1]) if cached[1] else None
+
+    health = _probe_local_json_get(candidate_url, "/api/health", user_agent)
+    resolved: Optional[str] = None
+    if (
+        isinstance(health, dict)
+        and health.get("ok") is True
+        and str(health.get("mode") or "").strip().lower() != "docker"
+    ):
+        mirror_status = _probe_local_json_get(candidate_url, "/api/v2/mirror/status", user_agent)
+        if isinstance(mirror_status, dict):
+            if explicit_local:
+                resolved = candidate_url
+            else:
+                mirror_remote = str(
+                    mirror_status.get("effectiveRemoteUrl")
+                    or mirror_status.get("remoteUrl")
+                    or ""
+                ).strip()
+                mirror_origin = _normalize_origin(mirror_remote) if mirror_remote else None
+                if mirror_origin == primary_origin:
+                    resolved = candidate_url
+
+    with _LOCAL_CACHE_PROBE_LOCK:
+        _LOCAL_CACHE_PROBE_CACHE[cache_key] = (time.monotonic() + LOCAL_CACHE_PROBE_TTL_S, resolved)
+    return (cache_key, resolved) if resolved else None
+
+
+def _invalidate_local_cache_entry(cache_key: Tuple[str, str, bool]) -> None:
+    with _LOCAL_CACHE_PROBE_LOCK:
+        _LOCAL_CACHE_PROBE_CACHE.pop(cache_key, None)
+
+
+def _clear_local_cache_probe_cache() -> None:
+    with _LOCAL_CACHE_PROBE_LOCK:
+        _LOCAL_CACHE_PROBE_CACHE.clear()
+
+
 SERVER_NAME = "model-vault-mcp"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -94,13 +294,67 @@ class ModelVaultApiClient:
             except ValueError:
                 self.timeout = 300.0
 
+    def _try_local_cache_get(
+        self,
+        path: str,
+        *,
+        accept: str,
+        cache_kind: str,
+    ) -> Optional[Tuple[bytes, str]]:
+        """Attempt a token-free read-only GET against a verified local edge cache."""
+        user_agent = f"{SERVER_NAME}/{__version__}"
+        ctx = _resolve_local_cache_context(self.base_url, user_agent)
+        if ctx is None:
+            return None
+        cache_key, local_base = ctx
+        req = urllib.request.Request(
+            f"{local_base}{path}",
+            headers={"Accept": accept, "User-Agent": user_agent},
+            method="GET",
+        )
+        try:
+            with _LOCAL_CACHE_OPENER.open(req, timeout=LOCAL_CACHE_READ_TIMEOUT_S) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    return None
+                raw = resp.read()
+                ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+        except urllib.error.HTTPError:
+            return None
+        except (urllib.error.URLError, OSError, TimeoutError):
+            _invalidate_local_cache_entry(cache_key)
+            return None
+        if cache_kind == "list":
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace")) if raw else []
+            except json.JSONDecodeError:
+                return None
+            if _is_empty_cache_list_payload(path, parsed):
+                return None
+        return raw, ctype
+
     def request_raw(
         self,
         method: str,
         path: str,
         data: Optional[bytes] = None,
         content_type: Optional[str] = None,
+        *,
+        allow_local_cache: bool = True,
     ) -> Any:
+        if allow_local_cache and data is None:
+            cache_kind = _classify_local_cache_path(method, path)
+            if cache_kind is not None:
+                hit = self._try_local_cache_get(path, accept="application/json", cache_kind=cache_kind)
+                if hit is not None:
+                    raw_hit, _ = hit
+                    if not raw_hit:
+                        return {"ok": True}
+                    text_hit = raw_hit.decode("utf-8", errors="replace")
+                    try:
+                        return json.loads(text_hit)
+                    except json.JSONDecodeError:
+                        return {"raw": text_hit}
+
         url = f"{self.base_url}{path}"
         headers = {
             "Accept": "application/json",
@@ -160,16 +414,37 @@ class ModelVaultApiClient:
         method: str,
         path: str,
         payload: Optional[Dict[str, Any]] = None,
+        *,
+        allow_local_cache: bool = True,
     ) -> Any:
         data: Optional[bytes] = None
         content_type: Optional[str] = None
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"
-        return self.request_raw(method, path, data=data, content_type=content_type)
+        return self.request_raw(
+            method,
+            path,
+            data=data,
+            content_type=content_type,
+            allow_local_cache=allow_local_cache,
+        )
 
-    def request_bytes(self, method: str, path_or_url: str) -> Tuple[bytes, str]:
+    def request_bytes(
+        self,
+        method: str,
+        path_or_url: str,
+        *,
+        allow_local_cache: bool = True,
+    ) -> Tuple[bytes, str]:
         """Fetch raw binary bytes + Content-Type from the Model Manager API."""
+        if allow_local_cache and not path_or_url.startswith(("http://", "https://")):
+            cache_kind = _classify_local_cache_path(method, path_or_url)
+            if cache_kind is not None:
+                hit = self._try_local_cache_get(path_or_url, accept="*/*", cache_kind=cache_kind)
+                if hit is not None:
+                    return hit
+
         url = (
             path_or_url
             if path_or_url.startswith(("http://", "https://"))

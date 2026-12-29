@@ -7,6 +7,7 @@ import {
   getActiveDataSource,
   getLocalDesktopApiBaseUrl,
   getRemoteSourceConfig,
+  hasPersistedDataSourceChoice,
   HeadMovedError,
   initDesktopLocalApiBaseUrl,
   isTauriRuntime,
@@ -452,7 +453,38 @@ export function App() {
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
   const [searchQuery, setSearchQuery] = useState('');
   const [quickFilter, setQuickFilter] = useState<QuickFilterKey>('all');
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingSearchFocusRef = useRef(false);
   const [sortKey, setSortKey] = useState<SortKey>('gallery');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setInspectorExpanded(false);
+        if (activeViewRef.current === 'library') {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        } else {
+          pendingSearchFocusRef.current = true;
+          setActiveView('library');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (activeView !== 'library' || !pendingSearchFocusRef.current) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (activeViewRef.current !== 'library') return;
+      pendingSearchFocusRef.current = false;
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeView]);
   const [coverChoices, setCoverChoices] = useState(loadCoverChoices);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorExpanded, setInspectorExpanded] = useState(false);
@@ -693,7 +725,16 @@ export function App() {
               prev.cfAccessClientSecret,
             );
           }
-          if (getActiveDataSource() === 'nas' && !effectiveUrl) {
+          if (
+            !hasPersistedDataSourceChoice() &&
+            effectiveUrl &&
+            (localCfg?.extra?.preferredDataSource === 'nas' ||
+              (localCfg?.extra?.preferredDataSource !== 'local' &&
+                mirrorCfg?.mode === 'edge_mirror'))
+          ) {
+            setActiveDataSource('nas');
+            setDataSource('nas');
+          } else if (getActiveDataSource() === 'nas' && !effectiveUrl) {
             setActiveDataSource('local');
             setDataSource('local');
           }
@@ -3453,6 +3494,9 @@ export function App() {
       if (url) {
         setActiveDataSource('nas');
         setDataSource('nas');
+        void vaultApi
+          .updateLocalSettingsDirect({ extra: { preferredDataSource: 'nas' } })
+          .catch(() => undefined);
       }
       setOfflineDemo(false);
       setSettingsLoadError(null);
@@ -3502,6 +3546,9 @@ export function App() {
       );
       setActiveDataSource(nextMode);
       setDataSource(nextMode);
+      void vaultApi
+        .updateLocalSettingsDirect({ extra: { preferredDataSource: nextMode } })
+        .catch(() => undefined);
       setSettingsLoaded(false);
       setSettingsLoadError(null);
       if (nextMode === 'local') {
@@ -5060,10 +5107,6 @@ export function App() {
         dataSource={dataSource}
         remoteNasConfigured={Boolean(localRemoteConfig.url.trim())}
         onChangeDataSource={(mode) => void handleChangeDataSource(mode)}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        quickFilter={quickFilter}
-        onQuickFilterChange={setQuickFilter}
         stats={library.stats}
         scanning={scanning}
         onScanWorkspace={handleScanWorkspace}
@@ -5349,6 +5392,11 @@ export function App() {
               }
               showThumbnails={showThumbnails}
               onToggleShowThumbnails={handleToggleShowThumbnails}
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              quickFilter={quickFilter}
+              onQuickFilterChange={setQuickFilter}
+              searchInputRef={searchInputRef}
             />
 
             {inspectorOpen && selectedVariant && <VersionInspector

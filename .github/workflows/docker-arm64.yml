@@ -63,6 +63,8 @@ jobs:
         with:
           images: |
             ghcr.io/${{ github.repository_owner }}/mmd-vault
+          flavor: |
+            latest=auto
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}

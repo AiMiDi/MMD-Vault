@@ -51,6 +51,7 @@ import {
   ApiHttpError,
   getActiveAuthToken,
   getActiveDataSource,
+  getLocalDesktopApiBaseUrl,
   isTauriRuntime,
   vaultApi,
 } from '../api/vaultApi';
@@ -90,6 +91,7 @@ export interface SkillsCollabViewProps {
   onOpenClientDownload?: () => void;
   onLocalConfigSaved?: () => Promise<void> | void;
   liveTransfers?: LiveTransferStatus | null;
+  isDockerServer?: boolean;
 }
 
 const DEFAULT_CLI_TARGETS: Array<{ key: SkillCliTarget; label: string; dir: string }> = [
@@ -354,6 +356,7 @@ export function SkillsCollabView({
   onOpenClientDownload,
   onLocalConfigSaved,
   liveTransfers = null,
+  isDockerServer: isDockerServerProp,
 }: SkillsCollabViewProps) {
   const [subTab, setSubTab] = useState<CollabSubTab>(initialTab);
 
@@ -1026,6 +1029,22 @@ export function SkillsCollabView({
   };
 
   // ---------- MCP Live Probe ----------
+  const localMcpEndpoint = `${getLocalDesktopApiBaseUrl()}/mcp`;
+  const localEdgeMcpJson = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            'model-vault-local-edge': {
+              url: localMcpEndpoint,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    [localMcpEndpoint],
+  );
   const mcpEndpoint = `${getCollabBaseOrigin()}/mcp`;
   const mcpApiAlias = `${getCollabBaseOrigin()}/api/mcp`;
   const tokenDisplay = mcpTokenPreview.trim() || '<YOUR_VAULT_TOKEN>';
@@ -1351,7 +1370,9 @@ export function SkillsCollabView({
   }, [subTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (subTab !== 'tools' || mirrorStatusChecked) return;
+    const needsStatus =
+      subTab === 'tools' || (subTab === 'mcp' && isDockerServerProp === undefined);
+    if (!needsStatus || mirrorStatusChecked) return;
     let alive = true;
     void collabApi
       .getMirrorStatus()
@@ -1365,7 +1386,7 @@ export function SkillsCollabView({
     return () => {
       alive = false;
     };
-  }, [subTab, mirrorStatusChecked]);
+  }, [subTab, mirrorStatusChecked, isDockerServerProp]);
 
   const handleAddPinTarget = () => {
     const assetId = newPinAssetId.trim();
@@ -1650,7 +1671,7 @@ export function SkillsCollabView({
     mirrorStatus && mirrorStatus.maxCacheBytes > 0
       ? Math.min(100, Math.round((mirrorStatus.cacheBytes / mirrorStatus.maxCacheBytes) * 100))
       : 0;
-  const isDockerServer = mirrorStatus?.runtimeMode === 'docker';
+  const isDockerServer = isDockerServerProp ?? mirrorStatus?.runtimeMode === 'docker';
   const dockerOrigin = getCollabBaseOrigin();
   const dockerPlatformLabel = healthInfo
     ? [
@@ -3184,16 +3205,70 @@ export function SkillsCollabView({
         {subTab === 'mcp' && (
           <div className="flex-1 min-h-0 overflow-y-auto p-5">
             <div className="max-w-5xl mx-auto space-y-4">
+              {/* Local Desktop Edge-Cache Accelerated MCP Card */}
+              {!isDockerServer && (
+                <div
+                  data-testid="mcp-local-accel-card"
+                  className="rounded-xl bg-[#0F1B18] border border-emerald-500/35 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-[14px] font-semibold text-emerald-200 flex items-center gap-2">
+                        <Gauge className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>本机边缘缓存加速端点（推荐本机 AI 使用）</span>
+                      </h2>
+                      <p className="text-[11.5px] text-emerald-100/75 mt-0.5 leading-relaxed">
+                        读操作优先命中本机 SQLite/CAS 缓存（~1 ms 零公网延迟），本机未命中自动回源主
+                        NAS；经验记录/技能评分/技能迭代等写操作在边缘镜像模式下自动写穿主
+                        NAS，避免多机冲突。
+                      </p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10.5px] font-medium text-emerald-200 whitespace-nowrap shrink-0">
+                      免 Token · 仅限本机回环
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#0A1210] border border-emerald-500/25 flex items-center justify-between gap-2">
+                    <code
+                      data-testid="mcp-local-endpoint-url"
+                      className="text-[12px] font-mono-num text-emerald-300 truncate"
+                    >
+                      {localMcpEndpoint}
+                    </code>
+                    <CopyButton
+                      text={localMcpEndpoint}
+                      onCopied={() => notify('success', '已复制本机边缘加速 MCP 地址')}
+                    />
+                  </div>
+
+                  <div className="rounded-lg bg-[#0A1210] border border-emerald-500/20 overflow-hidden">
+                    <div className="px-3 py-1.5 border-b border-emerald-500/20 flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-emerald-100/90">
+                        本机 AI 配置片段（JSON，无需 Bearer Token）
+                      </span>
+                      <CopyButton
+                        text={localEdgeMcpJson}
+                        testId="copy-mcp-local-edge"
+                        onCopied={() => notify('success', '已复制本机边缘加速 MCP 配置')}
+                      />
+                    </div>
+                    <pre className="p-3 text-[11px] font-mono-num text-emerald-200/90 overflow-x-auto leading-relaxed">
+                      {localEdgeMcpJson}
+                    </pre>
+                  </div>
+                </div>
+              )}
+
               {/* Live Endpoint & Auth Card */}
               <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-[14px] font-semibold text-white flex items-center gap-2">
                       <Link2 className="w-4 h-4 text-[#5E9BFF]" />
-                      <span>Streamable HTTP URL MCP 接入</span>
+                      <span>远端 NAS 直连端点（Streamable HTTP URL MCP）</span>
                     </h2>
                     <p className="text-[11.5px] text-[#808BA2] mt-0.5">
-                      零本地进程即可让各 AI 客户端直接通过 HTTPS / 局域网 URL 访问技能库与模型库。
+                      适用于无桌面客户端 / Headless 环境，让各 AI 客户端直接通过 HTTPS / 局域网 URL 访问主 NAS 技能库与模型库。
                     </p>
                   </div>
                   <button

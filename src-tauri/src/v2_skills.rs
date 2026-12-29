@@ -4,7 +4,7 @@ use crate::v2_preview3d::is_valid_blake3_hex;
 use crate::v2_streaming::body_from_blocking_reader;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -23,11 +23,10 @@ use vault_core::{
     SkillRevisionFileRecord, SkillSummary, SkillUpdatesSummary, UpsertSkillRevisionInput,
     VaultError, SKILL_FILE_BYTE_LIMIT,
 };
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use zip::ZipWriter;
 
 const SKILL_JSON_BODY_LIMIT: usize = 64 * 1024 * 1024;
-const SKILL_SYNC_BUNDLE_MAX_HASHES: usize = 256;
+const SKILL_SYNC_BUNDLE_MAX_HASHES: usize = 1024;
 const SKILL_SYNC_BUNDLE_MAX_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SKILL_ITERATE_FILE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -183,6 +182,8 @@ pub struct PushSkillsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SkillSyncBundleRequest {
     pub hashes: Vec<String>,
+    #[serde(default)]
+    pub accept_zstd_entries: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1511,6 +1512,7 @@ impl Read for GuardedFileReader {
 
 async fn handle_skill_sync_bundle(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<SkillSyncBundleRequest>,
 ) -> Result<Response, ApiError> {
     if body.hashes.is_empty() {
@@ -1523,6 +1525,8 @@ async fn handle_skill_sync_bundle(
             SKILL_SYNC_BUNDLE_MAX_HASHES
         )));
     }
+    let allow_zstd_entry =
+        crate::http_server::request_accepts_zstd_bundle(&headers, body.accept_zstd_entries);
 
     let mut seen = HashSet::with_capacity(body.hashes.len());
     let mut requested = Vec::with_capacity(body.hashes.len());
@@ -1542,7 +1546,8 @@ async fn handle_skill_sync_bundle(
     let (file, tmp_guard, zip_len, included_count, omitted_count) =
         run_blocking_skill(move || {
             let io_read = st_build.acquire_storage_read()?;
-            let staging_dir = st_build.cas_snapshot()?.staging_dir();
+            let cas = st_build.cas_snapshot()?;
+            let staging_dir = cas.staging_dir();
             let allowed_hashes: HashSet<String> = {
                 let engine = st_build.lock_engine()?;
                 engine
@@ -1563,7 +1568,6 @@ async fn handle_skill_sync_bundle(
             let out_file = File::create(&tmp_path)
                 .map_err(|e| ApiError::internal(format!("Create skill bundle temp zip failed: {e}")))?;
             let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
-            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
             let mut total_uncompressed: u64 = 0;
             let mut included_count: usize = 0;
@@ -1589,10 +1593,13 @@ async fn handle_skill_sync_bundle(
                     omitted_count += 1;
                     continue;
                 }
-                zip.start_file(&hash, opts).map_err(|e| {
-                    ApiError::internal(format!("Skill bundle ZIP start_file failed: {e}"))
-                })?;
-                handle.stream_to_writer(&mut zip)?;
+                crate::http_server::write_blob_handle_to_zip(
+                    &mut zip,
+                    &cas,
+                    &hash,
+                    &handle,
+                    allow_zstd_entry,
+                )?;
                 total_uncompressed = total_uncompressed.saturating_add(handle.raw_size);
                 included_count += 1;
             }
@@ -1866,6 +1873,7 @@ async fn handle_iterate_skill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zip::CompressionMethod;
     use axum::body::to_bytes;
     use axum::http::Request;
     use std::collections::HashMap;
@@ -1983,8 +1991,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
 
-        // Reject oversized hash list (>256)
-        let too_many: Vec<String> = (0..257).map(|i| format!("{i:064x}")).collect();
+        // Reject oversized hash list (>1024)
+        let too_many: Vec<String> = (0..1025).map(|i| format!("{i:064x}")).collect();
         let resp_over = app
             .clone()
             .oneshot(
@@ -1999,11 +2007,12 @@ mod tests {
             .unwrap();
         assert_eq!(resp_over.status(), StatusCode::BAD_REQUEST);
 
-        // Valid mixed request: skill blobs returned, non-skill blob refused/omitted, text compressed
+        // Valid mixed request (legacy mode): skill blobs returned, non-skill blob refused/omitted, text compressed
         let req_body = serde_json::json!({
             "hashes": [md_hash.to_ascii_uppercase(), bin_hash, secret_hash, md_hash]
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -2038,6 +2047,38 @@ mod tests {
         assert_eq!(extracted.get(&md_hash).unwrap().as_slice(), md_text.as_bytes());
         assert_eq!(extracted.get(&bin_hash).unwrap().as_slice(), bin_bytes.as_slice());
         assert!(!extracted.contains_key(&secret_hash));
+
+        // Opt-in zero-recompress mode: returns `{md_hash}.zst` Stored and omits secret_hash
+        let resp_z = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/skills/sync/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(crate::http_server::ACCEPT_ZSTD_BUNDLE_HEADER, "1")
+                    .body(Body::from(
+                        serde_json::json!({ "hashes": [md_hash, bin_hash, secret_hash] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_z.status(), StatusCode::OK);
+        assert_eq!(resp_z.headers().get("x-skill-bundle-count").unwrap(), "2");
+        assert_eq!(resp_z.headers().get("x-skill-bundle-omitted").unwrap(), "1");
+        let zip_z_bytes = to_bytes(resp_z.into_body(), 10 * 1024 * 1024).await.unwrap();
+        let mut arch_z = ZipArchive::new(std::io::Cursor::new(&zip_z_bytes)).unwrap();
+        let mut raw_zst = Vec::new();
+        {
+            let mut fm = arch_z.by_name(&format!("{md_hash}.zst")).unwrap();
+            assert_eq!(fm.compression(), CompressionMethod::Stored);
+            fm.read_to_end(&mut raw_zst).unwrap();
+        }
+        let (disk_zst, disk_comp) = state.read_raw_blob_on_disk(&md_hash).unwrap().unwrap();
+        assert_eq!(disk_comp, vault_core::CompressionKind::Zstd);
+        assert_eq!(raw_zst, disk_zst);
+        assert!(arch_z.by_name(&bin_hash).is_ok());
+        assert!(arch_z.by_name(&secret_hash).is_err());
     }
 
     #[tokio::test]

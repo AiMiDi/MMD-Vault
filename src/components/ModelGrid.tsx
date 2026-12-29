@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   ArrowUpDown,
   Check,
@@ -18,8 +18,10 @@ import {
   LayoutGrid,
   Pin,
   ScanLine,
+  Search,
   Sparkles,
   Star,
+  X,
 } from 'lucide-react';
 import './gallery.css';
 import { copyTextToClipboard, formatAssetRef } from '../utils/aiRef';
@@ -31,6 +33,7 @@ import type {
   CardSizeKey,
   CategoryRecord,
   FileRole,
+  QuickFilterKey,
   SortKey,
   VariantSummary,
 } from '../types/models';
@@ -76,7 +79,21 @@ interface ModelGridProps {
   currentDirectoryPinned?: boolean;
   showThumbnails?: boolean;
   onToggleShowThumbnails?: () => void;
+  searchQuery?: string;
+  onSearchChange?: (value: string) => void;
+  quickFilter?: QuickFilterKey;
+  onQuickFilterChange?: (filter: QuickFilterKey) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
 }
+
+const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'hasPmx', label: '含 PMX' },
+  { key: 'hasBlend', label: '含 Blend' },
+  { key: 'missingCover', label: '待补图' },
+  { key: 'releaseOnly', label: '仅正式版' },
+  { key: 'hasSavePoints', label: '含 SavePoints' },
+];
 
 const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
 
@@ -339,6 +356,11 @@ export function ModelGrid({
   currentDirectoryPinned = false,
   showThumbnails = true,
   onToggleShowThumbnails,
+  searchQuery = '',
+  onSearchChange,
+  quickFilter = 'all',
+  onQuickFilterChange,
+  searchInputRef,
 }: ModelGridProps) {
   const [details, setDetails] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -349,6 +371,21 @@ export function ModelGrid({
     initialIndex: number;
   } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const internalSearchInputRef = useRef<HTMLInputElement>(null);
+  const resolvedSearchInputRef = searchInputRef ?? internalSearchInputRef;
+
+  useEffect(() => {
+    if (!onSearchChange || searchInputRef) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        resolvedSearchInputRef.current?.focus();
+        resolvedSearchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onSearchChange, searchInputRef, resolvedSearchInputRef]);
 
   useEffect(
     () => () => {
@@ -377,180 +414,260 @@ export function ModelGrid({
   return (
     <section className="mv-gallery flex-1 min-w-0 bg-[#0F1115] flex flex-col overflow-hidden">
       {/* Grid Toolbar */}
-      <div className="mv-tools h-[56px] shrink-0 px-4 border-b border-[#1E232D] bg-[#12151B]/90 flex items-center justify-between gap-3 select-none">
-        {/* Library Scope Switcher + Breadcrumb (#196) */}
-        <div className="flex items-center gap-2.5 min-w-0">
-          {onLibraryScopeChange && (
-            <div
-              data-testid="library-scope-switcher"
-              className="flex items-center gap-0.5 bg-[#0F1115] p-0.5 rounded-lg border border-[#232833] shrink-0"
-            >
-              {(
-                [
-                  ['models', '模型库', scopeCounts?.models],
-                  ['scenes', '场景库', scopeCounts?.scenes],
-                  ['references', '参考图', scopeCounts?.references],
-                  ['all', '全部资产', scopeCounts?.all],
-                ] as Array<[LibraryScopeKey, string, number | undefined]>
-              ).map(([key, label, count]) => {
-                const active = libraryScope === key;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => onLibraryScopeChange(key)}
-                    className={`px-2 py-0.5 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap transition cursor-pointer ${
-                      active
-                        ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.35)]'
-                        : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
-                    }`}
+      <div className="mv-tools shrink-0 px-4 border-b border-[#1E232D] bg-[#12151B]/90 flex flex-col gap-2 select-none">
+        {/* Row 1: Library Scope Switcher + Breadcrumb | View & Cache Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+          {/* Library Scope Switcher + Breadcrumb (#196) */}
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            {onLibraryScopeChange && (
+              <div
+                data-testid="library-scope-switcher"
+                className="flex items-center gap-0.5 bg-[#0F1115] p-0.5 rounded-lg border border-[#232833] shrink-0"
+              >
+                {(
+                  [
+                    ['models', '模型库', scopeCounts?.models],
+                    ['scenes', '场景库', scopeCounts?.scenes],
+                    ['references', '参考图', scopeCounts?.references],
+                    ['all', '全部资产', scopeCounts?.all],
+                  ] as Array<[LibraryScopeKey, string, number | undefined]>
+                ).map(([key, label, count]) => {
+                  const active = libraryScope === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => onLibraryScopeChange(key)}
+                      className={`px-2 py-0.5 rounded-md text-[11.5px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer ${
+                        active
+                          ? 'bg-[#253046] text-[#9CC0FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.35)]'
+                          : 'text-[#8F98A8] hover:text-white hover:bg-[#191D26]'
+                      }`}
+                    >
+                      <span>{label}</span>
+                      {count != null && (
+                        <span className="font-mono-num text-[10px] opacity-80">{count}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="mv-breadcrumb flex items-center gap-1.5 min-w-0">
+              {(!scopeCounts || variants.length !== scopeCounts[libraryScope]) && <>
+              {breadcrumb.map((part, idx) => (
+                <span key={`${part}-${idx}`} className="flex items-center gap-1.5 min-w-0">
+                  {idx > 0 && <span className="text-[#566074]">/</span>}
+                  <span
+                    className={
+                      idx === breadcrumb.length - 1
+                        ? 'text-[13px] font-semibold text-[#EFF2F7] truncate'
+                        : 'text-[12.5px] text-[#8E98AA] truncate'
+                    }
                   >
-                    <span>{label}</span>
-                    {count != null && (
-                      <span className="font-mono-num text-[10px] opacity-80">{count}</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="flex items-center gap-1.5 min-w-0">
-            {(!scopeCounts || variants.length !== scopeCounts[libraryScope]) && <>
-            {breadcrumb.map((part, idx) => (
-              <span key={`${part}-${idx}`} className="flex items-center gap-1.5 min-w-0">
-                {idx > 0 && <span className="text-[#566074]">/</span>}
-                <span
-                  className={
-                    idx === breadcrumb.length - 1
-                      ? 'text-[13px] font-semibold text-[#EFF2F7] truncate'
-                      : 'text-[12.5px] text-[#8E98AA] truncate'
-                  }
-                >
-                  {part}
+                    {part}
+                  </span>
                 </span>
+              ))}
+              <span className="ml-1 px-1.5 py-0.5 rounded bg-[#1A1F29] text-[11px] font-mono-num text-[#8C96A8] shrink-0 whitespace-nowrap">
+                {variants.length} 项
               </span>
-            ))}
-            <span className="ml-1 px-1.5 py-0.5 rounded bg-[#1A1F29] text-[11px] font-mono-num text-[#8C96A8] shrink-0">
-              {variants.length} 项
-            </span>
-            </>}
+              </>}
+            </div>
           </div>
-        </div>
 
-        {/* Controls */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          {/* Sort Selector */}
-          <label className="flex items-center gap-1.5 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7 text-[11.5px] text-[#B8C2D4]">
-            <ArrowUpDown className="w-3 h-3 text-[#7D879A]" />
-            <select
-              aria-label="资产排序"
-              value={sortKey}
-              onChange={(e) => onSortChange(e.target.value as SortKey)}
-              className="bg-transparent text-[#DCE2EE] focus:outline-none cursor-pointer"
+          {/* Controls */}
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            {/* Sort Selector */}
+            <label className="flex items-center gap-1.5 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7 text-[11.5px] text-[#B8C2D4] shrink-0 whitespace-nowrap">
+              <ArrowUpDown className="w-3 h-3 text-[#7D879A] shrink-0" />
+              <select
+                aria-label="资产排序"
+                value={sortKey}
+                onChange={(e) => onSortChange(e.target.value as SortKey)}
+                className="bg-transparent text-[#DCE2EE] focus:outline-none cursor-pointer"
+              >
+                <option value="gallery" className="bg-[#171B23]">封面优先</option>
+                <option value="updatedAt" className="bg-[#171B23]">
+                  最近修改
+                </option>
+                <option value="name" className="bg-[#171B23]">
+                  按名称排序
+                </option>
+                <option value="versionCount" className="bg-[#171B23]">
+                  按版本数
+                </option>
+              </select>
+            </label>
+
+            {/* Card Size Slider */}
+            <div
+              className="hidden sm:flex items-center gap-2 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7 shrink-0"
+              title="调整卡片尺寸（紧凑 / 标准 / 大图）"
             >
-              <option value="gallery" className="bg-[#171B23]">封面优先</option>
-              <option value="updatedAt" className="bg-[#171B23]">
-                最近修改
-              </option>
-              <option value="name" className="bg-[#171B23]">
-                按名称排序
-              </option>
-              <option value="versionCount" className="bg-[#171B23]">
-                按版本数
-              </option>
-            </select>
-          </label>
+              <LayoutGrid className="w-3.5 h-3.5 text-[#7D879A] shrink-0" />
+              <input
+                aria-label="卡片尺寸"
+                type="range"
+                min={0}
+                max={2}
+                step={1}
+                value={sizeValue}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  onCardSizeChange(v === 0 ? 'compact' : v === 1 ? 'medium' : 'large');
+                }}
+                className="w-16 accent-[#4F8CFF] cursor-pointer"
+              />
+              <span className="text-[11px] text-[#8E98AA] w-8 text-right whitespace-nowrap shrink-0">
+                {cardSize === 'compact' ? '紧凑' : cardSize === 'medium' ? '标准' : '大图'}
+              </span>
+            </div>
 
-          {/* Card Size Slider */}
-          <div
-            className="hidden sm:flex items-center gap-2 bg-[#171B23] border border-[#272D3A] rounded-lg px-2.5 h-7"
-            title="调整卡片尺寸（紧凑 / 标准 / 大图）"
-          >
-            <LayoutGrid className="w-3.5 h-3.5 text-[#7D879A]" />
-            <input
-              aria-label="卡片尺寸"
-              type="range"
-              min={0}
-              max={2}
-              step={1}
-              value={sizeValue}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                onCardSizeChange(v === 0 ? 'compact' : v === 1 ? 'medium' : 'large');
-              }}
-              className="w-16 accent-[#4F8CFF] cursor-pointer"
-            />
-            <span className="text-[11px] text-[#8E98AA] w-8 text-right whitespace-nowrap shrink-0">
-              {cardSize === 'compact' ? '紧凑' : cardSize === 'medium' ? '标准' : '大图'}
-            </span>
-          </div>
-
-          <button type="button" className="mv-mode" onClick={() => setDetails(!details)}
-            aria-pressed={details} title={details ? '切换到画廊' : '显示版本、文件和模型参数'}>
-            {details ? <LayoutGrid size={15} /> : <List size={15} />}
-            {details ? '画廊' : '详细'}
-          </button>
-          {onToggleShowThumbnails && (
-            <button
+            <button type="button" className="mv-mode whitespace-nowrap shrink-0" onClick={() => setDetails(!details)}
+              aria-pressed={details} title={details ? '切换到画廊' : '显示版本、文件和模型参数'}>
+              {details ? <LayoutGrid size={15} className="shrink-0" /> : <List size={15} className="shrink-0" />}
+              {details ? '画廊' : '详细'}
+            </button>
+            {onToggleShowThumbnails && (
+              <button
+                type="button"
+                data-testid="toggle-thumbnails-btn"
+                onClick={onToggleShowThumbnails}
+                aria-pressed={!showThumbnails}
+                title={showThumbnails ? '关闭缩略图以减少图片请求、加速弱网浏览' : '重新显示模型缩略图'}
+                className={`h-7 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap ${
+                  !showThumbnails
+                    ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/22'
+                    : 'bg-[#171B23] hover:bg-[#202634] border-[#272D3A] text-[#C8D0DF]'
+                }`}
+              >
+                {showThumbnails ? (
+                  <ImageOff className="w-3.5 h-3.5 text-[#8AB4FF] shrink-0" />
+                ) : (
+                  <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                )}
+                <span className="hidden md:inline">
+                  {showThumbnails ? '隐藏缩略图' : '显示缩略图'}
+                </span>
+              </button>
+            )}
+            {canPinLocalCache && variants.length > 0 && onPinCurrentDirectoryToCache && (
+              <button
+                type="button"
+                data-testid="grid-pin-dir-cache-btn"
+                onClick={onPinCurrentDirectoryToCache}
+                title={
+                  currentDirectoryLabel
+                    ? `将「${currentDirectoryLabel}」加入本地缓存固定清单`
+                    : '将当前目录模型加入本地缓存'
+                }
+                className={`h-7 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap ${
+                  currentDirectoryPinned
+                    ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/25'
+                    : 'bg-[#172336] hover:bg-[#1F304A] border-[#304A73] text-[#BBD7FF]'
+                }`}
+              >
+                <Pin className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden lg:inline">
+                  {currentDirectoryPinned ? '已固定当前目录' : '缓存当前目录到本地'}
+                </span>
+              </button>
+            )}
+            {onRefreshThumbnails && <button
               type="button"
-              data-testid="toggle-thumbnails-btn"
-              onClick={onToggleShowThumbnails}
-              aria-pressed={!showThumbnails}
-              title={showThumbnails ? '关闭缩略图以减少图片请求、加速弱网浏览' : '重新显示模型缩略图'}
-              className={`h-7 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
-                !showThumbnails
-                  ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/22'
-                  : 'bg-[#171B23] hover:bg-[#202634] border-[#272D3A] text-[#C8D0DF]'
-              }`}
+              onClick={onRefreshThumbnails}
+              disabled={generatingThumbs || variants.length === 0}
+              title="提取或渲染缺失的模型预览缩略图"
+              className="h-7 px-2.5 rounded-lg bg-[#171B23] hover:bg-[#202634] disabled:opacity-45 border border-[#272D3A] text-[11.5px] text-[#C8D0DF] flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
             >
-              {showThumbnails ? (
-                <ImageOff className="w-3.5 h-3.5 text-[#8AB4FF]" />
-              ) : (
-                <ImageIcon className="w-3.5 h-3.5 text-amber-300" />
-              )}
+              <ImageIcon
+                className={`w-3.5 h-3.5 text-[#8AB4FF] shrink-0 ${generatingThumbs ? 'animate-pulse' : ''}`}
+              />
               <span className="hidden md:inline">
-                {showThumbnails ? '隐藏缩略图' : '显示缩略图'}
+                {generatingThumbs ? '生成中...' : '刷新缩略图'}
               </span>
-            </button>
-          )}
-          {canPinLocalCache && variants.length > 0 && onPinCurrentDirectoryToCache && (
-            <button
-              type="button"
-              data-testid="grid-pin-dir-cache-btn"
-              onClick={onPinCurrentDirectoryToCache}
-              title={
-                currentDirectoryLabel
-                  ? `将「${currentDirectoryLabel}」加入本地缓存固定清单`
-                  : '将当前目录模型加入本地缓存'
-              }
-              className={`h-7 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
-                currentDirectoryPinned
-                  ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/25'
-                  : 'bg-[#172336] hover:bg-[#1F304A] border-[#304A73] text-[#BBD7FF]'
-              }`}
-            >
-              <Pin className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">
-                {currentDirectoryPinned ? '已固定当前目录' : '缓存当前目录到本地'}
-              </span>
-            </button>
-          )}
-          {onRefreshThumbnails && <button
-            type="button"
-            onClick={onRefreshThumbnails}
-            disabled={generatingThumbs || variants.length === 0}
-            title="提取或渲染缺失的模型预览缩略图"
-            className="h-7 px-2.5 rounded-lg bg-[#171B23] hover:bg-[#202634] disabled:opacity-45 border border-[#272D3A] text-[11.5px] text-[#C8D0DF] flex items-center gap-1.5 transition cursor-pointer"
-          >
-            <ImageIcon
-              className={`w-3.5 h-3.5 text-[#8AB4FF] ${generatingThumbs ? 'animate-pulse' : ''}`}
-            />
-            <span className="hidden md:inline">
-              {generatingThumbs ? '生成中...' : '刷新缩略图'}
-            </span>
-          </button>}
+            </button>}
+          </div>
         </div>
+
+        {/* Row 2: Instant Search & Quick Filter Chips */}
+        {(onSearchChange || onQuickFilterChange) && (
+          <div
+            data-testid="library-search-filter-bar"
+            className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#1C212B] min-w-0"
+          >
+            {onSearchChange && (
+              <div className="relative flex-1 min-w-[200px] max-w-[360px]">
+                <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={resolvedSearchInputRef}
+                  type="text"
+                  data-testid="library-search-input"
+                  aria-label="搜索模型"
+                  value={searchQuery}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      if (searchQuery) {
+                        onSearchChange('');
+                      } else {
+                        e.currentTarget.blur();
+                      }
+                    }
+                  }}
+                  placeholder="搜索模型、角色、标签…"
+                  className="w-full h-8 pl-8.5 pr-16 rounded-lg bg-[#0F1115] border border-[#282E3B] text-[12.5px] text-[#ECEEF2] placeholder:text-[#666E80] focus:outline-none focus:border-[#4F8CFF] focus:ring-2 focus:ring-[#4F8CFF]/20 transition"
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    data-testid="library-search-clear-btn"
+                    aria-label="清除搜索"
+                    onClick={() => onSearchChange('')}
+                    title="清除搜索"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#858E9F] hover:text-white hover:bg-[#232834] transition cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                ) : (
+                  <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono-num text-[#7E8799] bg-[#191D26] border border-[#2B3140] rounded whitespace-nowrap">
+                    Ctrl+K
+                  </kbd>
+                )}
+              </div>
+            )}
+
+            {onQuickFilterChange && (
+              <div
+                data-testid="library-filter-chips"
+                role="group"
+                aria-label="快速筛选"
+                className="flex flex-wrap items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833] min-w-0"
+              >
+                {FILTER_CHIPS.map((chip) => {
+                  const active = quickFilter === chip.key;
+                  return (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onQuickFilterChange(chip.key)}
+                      className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium whitespace-nowrap shrink-0 transition cursor-pointer ${
+                        active
+                          ? 'bg-[#253046] text-[#8AB4FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
+                          : 'text-[#8F98A8] hover:text-[#E2E6EF] hover:bg-[#191D26]'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Grid Content or Empty State */}

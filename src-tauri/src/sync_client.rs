@@ -14,15 +14,14 @@ use vault_core::{
     CompressionKind, FileRole, LibraryTree, SyncReceiveVersionPayload, SyncReceiveVersionResult,
     SyncVersionFilePayload,
 };
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{ZipArchive, ZipWriter};
 
 const MAX_CONCURRENT_UPLOADS: usize = 4;
 const SMALL_BLOB_PACK_THRESHOLD: u64 = 4 * 1024 * 1024;
 const SMALL_BLOB_PACK_MIN_COUNT: usize = 3;
 const SMALL_BLOB_PACK_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
-const SMALL_BLOB_PACK_BATCH_MAX_FILES: usize = 512;
-const SMALL_BLOB_DL_BATCH_MAX_HASHES: usize = 256;
+const SMALL_BLOB_PACK_BATCH_MAX_FILES: usize = 1024;
+const SMALL_BLOB_DL_BATCH_MAX_HASHES: usize = 1024;
 const SMALL_BLOB_DL_MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 const SMALL_BLOB_DL_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const SMALL_BLOB_DL_MAX_TOTAL_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024;
@@ -132,53 +131,55 @@ async fn upload_small_blob_batches(
 
         let st_pack = Arc::clone(state);
         let jid_pack = job_id.map(ToOwned::to_owned);
-        let pack_res = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, ApiError> {
-            let staging_dir = st_pack.cas_snapshot()?.staging_dir();
-            std::fs::create_dir_all(&staging_dir)
-                .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
-            let tmp_zip = staging_dir.join(format!(
-                ".tmp-push-blob-bundle-{}.zip",
-                uuid::Uuid::new_v4()
-            ));
-            let _guard = SyncTempFileGuard(tmp_zip.clone());
+        let pack_res =
+            tokio::task::spawn_blocking(move || -> Result<Option<(Vec<u8>, bool)>, ApiError> {
+                let _io_read = st_pack.acquire_storage_read()?;
+                let cas = st_pack.cas_snapshot()?;
+                let staging_dir = cas.staging_dir();
+                std::fs::create_dir_all(&staging_dir)
+                    .map_err(|e| ApiError::internal(format!("Create staging dir failed: {e}")))?;
+                let tmp_zip = staging_dir.join(format!(
+                    ".tmp-push-blob-bundle-{}.zip",
+                    uuid::Uuid::new_v4()
+                ));
+                let _guard = SyncTempFileGuard(tmp_zip.clone());
 
-            let out_file = std::fs::File::create(&tmp_zip).map_err(|e| {
-                ApiError::internal(format!("Create push blob bundle temp zip failed: {e}"))
-            })?;
-            let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
-            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
-            for (hash, _label) in &batch_entries {
-                if let Some(ref jid) = jid_pack {
-                    if st_pack.is_job_cancelled(jid) {
-                        return Ok(None);
-                    }
-                }
-                let handle = st_pack.open_blob_handle(hash)?;
-                let hash_lower = hash.trim().to_ascii_lowercase();
-                zip.start_file(&hash_lower, opts).map_err(|e| {
-                    ApiError::internal(format!("Push blob bundle ZIP start_file failed: {e}"))
+                let out_file = std::fs::File::create(&tmp_zip).map_err(|e| {
+                    ApiError::internal(format!("Create push blob bundle temp zip failed: {e}"))
                 })?;
-                handle.stream_to_writer(&mut zip)?;
-            }
+                let mut zip = ZipWriter::new(BufWriter::with_capacity(128 * 1024, out_file));
+                let mut has_zstd_entry = false;
 
-            let mut writer = zip.finish().map_err(|e| {
-                ApiError::internal(format!("Push blob bundle ZIP finish failed: {e}"))
-            })?;
-            writer.flush().map_err(|e| {
-                ApiError::internal(format!("Push blob bundle ZIP flush failed: {e}"))
-            })?;
-            drop(writer);
+                for (hash, _label) in &batch_entries {
+                    if let Some(ref jid) = jid_pack {
+                        if st_pack.is_job_cancelled(jid) {
+                            return Ok(None);
+                        }
+                    }
+                    let handle = st_pack.open_blob_handle(hash)?;
+                    let emitted_zstd = crate::http_server::write_blob_handle_to_zip(
+                        &mut zip, &cas, hash, &handle, true,
+                    )?;
+                    has_zstd_entry |= emitted_zstd;
+                }
 
-            let bytes = std::fs::read(&tmp_zip).map_err(|e| {
-                ApiError::internal(format!("Read push blob bundle temp zip failed: {e}"))
-            })?;
-            Ok(Some(bytes))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("Push blob bundle pack join error: {e}")))??;
+                let mut writer = zip.finish().map_err(|e| {
+                    ApiError::internal(format!("Push blob bundle ZIP finish failed: {e}"))
+                })?;
+                writer.flush().map_err(|e| {
+                    ApiError::internal(format!("Push blob bundle ZIP flush failed: {e}"))
+                })?;
+                drop(writer);
 
-        let Some(zip_bytes) = pack_res else {
+                let bytes = std::fs::read(&tmp_zip).map_err(|e| {
+                    ApiError::internal(format!("Read push blob bundle temp zip failed: {e}"))
+                })?;
+                Ok(Some((bytes, has_zstd_entry)))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("Push blob bundle pack join error: {e}")))??;
+
+        let Some((zip_bytes, has_zstd_entry)) = pack_res else {
             return Ok((Vec::new(), true));
         };
 
@@ -213,6 +214,19 @@ async fn upload_small_blob_batches(
         }
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            // Graceful fallback if an older NAS rejects `.zst` bundle entry names with HTTP 400.
+            let is_legacy_zst_reject = has_zstd_entry
+                && code == 400
+                && text.contains(".zst")
+                && (text.contains("Invalid blake3 hash entry name")
+                    || text.contains("Invalid blob hash entry name"));
+            if is_legacy_zst_reject {
+                single_items.extend(batch);
+                for rest in batch_iter {
+                    single_items.extend(rest);
+                }
+                return Ok((single_items, false));
+            }
             return Err(ApiError::internal(format!(
                 "NAS POST /api/blobs/upload-bundle failed (HTTP {code}): {text}"
             )));
@@ -380,7 +394,8 @@ async fn download_blob_bundles_into_cas(
         let mut resp = match apply_auth(
             client
                 .post(format!("{base_url}/api/blobs/download-bundle"))
-                .json(&serde_json::json!({ "hashes": req_hashes })),
+                .header(crate::http_server::ACCEPT_ZSTD_BUNDLE_HEADER, "1")
+                .json(&serde_json::json!({ "hashes": req_hashes, "acceptZstdEntries": true })),
             auth,
         )
         .send()
@@ -475,8 +490,15 @@ async fn download_blob_bundles_into_cas(
         let zip_path_ext = tmp_zip.clone();
         let stg_ext = staging_dir.clone();
         let expected_set: HashSet<String> = req_hashes.iter().cloned().collect();
+        let expected_sizes = size_map.clone();
         let (verified, omitted) = tokio::task::spawn_blocking(move || {
-            extract_verified_blob_bundle_zip(&st_ext, &zip_path_ext, &stg_ext, expected_set)
+            extract_verified_blob_bundle_zip(
+                &st_ext,
+                &zip_path_ext,
+                &stg_ext,
+                expected_set,
+                &expected_sizes,
+            )
         })
         .await
         .map_err(|e| ApiError::internal(format!("Blob bundle extract join error: {e}")))??;
@@ -497,6 +519,7 @@ fn extract_verified_blob_bundle_zip(
     zip_path: &std::path::Path,
     staging_dir: &std::path::Path,
     mut expected_set: HashSet<String>,
+    expected_sizes: &HashMap<String, u64>,
 ) -> Result<(Vec<String>, Vec<String>), ApiError> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| ApiError::internal(format!("Open downloaded blob bundle failed: {e}")))?;
@@ -523,10 +546,15 @@ fn extract_verified_blob_bundle_zip(
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().trim().to_ascii_lowercase();
+        let Some((name, is_zstd)) =
+            crate::http_server::parse_bundle_entry_hash(entry.name(), false)
+        else {
+            continue;
+        };
         if !expected_set.remove(&name) {
             continue;
         }
+        let expected_raw_size = expected_sizes.get(&name).copied().filter(|&sz| sz > 0);
 
         let entry_cap = remaining.min(SMALL_BLOB_DL_MAX_ENTRY_BYTES);
         let read_limit = entry_cap.saturating_add(1);
@@ -575,7 +603,7 @@ fn extract_verified_blob_bundle_zip(
         }
 
         // Fail-closed BLAKE3 verification before committing into local CAS.
-        state.put_verified_blob_file_with_codec(&name, &part_path, false, None)?;
+        state.put_verified_blob_file_with_codec(&name, &part_path, is_zstd, expected_raw_size)?;
         drop(part_guard);
         verified.push(name);
     }
@@ -3845,6 +3873,48 @@ mod sync_gap_tests {
         assert_eq!(dl_fb_cnt, 0);
         assert_eq!(dl_fb_rem.len(), 4);
 
+        // Verify legacy NAS HTTP 400 rejecting `.zst` entry name falls back cleanly to direct PUT list
+        let srv_legacy_400 = axum::Router::new().route(
+            "/api/blobs/upload-bundle",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "Invalid blake3 hash entry name in blob bundle: 'abc.zst'",
+                )
+            }),
+        );
+        let l400 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a400 = l400.local_addr().unwrap();
+        let h400 = tokio::spawn(async move {
+            let _ = axum::serve(l400, srv_legacy_400).await;
+        });
+        let items_400: Vec<UploadWorkItem> = blobs
+            .iter()
+            .map(|(h, d)| UploadWorkItem::Blob {
+                hash: h.clone(),
+                raw_size: d.len() as u64,
+                label: h.clone(),
+                allow_zstd_codec: true,
+            })
+            .collect();
+        let (rem_400, cancel_400) = upload_small_blob_batches(
+            &src_state,
+            &client,
+            &format!("http://{a400}"),
+            &auth,
+            items_400,
+            None,
+            Instant::now(),
+            &mut telemetry,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!cancel_400);
+        assert_eq!(rem_400.len(), 4);
+
+        h400.abort();
         h404.abort();
         srv_handle.abort();
     }

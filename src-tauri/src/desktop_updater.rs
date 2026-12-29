@@ -337,6 +337,10 @@ pub(crate) struct UpdatePlan {
     pub installer_path: Option<String>,
     pub extracted_dir: Option<String>,
     pub staging_dir: String,
+    #[serde(default)]
+    pub allow_same_version_reinstall: bool,
+    #[serde(default)]
+    pub log_path: String,
 }
 
 // -----------------------------------------------------------------------------
@@ -1530,20 +1534,188 @@ pub fn generate_apply_script() -> &'static str {
 
 $ErrorActionPreference = "Stop"
 
+$script:logPath = Join-Path $env:TEMP "mmd-vault-last-update.log"
+$plan = $null
+$exePath = ""
+$exeDir = ""
+
+function Write-UpdateLog {
+  param([string]$Message)
+  try {
+    if ([string]::IsNullOrWhiteSpace($script:logPath)) { return }
+    $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+    $line = "[$ts] $Message"
+    $parent = Split-Path -Parent $script:logPath
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+      New-Item -ItemType Directory -Path $parent -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+    Add-Content -LiteralPath $script:logPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {
+  }
+}
+
+function Get-AppProcessesInDir {
+  param(
+    [string]$Dir,
+    [string[]]$Names
+  )
+  if ([string]::IsNullOrWhiteSpace($Dir)) { return @() }
+  $prefix = $Dir.TrimEnd('\', '/') + '\'
+  $results = @()
+  $procs = Get-Process -Name $Names -ErrorAction SilentlyContinue
+  foreach ($proc in $procs) {
+    $pp = $null
+    try { $pp = $proc.Path } catch { $pp = $null }
+    if (-not [string]::IsNullOrWhiteSpace($pp) -and $pp.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      $results += [PSCustomObject]@{
+        Id   = $proc.Id
+        Name = $proc.ProcessName
+        Path = $pp
+      }
+    }
+  }
+  return @($results)
+}
+
+function Test-FileUnlocked {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $true }
+  $fs = $null
+  try {
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    return $true
+  } catch [System.UnauthorizedAccessException] {
+    Write-UpdateLog "No direct write access to $Path (may require elevation): $($_.Exception.Message)"
+    return $true
+  } catch {
+    return $false
+  } finally {
+    if ($null -ne $fs) {
+      $fs.Close()
+      $fs.Dispose()
+    }
+  }
+}
+
+function Get-Sha256OrEmpty {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+  try {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+  } catch {
+    return ""
+  }
+}
+
+function Start-AppIfNotRunning {
+  param(
+    [string]$TargetExePath,
+    [string]$TargetExeDir,
+    [string]$Reason
+  )
+  if ([string]::IsNullOrWhiteSpace($TargetExePath) -or -not (Test-Path -LiteralPath $TargetExePath -PathType Leaf)) {
+    Write-UpdateLog "Relaunch skipped ($Reason): executable not found at $TargetExePath"
+    return
+  }
+  $running = @(Get-AppProcessesInDir -Dir $TargetExeDir -Names @("mmd-vault-manager"))
+  if ($running.Count -gt 0) {
+    $pids = ($running | ForEach-Object { $_.Id }) -join ","
+    Write-UpdateLog "Relaunch skipped ($Reason): app already running (pid=$pids)"
+    return
+  }
+  try {
+    $rp = Start-Process -FilePath $TargetExePath -WorkingDirectory $TargetExeDir -PassThru
+    Write-UpdateLog "Relaunched app ($Reason): pid=$($rp.Id), path=$TargetExePath"
+  } catch {
+    Write-UpdateLog "Failed to relaunch app ($Reason): $($_.Exception.Message)"
+  }
+}
+
 try {
   $plan = Get-Content -LiteralPath $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($null -ne $plan.logPath -and -not [string]::IsNullOrWhiteSpace([string]$plan.logPath)) {
+    $script:logPath = [string]$plan.logPath
+  }
+  if (Test-Path -LiteralPath $script:logPath -PathType Leaf) {
+    try {
+      if ((Get-Item -LiteralPath $script:logPath -ErrorAction Stop).Length -gt 1048576) {
+        Clear-Content -LiteralPath $script:logPath -ErrorAction SilentlyContinue
+      }
+    } catch {
+    }
+  }
+
   $targetPid = [int]$plan.pid
-  $deadline = (Get-Date).AddSeconds(30)
+  $exePath = [string]$plan.exePath
+  $exeDir = [string]$plan.exeDir
+  if ([string]::IsNullOrWhiteSpace($exeDir) -and -not [string]::IsNullOrWhiteSpace($exePath)) {
+    $exeDir = Split-Path -Parent $exePath
+  }
+  $allowReinstall = [bool]$plan.allowSameVersionReinstall
+
+  Write-UpdateLog "=== Starting desktop self-update (mode=$($plan.mode), targetPid=$targetPid, allowSameVersionReinstall=$allowReinstall) ==="
+  Write-UpdateLog "planPath=$PlanPath, exePath=$exePath, exeDir=$exeDir, logPath=$($script:logPath)"
+
+  $deadline = (Get-Date).AddSeconds(12)
   while ((Get-Date) -lt $deadline) {
     $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
     if ($null -eq $proc) { break }
     Start-Sleep -Milliseconds 250
   }
 
+  $stillRunning = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+  if ($null -ne $stillRunning) {
+    Write-UpdateLog "Target PID $targetPid still running after 12s; invoking Stop-Process -Force"
+    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+    $forceDeadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $forceDeadline) {
+      $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+      if ($null -eq $proc) { break }
+      Start-Sleep -Milliseconds 200
+    }
+    if ($null -ne (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {
+      Write-UpdateLog "WARNING: Target PID $targetPid remained alive after forced stop"
+    } else {
+      Write-UpdateLog "Target PID $targetPid stopped after Stop-Process -Force"
+    }
+  } else {
+    Write-UpdateLog "Target PID $targetPid exited gracefully"
+  }
+
+  $stragglers = @(Get-AppProcessesInDir -Dir $exeDir -Names @("mmd-vault-manager", "vault-server"))
+  foreach ($sp in $stragglers) {
+    if ($sp.Id -eq $PID) { continue }
+    Write-UpdateLog "Stopping lingering process $($sp.Name) (pid=$($sp.Id), path=$($sp.Path))"
+    Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue
+  }
+  if ($stragglers.Count -gt 0) {
+    Start-Sleep -Milliseconds 500
+  }
+
+  if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+    $lockDeadline = (Get-Date).AddSeconds(10)
+    $unlocked = $false
+    while ((Get-Date) -lt $lockDeadline) {
+      if (Test-FileUnlocked -Path $exePath) {
+        $unlocked = $true
+        break
+      }
+      Start-Sleep -Milliseconds 250
+    }
+    if ($unlocked) {
+      Write-UpdateLog "File lock check passed: $exePath"
+    } else {
+      Write-UpdateLog "WARNING: File lock check timed out after 10s: $exePath"
+    }
+  } else {
+    Write-UpdateLog "Target exe not present before update: $exePath"
+  }
+
+  $beforeHash = Get-Sha256OrEmpty -Path $exePath
+  Write-UpdateLog "Before SHA256: $beforeHash"
+
   if ($plan.mode -eq "portable") {
-    $exeDir = [string]$plan.exeDir
     $extractedDir = [string]$plan.extractedDir
-    $exePath = [string]$plan.exePath
     $exeBackup = Join-Path $exeDir "mmd-vault-manager.exe.old"
     $workerDir = Join-Path $exeDir "python\model_vault_worker"
     $workerBackup = Join-Path $exeDir "python\model_vault_worker.old"
@@ -1566,6 +1738,7 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination $exeDir -Recurse -Force
       }
     } catch {
+      Write-UpdateLog "Portable copy failed, rolling back: $($_.Exception.Message)"
       if ($didBackupExe -and (Test-Path -LiteralPath $exeBackup)) {
         if (Test-Path -LiteralPath $exePath) { Remove-Item -LiteralPath $exePath -Force -ErrorAction SilentlyContinue }
         Move-Item -LiteralPath $exeBackup -Destination $exePath -Force
@@ -1577,25 +1750,43 @@ try {
       throw
     }
 
-    if (Test-Path -LiteralPath $exePath) {
-      Start-Process -FilePath $exePath -WorkingDirectory $exeDir | Out-Null
-    }
+    Start-Sleep -Milliseconds 300
+    $afterHash = Get-Sha256OrEmpty -Path $exePath
+    Write-UpdateLog "Portable update applied: beforeHash=$beforeHash, afterHash=$afterHash"
+    Start-AppIfNotRunning -TargetExePath $exePath -TargetExeDir $exeDir -Reason "portable-complete"
     Start-Sleep -Milliseconds 600
     if (Test-Path -LiteralPath $exeBackup) { Remove-Item -LiteralPath $exeBackup -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $workerBackup) { Remove-Item -LiteralPath $workerBackup -Recurse -Force -ErrorAction SilentlyContinue }
   } else {
     $installerPath = [string]$plan.installerPath
-    $exePath = [string]$plan.exePath
-    $exeDir = [string]$plan.exeDir
-    $p = Start-Process -FilePath $installerPath -ArgumentList "/S" -Wait -PassThru
-    if ($p.ExitCode -ne 0) {
-      throw "NSIS installer exited with code $($p.ExitCode)"
+    if ([string]::IsNullOrWhiteSpace($installerPath) -or -not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+      throw "NSIS installer not found: $installerPath"
     }
-    if (Test-Path -LiteralPath $exePath) {
-      Start-Process -FilePath $exePath -WorkingDirectory $exeDir | Out-Null
+
+    Write-UpdateLog "Launching NSIS installer passively: $installerPath /P /UPDATE"
+    $p = Start-Process -FilePath $installerPath -ArgumentList @("/P", "/UPDATE") -Wait -PassThru
+    Start-Sleep -Milliseconds 600
+    $afterHash = Get-Sha256OrEmpty -Path $exePath
+    Write-UpdateLog "NSIS passive run completed: exitCode=$($p.ExitCode), beforeHash=$beforeHash, afterHash=$afterHash"
+
+    $replaced = ($p.ExitCode -eq 0) -and (-not [string]::IsNullOrEmpty($afterHash)) -and ([string]::IsNullOrEmpty($beforeHash) -or ($afterHash -ne $beforeHash) -or $allowReinstall)
+    if (-not $replaced) {
+      Write-UpdateLog "Passive NSIS update did not confirm replacement (exitCode=$($p.ExitCode), beforeHash=$beforeHash, afterHash=$afterHash, allowSameVersionReinstall=$allowReinstall); starting interactive fallback installer."
+      $p2 = Start-Process -FilePath $installerPath -Wait -PassThru
+      Start-Sleep -Milliseconds 600
+      $afterHash = Get-Sha256OrEmpty -Path $exePath
+      Write-UpdateLog "NSIS interactive fallback completed: exitCode=$($p2.ExitCode), afterHash=$afterHash"
     }
+
+    Start-AppIfNotRunning -TargetExePath $exePath -TargetExeDir $exeDir -Reason "nsis-complete"
+  }
+} catch {
+  Write-UpdateLog "ERROR: $($_.Exception.Message)"
+  if (-not [string]::IsNullOrWhiteSpace($exePath)) {
+    Start-AppIfNotRunning -TargetExePath $exePath -TargetExeDir $exeDir -Reason "error-recovery"
   }
 } finally {
+  Write-UpdateLog "=== Desktop self-update script finished ==="
   if ($plan -and $plan.stagingDir -and (Test-Path -LiteralPath $plan.stagingDir)) {
     Start-Sleep -Milliseconds 400
     Remove-Item -LiteralPath $plan.stagingDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1621,12 +1812,29 @@ fn write_update_plan_and_script(staging_dir: &Path, plan: &UpdatePlan) -> Result
 }
 
 #[cfg(windows)]
+fn resolve_powershell_exe() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+#[cfg(windows)]
 fn spawn_detached_apply_script(script_path: &Path, plan_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    std::process::Command::new("powershell.exe")
+    let ps_exe = resolve_powershell_exe();
+    std::process::Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1638,7 +1846,10 @@ fn spawn_detached_apply_script(script_path: &Path, plan_path: &Path) -> Result<(
             "-PlanPath",
             &plan_path.to_string_lossy(),
         ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("启动原地升级脚本失败: {e}"))?;
     Ok(())
@@ -1889,6 +2100,12 @@ pub async fn start_desktop_self_update_with_exit(
                 .parent()
                 .ok_or_else(|| "无法确定可执行文件目录".to_string())?
                 .to_path_buf();
+            let log_path = if is_dir_writable(&exe_dir) {
+                exe_dir.join("last-update.log")
+            } else {
+                std::env::temp_dir().join("mmd-vault-last-update.log")
+            };
+            let log_path_str = log_path.to_string_lossy().to_string();
 
             let plan = if asset_kind == "portable_zip" && install_mode == "portable" {
                 transfers.update_task(
@@ -1919,6 +2136,8 @@ pub async fn start_desktop_self_update_with_exit(
                     installer_path: None,
                     extracted_dir: Some(extract_dir.to_string_lossy().to_string()),
                     staging_dir: staging_dir.to_string_lossy().to_string(),
+                    allow_same_version_reinstall: allow_reinstall,
+                    log_path: log_path_str,
                 }
             } else {
                 verify_mz_header(&downloaded_path)?;
@@ -1930,6 +2149,8 @@ pub async fn start_desktop_self_update_with_exit(
                     installer_path: Some(downloaded_path.to_string_lossy().to_string()),
                     extracted_dir: None,
                     staging_dir: staging_dir.to_string_lossy().to_string(),
+                    allow_same_version_reinstall: allow_reinstall,
+                    log_path: log_path_str,
                 }
             };
 
@@ -2195,6 +2416,7 @@ mod tests {
     fn apply_script_and_plan_use_json_data_with_zero_path_interpolation() {
         let tmp = TempDir::new().unwrap();
         let sentinel_path = r"C:\Weird Path With $(whoami) & 'Quotes'\mmd-vault-manager.exe";
+        let log_path = tmp.path().join("last-update.log").to_string_lossy().to_string();
         let plan = UpdatePlan {
             mode: "portable".to_string(),
             pid: 4242,
@@ -2203,6 +2425,8 @@ mod tests {
             installer_path: None,
             extracted_dir: Some(tmp.path().join("extracted").to_string_lossy().to_string()),
             staging_dir: tmp.path().to_string_lossy().to_string(),
+            allow_same_version_reinstall: true,
+            log_path: log_path.clone(),
         };
         let (script_path, plan_path) = write_update_plan_and_script(tmp.path(), &plan).unwrap();
         let script_bytes = fs::read(&script_path).unwrap();
@@ -2211,9 +2435,49 @@ mod tests {
         assert!(!script_text.contains(sentinel_path));
         assert!(!script_text.contains("$(whoami)"));
         assert!(script_text.contains("ConvertFrom-Json"));
+        assert!(script_text.contains("\"/P\""));
+        assert!(script_text.contains("\"/UPDATE\""));
+        assert!(script_text.contains("last-update.log"));
+        assert!(script_text.contains("Stop-Process"));
+        assert!(script_text.contains("Get-FileHash"));
+        assert!(script_text.contains("[System.IO.File]::Open("));
+        assert!(script_text.contains("Write-UpdateLog"));
+        assert!(!script_text.contains("\"/S\""));
+
         let parsed: UpdatePlan = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
         assert_eq!(parsed.exe_path, sentinel_path);
         assert_eq!(parsed.pid, 4242);
+        assert!(parsed.allow_same_version_reinstall);
+        assert_eq!(parsed.log_path, log_path);
+
+        // Verify PowerShell 5.1 AST parses cleanly with zero errors and no PS7-only operators
+        for forbidden in [" ?? ", "?.", " && ", " || "] {
+            assert!(
+                !script_text.contains(forbidden),
+                "unexpected PS7+ operator '{forbidden}' in apply script"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let ps_check = std::process::Command::new(resolve_powershell_exe())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "$errors = $null; $tokens = $null; $src = [System.IO.File]::ReadAllText('{}', [System.Text.Encoding]::UTF8); [void][System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) {{ $errors | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}",
+                        script_path.to_string_lossy().replace('\'', "''")
+                    ),
+                ])
+                .output()
+                .expect("run Windows PowerShell 5.1 AST parse check");
+            assert!(
+                ps_check.status.success(),
+                "PowerShell 5.1 parse failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&ps_check.stdout),
+                String::from_utf8_lossy(&ps_check.stderr)
+            );
+        }
     }
 
     #[test]

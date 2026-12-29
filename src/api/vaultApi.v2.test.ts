@@ -7,6 +7,7 @@ import {
   getActiveDataSource,
   getApiBaseUrl,
   getLocalDesktopApiBaseUrl,
+  hasPersistedDataSourceChoice,
   HeadMovedError,
   initDesktopLocalApiBaseUrl,
   isTauriRuntime,
@@ -1036,5 +1037,19 @@ describe('vaultApi v2 capabilities, concurrency & download contracts', () => {
     const resolved = await initDesktopLocalApiBaseUrl();
     expect(resolved).toBe('http://127.0.0.1:17420');
     expect(getLocalDesktopApiBaseUrl()).toBe('http://127.0.0.1:17420');
+  });
+
+  it('tracks whether data source choice has been persisted in localStorage', () => {
+    window.localStorage.removeItem('mmd_vault_data_source');
+    expect(hasPersistedDataSourceChoice()).toBe(false);
+
+    setActiveDataSource('nas');
+    expect(hasPersistedDataSourceChoice()).toBe(true);
+
+    setActiveDataSource('local');
+    expect(hasPersistedDataSourceChoice()).toBe(true);
+
+    window.localStorage.removeItem('mmd_vault_data_source');
+    expect(hasPersistedDataSourceChoice()).toBe(false);
   });
 });

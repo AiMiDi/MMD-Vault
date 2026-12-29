@@ -1,4 +1,3 @@
-import { useEffect, useRef } from 'react';
 import {
   ArrowUpCircle,
   BarChart3,
@@ -11,17 +10,15 @@ import {
   Music2,
   Plus,
   RefreshCw,
-  Search,
   Server,
   ShieldCheck,
   Shirt,
   Sparkles,
   Wand2,
-  X,
 } from 'lucide-react';
 import type { DataSourceMode } from '../api/vaultApi';
 import type { LiveTransferStatus } from '../types/collab';
-import type { AuthStatusResponse, QuickFilterKey, VaultStats } from '../types/models';
+import type { AuthStatusResponse, VaultStats } from '../types/models';
 import { formatBytes, formatDedupPercent } from '../utils/format';
 import { TransferStatusBar } from './TransferStatusBar';
 
@@ -45,10 +42,6 @@ interface TopHeaderProps {
   dataSource?: DataSourceMode;
   remoteNasConfigured?: boolean;
   onChangeDataSource?: (mode: DataSourceMode) => void;
-  searchQuery: string;
-  onSearchChange: (value: string) => void;
-  quickFilter: QuickFilterKey;
-  onQuickFilterChange: (filter: QuickFilterKey) => void;
   stats: VaultStats;
   scanning: boolean;
   onScanWorkspace: () => void;
@@ -65,15 +58,6 @@ interface TopHeaderProps {
   onLiveTransfersUpdate?: (status: LiveTransferStatus) => void;
 }
 
-const FILTER_CHIPS: Array<{ key: QuickFilterKey; label: string }> = [
-  { key: 'all', label: '全部' },
-  { key: 'hasPmx', label: '含 PMX' },
-  { key: 'hasBlend', label: '含 Blend' },
-  { key: 'missingCover', label: '待补图' },
-  { key: 'releaseOnly', label: '仅正式版' },
-  { key: 'hasSavePoints', label: '含 SavePoints' },
-];
-
 export function TopHeader({
   activeView,
   onChangeView,
@@ -84,10 +68,6 @@ export function TopHeader({
   dataSource = 'local',
   remoteNasConfigured = false,
   onChangeDataSource,
-  searchQuery,
-  onSearchChange,
-  quickFilter,
-  onQuickFilterChange,
   stats,
   scanning,
   onScanWorkspace,
@@ -103,27 +83,6 @@ export function TopHeader({
   onCancelJob,
   onLiveTransfersUpdate,
 }: TopHeaderProps) {
-  const searchInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      }
-      if (e.key === 'Escape' && document.activeElement === searchInputRef.current) {
-        if (searchQuery) {
-          onSearchChange('');
-        } else {
-          searchInputRef.current?.blur();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchQuery, onSearchChange]);
-
   const dedupPct = formatDedupPercent(stats.dedupRatio);
   const savedLabel = formatBytes(stats.savedBytes);
 
@@ -337,64 +296,6 @@ export function TopHeader({
         </button>
       </nav>
 
-      {/* Instant Search (only on Library view to keep header uncluttered) */}
-      {activeView === 'library' && (
-        <div className="relative flex-1 max-w-[310px] min-w-[130px]">
-        <Search className="w-3.5 h-3.5 text-[#7A8294] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          ref={searchInputRef}
-          type="text"
-          value={searchQuery}
-          onChange={(e) => onSearchChange(e.target.value)}
-          placeholder="搜索模型、角色、标签…"
-          className="w-full h-8 pl-8.5 pr-16 rounded-lg bg-[#0F1115] border border-[#282E3B] text-[12.5px] text-[#ECEEF2] placeholder:text-[#666E80] focus:outline-none focus:border-[#4F8CFF] focus:ring-2 focus:ring-[#4F8CFF]/20 transition"
-        />
-        {searchQuery ? (
-          <button
-            type="button"
-            onClick={() => onSearchChange('')}
-            title="清除搜索"
-            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#858E9F] hover:text-white hover:bg-[#232834] transition"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        ) : (
-          <kbd className="absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono-num text-[#7E8799] bg-[#191D26] border border-[#2B3140] rounded">
-            Ctrl+K
-          </kbd>
-        )}
-        </div>
-      )}
-
-      {/* Quick Filter Chips */}
-      {activeView === 'library' && (
-        <select className="mv-filter" aria-label="快速筛选" value={quickFilter}
-          onChange={e => onQuickFilterChange(e.target.value as QuickFilterKey)}>
-          {FILTER_CHIPS.map(chip => <option key={chip.key} value={chip.key}>{chip.key === 'all' ? '全部类型' : chip.label}</option>)}
-        </select>
-      )}
-      {activeView === 'library' && (
-        <div className="mv-filter-chips hidden 2xl:flex items-center gap-1 bg-[#0F1115] p-1 rounded-lg border border-[#232833]">
-          {FILTER_CHIPS.map((chip) => {
-            const active = quickFilter === chip.key;
-            return (
-              <button
-                key={chip.key}
-                type="button"
-                onClick={() => onQuickFilterChange(chip.key)}
-                className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition cursor-pointer ${
-                  active
-                    ? 'bg-[#253046] text-[#8AB4FF] shadow-[inset_0_0_0_1px_rgba(79,140,255,0.4)]'
-                    : 'text-[#8F98A8] hover:text-[#E2E6EF] hover:bg-[#191D26]'
-                }`}
-              >
-                {chip.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       <div className="grow" />
 
       {/* Vault Deduplication Pill */}
@@ -402,9 +303,9 @@ export function TopHeader({
         type="button"
         onClick={onOpenSettings}
         title="点击查看仓库去重健康状态与路径设置"
-        className="hidden min-[1900px]:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0"
+        className="hidden min-[1680px]:flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#171C24] hover:bg-[#1E2531] border border-[#283142] text-[11.5px] text-[#B8C2D4] transition cursor-pointer shrink-0 whitespace-nowrap"
       >
-        <Database className="w-3.5 h-3.5 text-emerald-400" />
+        <Database className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
         <span className="font-mono-num">
           去重节省 <strong className="text-emerald-300 font-semibold">{dedupPct}</strong>
           <span className="mx-1 text-[#555E70]">·</span>
@@ -417,9 +318,9 @@ export function TopHeader({
         type="button"
         onClick={onScanWorkspace}
         disabled={scanning}
-        className="h-8 px-3 rounded-lg bg-[#1C212C] hover:bg-[#242B39] disabled:opacity-60 border border-[#2E3647] text-[12px] font-medium text-[#DCE2EE] flex items-center gap-1.5 transition cursor-pointer shrink-0"
+        className="h-8 px-3 rounded-lg bg-[#1C212C] hover:bg-[#242B39] disabled:opacity-60 border border-[#2E3647] text-[12px] font-medium text-[#DCE2EE] flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
       >
-        <RefreshCw className={`w-3.5 h-3.5 text-[#8AB4FF] ${scanning ? 'animate-spin' : ''}`} />
+        <RefreshCw className={`w-3.5 h-3.5 text-[#8AB4FF] shrink-0 ${scanning ? 'animate-spin' : ''}`} />
         <span>{scanning ? '扫描中...' : '扫描工作区'}</span>
       </button>}
 
@@ -429,9 +330,9 @@ export function TopHeader({
         onClick={onOpenSnapshot}
         disabled={!canCreateSnapshot}
         title={canCreateSnapshot ? '为当前选中模型创建新版本快照' : '请先在中间区域选择一个模型变体'}
-        className="h-8 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] active:bg-[#3E7CF0] disabled:opacity-40 disabled:cursor-not-allowed text-[12px] font-semibold text-white flex items-center gap-1.5 shadow-[0_2px_10px_rgba(79,140,255,0.28)] transition cursor-pointer shrink-0"
+        className="h-8 px-3.5 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] active:bg-[#3E7CF0] disabled:opacity-40 disabled:cursor-not-allowed text-[12px] font-semibold text-white flex items-center gap-1.5 shadow-[0_2px_10px_rgba(79,140,255,0.28)] transition cursor-pointer shrink-0 whitespace-nowrap"
       >
-        <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+        <Plus className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
         <span>新建版本</span>
       </button>}
 
@@ -493,7 +394,7 @@ export function TopHeader({
                 ? `账号与公网安全（已登录：${authStatus.username ?? '管理员'}）`
                 : '账号与公网安全设置'
           }
-          className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+          className={`h-8 px-2.5 rounded-lg border text-[11.5px] font-medium flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap ${
             authStatus.authMethod === 'lan_bypass' && !authStatus.hasPasswordAccount
               ? 'bg-amber-500/14 hover:bg-amber-500/22 border-amber-400/45 text-amber-200'
               : authStatus.authRequired
