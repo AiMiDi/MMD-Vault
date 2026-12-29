@@ -266,6 +266,9 @@ export interface EdgeMirrorConfig {
   remoteTokenSet?: boolean;
   remoteTokenMask?: string;
   clearRemoteToken?: boolean;
+  effectiveRemoteUrl?: string;
+  inheritedRemoteTokenSet?: boolean;
+  remoteSessionActive?: boolean;
   cfAccessClientId?: string;
   cfAccessClientSecret?: string;
   hasCfAccessSecret?: boolean;
@@ -279,6 +282,7 @@ export interface EdgeMirrorConfig {
   syncThumbnails: boolean;
   syncGlbPreviews: boolean;
   pinnedAssetIds: string[];
+  pinnedCharacters?: string[];
   pinnedBranches: string[];
   // Optional UI workflow preferences
   uploadMode?: MirrorUploadMode;
@@ -391,6 +395,25 @@ export interface MirrorEvictResult {
   demotedCommits: number;
   freedBytes: number;
   remainingCacheBytes: number;
+}
+
+export interface PinCacheRequest {
+  action: 'pin' | 'unpin';
+  characterNames?: string[];
+  assetIds?: string[];
+  commitIds?: string[];
+  label?: string;
+  hydrateNow?: boolean;
+}
+
+export interface PinCacheResponse {
+  ok: boolean;
+  action: 'pin' | 'unpin';
+  pinnedAssetIds: string[];
+  pinnedCharacters: string[];
+  queued: boolean;
+  taskId?: string | null;
+  message: string;
 }
 
 export interface McpToolDescriptor {

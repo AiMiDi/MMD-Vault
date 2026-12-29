@@ -4,6 +4,8 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   CloudCog,
   Copy,
@@ -25,6 +27,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Server,
   Sparkles,
   Trash2,
   X,
@@ -69,6 +72,7 @@ import type {
   SkillSummary,
   SkillSyncTarget,
 } from '../types/collab';
+import type { HealthInfo } from '../types/models';
 import { copyTextToClipboard } from '../utils/aiRef';
 import { formatBytes, formatRelativeTime, shortHash } from '../utils/format';
 
@@ -78,6 +82,7 @@ export interface SkillsCollabViewProps {
   initialTab?: CollabSubTab;
   onNotify?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
   onOpenClientDownload?: () => void;
+  onLocalConfigSaved?: () => Promise<void> | void;
   liveTransfers?: LiveTransferStatus | null;
 }
 
@@ -185,23 +190,35 @@ function matchTypeBadge(matchType?: string) {
   );
 }
 
-function parsePinTargets(config: EdgeMirrorConfig): MirrorPinTarget[] {
-  if (Array.isArray(config.pinnedTargets) && config.pinnedTargets.length > 0) {
-    return config.pinnedTargets;
-  }
+export function parsePinTargets(config: EdgeMirrorConfig): MirrorPinTarget[] {
   const items: MirrorPinTarget[] = [];
+  const seen = new Set<string>();
+  const add = (item: MirrorPinTarget) => {
+    const assetId = item.assetId.trim();
+    if (!assetId) return;
+    const branchName = item.branchName?.trim() || undefined;
+    const key = `${assetId}::${branchName ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push(branchName ? { ...item, assetId, branchName } : { ...item, assetId });
+  };
+  if (Array.isArray(config.pinnedTargets)) {
+    for (const entry of config.pinnedTargets) {
+      if (entry && typeof entry.assetId === 'string') add(entry);
+    }
+  }
   for (const id of config.pinnedAssetIds ?? []) {
-    if (id.trim()) items.push({ assetId: id.trim() });
+    if (id.trim()) add({ assetId: id.trim() });
   }
   for (const entry of config.pinnedBranches ?? []) {
     const idx = entry.indexOf(':');
     if (idx > 0) {
-      items.push({
+      add({
         assetId: entry.slice(0, idx).trim(),
         branchName: entry.slice(idx + 1).trim(),
       });
     } else if (entry.trim()) {
-      items.push({ assetId: entry.trim() });
+      add({ assetId: entry.trim() });
     }
   }
   return items;
@@ -284,6 +301,7 @@ export function SkillsCollabView({
   initialTab = 'skills',
   onNotify,
   onOpenClientDownload,
+  onLocalConfigSaved,
   liveTransfers = null,
 }: SkillsCollabViewProps) {
   const [subTab, setSubTab] = useState<CollabSubTab>(initialTab);
@@ -387,6 +405,8 @@ export function SkillsCollabView({
   const [mirrorSpeedtestResult, setMirrorSpeedtestResult] = useState<NasSpeedtestResult | null>(
     null,
   );
+  const [healthInfo, setHealthInfo] = useState<HealthInfo | null>(null);
+  const [showDockerAdvanced, setShowDockerAdvanced] = useState(false);
   const [uploadMode, setUploadMode] = useState<MirrorUploadMode>('placeholder_first');
   const [syncMode, setSyncMode] = useState<MirrorSyncMode>('manual');
   const [maxCacheGb, setMaxCacheGb] = useState('20');
@@ -918,7 +938,13 @@ export function SkillsCollabView({
   // ---------- Mirror Loaders ----------
   const applyConfigToForm = (cfg: EdgeMirrorConfig) => {
     const normalizedUploadMode = normalizeMirrorUploadMode(cfg.uploadMode);
-    setMirrorConfig({ ...cfg, uploadMode: normalizedUploadMode });
+    const resolvedRemoteUrl =
+      (cfg.remoteUrl ?? '').trim() || (cfg.effectiveRemoteUrl ?? '').trim();
+    setMirrorConfig({
+      ...cfg,
+      remoteUrl: resolvedRemoteUrl,
+      uploadMode: normalizedUploadMode,
+    });
     setUploadMode(normalizedUploadMode);
     const resolvedSyncMode: MirrorSyncMode =
       cfg.syncMode ?? (cfg.syncIntervalMins > 0 ? 'scheduled' : 'manual');
@@ -967,6 +993,15 @@ export function SkillsCollabView({
       let envFromStatus = null;
       if (statusRes.status === 'fulfilled') {
         setMirrorStatus(statusRes.value);
+        if (
+          statusRes.value.runtimeMode === 'docker' &&
+          typeof vaultApi.getHealth === 'function'
+        ) {
+          void vaultApi
+            .getHealth()
+            .then((h) => setHealthInfo(h))
+            .catch(() => undefined);
+        }
         envFromStatus = statusRes.value.localEnv ?? null;
         resolvedVaultRoot = (envFromStatus?.vaultRoot ?? statusRes.value.vaultRoot ?? '').trim();
         resolvedWorkspaceRoot = (
@@ -1130,6 +1165,7 @@ export function SkillsCollabView({
         '路径与软件配置已持久化到本机，重启桌面端后依然生效。',
       );
       await loadMirrorTab({ forceResetForms: false });
+      await onLocalConfigSaved?.();
     } catch (err) {
       notify('error', '保存本机目录与软件设置失败', errMessage(err));
     } finally {
@@ -1157,7 +1193,7 @@ export function SkillsCollabView({
     setNewPinBranch('');
   };
 
-  const handleSaveMirrorConfig = async (e?: React.FormEvent) => {
+  const handleSaveMirrorConfig = async (e?: React.FormEvent): Promise<boolean> => {
     e?.preventDefault();
     setSavingMirror(true);
     try {
@@ -1209,8 +1245,11 @@ export function SkillsCollabView({
       notify('success', '镜像与同步配置已保存');
       const status = await collabApi.getMirrorStatus();
       setMirrorStatus(status);
+      await onLocalConfigSaved?.();
+      return true;
     } catch (err) {
       notify('error', '保存镜像配置失败', errMessage(err));
+      return false;
     } finally {
       setSavingMirror(false);
     }
@@ -1222,7 +1261,8 @@ export function SkillsCollabView({
     setMirrorSpeedtestResult(null);
     const trimmedRemote = mirrorConfig.remoteUrl.trim();
     const useEdgeBackend =
-      isTauriRuntime() || (Boolean(trimmedRemote) && mirrorConfig.mode !== 'primary');
+      mirrorStatus?.runtimeMode !== 'docker' &&
+      (isTauriRuntime() || (Boolean(trimmedRemote) && mirrorConfig.mode !== 'primary'));
     try {
       let res: NasSpeedtestResult;
       if (useEdgeBackend) {
@@ -1287,6 +1327,7 @@ export function SkillsCollabView({
 
   const handleApplySpeedtestRecommendation = (mode: MirrorUploadMode) => {
     setUploadMode(mode);
+    mirrorConfigDirtyRef.current = true;
     notify(
       'success',
       '已采纳推荐同步模式',
@@ -1299,6 +1340,10 @@ export function SkillsCollabView({
   const handleTriggerSync = async (kind: 'both' | 'skills') => {
     setSyncingMirror(true);
     try {
+      if (mirrorConfigDirtyRef.current) {
+        const savedOk = await handleSaveMirrorConfig();
+        if (!savedOk) return;
+      }
       const res = await collabApi.triggerMirrorSync(
         kind === 'skills'
           ? { direction: 'both', includeSkills: true, hydratePinned: false }
@@ -1378,6 +1423,28 @@ export function SkillsCollabView({
     mirrorStatus && mirrorStatus.maxCacheBytes > 0
       ? Math.min(100, Math.round((mirrorStatus.cacheBytes / mirrorStatus.maxCacheBytes) * 100))
       : 0;
+  const isDockerServer = mirrorStatus?.runtimeMode === 'docker';
+  const dockerOrigin = getCollabBaseOrigin();
+  const dockerPlatformLabel = healthInfo
+    ? [
+        healthInfo.version ? `v${healthInfo.version}` : null,
+        [healthInfo.platform || 'Linux', healthInfo.arch ? healthInfo.arch.toUpperCase() : 'ARM64']
+          .filter(Boolean)
+          .join(' '),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : 'Docker ARM64 / Linux';
+  const dockerNodeName =
+    mirrorStatus?.nodeName || mirrorConfig.nodeName || 'vault-node';
+  const dockerVaultRoot =
+    mirrorStatus?.vaultRoot || localVaultRootInput || '/data/vault';
+  const dockerWorkspaceRoot =
+    mirrorStatus?.workspaceRoot || localWorkspaceRootInput || '/data/models';
+  const dockerRoleLabel =
+    (mirrorStatus?.mode || mirrorConfig.mode) === 'primary'
+      ? '主服务端 · primary'
+      : `主服务端 · ${mirrorStatus?.mode || mirrorConfig.mode || 'primary'}`;
 
   return (
     <div
@@ -2630,15 +2697,28 @@ export function SkillsCollabView({
                 </div>
               )}
 
-              {mirrorStatus?.runtimeMode === 'docker' && (
+              {isDockerServer && (
                 <div
                   data-testid="mirror-docker-banner"
-                  className="p-3.5 rounded-xl bg-sky-500/12 border border-sky-400/40 text-[12px] text-sky-100 flex items-start gap-2.5 leading-relaxed"
+                  className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-400/35 text-[12px] text-sky-100 flex flex-wrap items-center justify-between gap-3 leading-relaxed"
                 >
-                  <CloudCog className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
-                  <span>
-                    当前页面是 NAS 主服务端（Docker）。若要在其他电脑建立本地镜像缓存空间，请点击右上角下载并运行 Windows 桌面客户端，在「本地库」模式下配置本地目录与同步。
-                  </span>
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <CloudCog className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                    <span>
+                      当前页面是 NAS 主服务端（Docker），负责集中托管模型仓库、SQL 技能库与多端边缘节点同步。如需在其他电脑建立本地缓存，请下载 Windows 桌面客户端。
+                    </span>
+                  </div>
+                  {!isTauriRuntime() && onOpenClientDownload && (
+                    <button
+                      type="button"
+                      data-testid="mirror-client-download-btn"
+                      onClick={onOpenClientDownload}
+                      className="h-8 px-3 rounded-lg bg-[#172844] hover:bg-[#20365B] border border-[#355A8E] text-[12px] font-medium text-[#C5DCFF] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      <MonitorDown className="w-3.5 h-3.5" />
+                      <span>下载 Windows 桌面客户端</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -2710,6 +2790,373 @@ export function SkillsCollabView({
                   );
                 })}
 
+              {isDockerServer ? (
+                <>
+                  {/* Compact NAS Docker Server Overview Card */}
+                  <div
+                    data-testid="mirror-docker-server-card"
+                    className="rounded-xl bg-[#14171D] border border-[#2A364B] p-4 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-lg bg-[#1A2942] border border-[#355A8E] flex items-center justify-center shrink-0">
+                          <Server className="w-4.5 h-4.5 text-[#75B2FF]" />
+                        </div>
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[14px] font-semibold text-white truncate">
+                              {dockerNodeName}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-[#1C2D47] border border-[#335382] text-[10.5px] font-medium text-[#B8D5FF]">
+                              {dockerRoleLabel}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-sky-500/12 border border-sky-400/35 text-[10.5px] font-medium text-sky-200">
+                              Docker
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/35 text-[10.5px] font-medium text-emerald-200">
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  mirrorStatus?.running
+                                    ? 'bg-sky-400 animate-pulse'
+                                    : 'bg-emerald-400'
+                                }`}
+                              />
+                              <span>{mirrorStatus?.running ? '同步中' : '在线'}</span>
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-num text-[#8794AC]">
+                            <span>{dockerPlatformLabel}</span>
+                            {mirrorStatus?.lastSyncAt && (
+                              <span>· 最近活动 {formatRelativeTime(mirrorStatus.lastSyncAt)}</span>
+                            )}
+                            {mirrorStatus?.localEnv && (
+                              <span
+                                className={`px-1.5 py-0.2 rounded border text-[10px] font-sans ${
+                                  mirrorStatus.localEnv.pythonExists
+                                    ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-200'
+                                    : 'bg-slate-500/12 border-slate-400/25 text-slate-300'
+                                }`}
+                              >
+                                {mirrorStatus.localEnv.pythonExists
+                                  ? 'Python 已就绪'
+                                  : 'Python 未检测'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void loadMirrorTab()}
+                        className="h-8 px-3 rounded-lg bg-[#1A202D] hover:bg-[#232C3E] border border-[#2D3648] text-[11.5px] text-[#C5D2E8] hover:text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${mirrorLoading ? 'animate-spin' : ''}`} />
+                        <span>刷新状态</span>
+                      </button>
+                    </div>
+
+                    {/* Container Mounts & Scale */}
+                    <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] gap-3">
+                      <div className="rounded-lg bg-[#0F1218] border border-[#222938] p-3 space-y-2">
+                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#7A869E]">
+                          容器存储挂载
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[#141923] border border-[#222A3A]">
+                            <span className="text-[11px] text-[#94A1B8] shrink-0">仓库目录</span>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <code className="text-[11.5px] font-mono-num text-[#E4ECF8] truncate">
+                                {dockerVaultRoot}
+                              </code>
+                              <span
+                                className={`px-1.5 py-0.2 rounded border text-[9.5px] shrink-0 ${
+                                  mirrorStatus?.localEnv?.vaultRootExists === false
+                                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                                    : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                                }`}
+                              >
+                                {mirrorStatus?.localEnv?.vaultRootExists === false ? '未就绪' : '已就绪'}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[#141923] border border-[#222A3A]">
+                            <span className="text-[11px] text-[#94A1B8] shrink-0">模型目录</span>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <code className="text-[11.5px] font-mono-num text-[#E4ECF8] truncate">
+                                {dockerWorkspaceRoot}
+                              </code>
+                              <span
+                                className={`px-1.5 py-0.2 rounded border text-[9.5px] shrink-0 ${
+                                  mirrorStatus?.localEnv?.workspaceRootExists === false
+                                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                                    : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                                }`}
+                              >
+                                {mirrorStatus?.localEnv?.workspaceRootExists === false ? '未就绪' : '已就绪'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2">
+                        <div className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2">
+                          <div className="text-[10.5px] text-[#7F899E]">已托管对象块</div>
+                          <div className="font-mono-num text-[17px] font-semibold text-white mt-0.5">
+                            {mirrorStatus?.cachedBlobs ?? 0}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2">
+                          <div className="text-[10.5px] text-[#7F899E]">实占容量</div>
+                          <div className="font-mono-num text-[17px] font-semibold text-[#9DD3FF] mt-0.5">
+                            {formatBytes(mirrorStatus?.cacheBytes ?? 0)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2">
+                          <div className="text-[10.5px] text-[#7F899E]">SQL 技能库总数</div>
+                          <div className="font-mono-num text-[17px] font-semibold text-emerald-300 mt-0.5">
+                            {mirrorStatus?.skillSyncSummary?.totalSkills ?? 0}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2">
+                          <div className="text-[10.5px] text-[#7F899E]">待完成占位上传</div>
+                          <div className="font-mono-num text-[17px] font-semibold text-amber-300 mt-0.5">
+                            {mirrorStatus?.pendingPlaceholders ?? placeholders.length}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Server Access Address Chips */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#202735]">
+                      <span className="text-[11px] text-[#8A96AC] shrink-0">服务端接入地址：</span>
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0F1218] border border-[#242D3E] max-w-full">
+                        <span className="text-[10.5px] text-[#7B879E] shrink-0">服务</span>
+                        <code className="text-[11.5px] font-mono-num text-[#DCE4F2] truncate">
+                          {dockerOrigin}
+                        </code>
+                        <CopyButton
+                          text={dockerOrigin}
+                          label="复制"
+                          onCopied={() => notify('success', '已复制服务地址')}
+                        />
+                      </div>
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0F1218] border border-[#242D3E] max-w-full">
+                        <span className="text-[10.5px] text-[#7B879E] shrink-0">URL MCP</span>
+                        <code className="text-[11.5px] font-mono-num text-[#9FD0FF] truncate">
+                          {`${dockerOrigin}/mcp`}
+                        </code>
+                        <CopyButton
+                          text={`${dockerOrigin}/mcp`}
+                          label="复制"
+                          onCopied={() => notify('success', '已复制 URL MCP 地址')}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Collapsed Advanced: Node Name Only */}
+                    <div className="pt-1 border-t border-[#202735]">
+                      <button
+                        type="button"
+                        data-testid="mirror-docker-advanced-toggle"
+                        onClick={() => setShowDockerAdvanced((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] text-[#8EA5CE] hover:text-white cursor-pointer"
+                      >
+                        {showDockerAdvanced ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                        <span>高级：服务端节点标识</span>
+                      </button>
+                      {showDockerAdvanced && (
+                        <form
+                          onSubmit={(e) => void handleSaveMirrorConfig(e)}
+                          className="mt-2.5 flex flex-wrap items-end gap-2.5 max-w-md"
+                        >
+                          <label className="flex-1 min-w-[200px] space-y-1 text-[11px] text-[#9BA6BC]">
+                            <span>节点名称 (nodeName)</span>
+                            <input
+                              type="text"
+                              data-testid="mirror-docker-nodename-input"
+                              value={mirrorConfig.nodeName}
+                              onChange={(e) => {
+                                mirrorConfigDirtyRef.current = true;
+                                setMirrorConfig((prev) => ({ ...prev, nodeName: e.target.value }));
+                              }}
+                              placeholder="vault-node"
+                              className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num focus:outline-none focus:border-[#4F8CFF]"
+                            />
+                          </label>
+                          <button
+                            type="submit"
+                            disabled={savingMirror}
+                            className="h-8 px-3 rounded-lg bg-[#24437A] hover:bg-[#2E5496] disabled:opacity-50 border border-[#4572BF] text-[11.5px] font-medium text-[#E0ECFF] inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {savingMirror ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Save className="w-3.5 h-3.5" />
+                            )}
+                            <span>保存节点名</span>
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* NAS Latency & Bandwidth Speedtest Card */}
+                  <div
+                    data-testid="mirror-speedtest-card"
+                    className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Gauge className="w-4 h-4 text-[#5AB8FF]" />
+                        <div>
+                          <h2 className="text-[13px] font-semibold text-white">NAS 延迟与带宽检测</h2>
+                          <p className="text-[11px] text-[#7E899E]">
+                            直接从当前浏览器探测本 NAS 节点的延迟与上下行吞吐
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="mirror-run-speedtest-btn"
+                        disabled={speedtestingMirror}
+                        onClick={() => void handleRunMirrorSpeedtest()}
+                        className="h-8 px-3.5 rounded-lg bg-[#1D324D] hover:bg-[#264266] disabled:opacity-50 border border-[#355A8A] text-[12px] font-medium text-[#B9DBFF] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {speedtestingMirror ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Gauge className="w-3.5 h-3.5 text-[#5AB8FF]" />
+                        )}
+                        <span>{speedtestingMirror ? '正在测速…' : '立即测速'}</span>
+                      </button>
+                    </div>
+
+                    {mirrorSpeedtestResult && (
+                      <NasSpeedtestResultCard result={mirrorSpeedtestResult} />
+                    )}
+                  </div>
+
+                  {/* Placeholder Upload Queue & Recent Logs */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h2 className="text-[13px] font-semibold text-white">
+                          占位上传队列 ({placeholders.length})
+                        </h2>
+                        <button
+                          type="button"
+                          onClick={() => void loadMirrorTab()}
+                          className="h-7 px-2 rounded-lg bg-[#1A202D] hover:bg-[#232C3E] text-[11px] text-[#AEB9CE] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${mirrorLoading ? 'animate-spin' : ''}`} />
+                          <span>刷新</span>
+                        </button>
+                      </div>
+                      {placeholders.length === 0 ? (
+                        <div className="text-[12px] text-[#788296] py-3">
+                          当前无待上传占位提交。
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {placeholders.map((ph) => {
+                            const pct =
+                              ph.totalBytes > 0
+                                ? Math.min(100, Math.round((ph.uploadedBytes / ph.totalBytes) * 100))
+                                : ph.totalFiles > 0
+                                  ? Math.min(100, Math.round((ph.uploadedFiles / ph.totalFiles) * 100))
+                                  : 0;
+                            return (
+                              <div
+                                key={ph.commitId}
+                                data-testid={`placeholder-item-${ph.commitId}`}
+                                className="p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-1.5"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-[12px] font-semibold text-white truncate">
+                                      {ph.characterName} / {ph.variantName} · {ph.versionLabel}
+                                    </div>
+                                    <div className="text-[10.5px] font-mono-num text-[#8792A8]">
+                                      {ph.branchName} · 来源 {ph.originNodeName || ph.originNodeId}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={cancelingCommitId === ph.commitId}
+                                    onClick={() => void handleCancelPlaceholder(ph.commitId)}
+                                    className="h-6 px-2 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[10.5px] text-rose-200 cursor-pointer shrink-0"
+                                  >
+                                    取消占位
+                                  </button>
+                                </div>
+                                <div className="flex items-center justify-between text-[10.5px] font-mono-num text-amber-200">
+                                  <span>
+                                    {ph.syncState === 'uploading' ? `上传中 ${pct}%` : '待上传占位'} (
+                                    {ph.uploadedFiles}/{ph.totalFiles})
+                                  </span>
+                                  <span>
+                                    {formatBytes(ph.uploadedBytes)} / {formatBytes(ph.totalBytes)}
+                                  </span>
+                                </div>
+                                <div className="h-1.5 rounded-full bg-[#191F2C] overflow-hidden">
+                                  <div
+                                    className={`h-full ${
+                                      ph.syncState === 'uploading'
+                                        ? 'bg-sky-400 animate-pulse'
+                                        : 'bg-amber-400'
+                                    }`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2">
+                      <h2 className="text-[13px] font-semibold text-white">最近同步日志</h2>
+                      {!mirrorStatus?.recentLog?.length ? (
+                        <div className="text-[12px] text-[#788296] py-2">暂无同步日志。</div>
+                      ) : (
+                        <div className="max-h-[260px] overflow-y-auto space-y-1.5">
+                          {mirrorStatus.recentLog.map((entry, idx) => (
+                            <div
+                              key={`${entry.timestamp}-${idx}`}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0F1218] border border-[#202735] text-[11px] flex items-start gap-2"
+                            >
+                              <span
+                                className={`shrink-0 font-mono-num text-[10px] ${
+                                  entry.level === 'error'
+                                    ? 'text-rose-300'
+                                    : entry.level === 'warn'
+                                      ? 'text-amber-300'
+                                      : 'text-emerald-300'
+                                }`}
+                              >
+                                {entry.level.toUpperCase()}
+                              </span>
+                              <span className="flex-1 min-w-0 text-[#CBD5E8] break-words">
+                                {entry.message}
+                              </span>
+                              <span className="text-[10px] font-mono-num text-[#6E788E] shrink-0">
+                                {formatRelativeTime(entry.timestamp)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
               {/* Local Working Directory & Software Environment Card */}
               <div
                 data-testid="mirror-local-storage-card"
@@ -3205,11 +3652,20 @@ export function SkillsCollabView({
                     <label className="space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>
                         远端 Token{' '}
-                        {mirrorConfig.remoteTokenSet && !clearToken && (
+                        {mirrorConfig.remoteTokenSet && !clearToken ? (
                           <span className="text-emerald-300 font-mono-num">
                             （已保存 {mirrorConfig.remoteTokenMask || '****'}）
                           </span>
-                        )}
+                        ) : !clearToken &&
+                          (mirrorConfig.remoteSessionActive ||
+                            mirrorConfig.inheritedRemoteTokenSet) ? (
+                          <span
+                            data-testid="mirror-inherited-auth-badge"
+                            className="text-emerald-300 font-medium"
+                          >
+                            （已继承本机 NAS 登录态 / API Token）
+                          </span>
+                        ) : null}
                       </span>
                       <input
                         type="password"
@@ -3627,6 +4083,8 @@ export function SkillsCollabView({
                   </div>
                 </div>
               </div>
+                </>
+              )}
             </div>
           </div>
         )}

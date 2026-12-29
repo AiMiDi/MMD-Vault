@@ -16,10 +16,12 @@ import {
   GitMerge,
   History,
   Image as ImageIcon,
+  ImageOff,
   Layers,
   Loader2,
   Maximize2,
   Minimize2,
+  Pin,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -121,6 +123,10 @@ interface VersionInspectorProps {
   onPreviewShadow?: (shadow: DependentBranchSummary) => void;
   onHydrateCommit?: (commitId: string) => Promise<void> | void;
   hydratingCommitId?: string | null;
+  canPinLocalCache?: boolean;
+  isPinnedLocalCache?: boolean;
+  onTogglePinLocalCache?: () => void;
+  showThumbnails?: boolean;
 }
 
 const FILE_GROUP_ORDER: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd', 'thumbnail', 'other'];
@@ -206,6 +212,10 @@ export function VersionInspector({
   onPreviewShadow,
   onHydrateCommit,
   hydratingCommitId = null,
+  canPinLocalCache = false,
+  isPinnedLocalCache = false,
+  onTogglePinLocalCache,
+  showThumbnails = true,
 }: VersionInspectorProps) {
   const [branchFilter, setBranchFilter] = useState<string>('ALL');
   const [compareMode, setCompareMode] = useState(false);
@@ -220,6 +230,7 @@ export function VersionInspector({
   const [savingCategories, setSavingCategories] = useState(false);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [previewSlot, setPreviewSlot] = useState<0 | 1>(0);
+  const [tempLoadPreview, setTempLoadPreview] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [internalExpanded, setInternalExpanded] = useState(false);
   const isControlledExpanded = typeof isExpanded === 'boolean';
@@ -236,6 +247,7 @@ export function VersionInspector({
   useEffect(() => {
     setFailedUrl(null);
     setPreviewSlot(coverChoice === 1 ? 1 : 0);
+    setTempLoadPreview(false);
     setLightboxOpen(false);
     setCopiedHeaderRef(false);
     setCopiedCommitId(null);
@@ -568,7 +580,23 @@ export function VersionInspector({
         </div>
       </div>
       <div className={`flex shrink-0 ${expanded ? 'items-center gap-1.5' : 'flex-col items-end gap-1'}`}>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 flex-wrap justify-end">
+          {canPinLocalCache && onTogglePinLocalCache && (
+            <button
+              type="button"
+              data-testid="inspector-pin-cache-btn"
+              onClick={onTogglePinLocalCache}
+              aria-pressed={isPinnedLocalCache}
+              className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                isPinnedLocalCache
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+                  : 'bg-[#1A2538] hover:bg-[#23324D] border-[#314A73] text-[#BBD7FF] hover:text-white'
+              }`}
+            >
+              <Pin className="w-3 h-3 shrink-0" />
+              <span>{isPinnedLocalCache ? '已固定缓存' : '固定到本地缓存'}</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="inspector-copy-ai-ref"
@@ -619,7 +647,25 @@ export function VersionInspector({
     </div>
   );
 
-  const previewCardSection = (
+  const previewCardSection = !showThumbnails && !tempLoadPreview ? (
+    <div
+      data-testid="inspector-thumb-hidden-bar"
+      className="rounded-xl bg-[#0F1218] border border-[#242B39] px-3 py-2.5 flex items-center justify-between gap-2 text-[11.5px]"
+    >
+      <span className="inline-flex items-center gap-1.5 text-[#8E9AB0]">
+        <ImageOff className="w-3.5 h-3.5 text-amber-300/85" />
+        <span>缩略图已关闭</span>
+      </span>
+      <button
+        type="button"
+        data-testid="inspector-temp-load-preview-btn"
+        onClick={() => setTempLoadPreview(true)}
+        className="h-6.5 px-2.5 rounded-md bg-[#1A2438] hover:bg-[#24324D] border border-[#32466B] text-[11px] font-medium text-[#C5DCFF] cursor-pointer"
+      >
+        临时加载预览图
+      </button>
+    </div>
+  ) : (
     <div
       data-testid="inspector-dual-preview"
       className="rounded-xl bg-[#0F1218] border border-[#242B39] overflow-hidden"

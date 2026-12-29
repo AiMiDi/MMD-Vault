@@ -208,6 +208,13 @@ pub fn run_tauri_desktop(
             tauri_commands::start_desktop_self_update,
             tauri_commands::get_live_transfer_status,
             tauri_commands::detect_local_software_paths,
+            tauri_commands::pin_and_cache_to_local,
+            tauri_commands::get_mirror_config_v2,
+            tauri_commands::save_mirror_config_v2,
+            tauri_commands::get_mirror_status_v2,
+            tauri_commands::trigger_mirror_sync_v2,
+            tauri_commands::hydrate_mirror_commit_v2,
+            tauri_commands::evict_mirror_cache_v2,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -10973,5 +10980,392 @@ mod tests {
         let (st, forb) =
             json_request(&docker_app, "POST", "/api/v2/mirror/detect-local-env", None).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{forb}");
+    }
+
+    #[tokio::test]
+    async fn remote_proxy_captures_forwards_isolates_and_clears_mv_session_cookie() {
+        let tmp = TempDir::new().unwrap();
+        let desk_vault = tmp.path().join("desk_vault");
+        let desk_ws = tmp.path().join("desk_ws");
+        fs::create_dir_all(&desk_ws).unwrap();
+
+        // Start mock upstream origin A that sets mv_session on login, requires it on /api/protected, and clears on logout
+        let app_a = axum::Router::new()
+            .route(
+                "/api/auth/login",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .header(
+                            "set-cookie",
+                            "mv_session=sess-tok-origin-a-0123456789abcdef; Path=/; HttpOnly; SameSite=Lax",
+                        )
+                        .body(Body::from(r#"{"ok":true}"#))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/auth/logout",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .header("set-cookie", "mv_session=; Max-Age=0; Path=/")
+                        .body(Body::from(r#"{"ok":true}"#))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/protected",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    let cookie = headers
+                        .get(axum::http::header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if cookie.contains("mv_session=sess-tok-origin-a-0123456789abcdef") {
+                        (StatusCode::OK, axum::Json(json!({ "ok": true, "cookie": cookie })))
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({ "ok": false, "error": "unauthorized" })),
+                        )
+                    }
+                }),
+            );
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let url_a = format!("http://{addr_a}");
+        let srv_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        // Start mock upstream origin B to verify cookie is NEVER sent to a different origin
+        let app_b = axum::Router::new().route(
+            "/api/check-cookie",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let has_cookie = headers.get(axum::http::header::COOKIE).is_some();
+                axum::Json(json!({ "hasCookie": has_cookie }))
+            }),
+        );
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let url_b = format!("http://{addr_b}");
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(Some(&desk_vault), Some(&desk_ws), None, "desktop")
+                .unwrap(),
+        );
+        let mut s = desk_state.get_settings().unwrap();
+        s.remote_vault_url = url_a.clone();
+        desk_state.update_settings(s).unwrap();
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        // 1. Login via remote-proxy -> captures mv_session AND strips Set-Cookie from WebView response
+        let login_resp = desk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/remote-proxy/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"username":"admin","password":"pw"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        assert!(
+            login_resp.headers().get("set-cookie").is_none(),
+            "remote-proxy must strip Set-Cookie from WebView response"
+        );
+        assert_eq!(
+            desk_state.get_remote_session_cookie(&url_a).as_deref(),
+            Some("sess-tok-origin-a-0123456789abcdef")
+        );
+
+        // 2. Subsequent request to origin A forwards Cookie: mv_session=...
+        let (st, prot) =
+            json_request(&desk_app, "GET", "/api/v2/remote-proxy/api/protected", None).await;
+        assert_eq!(st, StatusCode::OK, "{prot}");
+        assert_eq!(prot["ok"], true);
+
+        // 3. Switch remote_vault_url to origin B -> cookie from origin A MUST NOT leak to origin B
+        let mut s2 = desk_state.get_settings().unwrap();
+        s2.remote_vault_url = url_b.clone();
+        desk_state.update_settings(s2).unwrap();
+        assert!(desk_state.get_remote_session_cookie(&url_b).is_none());
+        let (st, chk_b) =
+            json_request(&desk_app, "GET", "/api/v2/remote-proxy/api/check-cookie", None).await;
+        assert_eq!(st, StatusCode::OK, "{chk_b}");
+        assert_eq!(chk_b["hasCookie"], false);
+
+        // 4. Switch back to origin A and logout -> clears stored session cookie
+        let mut s3 = desk_state.get_settings().unwrap();
+        s3.remote_vault_url = url_a.clone();
+        desk_state.update_settings(s3).unwrap();
+        let (st, _) =
+            json_request(&desk_app, "POST", "/api/v2/remote-proxy/api/auth/logout", Some(json!({})))
+                .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(desk_state.get_remote_session_cookie(&url_a).is_none());
+
+        // 5. After logout, /api/protected returns 401
+        let (st, _) =
+            json_request(&desk_app, "GET", "/api/v2/remote-proxy/api/protected", None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 6. Test defaults helper atomic save/load round-trip
+        let sess_file = tmp.path().join("remote-sessions.json");
+        let mut map = std::collections::HashMap::new();
+        map.insert("http://127.0.0.1:17420".to_string(), "tok123".to_string());
+        defaults::save_remote_sessions_to(&sess_file, &map).unwrap();
+        let loaded = defaults::load_remote_sessions_from(&sess_file);
+        assert_eq!(loaded.get("http://127.0.0.1:17420").map(String::as_str), Some("tok123"));
+
+        // 7. Cookie value sanitization rejects CR/LF, semicolon, tab, comma, quotes, backslash
+        let bad_values = [
+            "",
+            "abc\r\nEvil: 1",
+            "abc; other=1",
+            "abc\tdef",
+            "abc def",
+            "abc,def",
+            "abc\"def",
+            "abc\\def",
+            "非ASCII",
+        ];
+        for bad in bad_values {
+            assert!(
+                !defaults::is_valid_session_cookie_value(bad),
+                "expected invalid cookie value to be rejected: {bad:?}"
+            );
+            desk_state.set_remote_session_cookie("https://bad.example", bad);
+            assert!(desk_state.get_remote_session_cookie("https://bad.example").is_none());
+
+            let bad_req = sync_client::apply_remote_auth(
+                reqwest::Client::new().get("https://bad.example/api/health"),
+                &sync_client::RemoteAuthHeaders {
+                    session_cookie: Some(bad.to_string()),
+                    ..Default::default()
+                },
+            )
+            .build()
+            .unwrap();
+            assert!(
+                bad_req.headers().get(reqwest::header::COOKIE).is_none(),
+                "apply_remote_auth must not attach invalid cookie value: {bad:?}"
+            );
+        }
+        let poisoned_file = tmp.path().join("poisoned-sessions.json");
+        let poisoned_json = json!({
+            "https://good.example": "valid-token_123.abc-XYZ",
+            "https://crlf.example": "abc\r\nEvil: 1",
+            "https://semi.example": "abc; other=1",
+            "https://tab.example": "abc\tdef"
+        });
+        fs::write(&poisoned_file, serde_json::to_vec(&poisoned_json).unwrap()).unwrap();
+        let filtered = defaults::load_remote_sessions_from(&poisoned_file);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered.get("https://good.example").map(String::as_str),
+            Some("valid-token_123.abc-XYZ")
+        );
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_config_inherits_settings_and_session_and_syncs_back_without_wiping_token() {
+        let tmp = TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(Some(&vault), Some(&ws), None, "desktop").unwrap(),
+        );
+        let mut s = desk_state.get_settings().unwrap();
+        s.remote_vault_url = "https://nas.demo.example".to_string();
+        s.remote_api_token = "secret-inherited-token".to_string();
+        desk_state.update_settings(s).unwrap();
+        desk_state.set_remote_session_cookie("https://nas.demo.example", "sess-demo-val");
+
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        // GET /api/v2/mirror/config inherits remote_vault_url, remote_api_token, and mv_session
+        let (st, mcfg) = json_request(&desk_app, "GET", "/api/v2/mirror/config", None).await;
+        assert_eq!(st, StatusCode::OK, "{mcfg}");
+        assert_eq!(mcfg["remoteUrl"], "");
+        assert_eq!(mcfg["effectiveRemoteUrl"], "https://nas.demo.example");
+        assert_eq!(mcfg["remoteTokenSet"], false);
+        assert_eq!(mcfg["inheritedRemoteTokenSet"], true);
+        assert_eq!(mcfg["remoteSessionActive"], true);
+
+        // PUT /api/v2/mirror/config omitting remoteToken MUST NOT wipe settings.remote_api_token
+        let (st, put_res) = json_request(
+            &desk_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "nodeName": "My-PC",
+                "remoteUrl": "https://nas2.demo.example",
+                "cfAccessClientId": "cf-id-123"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{put_res}");
+        assert_eq!(put_res["effectiveRemoteUrl"], "https://nas2.demo.example");
+        assert_eq!(put_res["inheritedRemoteTokenSet"], true);
+        assert_eq!(put_res["remoteSessionActive"], false);
+        let updated_s = desk_state.get_settings().unwrap();
+        assert_eq!(updated_s.remote_vault_url, "https://nas2.demo.example");
+        assert_eq!(updated_s.remote_api_token, "secret-inherited-token");
+        assert_eq!(
+            updated_s.extra.get("cfAccessClientId").map(String::as_str),
+            Some("cf-id-123")
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_root_switch_migrates_edge_mirror_config_and_prefs() {
+        let tmp = TempDir::new().unwrap();
+        let vault_a = tmp.path().join("vault_a");
+        let vault_b = tmp.path().join("vault_b");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_a), Some(&ws), None, "desktop").unwrap(),
+        );
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        // Configure mirror config & prefs in vault_a
+        let (st, _) = json_request(
+            &desk_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "nodeName": "Studio-Desktop",
+                "remoteUrl": "https://nas.migrate.example",
+                "enabled": true,
+                "pinnedCharacters": ["安克雷奇"],
+                "pinnedAssetIds": ["asset-123"],
+                "uploadMode": "placeholder_first"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Switch vault_root to fresh empty vault_b
+        let mut s = desk_state.get_settings().unwrap();
+        s.vault_root = vault_b.to_string_lossy().to_string();
+        desk_state.update_settings(s).unwrap();
+
+        // Mirror config & prefs must be preserved in vault_b!
+        let (st, mcfg) = json_request(&desk_app, "GET", "/api/v2/mirror/config", None).await;
+        assert_eq!(st, StatusCode::OK, "{mcfg}");
+        assert_eq!(mcfg["nodeName"], "Studio-Desktop");
+        assert_eq!(mcfg["remoteUrl"], "https://nas.migrate.example");
+        assert_eq!(mcfg["enabled"], true);
+        assert_eq!(mcfg["pinnedCharacters"], json!(["安克雷奇"]));
+        assert_eq!(mcfg["pinnedAssetIds"], json!(["asset-123"]));
+        assert_eq!(mcfg["uploadMode"], "placeholder_first");
+    }
+
+    #[tokio::test]
+    async fn pin_cache_endpoint_pins_unpins_and_blocks_docker() {
+        let tmp = TempDir::new().unwrap();
+        let desk_vault = tmp.path().join("desk_vault");
+        let desk_ws = tmp.path().join("desk_ws");
+        fs::create_dir_all(&desk_ws).unwrap();
+        let desk_state = Arc::new(
+            AppState::initialize_with_options(Some(&desk_vault), Some(&desk_ws), None, "desktop")
+                .unwrap(),
+        );
+        let desk_app = http_server::build_router(Arc::clone(&desk_state), None);
+
+        // 1. Docker mode rejects with 403 FORBIDDEN
+        let docker_vault = tmp.path().join("docker_vault");
+        let docker_ws = tmp.path().join("docker_ws");
+        fs::create_dir_all(&docker_ws).unwrap();
+        let docker_state = Arc::new(
+            AppState::initialize_with_options(Some(&docker_vault), Some(&docker_ws), None, "docker")
+                .unwrap(),
+        );
+        let docker_app = http_server::build_router(Arc::clone(&docker_state), None);
+        let (st, forb) = json_request(
+            &docker_app,
+            "POST",
+            "/api/v2/mirror/pin-cache",
+            Some(json!({ "action": "pin", "characterNames": ["纳西莫夫"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{forb}");
+
+        // 2. Pin without remote URL saves pin list & returns queued: false
+        let (st, pinned) = json_request(
+            &desk_app,
+            "POST",
+            "/api/v2/mirror/pin-cache",
+            Some(json!({
+                "action": "pin",
+                "characterNames": ["纳西莫夫", "纳西莫夫", "安克雷奇"],
+                "assetIds": ["asset-a", "asset-a", "asset-b"],
+                "hydrateNow": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pinned}");
+        assert_eq!(pinned["ok"], true);
+        assert_eq!(pinned["action"], "pin");
+        assert_eq!(pinned["queued"], false);
+        assert!(pinned["taskId"].is_null());
+        assert_eq!(pinned["pinnedCharacters"], json!(["纳西莫夫", "安克雷奇"]));
+        assert_eq!(pinned["pinnedAssetIds"], json!(["asset-a", "asset-b"]));
+
+        // 3. Unpin removes matching items from pin lists & prefs.pinnedTargets
+        let (st, _) = json_request(
+            &desk_app,
+            "PUT",
+            "/api/v2/mirror/config",
+            Some(json!({
+                "pinnedTargets": [
+                    { "kind": "character", "name": "纳西莫夫" },
+                    { "kind": "asset", "assetId": "asset-a" },
+                    { "kind": "asset", "assetId": "asset-b" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, unpinned) = json_request(
+            &desk_app,
+            "POST",
+            "/api/v2/mirror/pin-cache",
+            Some(json!({
+                "action": "unpin",
+                "characterNames": ["纳西莫夫"],
+                "assetIds": ["asset-a"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{unpinned}");
+        assert_eq!(unpinned["ok"], true);
+        assert_eq!(unpinned["action"], "unpin");
+        assert_eq!(unpinned["pinnedCharacters"], json!(["安克雷奇"]));
+        assert_eq!(unpinned["pinnedAssetIds"], json!(["asset-b"]));
+
+        let (st, mcfg) = json_request(&desk_app, "GET", "/api/v2/mirror/config", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            mcfg["pinnedTargets"],
+            json!([{ "kind": "asset", "assetId": "asset-b" }])
+        );
     }
 }

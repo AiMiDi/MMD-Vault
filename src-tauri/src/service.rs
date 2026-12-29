@@ -493,6 +493,8 @@ pub struct AppState {
     job_cancel: JobCancelRegistry,
     pub(crate) mirror_runtime: Arc<crate::v2_mirror::EdgeMirrorRuntime>,
     pub transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
+    /// Per-origin remote `mv_session` cookies (desktop mode, persisted atomically).
+    remote_sessions: RwLock<HashMap<String, String>>,
 }
 
 impl AppState {
@@ -562,9 +564,12 @@ impl AppState {
         let engine = VaultEngine::open(&defaults.vault_root)?;
         let mut settings = engine.db().load_app_settings(&defaults)?;
 
-        // Explicit CLI/env overrides always win for this session.
+        // Always keep vault_root anchored to the actually opened engine directory so
+        // copied `.vault` folders opened via bootstrap.json never display stale DB paths.
         if let Some(vr) = vault_root_override {
             settings.vault_root = vr.to_string_lossy().to_string();
+        } else {
+            settings.vault_root = defaults.vault_root.clone();
         }
         if let Some(wr) = workspace_root_override {
             settings.workspace_root = wr.to_string_lossy().to_string();
@@ -585,6 +590,12 @@ impl AppState {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
 
+        let initial_remote_sessions = if runtime_mode == "desktop" {
+            crate::defaults::load_remote_sessions()
+        } else {
+            HashMap::new()
+        };
+
         let cas = engine.cas().clone();
         Ok(Self {
             engine: Mutex::new(engine),
@@ -604,6 +615,7 @@ impl AppState {
             job_cancel: JobCancelRegistry::default(),
             mirror_runtime: Arc::new(crate::v2_mirror::EdgeMirrorRuntime::new()),
             transfers: Arc::new(crate::transfer_telemetry::TransferTelemetryHub::new()),
+            remote_sessions: RwLock::new(initial_remote_sessions),
         })
     }
 
@@ -1896,6 +1908,56 @@ impl AppState {
         Ok(self.lock_settings()?.clone())
     }
 
+    pub fn get_remote_session_cookie(&self, target_url: &str) -> Option<String> {
+        let key = crate::v2_mirror::normalize_origin_key(target_url)?;
+        let guard = self.remote_sessions.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .map(|s| s.trim())
+            .filter(|s| crate::defaults::is_valid_session_cookie_value(s))
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn set_remote_session_cookie(&self, target_url: &str, cookie_val: &str) {
+        let Some(key) = crate::v2_mirror::normalize_origin_key(target_url) else {
+            return;
+        };
+        let val = cookie_val.trim();
+        if !crate::defaults::is_valid_session_cookie_value(val) {
+            return;
+        }
+        let snapshot = {
+            let mut guard = self.remote_sessions.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, val.to_string());
+            if self.runtime_mode == "desktop" {
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(map) = snapshot {
+            crate::defaults::save_remote_sessions(&map);
+        }
+    }
+
+    pub fn clear_remote_session_cookie(&self, target_url: &str) {
+        let Some(key) = crate::v2_mirror::normalize_origin_key(target_url) else {
+            return;
+        };
+        let snapshot = {
+            let mut guard = self.remote_sessions.write().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.remove(&key).is_some();
+            if removed && self.runtime_mode == "desktop" {
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(map) = snapshot {
+            crate::defaults::save_remote_sessions(&map);
+        }
+    }
+
     pub fn update_settings(&self, mut new_settings: AppSettings) -> Result<AppSettings, ApiError> {
         new_settings
             .extra
@@ -1907,8 +1969,36 @@ impl AppState {
         {
             let mut engine = self.lock_engine()?;
             if vault_changed {
+                let old_mirror_cfg = engine
+                    .db()
+                    .get_setting(vault_core::VaultDb::EDGE_MIRROR_CONFIG_SETTING_KEY)
+                    .ok()
+                    .flatten();
+                let old_mirror_prefs = engine
+                    .db()
+                    .get_setting(vault_core::VaultDb::EDGE_MIRROR_PREFS_SETTING_KEY)
+                    .ok()
+                    .flatten();
                 let new_engine = VaultEngine::open(&new_settings.vault_root)?;
                 new_engine.db().save_app_settings(&new_settings)?;
+                if new_engine
+                    .db()
+                    .get_setting(vault_core::VaultDb::EDGE_MIRROR_CONFIG_SETTING_KEY)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    if let Some(ref cfg_val) = old_mirror_cfg {
+                        let _ = new_engine
+                            .db()
+                            .set_setting(vault_core::VaultDb::EDGE_MIRROR_CONFIG_SETTING_KEY, cfg_val);
+                    }
+                    if let Some(ref prefs_val) = old_mirror_prefs {
+                        let _ = new_engine
+                            .db()
+                            .set_setting(vault_core::VaultDb::EDGE_MIRROR_PREFS_SETTING_KEY, prefs_val);
+                    }
+                }
                 let new_cas = new_engine.cas().clone();
                 *engine = new_engine;
                 if let Ok(mut cas_guard) = self.cas.write() {

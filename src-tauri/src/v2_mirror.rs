@@ -1,7 +1,8 @@
 use crate::service::{ApiError, AppState};
 use crate::sync_client::{
     apply_remote_auth, detect_cloudflare_access_block,
-    hydrate_single_commit_from_remote_with_auth, is_cf_access_url, preview_utf8,
+    hydrate_single_commit_from_remote_with_auth,
+    hydrate_single_commit_from_remote_with_auth_opt, is_cf_access_url, preview_utf8,
     push_version_to_nas, RemoteAuthHeaders,
 };
 use crate::api_types::SyncPushRequest;
@@ -166,15 +167,38 @@ pub(crate) fn load_mirror_remote_auth(
     (cfg.remote_url, remote_token, cf_id, cf_secret)
 }
 
+fn resolve_effective_mirror_remote_url(
+    cfg: &EdgeMirrorConfig,
+    settings: Option<&vault_core::AppSettings>,
+) -> String {
+    let cfg_url = cfg.remote_url.trim().trim_end_matches('/');
+    if !cfg_url.is_empty() {
+        return cfg_url.to_string();
+    }
+    settings
+        .map(|s| s.remote_vault_url.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default()
+}
+
 fn resolve_mirror_auth_headers(
+    state: &AppState,
     cfg: &EdgeMirrorConfig,
     prefs: &EdgeMirrorPrefs,
-    settings_extra: Option<&HashMap<String, String>>,
+    settings: Option<&vault_core::AppSettings>,
+    effective_remote_url: &str,
 ) -> RemoteAuthHeaders {
     let api_token = {
         let t = cfg.remote_token.trim();
-        if t.is_empty() { None } else { Some(t.to_string()) }
+        if !t.is_empty() {
+            Some(t.to_string())
+        } else {
+            settings
+                .map(|s| s.remote_api_token.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        }
     };
+    let settings_extra = settings.map(|s| &s.extra);
     let cf_access_client_id = prefs
         .cf_access_client_id
         .as_deref()
@@ -201,10 +225,16 @@ fn resolve_mirror_auth_headers(
                 .filter(|s| !s.is_empty() && !s.starts_with("****"))
                 .map(ToOwned::to_owned)
         });
+    let session_cookie = if effective_remote_url.is_empty() {
+        None
+    } else {
+        state.get_remote_session_cookie(effective_remote_url)
+    };
     RemoteAuthHeaders {
         api_token,
         cf_access_client_id,
         cf_access_client_secret,
+        session_cookie,
     }
 }
 
@@ -452,6 +482,9 @@ fn serialize_masked_config(
     cfg: &EdgeMirrorConfig,
     prefs: &EdgeMirrorPrefs,
     settings_extra: Option<&HashMap<String, String>>,
+    effective_remote_url: &str,
+    inherited_remote_token_set: bool,
+    remote_session_active: bool,
 ) -> serde_json::Value {
     let has_token = !cfg.remote_token.trim().is_empty();
     let effective_cf_id = prefs
@@ -487,9 +520,12 @@ fn serialize_masked_config(
         "mode": cfg.mode,
         "enabled": cfg.enabled,
         "remoteUrl": cfg.remote_url,
+        "effectiveRemoteUrl": effective_remote_url,
         "remoteToken": "",
         "remoteTokenSet": has_token,
         "hasRemoteToken": has_token,
+        "inheritedRemoteTokenSet": inherited_remote_token_set,
+        "remoteSessionActive": remote_session_active,
         "remoteTokenMask": mask_token(&cfg.remote_token),
         "cfAccessClientId": effective_cf_id,
         "cfAccessClientSecret": "",
@@ -568,6 +604,9 @@ pub struct MirrorConfigUpdateRequest {
     pub pinned_targets: Option<Vec<serde_json::Value>>,
 }
 
+pub type TriggerMirrorSyncRequest = MirrorSyncRequest;
+pub type EvictCacheRequest = MirrorEvictRequest;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MirrorSyncRequest {
@@ -635,6 +674,60 @@ fn remote_proxy_client() -> Result<&'static reqwest::Client, ApiError> {
         Ok(c) => Ok(c),
         Err(msg) => Err(ApiError::internal(format!("Proxy HTTP client error: {msg}"))),
     }
+}
+
+pub(crate) fn normalize_origin_key(url: &str) -> Option<String> {
+    let (scheme, host, port) = url_origin_key(url)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let host_fmt = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    if port == default_port {
+        Some(format!("{scheme}://{host_fmt}"))
+    } else {
+        Some(format!("{scheme}://{host_fmt}:{port}"))
+    }
+}
+
+fn extract_mv_session_from_set_cookies(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut found: Option<String> = None;
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let mut parts = raw.split(';');
+        let Some(pair) = parts.next() else {
+            continue;
+        };
+        let Some((name, cookie_val)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.trim() != crate::auth_http::SESSION_COOKIE_NAME {
+            continue;
+        }
+        let mut expired = false;
+        for attr in parts {
+            let attr_t = attr.trim();
+            if let Some((ak, av)) = attr_t.split_once('=') {
+                if ak.trim().eq_ignore_ascii_case("max-age") {
+                    if let Ok(secs) = av.trim().parse::<i64>() {
+                        if secs <= 0 {
+                            expired = true;
+                        }
+                    }
+                }
+            }
+        }
+        let cleaned = cookie_val.trim();
+        if expired || !crate::defaults::is_valid_session_cookie_value(cleaned) {
+            found = None;
+        } else {
+            found = Some(cleaned.to_string());
+        }
+    }
+    found
 }
 
 fn url_origin_key(url: &str) -> Option<(String, String, u16)> {
@@ -809,6 +902,7 @@ fn should_skip_proxy_resp_header(name: &HeaderName) -> bool {
             | "te"
             | "trailer"
             | "upgrade"
+            | "set-cookie"
             | "access-control-allow-origin"
             | "access-control-allow-methods"
             | "access-control-allow-headers"
@@ -861,6 +955,7 @@ async fn handle_remote_proxy(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.starts_with("****"));
 
+    let has_incoming_token = incoming_token.is_some();
     let st_cfg = Arc::clone(&state);
     let (base_url, auth) = run_blocking(move || {
         let settings = st_cfg.get_settings()?;
@@ -885,10 +980,18 @@ async fn handle_remote_proxy(
             incoming_token.as_deref(),
             incoming_cf_id.as_deref(),
             incoming_cf_secret.as_deref(),
-        )?;
+        )?
+        .with_session_for_url(&st_cfg, &validated);
         Ok((validated, auth))
     })
     .await?;
+
+    let sent_stored_session_cookie = auth
+        .session_cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
 
     let target_url = match uri.query() {
         Some(q) if !q.is_empty() => {
@@ -989,6 +1092,23 @@ async fn handle_remote_proxy(
                 });
             }
         }
+    }
+
+    // Capture / clear per-origin remote `mv_session` cookie BEFORE filtering Set-Cookie out
+    if status.is_success() && (clean_path == "api/auth/login" || clean_path == "api/auth/setup") {
+        if let Some(cookie_val) = extract_mv_session_from_set_cookies(upstream_resp.headers()) {
+            state.set_remote_session_cookie(&base_url, &cookie_val);
+        }
+    } else if status.is_success() && clean_path == "api/auth/logout" {
+        state.clear_remote_session_cookie(&base_url);
+    } else if status_u16 == 401
+        && clean_path != "api/auth/login"
+        && clean_path != "api/auth/setup"
+        && sent_stored_session_cookie
+        && !has_incoming_token
+        && auth.api_token.is_none()
+    {
+        state.clear_remote_session_cookie(&base_url);
     }
 
     let resp_ct = upstream_resp
@@ -1096,6 +1216,7 @@ pub fn mirror_routes() -> Router<Arc<AppState>> {
             post(handle_hydrate_commit),
         )
         .route("/api/v2/mirror/evict", post(handle_evict_cache))
+        .route("/api/v2/mirror/pin-cache", post(handle_pin_cache))
         .route(
             "/api/v2/mirror/detect-local-env",
             post(handle_detect_local_env),
@@ -1206,114 +1327,221 @@ async fn handle_catalog_delta(
 // Mirror Config / Status / Sync / Hydrate / Evict Handlers
 // -----------------------------------------------------------------------------
 
+pub async fn get_mirror_config_json(
+    state: &Arc<AppState>,
+) -> Result<serde_json::Value, ApiError> {
+    let st = Arc::clone(state);
+    run_blocking(move || {
+        let settings = st.get_settings().ok();
+        let engine = st.lock_engine()?;
+        let cfg = engine.get_edge_mirror_config()?;
+        let prefs = load_mirror_prefs(&engine);
+        let effective_url = resolve_effective_mirror_remote_url(&cfg, settings.as_ref());
+        let inherited_token_set = settings
+            .as_ref()
+            .map(|s| !s.remote_api_token.trim().is_empty())
+            .unwrap_or(false);
+        let session_active = !effective_url.is_empty()
+            && st.get_remote_session_cookie(&effective_url).is_some();
+        Ok(serialize_masked_config(
+            &cfg,
+            &prefs,
+            settings.as_ref().map(|s| &s.extra),
+            &effective_url,
+            inherited_token_set,
+            session_active,
+        ))
+    })
+    .await
+}
+
 async fn handle_get_mirror_config(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let res = run_blocking(move || {
-        let settings_extra = state.get_settings().ok().map(|s| s.extra);
-        let engine = state.lock_engine()?;
-        let cfg = engine.get_edge_mirror_config()?;
-        let prefs = load_mirror_prefs(&engine);
-        Ok(serialize_masked_config(&cfg, &prefs, settings_extra.as_ref()))
+    Ok(Json(get_mirror_config_json(&state).await?))
+}
+
+pub async fn save_mirror_config_json(
+    state: &Arc<AppState>,
+    req: MirrorConfigUpdateRequest,
+) -> Result<serde_json::Value, ApiError> {
+    let st = Arc::clone(state);
+    run_blocking(move || {
+        let is_desktop = st.runtime_mode() == "desktop";
+        let mut settings = st.get_settings().ok();
+        let mut sync_url: Option<String> = None;
+        let mut sync_token: Option<Option<String>> = None;
+        let mut sync_cf_id: Option<String> = None;
+        let mut sync_cf_secret: Option<Option<String>> = None;
+
+        let (saved, prefs) = {
+            let engine = st.lock_engine()?;
+            let mut cfg = engine.get_edge_mirror_config()?;
+            let mut prefs = load_mirror_prefs(&engine);
+
+            if let Some(nn) = req.node_name {
+                cfg.node_name = nn.trim().to_string();
+            }
+            if let Some(mode) = req.mode {
+                cfg.mode = mode;
+            }
+            if let Some(enabled) = req.enabled {
+                cfg.enabled = enabled;
+            }
+            if let Some(url) = req.remote_url {
+                let validated = validate_mirror_remote_url(&url)?;
+                cfg.remote_url = validated.clone();
+                if is_desktop && !validated.is_empty() {
+                    sync_url = Some(validated);
+                }
+            }
+            if req.clear_remote_token {
+                cfg.remote_token.clear();
+                if is_desktop {
+                    sync_token = Some(None);
+                }
+            } else if let Some(tok) = req.remote_token {
+                let trimmed = tok.trim();
+                // Never overwrite an existing token with blank or masked placeholder text
+                if !trimmed.is_empty() && !trimmed.starts_with("****") {
+                    cfg.remote_token = trimmed.to_string();
+                    if is_desktop {
+                        sync_token = Some(Some(trimmed.to_string()));
+                    }
+                }
+            }
+            if let Some(cf_id) = req.cf_access_client_id {
+                let trimmed = cf_id.trim();
+                prefs.cf_access_client_id = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                if is_desktop {
+                    sync_cf_id = Some(trimmed.to_string());
+                }
+            }
+            if req.clear_cf_access_secret {
+                prefs.cf_access_client_secret = None;
+                if is_desktop {
+                    sync_cf_secret = Some(None);
+                }
+            } else if let Some(cf_sec) = req.cf_access_client_secret {
+                let trimmed = cf_sec.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("****") {
+                    prefs.cf_access_client_secret = Some(trimmed.to_string());
+                    if is_desktop {
+                        sync_cf_secret = Some(Some(trimmed.to_string()));
+                    }
+                }
+            }
+            if let Some(mins) = req.sync_interval_mins {
+                cfg.sync_interval_mins = mins;
+            }
+            if let Some(max_b) = req.max_cache_bytes {
+                cfg.max_cache_bytes = max_b;
+            }
+            if let Some(ah) = req.auto_hydrate_on_demand {
+                cfg.auto_hydrate_on_demand = ah;
+            }
+            if let Some(ss) = req.sync_skills {
+                cfg.sync_skills = ss;
+            }
+            if let Some(st_flag) = req.sync_thumbnails {
+                cfg.sync_thumbnails = st_flag;
+            }
+            if let Some(sg) = req.sync_glb_previews {
+                cfg.sync_glb_previews = sg;
+            }
+            if let Some(pa) = req.pinned_asset_ids {
+                cfg.pinned_asset_ids = pa;
+            }
+            if let Some(pb) = req.pinned_branches {
+                cfg.pinned_branches = pb;
+            }
+            if let Some(pc) = req.pinned_characters {
+                prefs.pinned_characters = pc;
+            }
+            if let Some(um) = req.upload_mode {
+                prefs.upload_mode = Some(um.trim().to_string());
+            }
+            if let Some(sm) = req.sync_mode {
+                prefs.sync_mode = Some(sm.trim().to_string());
+            }
+            if let Some(sst) = req.skill_sync_targets {
+                prefs.skill_sync_targets = sst;
+            }
+            if let Some(pt) = req.pinned_targets {
+                prefs.pinned_targets = pt;
+            }
+
+            check_docker_self_sync_guard(&st, &cfg.remote_url, cfg.enabled)?;
+            let saved = engine.save_edge_mirror_config(&cfg)?;
+            save_mirror_prefs(&engine, &prefs);
+            (saved, prefs)
+        };
+
+        // Sync remote connection fields back into desktop AppSettings WITHOUT wiping omitted token
+        if is_desktop
+            && (sync_url.is_some()
+                || sync_token.is_some()
+                || sync_cf_id.is_some()
+                || sync_cf_secret.is_some())
+        {
+            if let Ok(mut s) = st.get_settings() {
+                if let Some(u) = sync_url {
+                    s.remote_vault_url = u;
+                }
+                if let Some(tok_opt) = sync_token {
+                    s.remote_api_token = tok_opt.unwrap_or_default();
+                }
+                if let Some(cid) = sync_cf_id {
+                    if cid.is_empty() {
+                        s.extra.remove("cfAccessClientId");
+                    } else {
+                        s.extra.insert("cfAccessClientId".to_string(), cid);
+                    }
+                }
+                if let Some(sec_opt) = sync_cf_secret {
+                    match sec_opt {
+                        Some(sec) => {
+                            s.extra.insert("cfAccessClientSecret".to_string(), sec);
+                        }
+                        None => {
+                            s.extra.remove("cfAccessClientSecret");
+                        }
+                    }
+                }
+                if let Ok(updated) = st.update_settings(s) {
+                    settings = Some(updated);
+                }
+            }
+        }
+
+        let effective_url = resolve_effective_mirror_remote_url(&saved, settings.as_ref());
+        let inherited_token_set = settings
+            .as_ref()
+            .map(|s| !s.remote_api_token.trim().is_empty())
+            .unwrap_or(false);
+        let session_active = !effective_url.is_empty()
+            && st.get_remote_session_cookie(&effective_url).is_some();
+        Ok(serialize_masked_config(
+            &saved,
+            &prefs,
+            settings.as_ref().map(|s| &s.extra),
+            &effective_url,
+            inherited_token_set,
+            session_active,
+        ))
     })
-    .await?;
-    Ok(Json(res))
+    .await
 }
 
 async fn handle_put_mirror_config(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MirrorConfigUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let res = run_blocking(move || {
-        let settings_extra = state.get_settings().ok().map(|s| s.extra);
-        let engine = state.lock_engine()?;
-        let mut cfg = engine.get_edge_mirror_config()?;
-        let mut prefs = load_mirror_prefs(&engine);
-
-        if let Some(nn) = req.node_name {
-            cfg.node_name = nn.trim().to_string();
-        }
-        if let Some(mode) = req.mode {
-            cfg.mode = mode;
-        }
-        if let Some(enabled) = req.enabled {
-            cfg.enabled = enabled;
-        }
-        if let Some(url) = req.remote_url {
-            cfg.remote_url = validate_mirror_remote_url(&url)?;
-        }
-        if req.clear_remote_token {
-            cfg.remote_token.clear();
-        } else if let Some(tok) = req.remote_token {
-            let trimmed = tok.trim();
-            // Never overwrite an existing token with blank or masked placeholder text
-            if !trimmed.is_empty() && !trimmed.starts_with("****") {
-                cfg.remote_token = trimmed.to_string();
-            }
-        }
-        if let Some(cf_id) = req.cf_access_client_id {
-            let trimmed = cf_id.trim();
-            prefs.cf_access_client_id = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-        if req.clear_cf_access_secret {
-            prefs.cf_access_client_secret = None;
-        } else if let Some(cf_sec) = req.cf_access_client_secret {
-            let trimmed = cf_sec.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("****") {
-                prefs.cf_access_client_secret = Some(trimmed.to_string());
-            }
-        }
-        if let Some(mins) = req.sync_interval_mins {
-            cfg.sync_interval_mins = mins;
-        }
-        if let Some(max_b) = req.max_cache_bytes {
-            cfg.max_cache_bytes = max_b;
-        }
-        if let Some(ah) = req.auto_hydrate_on_demand {
-            cfg.auto_hydrate_on_demand = ah;
-        }
-        if let Some(ss) = req.sync_skills {
-            cfg.sync_skills = ss;
-        }
-        if let Some(st) = req.sync_thumbnails {
-            cfg.sync_thumbnails = st;
-        }
-        if let Some(sg) = req.sync_glb_previews {
-            cfg.sync_glb_previews = sg;
-        }
-        if let Some(pa) = req.pinned_asset_ids {
-            cfg.pinned_asset_ids = pa;
-        }
-        if let Some(pb) = req.pinned_branches {
-            cfg.pinned_branches = pb;
-        }
-        if let Some(pc) = req.pinned_characters {
-            prefs.pinned_characters = pc;
-        }
-        if let Some(um) = req.upload_mode {
-            prefs.upload_mode = Some(um.trim().to_string());
-        }
-        if let Some(sm) = req.sync_mode {
-            prefs.sync_mode = Some(sm.trim().to_string());
-        }
-        if let Some(sst) = req.skill_sync_targets {
-            prefs.skill_sync_targets = sst;
-        }
-        if let Some(pt) = req.pinned_targets {
-            prefs.pinned_targets = pt;
-        }
-
-        check_docker_self_sync_guard(&state, &cfg.remote_url, cfg.enabled)?;
-        let saved = engine.save_edge_mirror_config(&cfg)?;
-        save_mirror_prefs(&engine, &prefs);
-        Ok(serialize_masked_config(&saved, &prefs, settings_extra.as_ref()))
-    })
-    .await?;
-    Ok(Json(res))
+    Ok(Json(save_mirror_config_json(&state, req).await?))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1651,6 +1879,7 @@ fn push_log(ms: &mut EdgeMirrorState, level: &str, message: impl Into<String>) {
 
 fn build_mirror_http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
+        .redirect(crate::sync_client::same_origin_redirect_policy())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .build()
@@ -1770,9 +1999,8 @@ async fn execute_mirror_sync_inner(
     let do_pull = dir == "both" || dir == "pull";
 
     let st_cfg = Arc::clone(&state);
-    let (cfg, prev_state, prefs, settings_extra, workspace_root) = run_blocking(move || {
+    let (cfg, prev_state, prefs, settings, workspace_root) = run_blocking(move || {
         let settings = st_cfg.get_settings().ok();
-        let extra = settings.as_ref().map(|s| s.extra.clone());
         let ws = settings
             .as_ref()
             .map(|s| s.workspace_root.clone())
@@ -1782,19 +2010,18 @@ async fn execute_mirror_sync_inner(
             engine.get_edge_mirror_config()?,
             engine.get_edge_mirror_state()?,
             load_mirror_prefs(&engine),
-            extra,
+            settings,
             ws,
         ))
     })
     .await?;
-    let auth = resolve_mirror_auth_headers(&cfg, &prefs, settings_extra.as_ref());
-
-    let remote_url = cfg.remote_url.trim().trim_end_matches('/').to_string();
+    let remote_url = resolve_effective_mirror_remote_url(&cfg, settings.as_ref());
     if remote_url.is_empty() {
         return Err(ApiError::bad_request(
             "尚未配置远端主节点地址 (remoteUrl)，请先在镜像设置中填写。",
         ));
     }
+    let auth = resolve_mirror_auth_headers(&state, &cfg, &prefs, settings.as_ref(), &remote_url);
     check_docker_self_sync_guard(&state, &remote_url, true)?;
     let remote_key = normalize_remote_key(&remote_url);
     let include_skills = include_skills_opt.unwrap_or(cfg.sync_skills);
@@ -1880,11 +2107,7 @@ async fn execute_mirror_sync_inner(
                 SyncPushRequest {
                     version_id: vid.clone(),
                     remote_url: Some(remote_url.clone()),
-                    api_token: if cfg.remote_token.trim().is_empty() {
-                        None
-                    } else {
-                        Some(cfg.remote_token.clone())
-                    },
+                    api_token: auth.api_token.clone(),
                 },
             )
             .await
@@ -1919,353 +2142,24 @@ async fn execute_mirror_sync_inner(
 
     // ---------- PULL ----------
     if do_pull {
-        let mut qs = format!(
-            "includeThumbnails={}&includeGlbPreviews={}",
-            cfg.sync_thumbnails, cfg.sync_glb_previews
-        );
-        if let Some(ref since) = prev_state.last_catalog_delta_at {
-            if !since.trim().is_empty() {
-                qs.push_str(&format!("&since={}", urlencoded(since)));
-            }
-        }
-        let delta_resp = apply_mirror_auth(
-            client.get(format!("{remote_url}/api/v2/sync/catalog-delta?{qs}")),
+        let applied = pull_and_apply_remote_catalog_delta(
+            &state,
+            &client,
+            &remote_url,
             &auth,
+            prev_state.last_catalog_delta_at.as_deref(),
+            cfg.sync_thumbnails,
+            cfg.sync_glb_previews,
         )
-        .send()
-        .await
-        .map_err(|e| ApiError::internal(format!("拉取远端 catalog-delta 失败: {e}")))?;
-
-        let delta_status = delta_resp.status();
-        let delta_code = delta_status.as_u16();
-        let delta_ct = delta_resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let delta_url = delta_resp.url().to_string();
-        if !delta_status.is_success()
-            || delta_ct.to_ascii_lowercase().contains("text/html")
-            || is_cf_access_url(&delta_url)
-        {
-            let raw_bytes = delta_resp.bytes().await.unwrap_or_default();
-            let preview = preview_utf8(&raw_bytes, 4096);
-            if let Some(cf_msg) =
-                detect_cloudflare_access_block(delta_code, &delta_ct, &delta_url, &preview)
-            {
-                return Err(ApiError::cf_access_required(cf_msg));
-            }
-            return Err(ApiError::internal(format!(
-                "GET /api/v2/sync/catalog-delta failed (HTTP {delta_code}): {preview}"
-            )));
-        }
-
-        let delta: CatalogDeltaSummary = delta_resp
-            .json()
-            .await
-            .map_err(|e| ApiError::internal(format!("解析远端 catalog-delta JSON 失败: {e}")))?;
-
-        new_delta_cursor = Some(delta.generated_at.clone());
-        let remote_node_id = delta.server_node_id.clone();
-        let remote_node_name = delta.server_node_name.clone();
-        let preview_glbs = delta.preview_glbs.clone();
-        let part_slots = delta.part_slots.clone();
-        if !delta.skill_manifest.is_empty() || remote_skill_manifest_opt.is_none() {
-            remote_skill_manifest_opt = Some(delta.skill_manifest.clone());
-        }
-
-        let st_upsert = Arc::clone(&state);
-        let (upserted_count, thumb_paths) = run_blocking(move || {
-            let engine = st_upsert.lock_engine()?;
-            let char_by_id: HashMap<String, String> = delta
-                .characters
-                .iter()
-                .map(|c| (c.id.clone(), c.name.clone()))
-                .collect();
-            let skin_by_id: HashMap<String, (String, String)> = delta
-                .skins
-                .iter()
-                .map(|s| (s.id.clone(), (s.name.clone(), s.character_id.clone())))
-                .collect();
-            let var_by_id: HashMap<String, &vault_core::Variant> =
-                delta.variants.iter().map(|v| (v.id.clone(), v)).collect();
-            let asset_by_var: HashMap<String, &vault_core::AssetRecord> = delta
-                .assets
-                .iter()
-                .filter_map(|a| a.legacy_variant_id.as_ref().map(|vid| (vid.clone(), a)))
-                .collect();
-
-            let mut sorted_versions = delta.versions.clone();
-            sorted_versions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-
-            let mut stubs_written: u64 = 0;
-            let mut thumbs = Vec::new();
-            let mut local_asset_by_remote_asset: HashMap<String, String> = HashMap::new();
-
-            for ver in &sorted_versions {
-                // Resolve ancestor hierarchy from delta first, falling back to existing local variant metadata
-                // so incremental deltas never drop commits or misfile them under "未分类".
-                let local_summary = engine.db().get_variant_summary(&ver.variant_id).ok();
-                let local_var = engine.db().get_variant(&ver.variant_id).ok();
-
-                let (var_name, var_work_dir, var_tags, skin_name, char_name, remote_asset_opt) =
-                    if let Some(var) = var_by_id.get(&ver.variant_id) {
-                        let (sk_name, char_id) = skin_by_id
-                            .get(&var.skin_id)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                local_summary
-                                    .as_ref()
-                                    .map(|ls| (ls.skin_name.clone(), String::new()))
-                                    .unwrap_or_else(|| ("默认".to_string(), String::new()))
-                            });
-                        let ch_name = char_by_id
-                            .get(&char_id)
-                            .cloned()
-                            .or_else(|| local_summary.as_ref().map(|ls| ls.character_name.clone()))
-                            .unwrap_or_else(|| "未分类".to_string());
-                        (
-                            var.name.clone(),
-                            var.work_dir.clone(),
-                            var.tags.clone(),
-                            sk_name,
-                            ch_name,
-                            asset_by_var.get(&var.id).copied(),
-                        )
-                    } else if let (Some(lv), Some(ls)) = (local_var.as_ref(), local_summary.as_ref()) {
-                        (
-                            lv.name.clone(),
-                            lv.work_dir.clone(),
-                            lv.tags.clone(),
-                            ls.skin_name.clone(),
-                            ls.character_name.clone(),
-                            asset_by_var.get(&lv.id).copied(),
-                        )
-                    } else {
-                        continue;
-                    };
-
-                let pending_entries: Vec<PendingCommitFileRecord> = delta
-                    .pending_files_by_commit
-                    .get(&ver.id)
-                    .cloned()
-                    .unwrap_or_default();
-                let files: Vec<PlaceholderFileInput> = pending_entries
-                    .into_iter()
-                    .map(|p| PlaceholderFileInput {
-                        rel_path: p.rel_path,
-                        blake3_hash: p.blake3_hash,
-                        raw_size: p.raw_size,
-                        role: p.file_role,
-                        layout: p.layout,
-                        chunks: p.chunks,
-                    })
-                    .collect();
-
-                if let Some(ref tp) = ver.thumbnail_path {
-                    if !tp.trim().is_empty() {
-                        thumbs.push(tp.clone());
-                    }
-                }
-                let origin_id = if ver.origin_node_id.trim().is_empty() {
-                    remote_node_id.clone()
-                } else {
-                    ver.origin_node_id.clone()
-                };
-                let origin_name = if ver.origin_node_name.trim().is_empty() {
-                    remote_node_name.clone()
-                } else {
-                    ver.origin_node_name.clone()
-                };
-
-                let resolved_asset_id = remote_asset_opt.map(|a| a.id.clone()).or_else(|| {
-                    engine
-                        .db()
-                        .resolve_asset_ids(&ver.variant_id)
-                        .ok()
-                        .map(|(aid, _)| aid)
-                });
-                let resolved_asset_kind = remote_asset_opt.map(|a| a.kind.clone());
-
-                // Preserve remote incomplete placeholder/uploading commits instead of turning them into remote_stub
-                if matches!(
-                    ver.sync_state,
-                    CommitSyncState::Placeholder | CommitSyncState::Uploading
-                ) {
-                    let already_complete = engine
-                        .db()
-                        .get_version(&ver.id)
-                        .map(|v| v.sync_state == CommitSyncState::Complete)
-                        .unwrap_or(false);
-                    if !already_complete {
-                        if let Ok(ph_res) =
-                            engine.create_placeholder_commit(CreatePlaceholderCommitInput {
-                                commit_id: ver.id.clone(),
-                                asset_id: resolved_asset_id.clone(),
-                                character_name: char_name,
-                                skin_name: Some(skin_name),
-                                variant_name: Some(var_name),
-                                variant_work_dir: Some(var_work_dir),
-                                asset_kind: resolved_asset_kind,
-                                variant_tags: var_tags,
-                                branch_name: ver.branch_name.clone(),
-                                expected_head_id: None,
-                                parent_commit_ids: ver.parent_version_id.iter().cloned().collect(),
-                                version_label: ver.version_label.clone(),
-                                message: ver.message.clone(),
-                                is_release: ver.is_release,
-                                thumbnail_path: ver.thumbnail_path.clone(),
-                                pmx_stats: ver.pmx_stats.clone(),
-                                origin_node_id: origin_id,
-                                origin_node_name: origin_name,
-                                advance_branch_ref: false,
-                                created_at: Some(ver.created_at.clone()),
-                                files,
-                            })
-                        {
-                            if let Some(ra) = remote_asset_opt {
-                                local_asset_by_remote_asset
-                                    .insert(ra.id.clone(), ph_res.asset_id.clone());
-                            }
-                            if ver.sync_state == CommitSyncState::Uploading {
-                                let _ = engine.update_placeholder_progress(
-                                    &ver.id,
-                                    PlaceholderProgressUpdate {
-                                        uploaded_files: Some(ver.uploaded_files),
-                                        uploaded_bytes: Some(ver.uploaded_bytes),
-                                        uploaded_paths: Vec::new(),
-                                        status_note: None,
-                                    },
-                                );
-                            }
-                            stubs_written += 1;
-                        }
-                    }
-                    continue;
-                }
-
-                if let Ok(upserted_ver) =
-                    engine.create_or_update_remote_stub_commit(RemoteStubCommitInput {
-                        commit_id: ver.id.clone(),
-                        asset_id: resolved_asset_id,
-                        character_name: char_name,
-                        skin_name,
-                        variant_name: var_name,
-                        variant_work_dir: var_work_dir,
-                        asset_kind: resolved_asset_kind,
-                        variant_tags: var_tags,
-                        branch_name: ver.branch_name.clone(),
-                        parent_commit_ids: ver.parent_version_id.iter().cloned().collect(),
-                        version_label: ver.version_label.clone(),
-                        message: ver.message.clone(),
-                        is_release: ver.is_release,
-                        source_type: ver.source_type,
-                        source_ref: ver.source_ref.clone(),
-                        thumbnail_path: ver.thumbnail_path.clone(),
-                        pmx_stats: ver.pmx_stats.clone(),
-                        origin_node_id: origin_id,
-                        origin_node_name: origin_name,
-                        advance_branch_ref: false,
-                        created_at: Some(ver.created_at.clone()),
-                        files,
-                    })
-                {
-                    if let Some(ra) = remote_asset_opt {
-                        if let Ok((local_aid, _)) =
-                            engine.db().resolve_asset_ids(&upserted_ver.variant_id)
-                        {
-                            local_asset_by_remote_asset.insert(ra.id.clone(), local_aid);
-                        }
-                    }
-                    stubs_written += 1;
-                }
-            }
-
-            // Apply authoritative refs from Primary NAS AFTER upserting all commits
-            if !delta.refs.is_empty() {
-                for r in &delta.refs {
-                    let Ok(target_ver) = engine.db().get_version(&r.target_version_id) else {
-                        continue;
-                    };
-                    let local_aid = local_asset_by_remote_asset
-                        .get(&r.asset_id)
-                        .cloned()
-                        .or_else(|| {
-                            engine
-                                .db()
-                                .resolve_asset_ids(&target_ver.variant_id)
-                                .ok()
-                                .map(|(aid, _)| aid)
-                        })
-                        .or_else(|| {
-                            engine
-                                .db()
-                                .resolve_asset_ids(&r.asset_id)
-                                .ok()
-                                .map(|(aid, _)| aid)
-                        });
-                    let Some(aid) = local_aid else {
-                        continue;
-                    };
-                    if r.kind == vault_core::RefKind::Branch {
-                        let _ = engine.db().advance_branch_ref(
-                            &aid,
-                            &r.name,
-                            &r.target_version_id,
-                            "mirror_catalog_delta",
-                        );
-                    } else if engine
-                        .db()
-                        .get_ref(&aid, r.kind, &r.name)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                    {
-                        let _ = engine.db().insert_ref_record(
-                            &aid,
-                            r.kind,
-                            &r.name,
-                            &r.target_version_id,
-                            r.is_protected,
-                            "mirror_catalog_delta",
-                        );
-                    }
-                }
-            } else {
-                // Legacy server fallback: advance branch refs in chronological order
-                for ver in &sorted_versions {
-                    if let Ok(local_v) = engine.db().get_version(&ver.id) {
-                        if let Ok((aid, _)) = engine.db().resolve_asset_ids(&local_v.variant_id) {
-                            let _ = engine.db().advance_branch_ref(
-                                &aid,
-                                &local_v.branch_name,
-                                &local_v.id,
-                                "mirror_catalog_delta_fallback",
-                            );
-                        }
-                    }
-                }
-            }
-
-            if !part_slots.is_empty() {
-                let mut merged = engine.db().get_part_slot_registry().unwrap_or_default();
-                let mut changed = false;
-                for incoming in part_slots {
-                    if !merged.iter().any(|s| s.key == incoming.key) {
-                        merged.push(incoming);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let _ = engine.db().save_part_slot_registry(&merged);
-                }
-            }
-
-            Ok((stubs_written, thumbs))
-        })
         .await?;
-        pulled_commits = upserted_count;
+
+        new_delta_cursor = Some(applied.generated_at);
+        let preview_glbs = applied.preview_glbs;
+        if !applied.skill_manifest.is_empty() || remote_skill_manifest_opt.is_none() {
+            remote_skill_manifest_opt = Some(applied.skill_manifest);
+        }
+        pulled_commits = applied.stubs_written;
+        let thumb_paths = applied.thumb_paths;
 
         // Non-fatal: pull GLB preview sidecars
         if cfg.sync_glb_previews && !preview_glbs.is_empty() {
@@ -2440,6 +2334,371 @@ async fn handle_trigger_mirror_sync(
         trigger_mirror_sync_json(&state, req.direction, req.include_skills, req.hydrate_pinned)
             .await?,
     ))
+}
+
+struct AppliedCatalogDelta {
+    generated_at: String,
+    stubs_written: u64,
+    thumb_paths: Vec<String>,
+    preview_glbs: Vec<vault_core::BlobPreviewGlbRecord>,
+    skill_manifest: Vec<vault_core::SkillManifestEntry>,
+}
+
+async fn pull_and_apply_remote_catalog_delta(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    remote_url: &str,
+    auth: &RemoteAuthHeaders,
+    since: Option<&str>,
+    include_thumbnails: bool,
+    include_glb_previews: bool,
+) -> Result<AppliedCatalogDelta, ApiError> {
+    let mut qs = format!(
+        "includeThumbnails={include_thumbnails}&includeGlbPreviews={include_glb_previews}"
+    );
+    if let Some(s) = since {
+        if !s.trim().is_empty() {
+            qs.push_str(&format!("&since={}", urlencoded(s)));
+        }
+    }
+    let delta_resp = apply_mirror_auth(
+        client.get(format!("{remote_url}/api/v2/sync/catalog-delta?{qs}")),
+        auth,
+    )
+    .send()
+    .await
+    .map_err(|e| ApiError::internal(format!("拉取远端 catalog-delta 失败: {e}")))?;
+
+    let delta_status = delta_resp.status();
+    let delta_code = delta_status.as_u16();
+    let delta_ct = delta_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let delta_url = delta_resp.url().to_string();
+    if !delta_status.is_success()
+        || delta_ct.to_ascii_lowercase().contains("text/html")
+        || is_cf_access_url(&delta_url)
+    {
+        let raw_bytes = delta_resp.bytes().await.unwrap_or_default();
+        let preview = preview_utf8(&raw_bytes, 4096);
+        if let Some(cf_msg) =
+            detect_cloudflare_access_block(delta_code, &delta_ct, &delta_url, &preview)
+        {
+            return Err(ApiError::cf_access_required(cf_msg));
+        }
+        return Err(ApiError::internal(format!(
+            "GET /api/v2/sync/catalog-delta failed (HTTP {delta_code}): {preview}"
+        )));
+    }
+
+    let delta: CatalogDeltaSummary = delta_resp
+        .json()
+        .await
+        .map_err(|e| ApiError::internal(format!("解析远端 catalog-delta JSON 失败: {e}")))?;
+
+    let generated_at = delta.generated_at.clone();
+    let remote_node_id = delta.server_node_id.clone();
+    let remote_node_name = delta.server_node_name.clone();
+    let preview_glbs = delta.preview_glbs.clone();
+    let part_slots = delta.part_slots.clone();
+    let skill_manifest = delta.skill_manifest.clone();
+
+    let st_upsert = Arc::clone(state);
+    let (stubs_written, thumb_paths) = run_blocking(move || {
+        let engine = st_upsert.lock_engine()?;
+        let char_by_id: HashMap<String, String> = delta
+            .characters
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        let skin_by_id: HashMap<String, (String, String)> = delta
+            .skins
+            .iter()
+            .map(|s| (s.id.clone(), (s.name.clone(), s.character_id.clone())))
+            .collect();
+        let var_by_id: HashMap<String, &vault_core::Variant> =
+            delta.variants.iter().map(|v| (v.id.clone(), v)).collect();
+        let asset_by_var: HashMap<String, &vault_core::AssetRecord> = delta
+            .assets
+            .iter()
+            .filter_map(|a| a.legacy_variant_id.as_ref().map(|vid| (vid.clone(), a)))
+            .collect();
+
+        let mut sorted_versions = delta.versions.clone();
+        sorted_versions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+        let mut stubs_written: u64 = 0;
+        let mut thumbs = Vec::new();
+        let mut local_asset_by_remote_asset: HashMap<String, String> = HashMap::new();
+
+        for ver in &sorted_versions {
+            let local_summary = engine.db().get_variant_summary(&ver.variant_id).ok();
+            let local_var = engine.db().get_variant(&ver.variant_id).ok();
+
+            let (var_name, var_work_dir, var_tags, skin_name, char_name, remote_asset_opt) =
+                if let Some(var) = var_by_id.get(&ver.variant_id) {
+                    let (sk_name, char_id) = skin_by_id
+                        .get(&var.skin_id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            local_summary
+                                .as_ref()
+                                .map(|ls| (ls.skin_name.clone(), String::new()))
+                                .unwrap_or_else(|| ("默认".to_string(), String::new()))
+                        });
+                    let ch_name = char_by_id
+                        .get(&char_id)
+                        .cloned()
+                        .or_else(|| local_summary.as_ref().map(|ls| ls.character_name.clone()))
+                        .unwrap_or_else(|| "未分类".to_string());
+                    (
+                        var.name.clone(),
+                        var.work_dir.clone(),
+                        var.tags.clone(),
+                        sk_name,
+                        ch_name,
+                        asset_by_var.get(&var.id).copied(),
+                    )
+                } else if let (Some(lv), Some(ls)) = (local_var.as_ref(), local_summary.as_ref()) {
+                    (
+                        lv.name.clone(),
+                        lv.work_dir.clone(),
+                        lv.tags.clone(),
+                        ls.skin_name.clone(),
+                        ls.character_name.clone(),
+                        asset_by_var.get(&lv.id).copied(),
+                    )
+                } else {
+                    continue;
+                };
+
+            let pending_entries: Vec<PendingCommitFileRecord> = delta
+                .pending_files_by_commit
+                .get(&ver.id)
+                .cloned()
+                .unwrap_or_default();
+            let files: Vec<PlaceholderFileInput> = pending_entries
+                .into_iter()
+                .map(|p| PlaceholderFileInput {
+                    rel_path: p.rel_path,
+                    blake3_hash: p.blake3_hash,
+                    raw_size: p.raw_size,
+                    role: p.file_role,
+                    layout: p.layout,
+                    chunks: p.chunks,
+                })
+                .collect();
+
+            if let Some(ref tp) = ver.thumbnail_path {
+                if !tp.trim().is_empty() {
+                    thumbs.push(tp.clone());
+                }
+            }
+            let origin_id = if ver.origin_node_id.trim().is_empty() {
+                remote_node_id.clone()
+            } else {
+                ver.origin_node_id.clone()
+            };
+            let origin_name = if ver.origin_node_name.trim().is_empty() {
+                remote_node_name.clone()
+            } else {
+                ver.origin_node_name.clone()
+            };
+
+            let resolved_asset_id = remote_asset_opt.map(|a| a.id.clone()).or_else(|| {
+                engine
+                    .db()
+                    .resolve_asset_ids(&ver.variant_id)
+                    .ok()
+                    .map(|(aid, _)| aid)
+            });
+            let resolved_asset_kind = remote_asset_opt.map(|a| a.kind.clone());
+
+            if matches!(
+                ver.sync_state,
+                CommitSyncState::Placeholder | CommitSyncState::Uploading
+            ) {
+                let already_complete = engine
+                    .db()
+                    .get_version(&ver.id)
+                    .map(|v| v.sync_state == CommitSyncState::Complete)
+                    .unwrap_or(false);
+                if !already_complete {
+                    if let Ok(ph_res) =
+                        engine.create_placeholder_commit(CreatePlaceholderCommitInput {
+                            commit_id: ver.id.clone(),
+                            asset_id: resolved_asset_id.clone(),
+                            character_name: char_name,
+                            skin_name: Some(skin_name),
+                            variant_name: Some(var_name),
+                            variant_work_dir: Some(var_work_dir),
+                            asset_kind: resolved_asset_kind,
+                            variant_tags: var_tags,
+                            branch_name: ver.branch_name.clone(),
+                            expected_head_id: None,
+                            parent_commit_ids: ver.parent_version_id.iter().cloned().collect(),
+                            version_label: ver.version_label.clone(),
+                            message: ver.message.clone(),
+                            is_release: ver.is_release,
+                            thumbnail_path: ver.thumbnail_path.clone(),
+                            pmx_stats: ver.pmx_stats.clone(),
+                            origin_node_id: origin_id,
+                            origin_node_name: origin_name,
+                            advance_branch_ref: false,
+                            created_at: Some(ver.created_at.clone()),
+                            files,
+                        })
+                    {
+                        if let Some(ra) = remote_asset_opt {
+                            local_asset_by_remote_asset
+                                .insert(ra.id.clone(), ph_res.asset_id.clone());
+                        }
+                        if ver.sync_state == CommitSyncState::Uploading {
+                            let _ = engine.update_placeholder_progress(
+                                &ver.id,
+                                PlaceholderProgressUpdate {
+                                    uploaded_files: Some(ver.uploaded_files),
+                                    uploaded_bytes: Some(ver.uploaded_bytes),
+                                    uploaded_paths: Vec::new(),
+                                    status_note: None,
+                                },
+                            );
+                        }
+                        stubs_written += 1;
+                    }
+                }
+                continue;
+            }
+
+            if let Ok(upserted_ver) =
+                engine.create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: ver.id.clone(),
+                    asset_id: resolved_asset_id,
+                    character_name: char_name,
+                    skin_name,
+                    variant_name: var_name,
+                    variant_work_dir: var_work_dir,
+                    asset_kind: resolved_asset_kind,
+                    variant_tags: var_tags,
+                    branch_name: ver.branch_name.clone(),
+                    parent_commit_ids: ver.parent_version_id.iter().cloned().collect(),
+                    version_label: ver.version_label.clone(),
+                    message: ver.message.clone(),
+                    is_release: ver.is_release,
+                    source_type: ver.source_type,
+                    source_ref: ver.source_ref.clone(),
+                    thumbnail_path: ver.thumbnail_path.clone(),
+                    pmx_stats: ver.pmx_stats.clone(),
+                    origin_node_id: origin_id,
+                    origin_node_name: origin_name,
+                    advance_branch_ref: false,
+                    created_at: Some(ver.created_at.clone()),
+                    files,
+                })
+            {
+                if let Some(ra) = remote_asset_opt {
+                    if let Ok((local_aid, _)) =
+                        engine.db().resolve_asset_ids(&upserted_ver.variant_id)
+                    {
+                        local_asset_by_remote_asset.insert(ra.id.clone(), local_aid);
+                    }
+                }
+                stubs_written += 1;
+            }
+        }
+
+        if !delta.refs.is_empty() {
+            for r in &delta.refs {
+                let Ok(target_ver) = engine.db().get_version(&r.target_version_id) else {
+                    continue;
+                };
+                let local_aid = local_asset_by_remote_asset
+                    .get(&r.asset_id)
+                    .cloned()
+                    .or_else(|| {
+                        engine
+                            .db()
+                            .resolve_asset_ids(&target_ver.variant_id)
+                            .ok()
+                            .map(|(aid, _)| aid)
+                    })
+                    .or_else(|| {
+                        engine
+                            .db()
+                            .resolve_asset_ids(&r.asset_id)
+                            .ok()
+                            .map(|(aid, _)| aid)
+                    });
+                let Some(aid) = local_aid else {
+                    continue;
+                };
+                if r.kind == vault_core::RefKind::Branch {
+                    let _ = engine.db().advance_branch_ref(
+                        &aid,
+                        &r.name,
+                        &r.target_version_id,
+                        "mirror_catalog_delta",
+                    );
+                } else if engine
+                    .db()
+                    .get_ref(&aid, r.kind, &r.name)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    let _ = engine.db().insert_ref_record(
+                        &aid,
+                        r.kind,
+                        &r.name,
+                        &r.target_version_id,
+                        r.is_protected,
+                        "mirror_catalog_delta",
+                    );
+                }
+            }
+        } else {
+            for ver in &sorted_versions {
+                if let Ok(local_v) = engine.db().get_version(&ver.id) {
+                    if let Ok((aid, _)) = engine.db().resolve_asset_ids(&local_v.variant_id) {
+                        let _ = engine.db().advance_branch_ref(
+                            &aid,
+                            &local_v.branch_name,
+                            &local_v.id,
+                            "mirror_catalog_delta_fallback",
+                        );
+                    }
+                }
+            }
+        }
+
+        if !part_slots.is_empty() {
+            let mut merged = engine.db().get_part_slot_registry().unwrap_or_default();
+            let mut changed = false;
+            for incoming in part_slots {
+                if !merged.iter().any(|s| s.key == incoming.key) {
+                    merged.push(incoming);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = engine.db().save_part_slot_registry(&merged);
+            }
+        }
+
+        Ok((stubs_written, thumbs))
+    })
+    .await?;
+
+    Ok(AppliedCatalogDelta {
+        generated_at,
+        stubs_written,
+        thumb_paths,
+        preview_glbs,
+        skill_manifest,
+    })
 }
 
 async fn fetch_remote_skill_manifest(
@@ -2933,17 +3192,24 @@ pub async fn hydrate_commit_from_remote(
     let _commit_guard = commit_lock.lock().await;
 
     let st_cfg = Arc::clone(state);
-    let (cfg, auth) = run_blocking(move || {
-        let extra = st_cfg.get_settings().ok().map(|s| s.extra);
+    let (effective_remote_url, auth) = run_blocking(move || {
+        let settings = st_cfg.get_settings().ok();
         let engine = st_cfg.lock_engine()?;
         let cfg = engine.get_edge_mirror_config()?;
         let prefs = load_mirror_prefs(&engine);
-        let auth = resolve_mirror_auth_headers(&cfg, &prefs, extra.as_ref());
-        Ok((cfg, auth))
+        let eff_url = resolve_effective_mirror_remote_url(&cfg, settings.as_ref());
+        let auth = resolve_mirror_auth_headers(&st_cfg, &cfg, &prefs, settings.as_ref(), &eff_url);
+        Ok((eff_url, auth))
     })
     .await?;
 
-    let res = hydrate_single_commit_from_remote_with_auth(state, &cfg.remote_url, &auth, commit_id).await?;
+    let res = hydrate_single_commit_from_remote_with_auth(
+        state,
+        &effective_remote_url,
+        &auth,
+        commit_id,
+    )
+    .await?;
     serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
 }
 
@@ -2954,11 +3220,567 @@ async fn handle_hydrate_commit(
     Ok(Json(hydrate_commit_from_remote(&state, &commit_id).await?))
 }
 
+// -----------------------------------------------------------------------------
+// Pin-to-Local-Cache Endpoint & Background Hydration
+// -----------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinCacheRequest {
+    pub action: String, // "pin" | "unpin"
+    #[serde(default)]
+    pub character_names: Vec<String>,
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
+    #[serde(default)]
+    pub commit_ids: Vec<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_true")]
+    pub hydrate_now: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinCacheResponse {
+    pub ok: bool,
+    pub action: String,
+    pub pinned_asset_ids: Vec<String>,
+    pub pinned_characters: Vec<String>,
+    pub queued: bool,
+    pub task_id: Option<String>,
+    pub message: String,
+}
+
+fn target_matches_unpin(
+    target: &serde_json::Value,
+    removed_chars_lower: &HashSet<String>,
+    removed_assets: &HashSet<String>,
+) -> bool {
+    let Some(obj) = target.as_object() else {
+        return false;
+    };
+    let kind = obj
+        .get("kind")
+        .or_else(|| obj.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !removed_chars_lower.is_empty() {
+        if let Some(ch) = obj
+            .get("characterName")
+            .or_else(|| obj.get("character"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if removed_chars_lower.contains(&ch.to_lowercase()) {
+                return true;
+            }
+        }
+        if kind == "character" {
+            if let Some(val) = obj
+                .get("value")
+                .or_else(|| obj.get("target"))
+                .or_else(|| obj.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if removed_chars_lower.contains(&val.to_lowercase()) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if !removed_assets.is_empty() {
+        let asset_id_opt = obj
+            .get("assetId")
+            .or_else(|| {
+                if kind == "asset" {
+                    obj.get("value").or_else(|| obj.get("target"))
+                } else {
+                    None
+                }
+            })
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(aid) = asset_id_opt {
+            if removed_assets.contains(aid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub async fn pin_and_cache_to_local(
+    state: Arc<AppState>,
+    req: PinCacheRequest,
+) -> Result<PinCacheResponse, ApiError> {
+    if state.runtime_mode() == "docker" {
+        return Err(ApiError::forbidden(
+            "服务端 (Docker) 模式不支持固定到本地缓存。",
+        ));
+    }
+
+    let action = req.action.trim().to_ascii_lowercase();
+    if action != "pin" && action != "unpin" {
+        return Err(ApiError::bad_request(format!(
+            "不支持的 action '{}'，仅支持 'pin' 或 'unpin'",
+            req.action
+        )));
+    }
+
+    // Deduplicate inputs while preserving display casing
+    let mut char_names: Vec<String> = Vec::new();
+    let mut char_seen: HashSet<String> = HashSet::new();
+    for raw in req.character_names {
+        let t = raw.trim();
+        if !t.is_empty() && char_seen.insert(t.to_lowercase()) {
+            char_names.push(t.to_string());
+        }
+    }
+    let mut asset_ids: Vec<String> = Vec::new();
+    let mut asset_seen: HashSet<String> = HashSet::new();
+    for raw in req.asset_ids {
+        let t = raw.trim();
+        if !t.is_empty() && asset_seen.insert(t.to_string()) {
+            asset_ids.push(t.to_string());
+        }
+    }
+    let mut commit_ids: Vec<String> = Vec::new();
+    let mut commit_seen: HashSet<String> = HashSet::new();
+    for raw in req.commit_ids {
+        let t = raw.trim();
+        if !t.is_empty() && commit_seen.insert(t.to_string()) {
+            commit_ids.push(t.to_string());
+        }
+    }
+
+    let st_save = Arc::clone(&state);
+    let action_save = action.clone();
+    let chars_save = char_names.clone();
+    let assets_save = asset_ids.clone();
+    let (pinned_asset_ids, pinned_characters, effective_remote_url, auth) =
+        run_blocking(move || {
+            let settings = st_save.get_settings().ok();
+            let engine = st_save.lock_engine()?;
+            let mut cfg = engine.get_edge_mirror_config()?;
+            let mut prefs = load_mirror_prefs(&engine);
+
+            if action_save == "pin" {
+                let mut existing_chars: HashSet<String> = prefs
+                    .pinned_characters
+                    .iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for ch in &chars_save {
+                    let key = ch.to_lowercase();
+                    if existing_chars.insert(key) {
+                        prefs.pinned_characters.push(ch.clone());
+                    }
+                }
+                let mut existing_assets: HashSet<String> = cfg
+                    .pinned_asset_ids
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for aid in &assets_save {
+                    if existing_assets.insert(aid.clone()) {
+                        cfg.pinned_asset_ids.push(aid.clone());
+                    }
+                    let already_in_targets = prefs.pinned_targets.iter().any(|t| {
+                        let Some(obj) = t.as_object() else {
+                            return false;
+                        };
+                        let t_aid = obj
+                            .get("assetId")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let t_br = obj
+                            .get("branchName")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        t_aid == aid.as_str() && t_br.is_empty()
+                    });
+                    if !already_in_targets {
+                        prefs.pinned_targets.push(serde_json::json!({
+                            "assetId": aid,
+                        }));
+                    }
+                }
+            } else {
+                let rm_chars: HashSet<String> =
+                    chars_save.iter().map(|s| s.to_lowercase()).collect();
+                let mut rm_assets: HashSet<String> = assets_save.iter().cloned().collect();
+                for id in &assets_save {
+                    if let Ok((aid, vid_opt)) = engine.db().resolve_asset_ids(id) {
+                        rm_assets.insert(aid);
+                        if let Some(vid) = vid_opt {
+                            rm_assets.insert(vid);
+                        }
+                    }
+                }
+                prefs
+                    .pinned_characters
+                    .retain(|c| !rm_chars.contains(&c.trim().to_lowercase()));
+                cfg.pinned_asset_ids
+                    .retain(|a| !rm_assets.contains(a.trim()));
+                prefs
+                    .pinned_targets
+                    .retain(|t| !target_matches_unpin(t, &rm_chars, &rm_assets));
+            }
+
+            let saved_cfg = engine.save_edge_mirror_config(&cfg)?;
+            save_mirror_prefs(&engine, &prefs);
+            let eff_url = resolve_effective_mirror_remote_url(&saved_cfg, settings.as_ref());
+            let auth =
+                resolve_mirror_auth_headers(&st_save, &saved_cfg, &prefs, settings.as_ref(), &eff_url);
+            Ok((
+                saved_cfg.pinned_asset_ids,
+                prefs.pinned_characters,
+                eff_url,
+                auth,
+            ))
+        })
+        .await?;
+
+    if action == "unpin" {
+        return Ok(PinCacheResponse {
+            ok: true,
+            action,
+            pinned_asset_ids,
+            pinned_characters,
+            queued: false,
+            task_id: None,
+            message: "已从固定缓存清单移除".to_string(),
+        });
+    }
+
+    if !req.hydrate_now {
+        return Ok(PinCacheResponse {
+            ok: true,
+            action,
+            pinned_asset_ids,
+            pinned_characters,
+            queued: false,
+            task_id: None,
+            message: "已加入固定清单".to_string(),
+        });
+    }
+
+    if effective_remote_url.is_empty() {
+        return Ok(PinCacheResponse {
+            ok: true,
+            action,
+            pinned_asset_ids,
+            pinned_characters,
+            queued: false,
+            task_id: None,
+            message: "已加入固定清单（未配置远端 NAS 地址，暂不拉取）".to_string(),
+        });
+    }
+
+    let label_summary = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if !char_names.is_empty() {
+                char_names.join("、")
+            } else if !asset_ids.is_empty() {
+                format!("{} 个模型", asset_ids.len())
+            } else if !commit_ids.is_empty() {
+                format!("{} 个提交", commit_ids.len())
+            } else {
+                "固定清单".to_string()
+            }
+        });
+
+    let tid = format!("pin-cache-{}", Uuid::new_v4());
+    let title = format!("缓存到本地：{label_summary}");
+    state.transfers.start_task(
+        &tid,
+        "mirror_hydrate",
+        title,
+        "download",
+        None,
+        None,
+        None,
+        false,
+    );
+    state.transfers.update_task(
+        &tid,
+        Some("syncing"),
+        Some("正在同步远端目录清单..."),
+        Some(-1.0),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let bg_state = Arc::clone(&state);
+    let bg_tid = tid.clone();
+    let bg_url = effective_remote_url.clone();
+    let bg_auth = auth.clone();
+    let bg_chars = char_names;
+    let bg_assets = asset_ids;
+    let bg_commits = commit_ids;
+
+    tokio::spawn(async move {
+        struct PinCacheTaskGuard {
+            transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
+            id: String,
+            active: bool,
+        }
+        impl Drop for PinCacheTaskGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    self.transfers
+                        .finish_task(&self.id, "failed", "后台缓存任务意外中断");
+                }
+            }
+        }
+        let mut guard = PinCacheTaskGuard {
+            transfers: Arc::clone(&bg_state.transfers),
+            id: bg_tid.clone(),
+            active: true,
+        };
+
+        // 1. Pull remote catalog delta first so any un-synced models/commits become local RemoteStubs
+        let delta_err = match build_mirror_http_client() {
+            Ok(client) => {
+                match pull_and_apply_remote_catalog_delta(
+                    &bg_state,
+                    &client,
+                    &bg_url,
+                    &bg_auth,
+                    None,
+                    false,
+                    false,
+                )
+                .await
+                {
+                    Ok(_) => None,
+                    Err(e) => Some(e.message),
+                }
+            }
+            Err(e) => Some(e.message),
+        };
+
+        // 2. Resolve matching RemoteStub commits
+        let st_res = Arc::clone(&bg_state);
+        let chars_res = bg_chars;
+        let assets_res = bg_assets;
+        let commits_res = bg_commits;
+        let stub_ids = match run_blocking(move || {
+            let engine = st_res.lock_engine()?;
+            let mut target_assets: HashSet<String> = HashSet::new();
+            for aid in &assets_res {
+                target_assets.insert(aid.clone());
+                if let Ok((resolved_aid, vid_opt)) = engine.db().resolve_asset_ids(aid) {
+                    target_assets.insert(resolved_aid);
+                    if let Some(vid) = vid_opt {
+                        target_assets.insert(vid);
+                    }
+                }
+            }
+            if !chars_res.is_empty() {
+                let char_set: HashSet<String> =
+                    chars_res.iter().map(|s| s.to_lowercase()).collect();
+                if let Ok(tree) = engine.get_library_tree() {
+                    for ch in tree.characters {
+                        if char_set.contains(&ch.name.trim().to_lowercase()) {
+                            for sk in ch.skins {
+                                for var in sk.variants {
+                                    target_assets.insert(var.id.clone());
+                                    if let Ok((aid, _)) = engine.db().resolve_asset_ids(&var.id) {
+                                        target_assets.insert(aid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let explicit_commits: HashSet<String> = commits_res.into_iter().collect();
+            let versions = engine.db().list_all_versions_raw()?;
+            let mut ids = Vec::new();
+            let mut seen = HashSet::new();
+            for v in versions {
+                if v.sync_state != CommitSyncState::RemoteStub {
+                    continue;
+                }
+                let (aid, _) = engine
+                    .db()
+                    .resolve_asset_ids(&v.variant_id)
+                    .unwrap_or_else(|_| (v.variant_id.clone(), None));
+                let matched = explicit_commits.contains(&v.id)
+                    || target_assets.contains(&aid)
+                    || target_assets.contains(&v.variant_id);
+                if matched && seen.insert(v.id.clone()) {
+                    ids.push(v.id);
+                }
+            }
+            Ok(ids)
+        })
+        .await
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                bg_state
+                    .transfers
+                    .finish_task(&bg_tid, "failed", format!("解析待缓存提交失败: {}", e.message));
+                guard.active = false;
+                return;
+            }
+        };
+
+        let total = stub_ids.len() as u64;
+        if total == 0 {
+            if let Some(err_msg) = delta_err {
+                bg_state.transfers.finish_task(
+                    &bg_tid,
+                    "failed",
+                    format!("拉取远端目录失败: {err_msg}"),
+                );
+            } else {
+                bg_state.transfers.finish_task(
+                    &bg_tid,
+                    "succeeded",
+                    "当前无待拉取的远端提交，已全部在本地",
+                );
+            }
+            guard.active = false;
+            return;
+        }
+
+        bg_state.transfers.update_task(
+            &bg_tid,
+            Some("downloading"),
+            Some(&format!("准备拉取 {total} 个提交...")),
+            Some(0.0),
+            None,
+            None,
+            Some(0),
+            Some(Some(total)),
+        );
+
+        let mut hydrated_ok: u64 = 0;
+        let mut failed_cnt: u64 = 0;
+        let mut last_err = String::new();
+        for (idx, cid) in stub_ids.into_iter().enumerate() {
+            let commit_lock = bg_state.mirror_runtime.commit_hydrate_lock(&cid);
+            let _commit_guard = commit_lock.lock().await;
+            let short_cid = &cid[..cid.len().min(8)];
+            bg_state.transfers.update_task(
+                &bg_tid,
+                Some("downloading"),
+                Some(&format!("正在拉取提交 {}/{total} ({short_cid})", idx + 1)),
+                Some(idx as f64 / total as f64),
+                None,
+                None,
+                Some(idx as u64),
+                Some(Some(total)),
+            );
+            match hydrate_single_commit_from_remote_with_auth_opt(
+                &bg_state,
+                &bg_url,
+                &bg_auth,
+                &cid,
+                Some(&bg_tid),
+            )
+            .await
+            {
+                Ok(_) => hydrated_ok += 1,
+                Err(e) => {
+                    failed_cnt += 1;
+                    last_err = e.message;
+                }
+            }
+            let done = (idx + 1) as u64;
+            bg_state.transfers.update_task(
+                &bg_tid,
+                Some("downloading"),
+                Some(&format!("已处理 {done}/{total} 个提交")),
+                Some(done as f64 / total as f64),
+                None,
+                None,
+                Some(done),
+                Some(Some(total)),
+            );
+        }
+
+        if failed_cnt == 0 {
+            bg_state.transfers.finish_task(
+                &bg_tid,
+                "succeeded",
+                format!("已缓存 {hydrated_ok} 个提交到本地"),
+            );
+        } else {
+            bg_state.transfers.finish_task(
+                &bg_tid,
+                "failed",
+                format!("已缓存 {hydrated_ok}/{total} 个提交（{failed_cnt} 个失败: {last_err}）"),
+            );
+        }
+        guard.active = false;
+    });
+
+    Ok(PinCacheResponse {
+        ok: true,
+        action,
+        pinned_asset_ids,
+        pinned_characters,
+        queued: true,
+        task_id: Some(tid),
+        message: format!("已加入固定清单并开始后台缓存：{label_summary}"),
+    })
+}
+
+async fn handle_pin_cache(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PinCacheRequest>,
+) -> Result<Json<PinCacheResponse>, ApiError> {
+    Ok(Json(pin_and_cache_to_local(state, req).await?))
+}
+
+pub async fn evict_mirror_cache_json(
+    state: &Arc<AppState>,
+    req: MirrorEvictRequest,
+) -> Result<serde_json::Value, ApiError> {
+    let res = evict_mirror_cache_inner(state, req).await?;
+    serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))
+}
+
 async fn handle_evict_cache(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MirrorEvictRequest>,
 ) -> Result<Json<MirrorEvictResponse>, ApiError> {
-    let res = run_blocking(move || {
+    Ok(Json(evict_mirror_cache_inner(&state, req).await?))
+}
+
+async fn evict_mirror_cache_inner(
+    state: &Arc<AppState>,
+    req: MirrorEvictRequest,
+) -> Result<MirrorEvictResponse, ApiError> {
+    let state = Arc::clone(state);
+    run_blocking(move || {
         let _io_write = if !req.dry_run {
             Some(state.acquire_storage_write()?)
         } else {
@@ -3144,8 +3966,7 @@ async fn handle_evict_cache(
             remaining_cache_bytes: remaining_bytes,
         })
     })
-    .await?;
-    Ok(Json(res))
+    .await
 }
 
 // -----------------------------------------------------------------------------

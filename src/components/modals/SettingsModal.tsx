@@ -139,16 +139,21 @@ export function SettingsModal({
     (form.extra?.preferredUploadMode as MirrorUploadMode | undefined) ?? undefined;
 
   const isDesktopNasMode = isNasServer && allowRemoteSaveWhenNasMode;
+  const isDesktopLocalMode = isTauriRuntime() && !isNasServer;
+  const isDockerServerWeb = isNasServer && !allowRemoteSaveWhenNasMode;
   const showRemoteNasSection = !isNasServer || allowRemoteSaveWhenNasMode;
   const nasRemoteUnreachable =
     isDesktopNasMode &&
     (offlineMode || !settingsLoaded || Boolean(loadError));
   const localPathsEditable =
-    !isDesktopNasMode && !offlineMode && settingsLoaded && !loadingSettings;
+    !isDesktopNasMode &&
+    (isDesktopLocalMode || (!offlineMode && settingsLoaded && !loadingSettings));
 
   const saveBlocked = nasRemoteUnreachable
     ? saving || savingRemoteDirect || savingAndReconnecting || !onSaveRemoteDirect
-    : saving || offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError);
+    : isDesktopLocalMode
+      ? saving || loadingSettings
+      : saving || offlineMode || !settingsLoaded || loadingSettings || Boolean(loadError);
 
   const buildInitialFormState = (): AppSettings => {
     const useOverride =
@@ -362,7 +367,11 @@ export function SettingsModal({
       open={open}
       onClose={onClose}
       title="仓库与软件设置"
-      subtitle="配置工作区目录、去重仓库（支持本地磁盘与 NAS 共享路径）及外部 3D 软件"
+      subtitle={
+        isDockerServerWeb
+          ? '查看 NAS 服务端容器挂载、仓库健康度与去重统计'
+          : '配置工作区目录、去重仓库（支持本地磁盘与 NAS 共享路径）及外部 3D 软件'
+      }
       icon={
         <div className="w-8 h-8 rounded-lg bg-[#4F8CFF]/15 border border-[#4F8CFF]/35 flex items-center justify-center">
           <Settings className="w-4 h-4 text-[#5E9BFF]" />
@@ -384,11 +393,15 @@ export function SettingsModal({
             form="settings-form"
             disabled={saveBlocked}
             title={
-              offlineMode
-                ? '当前后端离线，已锁定保存以防覆盖真实配置'
-                : !settingsLoaded || loadError
-                  ? '尚未读取到最新服务端配置，暂不允许保存'
-                  : '保存配置更改'
+              nasRemoteUnreachable
+                ? '将远端 NAS 连接配置保存到本机桌面端'
+                : isDesktopLocalMode
+                  ? '通过本机桌面端 IPC 保存配置'
+                  : offlineMode
+                    ? '当前后端离线，已锁定保存以防覆盖真实配置'
+                    : !settingsLoaded || loadError
+                      ? '尚未读取到最新服务端配置，暂不允许保存'
+                      : '保存配置更改'
             }
             className="h-8.5 px-4 rounded-lg bg-[#4F8CFF] hover:bg-[#6299FF] disabled:opacity-45 disabled:cursor-not-allowed text-[12.5px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
           >
@@ -421,6 +434,15 @@ export function SettingsModal({
                     </div>
                     <div className="text-[11.5px] text-amber-100/85">
                       点击「保存设置」或「保存并重新连接 NAS」将配置保存到本机桌面端，不会覆盖远端 NAS 数据。
+                    </div>
+                  </>
+                ) : isDesktopLocalMode && offlineMode ? (
+                  <>
+                    <div className="font-semibold text-amber-200">
+                      本机 HTTP 服务暂未连通，仍可通过桌面端 IPC 直接修改并保存本机配置
+                    </div>
+                    <div className="text-[11.5px] text-amber-100/85">
+                      点击「保存设置」将直接写入本机桌面端 SQLite 配置，无需等待 17420 端口启动。
                     </div>
                   </>
                 ) : offlineMode ? (
@@ -542,64 +564,93 @@ export function SettingsModal({
         </div>
 
         {/* Workspace & NAS Vault Paths */}
-        <div className="space-y-3">
-          <div className="text-[12px] font-semibold uppercase tracking-wider text-[#7A859A] flex items-center gap-1.5">
-            <HardDrive className="w-3.5 h-3.5" />
-            <span>目录与存储位置</span>
+        {isDockerServerWeb ? (
+          <div
+            data-testid="settings-docker-server-dirs"
+            className="rounded-xl bg-[#0F131A] border border-[#252D3D] p-4 space-y-2.5"
+          >
+            <div className="text-[12px] font-semibold text-[#C8D4EA] flex items-center gap-1.5">
+              <HardDrive className="w-3.5 h-3.5 text-[#5E9BFF]" />
+              <span>服务端存储目录（容器挂载 · 只读）</span>
+            </div>
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#141923] border border-[#232B3B]">
+                <span className="text-[11.5px] text-[#96A2B8]">去重仓库目录 (vaultRoot)</span>
+                <code className="font-mono-num text-[12px] text-[#ECF1FA] break-all">
+                  {form.vaultRoot || '/data/vault'}
+                </code>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#141923] border border-[#232B3B]">
+                <span className="text-[11.5px] text-[#96A2B8]">工作区根目录 (workspaceRoot)</span>
+                <code className="font-mono-num text-[12px] text-[#ECF1FA] break-all">
+                  {form.workspaceRoot || '/data/models'}
+                </code>
+              </div>
+            </div>
+            <p className="text-[11px] text-[#7D879B]">
+              由 Docker Compose 挂载配置决定；如需变更请修改容器卷映射并重启服务端。
+            </p>
           </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="text-[12px] font-semibold uppercase tracking-wider text-[#7A859A] flex items-center gap-1.5">
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>目录与存储位置</span>
+            </div>
 
-          <div className="space-y-1.5">
-            <label className="block text-[12px] font-medium text-[#C5CEDE]">
-              工作区根目录 (workspaceRoot)
-            </label>
-            <input
-              type="text"
-              value={form.workspaceRoot}
-              readOnly={isDesktopNasMode}
-              disabled={!isDesktopNasMode && !localPathsEditable}
-              onChange={(e) => {
-                userEditedRef.current = true;
-                workspaceRootDirtyRef.current = true;
-                setForm({ ...form, workspaceRoot: e.target.value });
-              }}
-              placeholder={isNasServer ? '/data/models' : 'F:\\blender'}
-              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
-            />
-          </div>
+            <div className="space-y-1.5">
+              <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                工作区根目录 (workspaceRoot)
+              </label>
+              <input
+                type="text"
+                value={form.workspaceRoot}
+                readOnly={isDesktopNasMode}
+                disabled={!isDesktopNasMode && !localPathsEditable}
+                onChange={(e) => {
+                  userEditedRef.current = true;
+                  workspaceRootDirtyRef.current = true;
+                  setForm({ ...form, workspaceRoot: e.target.value });
+                }}
+                placeholder={isNasServer ? '/data/models' : 'F:\\blender'}
+                className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
+              />
+            </div>
 
-          <div className="space-y-1.5">
-            <label className="block text-[12px] font-medium text-[#C5CEDE]">
-              去重仓库目录 (vaultRoot)
-            </label>
-            <input
-              type="text"
-              value={form.vaultRoot}
-              readOnly={isDesktopNasMode}
-              disabled={!isDesktopNasMode && !localPathsEditable}
-              onChange={(e) => {
-                userEditedRef.current = true;
-                vaultRootDirtyRef.current = true;
-                setForm({ ...form, vaultRoot: e.target.value });
-              }}
-              placeholder={isNasServer ? '/data/vault' : 'F:\\blender\\.model-vault'}
-              className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
-            />
-            {isDesktopNasMode ? (
-              <p
-                data-testid="settings-nas-paths-readonly-note"
-                className="text-[11px] text-[#9AB3E0]"
-              >
-                当前正在浏览 NAS 远端库，此处显示的是 NAS 容器路径（只读，避免误写入本机配置）。如需修改本机镜像缓存或工作区目录，请前往「技能与协作 → 多地镜像与定时同步 → 本机镜像映射目录」。
-              </p>
-            ) : (
-              <p className="text-[11px] text-[#7D879B]">
-                支持本地高速磁盘或 NAS 共享目录（例如{' '}
-                <code className="font-mono-num text-[#9EB7E5]">\\NAS\3DAssets\model-vault</code> 或{' '}
-                <code className="font-mono-num text-[#9EB7E5]">Z:\model-vault</code>），仓库目录可整体迁移。
-              </p>
-            )}
+            <div className="space-y-1.5">
+              <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                去重仓库目录 (vaultRoot)
+              </label>
+              <input
+                type="text"
+                value={form.vaultRoot}
+                readOnly={isDesktopNasMode}
+                disabled={!isDesktopNasMode && !localPathsEditable}
+                onChange={(e) => {
+                  userEditedRef.current = true;
+                  vaultRootDirtyRef.current = true;
+                  setForm({ ...form, vaultRoot: e.target.value });
+                }}
+                placeholder={isNasServer ? '/data/vault' : 'F:\\blender\\.model-vault'}
+                className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12.5px] text-white disabled:opacity-50 read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
+              />
+              {isDesktopNasMode ? (
+                <p
+                  data-testid="settings-nas-paths-readonly-note"
+                  className="text-[11px] text-[#9AB3E0]"
+                >
+                  当前正在浏览 NAS 远端库，此处显示的是 NAS 容器路径（只读，避免误写入本机配置）。如需修改本机镜像缓存或工作区目录，请前往「技能与协作 → 多地镜像与定时同步 → 本机镜像映射目录」。
+                </p>
+              ) : (
+                <p className="text-[11px] text-[#7D879B]">
+                  支持本地高速磁盘或 NAS 共享目录（例如{' '}
+                  <code className="font-mono-num text-[#9EB7E5]">\\NAS\3DAssets\model-vault</code> 或{' '}
+                  <code className="font-mono-num text-[#9EB7E5]">Z:\model-vault</code>），仓库目录可整体迁移。
+                </p>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* ARM64 NAS Remote History Vault Section */}
         <div className="rounded-xl bg-[#0F131A] border border-[#253147] p-4 space-y-3">
@@ -982,59 +1033,70 @@ export function SettingsModal({
 
         {/* External Software Paths */}
         <div className="space-y-3 pt-1">
-          <div className="text-[12px] font-semibold uppercase tracking-wider text-[#7A859A]">
-            外部 3D 软件可执行路径
-          </div>
+          {isDockerServerWeb ? (
+            <p
+              data-testid="settings-docker-software-note"
+              className="text-[11.5px] text-[#8A96AC]"
+            >
+              Blender / PmxEditor / MD 等本地软件路径请在各电脑的 Windows 桌面客户端中配置。
+            </p>
+          ) : (
+            <>
+              <div className="text-[12px] font-semibold uppercase tracking-wider text-[#7A859A]">
+                外部 3D 软件可执行路径
+              </div>
 
-          <div className="grid grid-cols-1 gap-3">
-            <div className="space-y-1">
-              <label className="block text-[12px] font-medium text-[#C5CEDE]">
-                Blender 可执行文件 (blenderPath)
-              </label>
-              <input
-                type="text"
-                value={form.blenderPath}
-                onChange={(e) => {
-                  userEditedRef.current = true;
-                  setForm({ ...form, blenderPath: e.target.value });
-                }}
-                placeholder="C:\Program Files\Blender Foundation\Blender 4.3\blender.exe"
-                className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
-              />
-            </div>
+              <div className="grid grid-cols-1 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                    Blender 可执行文件 (blenderPath)
+                  </label>
+                  <input
+                    type="text"
+                    value={form.blenderPath}
+                    onChange={(e) => {
+                      userEditedRef.current = true;
+                      setForm({ ...form, blenderPath: e.target.value });
+                    }}
+                    placeholder="C:\Program Files\Blender Foundation\Blender 4.3\blender.exe"
+                    className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <label className="block text-[12px] font-medium text-[#C5CEDE]">
-                PmxEditor 可执行文件 (pmxEditorPath)
-              </label>
-              <input
-                type="text"
-                value={form.pmxEditorPath}
-                onChange={(e) => {
-                  userEditedRef.current = true;
-                  setForm({ ...form, pmxEditorPath: e.target.value });
-                }}
-                placeholder="F:\blender\PmxEditor\PmxEditor_x64.exe"
-                className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
-              />
-            </div>
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                    PmxEditor 可执行文件 (pmxEditorPath)
+                  </label>
+                  <input
+                    type="text"
+                    value={form.pmxEditorPath}
+                    onChange={(e) => {
+                      userEditedRef.current = true;
+                      setForm({ ...form, pmxEditorPath: e.target.value });
+                    }}
+                    placeholder="F:\blender\PmxEditor\PmxEditor_x64.exe"
+                    className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <label className="block text-[12px] font-medium text-[#C5CEDE]">
-                Marvelous Designer 可执行文件 (mdPath)
-              </label>
-              <input
-                type="text"
-                value={form.mdPath}
-                onChange={(e) => {
-                  userEditedRef.current = true;
-                  setForm({ ...form, mdPath: e.target.value });
-                }}
-                placeholder="C:\Program Files\Marvelous Designer\MarvelousDesigner.exe"
-                className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
-              />
-            </div>
-          </div>
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[#C5CEDE]">
+                    Marvelous Designer 可执行文件 (mdPath)
+                  </label>
+                  <input
+                    type="text"
+                    value={form.mdPath}
+                    onChange={(e) => {
+                      userEditedRef.current = true;
+                      setForm({ ...form, mdPath: e.target.value });
+                    }}
+                    placeholder="C:\Program Files\Marvelous Designer\MarvelousDesigner.exe"
+                    className="w-full h-9 px-3 rounded-lg bg-[#0F1218] border border-[#2A3140] font-mono-num text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                  />
+                </div>
+              </div>
+            </>
+          )}
 
           <label className="flex items-center justify-between p-3 rounded-xl bg-[#10141C] border border-[#242B39] cursor-pointer">
             <div>

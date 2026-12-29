@@ -14,7 +14,9 @@ import {
   FolderSearch,
   History,
   Image as ImageIcon,
+  ImageOff,
   LayoutGrid,
+  Pin,
   ScanLine,
   Sparkles,
   Star,
@@ -65,6 +67,15 @@ interface ModelGridProps {
   onLibraryScopeChange?: (scope: LibraryScopeKey) => void;
   scopeCounts?: { models: number; scenes: number; references?: number; all: number };
   onCopiedAiRef?: (refText: string, label: string) => void;
+  canPinLocalCache?: boolean;
+  pinnedAssetIds?: ReadonlySet<string>;
+  pinnedCharacters?: ReadonlySet<string>;
+  onTogglePinModelCache?: (variant: VariantSummary) => void;
+  onPinCurrentDirectoryToCache?: () => void;
+  currentDirectoryLabel?: string | null;
+  currentDirectoryPinned?: boolean;
+  showThumbnails?: boolean;
+  onToggleShowThumbnails?: () => void;
 }
 
 const BADGE_ROLES: FileRole[] = ['blend', 'pmx', 'texture', 'md', 'vmd'];
@@ -319,6 +330,15 @@ export function ModelGrid({
   onLibraryScopeChange,
   scopeCounts,
   onCopiedAiRef,
+  canPinLocalCache = false,
+  pinnedAssetIds,
+  pinnedCharacters,
+  onTogglePinModelCache,
+  onPinCurrentDirectoryToCache,
+  currentDirectoryLabel,
+  currentDirectoryPinned = false,
+  showThumbnails = true,
+  onToggleShowThumbnails,
 }: ModelGridProps) {
   const [details, setDetails] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -471,6 +491,51 @@ export function ModelGrid({
             {details ? <LayoutGrid size={15} /> : <List size={15} />}
             {details ? '画廊' : '详细'}
           </button>
+          {onToggleShowThumbnails && (
+            <button
+              type="button"
+              data-testid="toggle-thumbnails-btn"
+              onClick={onToggleShowThumbnails}
+              aria-pressed={!showThumbnails}
+              title={showThumbnails ? '关闭缩略图以减少图片请求、加速弱网浏览' : '重新显示模型缩略图'}
+              className={`h-7 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+                !showThumbnails
+                  ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/22'
+                  : 'bg-[#171B23] hover:bg-[#202634] border-[#272D3A] text-[#C8D0DF]'
+              }`}
+            >
+              {showThumbnails ? (
+                <ImageOff className="w-3.5 h-3.5 text-[#8AB4FF]" />
+              ) : (
+                <ImageIcon className="w-3.5 h-3.5 text-amber-300" />
+              )}
+              <span className="hidden md:inline">
+                {showThumbnails ? '隐藏缩略图' : '显示缩略图'}
+              </span>
+            </button>
+          )}
+          {canPinLocalCache && variants.length > 0 && onPinCurrentDirectoryToCache && (
+            <button
+              type="button"
+              data-testid="grid-pin-dir-cache-btn"
+              onClick={onPinCurrentDirectoryToCache}
+              title={
+                currentDirectoryLabel
+                  ? `将「${currentDirectoryLabel}」加入本地缓存固定清单`
+                  : '将当前目录模型加入本地缓存'
+              }
+              className={`h-7 px-2.5 rounded-lg border text-[11.5px] flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
+                currentDirectoryPinned
+                  ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'bg-[#172336] hover:bg-[#1F304A] border-[#304A73] text-[#BBD7FF]'
+              }`}
+            >
+              <Pin className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">
+                {currentDirectoryPinned ? '已固定当前目录' : '缓存当前目录到本地'}
+              </span>
+            </button>
+          )}
           {onRefreshThumbnails && <button
             type="button"
             onClick={onRefreshThumbnails}
@@ -541,7 +606,15 @@ export function ModelGrid({
             </div>
           </div>
         ) : (
-          <div className={details ? `grid ${GRID_CLASS_BY_SIZE[cardSize]}` : `mv-covers ${cardSize} ${libraryScope}`}>
+          <div
+            className={
+              !showThumbnails
+                ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-2.5'
+                : details
+                  ? `grid ${GRID_CLASS_BY_SIZE[cardSize]}`
+                  : `mv-covers ${cardSize} ${libraryScope}`
+            }
+          >
             {variants.map((variant) => {
               const selected = variant.id === selectedVariantId;
               const kind = assetKinds[variant.assetId ?? variant.id] ?? assetKinds[variant.id] ?? variant.assetKind;
@@ -555,6 +628,143 @@ export function ModelGrid({
               const activeBadges = BADGE_ROLES.filter(
                 (role) => (variant.fileCounts[role] ?? 0) > 0,
               );
+              const effectiveAssetId = variant.assetId ?? variant.id;
+              const individuallyPinned = Boolean(
+                pinnedAssetIds?.has(effectiveAssetId) ||
+                  pinnedAssetIds?.has(variant.id),
+              );
+              const charPinnedOnly =
+                !individuallyPinned &&
+                Boolean(pinnedCharacters?.has(variant.characterName));
+              const isPinned = individuallyPinned || charPinnedOnly;
+              const pinLabel = charPinnedOnly
+                ? '随目录固定'
+                : isPinned
+                  ? '已固定缓存'
+                  : '缓存到本地';
+              const pinTitle = charPinnedOnly
+                ? `随角色目录「${variant.characterName}」固定，请在左侧目录取消固定`
+                : isPinned
+                  ? '取消本地缓存固定'
+                  : '固定到本地缓存并后台拉取';
+
+              if (!showThumbnails) {
+                return (
+                  <article
+                    key={variant.id}
+                    tabIndex={0}
+                    aria-label={variant.name}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        onSelectVariant(variant);
+                      }
+                    }}
+                    onClick={() => onSelectVariant(variant)}
+                    className={`mv-grid-card group rounded-xl p-3 bg-[#171B22] border transition-all duration-150 cursor-pointer flex flex-col gap-2 ${
+                      selected
+                        ? 'border-[#4F8CFF] ring-2 ring-[#4F8CFF]/25 bg-[#1B2230] shadow-[0_8px_24px_rgba(0,0,0,0.45)]'
+                        : 'border-[#242A36] hover:border-[#374156] hover:bg-[#1B202A]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <h3
+                          className="text-[13px] font-semibold text-[#F0F3F8] truncate leading-snug"
+                          title={variant.name}
+                        >
+                          {variant.name}
+                        </h3>
+                        <div className="text-[11px] text-[#8A94A6] truncate mt-0.5">
+                          {caption || assetKindLabel(kind || 'model')}
+                          {variant.versionCount > 0 && (
+                            <span className="ml-1.5 text-[#6D778B] font-mono-num">
+                              ({variant.versionCount} 版)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="font-mono-num text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[#0D1016] border border-white/10 text-[#DCE5F5] shrink-0">
+                        {variant.currentVersionLabel ?? (format || '未快照')}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      <AvailabilityBadge
+                        availability={
+                          variant.availability ??
+                          (variant.versionCount > 0 ? 'archived' : 'scanned_only')
+                        }
+                      />
+                      {variant.isRelease && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#0D1016]/85 border border-[#F5B942]/60 text-[#FFD57A] text-[10px] font-semibold">
+                          <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+                          <span>正式版</span>
+                        </span>
+                      )}
+                      {activeBadges.map((role) => {
+                        const meta = FILE_ROLE_META[role];
+                        return (
+                          <span
+                            key={role}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-semibold ${meta.pillClass}`}
+                          >
+                            <span>{meta.code}</span>
+                            <span className="opacity-80">{variant.fileCounts[role]}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+
+                    <div className="mt-auto pt-1.5 border-t border-[#222733] flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-mono-num text-[#7E889C] truncate">
+                        {variant.pmxStats
+                          ? `${formatCompactCount(variant.pmxStats.vertexCount)} 顶点 · ${variant.pmxStats.boneCount} 骨`
+                          : formatRelativeTime(variant.updatedAt)}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {canPinLocalCache && onTogglePinModelCache && (
+                          <button
+                            type="button"
+                            data-testid={`card-pin-cache-${variant.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePinModelCache(variant);
+                            }}
+                            title={pinTitle}
+                            aria-pressed={isPinned}
+                            className={`h-6 px-1.5 rounded-md border text-[10px] font-medium inline-flex items-center gap-1 transition cursor-pointer ${
+                              isPinned
+                                ? 'bg-emerald-500/18 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/28'
+                                : 'bg-[#101319] border-[#283144] text-[#9EB7E5] hover:text-white hover:bg-[#1E2A40]'
+                            }`}
+                          >
+                            <Pin className="w-2.5 h-2.5" />
+                            <span>{pinLabel}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-testid={`card-copy-ref-${variant.id}`}
+                          title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
+                          aria-label={`复制 ${variant.name} AI 引用`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopyCardRef(variant, kind);
+                          }}
+                          className={`h-6 px-1.5 rounded-md border text-[10px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                            copiedId === variant.id
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                              : 'bg-[#101319] hover:bg-[#1F293B] border-[#283144] text-[#9BA7BC] hover:text-white'
+                          }`}
+                        >
+                          {copiedId === variant.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              }
 
               return (
                 <article
@@ -596,35 +806,58 @@ export function ModelGrid({
                       }
                     />
 
-                    {/* Cover-First Subtle Quick-Copy AI Ref Button (#221) */}
+                    {/* Cover-First Subtle Quick-Copy AI Ref & Pin-Cache Buttons (#221) */}
                     {!details && (
-                      <button
-                        type="button"
-                        data-testid={`card-copy-ref-${variant.id}`}
-                        title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
-                        aria-label={`复制 ${variant.name} AI 引用`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleCopyCardRef(variant, kind);
-                        }}
-                        className={`absolute top-2 right-2 z-20 h-6 px-1.5 rounded-md backdrop-blur-sm border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                          copiedId === variant.id
-                            ? 'opacity-100 bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
-                            : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-[#0D1016]/82 hover:bg-[#1E2A40]/95 border-white/15 text-[#DCE5F5]'
-                        }`}
-                      >
-                        {copiedId === variant.id ? (
-                          <>
-                            <Check className="w-3 h-3 shrink-0" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3 shrink-0" />
-                            <span>引用</span>
-                          </>
+                      <div className="absolute top-2 right-2 z-20 flex items-center gap-1">
+                        {canPinLocalCache && onTogglePinModelCache && (
+                          <button
+                            type="button"
+                            data-testid={`card-pin-cache-${variant.id}`}
+                            title={pinTitle}
+                            aria-label={isPinned ? `取消缓存 ${variant.name}` : `缓存 ${variant.name} 到本地`}
+                            aria-pressed={isPinned}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePinModelCache(variant);
+                            }}
+                            className={`h-6 px-1.5 rounded-md backdrop-blur-sm border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                              isPinned
+                                ? 'opacity-100 bg-emerald-500/25 border-emerald-400/60 text-emerald-200 hover:bg-emerald-500/35'
+                                : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-[#0D1016]/82 hover:bg-[#1E2A40]/95 border-white/15 text-[#DCE5F5]'
+                            }`}
+                          >
+                            <Pin className="w-3 h-3 shrink-0" />
+                            <span>{pinLabel}</span>
+                          </button>
                         )}
-                      </button>
+                        <button
+                          type="button"
+                          data-testid={`card-copy-ref-${variant.id}`}
+                          title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
+                          aria-label={`复制 ${variant.name} AI 引用`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopyCardRef(variant, kind);
+                          }}
+                          className={`h-6 px-1.5 rounded-md backdrop-blur-sm border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                            copiedId === variant.id
+                              ? 'opacity-100 bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                              : 'opacity-0 group-hover:opacity-100 focus:opacity-100 bg-[#0D1016]/82 hover:bg-[#1E2A40]/95 border-white/15 text-[#DCE5F5]'
+                          }`}
+                        >
+                          {copiedId === variant.id ? (
+                            <>
+                              <Check className="w-3 h-3 shrink-0" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3 shrink-0" />
+                              <span>引用</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     )}
 
                     {details && <>
@@ -695,30 +928,52 @@ export function ModelGrid({
                           )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        data-testid={`card-copy-ref-${variant.id}`}
-                        title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
-                        aria-label={`复制 ${variant.name} AI 引用`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleCopyCardRef(variant, kind);
-                        }}
-                        className={`shrink-0 h-6 px-1.5 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                          copiedId === variant.id
-                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                            : 'bg-[#101319] hover:bg-[#1F293B] border-[#283144] text-[#9BA7BC] hover:text-white'
-                        }`}
-                      >
-                        {copiedId === variant.id ? (
-                          <>
-                            <Check className="w-3 h-3" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <Copy className="w-3 h-3" />
+                      <div className="flex items-center gap-1 shrink-0">
+                        {canPinLocalCache && onTogglePinModelCache && (
+                          <button
+                            type="button"
+                            data-testid={`card-pin-cache-${variant.id}`}
+                            title={pinTitle}
+                            aria-pressed={isPinned}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePinModelCache(variant);
+                            }}
+                            className={`h-6 px-1.5 rounded-md border text-[10px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                              isPinned
+                                ? 'bg-emerald-500/18 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/28'
+                                : 'bg-[#101319] hover:bg-[#1F293B] border-[#283144] text-[#9EB7E5] hover:text-white'
+                            }`}
+                          >
+                            <Pin className="w-3 h-3" />
+                            <span>{pinLabel}</span>
+                          </button>
                         )}
-                      </button>
+                        <button
+                          type="button"
+                          data-testid={`card-copy-ref-${variant.id}`}
+                          title={`复制 AI 引用路径：${formatAssetRef(variant, { assetKind: kind })}`}
+                          aria-label={`复制 ${variant.name} AI 引用`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopyCardRef(variant, kind);
+                          }}
+                          className={`shrink-0 h-6 px-1.5 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                            copiedId === variant.id
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                              : 'bg-[#101319] hover:bg-[#1F293B] border-[#283144] text-[#9BA7BC] hover:text-white'
+                          }`}
+                        >
+                          {copiedId === variant.id ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
                     </div>
 
                     {/* Color-coded File Association Badges */}

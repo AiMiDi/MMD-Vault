@@ -421,4 +421,170 @@ describe('SettingsModal remote NAS escape hatch & speedtest regressions', () => 
     expect(nasPayload.extra?.cfAccessClientId).toBeUndefined();
     expect(nasPayload.extra?.cfAccessClientSecret).toBeUndefined();
   });
+
+  it('renders clean Docker server read-only storage box and hides Windows software inputs when isNasServer && !allowRemoteSaveWhenNasMode', () => {
+    render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={NAS_SETTINGS}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        isNasServer
+        allowRemoteSaveWhenNasMode={false}
+        onSave={async () => undefined}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+      />,
+    );
+
+    const serverDirs = screen.getByTestId('settings-docker-server-dirs');
+    expect(serverDirs).toHaveTextContent('/data/vault');
+    expect(serverDirs).toHaveTextContent('/data/models');
+    expect(screen.getByTestId('settings-nas-server-notice')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-docker-software-note')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '校验仓库完整性' })).toBeInTheDocument();
+    expect(screen.getByText('默认开启恢复前自动备份快照')).toBeInTheDocument();
+
+    // Windows desktop inputs & hints must be hidden in Docker server Web UI
+    expect(screen.queryByText(/Z:\\model-vault/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Blender 可执行文件/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/PmxEditor 可执行文件/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Marvelous Designer 可执行文件/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('settings-import-connect-input')).not.toBeInTheDocument();
+  });
+
+  it('keeps desktop directory and external 3D software inputs visible and editable when isNasServer is false', () => {
+    render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={{
+          ...NAS_SETTINGS,
+          workspaceRoot: 'F:\\blender',
+          vaultRoot: 'F:\\blender\\.model-vault',
+          blenderPath: 'C:\\Blender\\blender.exe',
+          pmxEditorPath: 'F:\\blender\\PmxEditor\\PmxEditor_x64.exe',
+          mdPath: 'C:\\MD\\MarvelousDesigner.exe',
+        }}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        isNasServer={false}
+        onSave={async () => undefined}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+      />,
+    );
+
+    expect(screen.queryByTestId('settings-docker-server-dirs')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('settings-docker-software-note')).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue('F:\\blender')).toBeEnabled();
+    expect(screen.getByDisplayValue('F:\\blender\\.model-vault')).toBeEnabled();
+    expect(screen.getByText(/Z:\\model-vault/)).toBeInTheDocument();
+    expect(screen.getByDisplayValue('C:\\Blender\\blender.exe')).toBeEnabled();
+    expect(screen.getByDisplayValue('F:\\blender\\PmxEditor\\PmxEditor_x64.exe')).toBeEnabled();
+    expect(screen.getByDisplayValue('C:\\MD\\MarvelousDesigner.exe')).toBeEnabled();
+  });
+
+  it('saves locally via onSaveRemoteDirect and never calls remote NAS onSave in Desktop NAS AuthGate state', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onSaveRemoteDirect = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsModal
+        open
+        onClose={() => undefined}
+        settings={NAS_SETTINGS}
+        stats={EMPTY_STATS}
+        saving={false}
+        verifying={false}
+        verifyResult={null}
+        testingNas={false}
+        nasTestResult={null}
+        offlineMode={false}
+        settingsLoaded={false}
+        loadError="远端 NAS 尚未登录，当前仅保存本机连接配置"
+        isNasServer
+        allowRemoteSaveWhenNasMode
+        localRemoteConfigOverride={{
+          url: 'https://nas-authgate.example.com',
+          token: 'tok-gate',
+          cfAccessClientId: 'cf-gate-id',
+          cfAccessClientSecret: 'cf-gate-sec',
+        }}
+        onSave={onSave}
+        onVerifyVault={async () => undefined}
+        onTestNas={async () => undefined}
+        onSaveRemoteDirect={onSaveRemoteDirect}
+      />,
+    );
+
+    const urlInput = screen.getByDisplayValue('https://nas-authgate.example.com');
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://nas-authgate-fixed.example.com');
+
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() => {
+      expect(onSaveRemoteDirect).toHaveBeenCalledWith({
+        remoteVaultUrl: 'https://nas-authgate-fixed.example.com',
+        remoteApiToken: 'tok-gate',
+        cfAccessClientId: 'cf-gate-id',
+        cfAccessClientSecret: 'cf-gate-sec',
+      });
+    });
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('allows saving on local Desktop Tauri even when offlineMode is true', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    window.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue({}) };
+
+    try {
+      render(
+        <SettingsModal
+          open
+          onClose={() => undefined}
+          settings={{
+            ...NAS_SETTINGS,
+            workspaceRoot: 'F:\\blender',
+            vaultRoot: 'F:\\blender\\.model-vault',
+          }}
+          stats={EMPTY_STATS}
+          saving={false}
+          verifying={false}
+          verifyResult={null}
+          testingNas={false}
+          nasTestResult={null}
+          offlineMode
+          settingsLoaded={false}
+          isNasServer={false}
+          onSave={onSave}
+          onVerifyVault={async () => undefined}
+          onTestNas={async () => undefined}
+        />,
+      );
+
+      expect(screen.getByTestId('settings-offline-warning')).toHaveTextContent(
+        '仍可通过桌面端 IPC 直接修改并保存本机配置',
+      );
+      const saveBtn = screen.getByRole('button', { name: '保存设置' });
+      expect(saveBtn).toBeEnabled();
+      await user.click(saveBtn);
+      await waitFor(() => {
+        expect(onSave).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+  });
 });

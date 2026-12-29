@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SkillsCollabView } from './SkillsCollabView';
+import { parsePinTargets, SkillsCollabView } from './SkillsCollabView';
 import {
   collabApi,
   formatCommitSyncError,
@@ -696,42 +696,57 @@ describe('SkillsCollabView', () => {
     expect(screen.getByTestId('speedtest-apply-recommended-btn')).toHaveTextContent('已使用推荐模式');
   });
 
-  it('pins desktop Tauri mirror API calls to 127.0.0.1:17420 even when dataSource === nas and routes non-mirror calls via remote-proxy', async () => {
+  it('uses direct Tauri IPC for all 6 local mirror operations even when dataSource === nas and routes non-mirror calls via remote-proxy', async () => {
     const actualCollab = await vi.importActual<typeof import('../api/collabApi')>('../api/collabApi');
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes('/api/v2/mirror/config')) {
-        return new Response(JSON.stringify(SAMPLE_MIRROR_CONFIG), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.includes('/api/v2/mirror/status')) {
-        return new Response(JSON.stringify(SAMPLE_MIRROR_STATUS), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       return new Response(JSON.stringify({ placeholders: [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     });
+    const invokeMock = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_mirror_config_v2' || cmd === 'save_mirror_config_v2') {
+        return SAMPLE_MIRROR_CONFIG;
+      }
+      if (cmd === 'get_mirror_status_v2') {
+        return SAMPLE_MIRROR_STATUS;
+      }
+      return { ok: true };
+    });
 
-    window.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue({}) };
+    window.__TAURI_INTERNALS__ = { invoke: invokeMock };
     setRemoteSourceConfig('https://remote-nas.example.com', 'tok-123', 'cf-id', 'cf-sec');
     setActiveDataSource('nas');
 
     try {
       expect(getLocalDesktopApiBaseUrl()).toBe('http://127.0.0.1:17420');
       await actualCollab.collabApi.getMirrorConfig();
+      await actualCollab.collabApi.saveMirrorConfig({ nodeName: 'win-node', uploadMode: 'direct' });
       await actualCollab.collabApi.getMirrorStatus();
+      await actualCollab.collabApi.triggerMirrorSync({ direction: 'both' });
+      await actualCollab.collabApi.hydrateCommit('commit-1');
+      await actualCollab.collabApi.evictMirrorCache({ dryRun: true });
       await actualCollab.collabApi.listPlaceholders();
 
+      expect(invokeMock).toHaveBeenCalledWith('get_mirror_config_v2', undefined);
+      expect(invokeMock).toHaveBeenCalledWith('save_mirror_config_v2', {
+        request: { nodeName: 'win-node', uploadMode: 'direct' },
+      });
+      expect(invokeMock).toHaveBeenCalledWith('get_mirror_status_v2', undefined);
+      expect(invokeMock).toHaveBeenCalledWith('trigger_mirror_sync_v2', {
+        request: { direction: 'both' },
+      });
+      expect(invokeMock).toHaveBeenCalledWith('hydrate_mirror_commit_v2', {
+        commitId: 'commit-1',
+      });
+      expect(invokeMock).toHaveBeenCalledWith('evict_mirror_cache_v2', {
+        request: { dryRun: true },
+      });
+
       const urls = fetchSpy.mock.calls.map((c) => String(c[0]));
-      expect(urls[0]).toBe('http://127.0.0.1:17420/api/v2/mirror/config');
-      expect(urls[1]).toBe('http://127.0.0.1:17420/api/v2/mirror/status');
-      expect(urls[2]).toBe('http://127.0.0.1:17420/api/v2/remote-proxy/api/v2/sync/placeholders');
+      expect(urls).toEqual([
+        'http://127.0.0.1:17420/api/v2/remote-proxy/api/v2/sync/placeholders',
+      ]);
       expect(actualCollab.getCollabBaseOrigin()).toBe('https://remote-nas.example.com');
     } finally {
       setActiveDataSource('local');
@@ -824,10 +839,12 @@ describe('SkillsCollabView', () => {
     }
   });
 
-  it('shows Docker guidance banner and read-only storage paths when runtimeMode === docker, and surfaces CF_ACCESS_REQUIRED cleanly', async () => {
+  it('renders clean Docker server overview card when runtimeMode === docker, hides edge-only controls, and surfaces CF_ACCESS_REQUIRED cleanly', async () => {
+    const user = userEvent.setup();
     mockedApi.getMirrorStatus.mockResolvedValue({
       ...SAMPLE_MIRROR_STATUS,
       runtimeMode: 'docker',
+      mode: 'primary',
       vaultRoot: '/data/vault',
       workspaceRoot: '/data/models',
     });
@@ -844,10 +861,30 @@ describe('SkillsCollabView', () => {
     expect(await screen.findByTestId('mirror-docker-banner')).toHaveTextContent(
       '当前页面是 NAS 主服务端（Docker）',
     );
-    expect(screen.getByTestId('mirror-vault-root-input')).toHaveAttribute('readonly');
-    expect(screen.getByTestId('mirror-workspace-root-input')).toHaveAttribute('readonly');
-    expect(screen.queryByTestId('mirror-save-local-paths-btn')).not.toBeInTheDocument();
+    const serverCard = screen.getByTestId('mirror-docker-server-card');
+    expect(serverCard).toHaveTextContent('/data/vault');
+    expect(serverCard).toHaveTextContent('/data/models');
+    expect(serverCard).toHaveTextContent('12');
+    expect(serverCard).toHaveTextContent('29');
+    expect(serverCard).toHaveTextContent('/mcp');
+    expect(screen.getByTestId('mirror-speedtest-card')).toBeInTheDocument();
+    expect(screen.getByText(/占位上传队列/)).toBeInTheDocument();
     expect(screen.getByTestId('mirror-client-download-btn')).toBeInTheDocument();
+
+    // Edge-only inputs & controls must be hidden in Docker server mode
+    expect(screen.queryByTestId('mirror-local-storage-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mirror-vault-root-input')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mirror-workspace-root-input')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mirror-save-local-paths-btn')).not.toBeInTheDocument();
+    expect(screen.queryByText(/远端 NAS URL/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Blender 路径/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /释放未固定缓存/ })).not.toBeInTheDocument();
+    expect(screen.queryByText('目标 AI 技能目录')).not.toBeInTheDocument();
+
+    // Advanced nodeName input is collapsed by default and can be toggled open
+    expect(screen.queryByTestId('mirror-docker-nodename-input')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('mirror-docker-advanced-toggle'));
+    expect(screen.getByTestId('mirror-docker-nodename-input')).toBeInTheDocument();
 
     const errBanner = await screen.findByTestId('mirror-error-banner');
     expect(errBanner).toHaveTextContent('CF_ACCESS_REQUIRED');
@@ -971,5 +1008,81 @@ describe('SkillsCollabView', () => {
     } finally {
       delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     }
+  });
+
+  it('shows inherited auth badge, prefills effectiveRemoteUrl, and auto-saves dirty mirror config before sync', async () => {
+    const user = userEvent.setup();
+    const callOrder: string[] = [];
+    const onLocalConfigSaved = vi.fn();
+
+    mockedApi.getMirrorConfig.mockResolvedValueOnce({
+      ...SAMPLE_MIRROR_CONFIG,
+      remoteUrl: '',
+      remoteTokenSet: false,
+      effectiveRemoteUrl: 'https://inherited-nas.example.com',
+      inheritedRemoteTokenSet: true,
+      remoteSessionActive: true,
+    });
+    mockedApi.saveMirrorConfig.mockImplementationOnce(async (cfg) => {
+      callOrder.push('save');
+      return {
+        ...SAMPLE_MIRROR_CONFIG,
+        ...cfg,
+      };
+    });
+    mockedApi.triggerMirrorSync.mockImplementationOnce(async () => {
+      callOrder.push('sync');
+      return {
+        pulledCommits: 1,
+        pushedCommits: 0,
+        pulledSkills: 1,
+        pushedSkills: 0,
+      };
+    });
+
+    render(
+      <SkillsCollabView
+        initialTab="mirror"
+        onLocalConfigSaved={onLocalConfigSaved}
+      />,
+    );
+
+    expect(await screen.findByTestId('mirror-inherited-auth-badge')).toHaveTextContent(
+      '已继承本机 NAS 登录态 / API Token',
+    );
+    const urlInput = screen.getByPlaceholderText('http://192.168.31.77:17420');
+    expect(urlInput).toHaveValue('https://inherited-nas.example.com');
+
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://updated-nas.example.com');
+    await user.click(screen.getByRole('button', { name: '立即双向同步' }));
+
+    await waitFor(() => {
+      expect(mockedApi.saveMirrorConfig).toHaveBeenCalledTimes(1);
+      expect(mockedApi.triggerMirrorSync).toHaveBeenCalledTimes(1);
+    });
+    expect(callOrder).toEqual(['save', 'sync']);
+    expect(mockedApi.saveMirrorConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        remoteUrl: 'https://updated-nas.example.com',
+      }),
+    );
+    expect(onLocalConfigSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it('parsePinTargets unions pinnedTargets, pinnedAssetIds, and pinnedBranches without dropping Library-pinned assets', () => {
+    const merged = parsePinTargets({
+      ...SAMPLE_MIRROR_CONFIG,
+      pinnedTargets: [{ assetId: 'asset-a', branchName: 'main', label: 'A' }],
+      pinnedAssetIds: ['asset-library-pinned', 'asset-a'],
+      pinnedBranches: ['asset-b:dev', 'asset-a:main'],
+    });
+
+    expect(merged).toEqual([
+      { assetId: 'asset-a', branchName: 'main', label: 'A' },
+      { assetId: 'asset-library-pinned' },
+      { assetId: 'asset-a' },
+      { assetId: 'asset-b', branchName: 'dev' },
+    ]);
   });
 });

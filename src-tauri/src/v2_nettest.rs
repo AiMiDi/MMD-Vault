@@ -400,12 +400,14 @@ fn resolve_speedtest_target(
         });
 
     Ok((
-        base_url,
+        base_url.clone(),
         RemoteAuthHeaders {
             api_token,
             cf_access_client_id,
             cf_access_client_secret,
-        },
+            session_cookie: None,
+        }
+        .with_session_for_url(state, &base_url),
     ))
 }
 
@@ -430,6 +432,7 @@ pub async fn run_nas_speedtest(
         .clamp(MIN_SPEEDTEST_BYTES, MAX_SPEEDTEST_BYTES);
 
     let client = reqwest::Client::builder()
+        .redirect(crate::sync_client::same_origin_redirect_policy())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .build()

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -120,6 +121,140 @@ pub fn save_bootstrap_paths(vault_root: &str, workspace_root: &str) {
     };
     if let Err(err) = save_bootstrap_paths_to(&path, vault_root, workspace_root) {
         tracing::warn!("Failed to persist desktop bootstrap paths: {err}");
+    }
+}
+
+/// Returns the per-user persistent remote session cookie store path used by the desktop app
+/// to remember per-origin `mv_session` cookies across restarts.
+pub fn remote_sessions_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_first_non_empty(&["LOCALAPPDATA"])
+            .map(|local| {
+                PathBuf::from(local)
+                    .join("MMD-Vault-Manager")
+                    .join("remote-sessions.json")
+            })
+            .or_else(|| {
+                env_first_non_empty(&["USERPROFILE"]).map(|profile| {
+                    PathBuf::from(profile)
+                        .join("AppData")
+                        .join("Local")
+                        .join("MMD-Vault-Manager")
+                        .join("remote-sessions.json")
+                })
+            })
+    } else if let Some(xdg) = env_first_non_empty(&["XDG_CONFIG_HOME"]) {
+        Some(
+            PathBuf::from(xdg)
+                .join("mmd-vault-manager")
+                .join("remote-sessions.json"),
+        )
+    } else {
+        env_first_non_empty(&["HOME"]).map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("mmd-vault-manager")
+                .join("remote-sessions.json")
+        })
+    }
+}
+
+/// Validates a remote `mv_session` cookie value strictly to prevent header/cookie injection
+/// (rejects empty, oversized, non-ASCII, control chars incl. CR/LF/TAB, whitespace, `;`, `,`, `"`, `\`).
+pub(crate) fn is_valid_session_cookie_value(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 2048
+        && v.bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b';' | b',' | b'"' | b'\\'))
+}
+
+pub(crate) fn load_remote_sessions_from(path: &Path) -> HashMap<String, String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        return HashMap::new();
+    };
+    parsed
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kt.is_empty() || !is_valid_session_cookie_value(vt) {
+                None
+            } else {
+                Some((kt, vt.to_string()))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn save_remote_sessions_to(
+    path: &Path,
+    sessions: &HashMap<String, String>,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid remote sessions path: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create remote sessions dir '{}': {e}", parent.display()))?;
+    let cleaned: std::collections::BTreeMap<String, String> = sessions
+        .iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kt.is_empty() || !is_valid_session_cookie_value(vt) {
+                None
+            } else {
+                Some((kt, vt.to_string()))
+            }
+        })
+        .collect();
+    let bytes = serde_json::to_vec_pretty(&cleaned)
+        .map_err(|e| format!("Failed to serialize remote sessions: {e}"))?;
+    let tmp_path = parent.join(format!(".remote-sessions.json.tmp-{}", Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing remote sessions temp file: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed renaming remote sessions file '{}': {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Reads persisted per-origin remote `mv_session` cookies from `remote-sessions.json` unless disabled.
+pub fn load_remote_sessions() -> HashMap<String, String> {
+    if bootstrap_disabled() {
+        return HashMap::new();
+    }
+    let Some(path) = remote_sessions_path() else {
+        return HashMap::new();
+    };
+    load_remote_sessions_from(&path)
+}
+
+/// Atomically persists per-origin remote `mv_session` cookies to `remote-sessions.json` (non-fatal).
+pub fn save_remote_sessions(sessions: &HashMap<String, String>) {
+    if bootstrap_disabled() {
+        return;
+    }
+    let Some(path) = remote_sessions_path() else {
+        tracing::warn!("Could not resolve remote sessions path; skipping persistence");
+        return;
+    };
+    if let Err(err) = save_remote_sessions_to(&path, sessions) {
+        tracing::warn!("Failed to persist desktop remote sessions: {err}");
     }
 }
 

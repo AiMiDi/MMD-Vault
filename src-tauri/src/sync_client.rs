@@ -16,8 +16,33 @@ use vault_core::{
 
 const MAX_CONCURRENT_UPLOADS: usize = 4;
 
+/// Redirect policy that follows up to 5 same-origin redirects and stops on cross-origin
+/// or Cloudflare Access redirects so custom auth headers and session cookies never leak.
+pub(crate) fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let next_url = attempt.url().as_str();
+        if is_cf_access_url(next_url) {
+            return attempt.stop();
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.stop();
+        };
+        let prev_origin = crate::v2_mirror::normalize_origin_key(prev.as_str());
+        let next_origin = crate::v2_mirror::normalize_origin_key(next_url);
+        if prev_origin.is_some() && prev_origin == next_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 fn build_http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
+        .redirect(same_origin_redirect_policy())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(600))
         .build()
@@ -25,12 +50,13 @@ fn build_http_client() -> Result<reqwest::Client, ApiError> {
 }
 
 /// Shared authentication headers for remote NAS vault-server requests (including optional
-/// Cloudflare Access Service Token headers).
+/// Cloudflare Access Service Token headers and desktop per-origin `mv_session` cookie).
 #[derive(Debug, Clone, Default)]
 pub struct RemoteAuthHeaders {
     pub api_token: Option<String>,
     pub cf_access_client_id: Option<String>,
     pub cf_access_client_secret: Option<String>,
+    pub session_cookie: Option<String>,
 }
 
 fn clean_opt(raw: Option<&str>) -> Option<String> {
@@ -51,7 +77,13 @@ impl RemoteAuthHeaders {
             api_token: clean_opt(api_token),
             cf_access_client_id: None,
             cf_access_client_secret: None,
+            session_cookie: None,
         }
+    }
+
+    pub fn with_session_for_url(mut self, state: &AppState, target_url: &str) -> Self {
+        self.session_cookie = state.get_remote_session_cookie(target_url);
+        self
     }
 
     pub fn from_settings(
@@ -78,6 +110,7 @@ impl RemoteAuthHeaders {
             api_token,
             cf_access_client_id,
             cf_access_client_secret,
+            session_cookie: None,
         }
     }
 
@@ -113,6 +146,7 @@ impl RemoteAuthHeaders {
             api_token,
             cf_access_client_id,
             cf_access_client_secret,
+            session_cookie: None,
         })
     }
 }
@@ -147,6 +181,14 @@ pub fn apply_remote_auth(
     {
         req = req.header("CF-Access-Client-Secret", secret);
     }
+    if let Some(cookie) = auth
+        .session_cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| crate::defaults::is_valid_session_cookie_value(s))
+    {
+        req = req.header(reqwest::header::COOKIE, format!("mv_session={cookie}"));
+    }
     req
 }
 
@@ -175,7 +217,8 @@ fn resolve_remote_endpoint(
         token_override,
         cf_id_override,
         cf_secret_override,
-    );
+    )
+    .with_session_for_url(state, &base_url);
     if auth.cf_access_client_id.is_none() {
         auth.cf_access_client_id = mirror_cf_id;
     }
@@ -2225,7 +2268,8 @@ pub async fn hydrate_single_commit_from_remote(
     remote_token: Option<&str>,
     commit_id: &str,
 ) -> Result<HydrateCommitResult, ApiError> {
-    let auth = RemoteAuthHeaders::from_state_with_overrides(state, remote_token, None, None)?;
+    let auth = RemoteAuthHeaders::from_state_with_overrides(state, remote_token, None, None)?
+        .with_session_for_url(state, remote_url);
     hydrate_single_commit_from_remote_with_auth(state, remote_url, &auth, commit_id).await
 }
 
@@ -2234,6 +2278,16 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
     remote_url: &str,
     auth: &RemoteAuthHeaders,
     commit_id: &str,
+) -> Result<HydrateCommitResult, ApiError> {
+    hydrate_single_commit_from_remote_with_auth_opt(state, remote_url, auth, commit_id, None).await
+}
+
+pub(crate) async fn hydrate_single_commit_from_remote_with_auth_opt(
+    state: &Arc<AppState>,
+    remote_url: &str,
+    auth: &RemoteAuthHeaders,
+    commit_id: &str,
+    external_task_id: Option<&str>,
 ) -> Result<HydrateCommitResult, ApiError> {
     let base_url = remote_url.trim().trim_end_matches('/').to_string();
     if base_url.is_empty() {
@@ -2319,7 +2373,10 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
             .iter()
             .map(|h| blob_sizes.get(h).copied().unwrap_or(0))
             .sum::<u64>();
-    let hydrate_tid = format!("hydrate-{cid}-{}", uuid::Uuid::new_v4());
+    let hydrate_tid = external_task_id
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("hydrate-{cid}-{}", uuid::Uuid::new_v4()));
+    let owns_task = external_task_id.is_none();
     struct HydrateTaskGuard {
         transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
         id: String,
@@ -2337,7 +2394,7 @@ pub async fn hydrate_single_commit_from_remote_with_auth(
         id: hydrate_tid.clone(),
         active: false,
     };
-    if hydrate_total_items > 0 {
+    if owns_task && hydrate_total_items > 0 {
         state.transfers.start_task(
             &hydrate_tid,
             "mirror_hydrate",

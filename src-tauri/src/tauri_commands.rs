@@ -1319,3 +1319,79 @@ pub async fn detect_local_software_paths(
     let s = Arc::clone(state.inner());
     run_cmd(move || Ok(crate::v2_mirror::detect_local_software_paths_with_state(&s))).await
 }
+
+#[tauri::command]
+pub async fn pin_and_cache_to_local(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_mirror::PinCacheRequest,
+) -> Result<crate::v2_mirror::PinCacheResponse, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_mirror::pin_and_cache_to_local(s, request)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn get_mirror_config_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_mirror::get_mirror_config_json(&s)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn save_mirror_config_v2(
+    state: State<'_, Arc<AppState>>,
+    request: crate::v2_mirror::MirrorConfigUpdateRequest,
+) -> Result<serde_json::Value, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_mirror::save_mirror_config_json(&s, request)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn get_mirror_status_v2(
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_mirror::get_mirror_status_json(&s)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn trigger_mirror_sync_v2(
+    state: State<'_, Arc<AppState>>,
+    request: Option<crate::v2_mirror::TriggerMirrorSyncRequest>,
+) -> Result<serde_json::Value, String> {
+    let s = Arc::clone(state.inner());
+    let req = request.unwrap_or_default();
+    crate::v2_mirror::trigger_mirror_sync_json(&s, req.direction, req.include_skills, req.hydrate_pinned)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn hydrate_mirror_commit_v2(
+    state: State<'_, Arc<AppState>>,
+    commit_id: String,
+) -> Result<serde_json::Value, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_mirror::hydrate_commit_from_remote(&s, &commit_id)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+pub async fn evict_mirror_cache_v2(
+    state: State<'_, Arc<AppState>>,
+    request: Option<crate::v2_mirror::EvictCacheRequest>,
+) -> Result<serde_json::Value, String> {
+    let s = Arc::clone(state.inner());
+    crate::v2_mirror::evict_mirror_cache_json(&s, request.unwrap_or_default())
+        .await
+        .map_err(|e| e.message)
+}

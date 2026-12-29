@@ -293,6 +293,28 @@ export function App() {
     cfAccessClientId: string;
     cfAccessClientSecret: string;
   }>(() => getRemoteSourceConfig());
+  const [pinnedAssetIds, setPinnedAssetIds] = useState<Set<string>>(() => new Set());
+  const [pinnedCharacters, setPinnedCharacters] = useState<Set<string>>(() => new Set());
+  const [showThumbnails, setShowThumbnails] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return window.localStorage.getItem('mmd_vault_show_thumbnails') !== '0';
+    } catch {
+      return true;
+    }
+  });
+
+  const handleToggleShowThumbnails = useCallback(() => {
+    setShowThumbnails((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('mmd_vault_show_thumbnails', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   // Core library & connection state
   const [library, setLibrary] = useState<LibraryTreeResponse>(EMPTY_LIBRARY);
@@ -614,16 +636,34 @@ export function App() {
   ]);
 
   const nasConfigured = !isNasServer && Boolean(settings.remoteVaultUrl?.trim());
+  const canPinLocalCache = !offlineDemo && (isDesktopTauri || !isNasServer);
+
+  const applyMirrorPinsFromConfig = useCallback(
+    (cfg: { pinnedAssetIds?: string[]; pinnedCharacters?: string[] } | null) => {
+      if (!cfg) return;
+      setPinnedAssetIds(new Set(cfg.pinnedAssetIds ?? []));
+      setPinnedCharacters(new Set(cfg.pinnedCharacters ?? []));
+    },
+    [],
+  );
 
   // Initial & manual reload
   const loadLibraryAndSettings = useCallback(
     async (silent = false) => {
       try {
         if (isDesktopTauri) {
-          const localCfg = await vaultApi.getLocalSettingsDirect().catch(() => null);
+          const [localCfg, mirrorCfg] = await Promise.all([
+            vaultApi.getLocalSettingsDirect().catch(() => null),
+            collabApi.getMirrorConfig().catch(() => null),
+          ]);
+          if (mirrorCfg) {
+            applyMirrorPinsFromConfig(mirrorCfg);
+          }
           let effectiveUrl = getRemoteSourceConfig().url;
           if (localCfg) {
-            effectiveUrl = (localCfg.remoteVaultUrl ?? '').trim();
+            effectiveUrl =
+              (localCfg.remoteVaultUrl ?? '').trim() ||
+              (mirrorCfg?.effectiveRemoteUrl ?? '').trim();
             const effectiveToken = (localCfg.remoteApiToken ?? '').trim();
             const effectiveCfId = (localCfg.extra?.cfAccessClientId ?? '').trim();
             const effectiveCfSecret = (localCfg.extra?.cfAccessClientSecret ?? '').trim();
@@ -634,6 +674,21 @@ export function App() {
               cfAccessClientSecret: effectiveCfSecret,
             });
             setRemoteSourceConfig(effectiveUrl, effectiveToken, effectiveCfId, effectiveCfSecret);
+          } else if (!effectiveUrl && mirrorCfg?.effectiveRemoteUrl?.trim()) {
+            effectiveUrl = mirrorCfg.effectiveRemoteUrl.trim();
+            const prev = getRemoteSourceConfig();
+            setLocalRemoteConfig({
+              url: effectiveUrl,
+              token: prev.token,
+              cfAccessClientId: prev.cfAccessClientId,
+              cfAccessClientSecret: prev.cfAccessClientSecret,
+            });
+            setRemoteSourceConfig(
+              effectiveUrl,
+              prev.token,
+              prev.cfAccessClientId,
+              prev.cfAccessClientSecret,
+            );
           }
           if (getActiveDataSource() === 'nas' && !effectiveUrl) {
             setActiveDataSource('local');
@@ -655,6 +710,7 @@ export function App() {
             setAuthCfBlocked(false);
           }
           if (probedAuth.authRequired && !probedAuth.authenticated) {
+            setSettingsLoaded(false);
             setOfflineDemo(false);
             return;
           }
@@ -856,6 +912,164 @@ export function App() {
   useEffect(() => {
     void loadLibraryAndSettings(true);
   }, [loadLibraryAndSettings]);
+
+  // Refresh pinned local-cache sets for non-Docker standalone/web desktop views
+  useEffect(() => {
+    if (!canPinLocalCache || isDesktopTauri) return;
+    void collabApi
+      .getMirrorConfig()
+      .then((cfg) => applyMirrorPinsFromConfig(cfg))
+      .catch(() => undefined);
+  }, [canPinLocalCache, isDesktopTauri, applyMirrorPinsFromConfig]);
+
+  const handleLocalConfigSaved = useCallback(async () => {
+    const [localCfg, mirrorCfg] = await Promise.all([
+      isDesktopTauri ? vaultApi.getLocalSettingsDirect().catch(() => null) : Promise.resolve(null),
+      collabApi.getMirrorConfig().catch(() => null),
+    ]);
+    if (mirrorCfg) {
+      applyMirrorPinsFromConfig(mirrorCfg);
+    }
+    if (isDesktopTauri) {
+      const prev = getRemoteSourceConfig();
+      const url = localCfg
+        ? (localCfg.remoteVaultUrl ?? '').trim() || (mirrorCfg?.effectiveRemoteUrl ?? '').trim()
+        : (mirrorCfg?.effectiveRemoteUrl ?? '').trim() || prev.url;
+      const token = localCfg
+        ? (localCfg.remoteApiToken ?? '').trim()
+        : prev.token;
+      const cfId = localCfg
+        ? (localCfg.extra?.cfAccessClientId ?? '').trim()
+        : prev.cfAccessClientId;
+      const cfSecret = localCfg
+        ? (localCfg.extra?.cfAccessClientSecret ?? '').trim()
+        : prev.cfAccessClientSecret;
+      setLocalRemoteConfig({
+        url,
+        token,
+        cfAccessClientId: cfId,
+        cfAccessClientSecret: cfSecret,
+      });
+      setRemoteSourceConfig(url, token, cfId, cfSecret);
+      if (localCfg && getActiveDataSource() === 'local') {
+        setSettings((prevSettings) => ({
+          ...prevSettings,
+          ...localCfg,
+          extra: { ...(prevSettings.extra ?? {}), ...(localCfg.extra ?? {}) },
+        }));
+      }
+    }
+  }, [isDesktopTauri, applyMirrorPinsFromConfig]);
+
+  const handleTogglePinCharacterCache = useCallback(
+    async (characterName: string) => {
+      if (!canPinLocalCache) return;
+      const currentlyPinned = pinnedCharacters.has(characterName);
+      try {
+        const res = await collabApi.pinAndCacheToLocal({
+          action: currentlyPinned ? 'unpin' : 'pin',
+          characterNames: [characterName],
+          label: characterName,
+          hydrateNow: !currentlyPinned,
+        });
+        setPinnedAssetIds(new Set(res.pinnedAssetIds ?? []));
+        setPinnedCharacters(new Set(res.pinnedCharacters ?? []));
+        pushToast(
+          'success',
+          currentlyPinned ? '已取消本地缓存固定' : '已加入本地缓存并开始后台拉取',
+          res.message || `角色目录：${characterName}`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          currentlyPinned ? '取消缓存固定失败' : '加入本地缓存失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [canPinLocalCache, pinnedCharacters, pushToast],
+  );
+
+  const handleTogglePinModelCache = useCallback(
+    async (variant: VariantSummary) => {
+      if (!canPinLocalCache) return;
+      const assetId = variant.assetId || variant.id;
+      const individuallyPinned =
+        pinnedAssetIds.has(assetId) || pinnedAssetIds.has(variant.id);
+      const charPinnedOnly =
+        !individuallyPinned && pinnedCharacters.has(variant.characterName);
+      if (charPinnedOnly) {
+        pushToast(
+          'info',
+          `该模型随角色目录「${variant.characterName}」固定`,
+          '如需取消固定，请在左侧角色目录点击固定图标取消。',
+        );
+        return;
+      }
+      const currentlyPinned = individuallyPinned;
+      try {
+        const res = await collabApi.pinAndCacheToLocal({
+          action: currentlyPinned ? 'unpin' : 'pin',
+          assetIds: [assetId],
+          commitIds:
+            !currentlyPinned && variant.activeVersionId
+              ? [variant.activeVersionId]
+              : [],
+          label: variant.name,
+          hydrateNow: !currentlyPinned,
+        });
+        setPinnedAssetIds(new Set(res.pinnedAssetIds ?? []));
+        setPinnedCharacters(new Set(res.pinnedCharacters ?? []));
+        pushToast(
+          'success',
+          currentlyPinned ? '已取消本地缓存固定' : '已加入本地缓存并开始后台拉取',
+          res.message || variant.name,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          currentlyPinned ? '取消缓存固定失败' : '加入本地缓存失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [canPinLocalCache, pinnedAssetIds, pinnedCharacters, pushToast],
+  );
+
+  const handlePinVariantsBatchToCache = useCallback(
+    async (variantsToPin: VariantSummary[], label: string) => {
+      if (!canPinLocalCache || variantsToPin.length === 0) return;
+      const assetIds = Array.from(
+        new Set(variantsToPin.map((v) => v.assetId || v.id).filter(Boolean)),
+      );
+      const commitIds = Array.from(
+        new Set(variantsToPin.map((v) => v.activeVersionId).filter((id): id is string => Boolean(id))),
+      );
+      try {
+        const res = await collabApi.pinAndCacheToLocal({
+          action: 'pin',
+          assetIds,
+          commitIds,
+          label,
+          hydrateNow: true,
+        });
+        setPinnedAssetIds(new Set(res.pinnedAssetIds ?? []));
+        setPinnedCharacters(new Set(res.pinnedCharacters ?? []));
+        pushToast(
+          'success',
+          '已加入本地缓存并开始后台拉取',
+          res.message || `${label}（${assetIds.length} 个模型）`,
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '批量加入本地缓存失败',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    },
+    [canPinLocalCache, pushToast],
+  );
 
   // Lightweight slice reloader for single-slice mutations (avoids firing all 7 endpoints)
   const reloadLibrarySlice = useCallback(async () => {
@@ -2208,6 +2422,35 @@ export function App() {
     setNasTestResult(null);
     setSettingsLoadError(null);
     setSettingsOpen(true);
+    if (isDesktopTauri && getActiveDataSource() === 'local') {
+      setSettingsLoading(true);
+      try {
+        const [localSettings, freshHealth] = await Promise.all([
+          vaultApi.getLocalSettingsDirect().catch(() => null),
+          vaultApi.getHealth().catch(() => null),
+        ]);
+        if (localSettings) {
+          setSettings(localSettings);
+          setSettingsLoaded(true);
+        } else if (!offlineDemo) {
+          const freshSettings = await vaultApi.getSettings();
+          setSettings(freshSettings);
+          setSettingsLoaded(true);
+        }
+        if (freshHealth) {
+          setServerHealth(freshHealth);
+          setCanLaunchDesktop(freshHealth.canLaunchDesktop);
+        }
+      } catch (err) {
+        if (err instanceof ApiUnavailableError) {
+          setOfflineDemo(true);
+        }
+        setSettingsLoadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSettingsLoading(false);
+      }
+      return;
+    }
     if (offlineDemo) return;
     setSettingsLoading(true);
     try {
@@ -2236,13 +2479,31 @@ export function App() {
   }, [offlineDemo, isDesktopTauri]);
 
   const handleSaveSettings = async (next: AppSettings) => {
-    if (offlineDemo || !settingsLoaded) {
+    const isLocalDesktop = isDesktopTauri && getActiveDataSource() === 'local';
+    if (!isLocalDesktop && (offlineDemo || !settingsLoaded)) {
       pushToast('error', '当前处于离线或未加载配置状态', '为防止覆盖真实配置，请先重新连接服务端');
       return;
     }
     setSettingsSaving(true);
     try {
-      const saved = await vaultApi.updateSettings(next);
+      const rawSaved =
+        isLocalDesktop && (offlineDemo || !settingsLoaded)
+          ? await vaultApi.updateLocalSettingsDirect({
+              workspaceRoot: next.workspaceRoot,
+              vaultRoot: next.vaultRoot,
+              blenderPath: next.blenderPath,
+              pmxEditorPath: next.pmxEditorPath,
+              mdPath: next.mdPath,
+              pythonPath: next.pythonPath,
+              autoSafetyBackup: next.autoSafetyBackup,
+              autoGenerateThumbnails: next.autoGenerateThumbnails,
+              remoteVaultUrl: next.remoteVaultUrl,
+              remoteApiToken: next.remoteApiToken,
+              autoPushToNas: next.autoPushToNas,
+              extra: next.extra,
+            })
+          : await vaultApi.updateSettings(next);
+      const saved = rawSaved ?? next;
       setSettings(saved);
       setSettingsLoaded(true);
       if (isDesktopTauri && getActiveDataSource() === 'local') {
@@ -3238,6 +3499,8 @@ export function App() {
       );
       setActiveDataSource(nextMode);
       setDataSource(nextMode);
+      setSettingsLoaded(false);
+      setSettingsLoadError(null);
       if (nextMode === 'local') {
         setAuthCfBlocked(false);
         setAuthNotice(null);
@@ -4675,9 +4938,9 @@ export function App() {
               testingNas={testingNas}
               nasTestResult={nasTestResult}
               offlineMode={offlineDemo}
-              settingsLoaded={settingsLoaded}
+              settingsLoaded={false}
               loadingSettings={settingsLoading}
-              loadError={settingsLoadError}
+              loadError="远端 NAS 尚未登录，当前仅保存本机连接配置"
               isNasServer={true}
               onReconnect={handleReconnect}
               onSave={handleSaveSettings}
@@ -4958,6 +5221,7 @@ export function App() {
             <SkillsCollabView
               onNotify={pushToast}
               onOpenClientDownload={() => setClientDownloadOpen(true)}
+              onLocalConfigSaved={handleLocalConfigSaved}
               liveTransfers={liveTransfers}
             />
           </Suspense>
@@ -5003,6 +5267,12 @@ export function App() {
               onCreateCategory={v2Enabled ? async req => { await handleCreateCategory(req); } : undefined}
               onUpdateCategory={v2Enabled ? handleUpdateCategory : undefined}
               onDeleteCategory={v2Enabled ? handleDeleteCategory : undefined}
+              canPinLocalCache={canPinLocalCache}
+              pinnedCharacters={pinnedCharacters}
+              onTogglePinCharacterCache={(name) => void handleTogglePinCharacterCache(name)}
+              onPinSkinToCache={(charName, skinName, variants) =>
+                void handlePinVariantsBatchToCache(variants, `${charName} / ${skinName}`)
+              }
             />
 
             <ModelGrid
@@ -5043,6 +5313,39 @@ export function App() {
               onLibraryScopeChange={handleLibraryScopeChange}
               scopeCounts={scopeCounts}
               onCopiedAiRef={handleCopiedAiRef}
+              canPinLocalCache={canPinLocalCache}
+              pinnedAssetIds={pinnedAssetIds}
+              pinnedCharacters={pinnedCharacters}
+              onTogglePinModelCache={(v) => void handleTogglePinModelCache(v)}
+              onPinCurrentDirectoryToCache={() => {
+                if (navSelection.type === 'character') {
+                  const ch =
+                    scopedCharacters.find((c) => c.id === navSelection.characterId) ??
+                    library.characters.find((c) => c.id === navSelection.characterId);
+                  if (ch) {
+                    void handleTogglePinCharacterCache(ch.name);
+                    return;
+                  }
+                }
+                void handlePinVariantsBatchToCache(
+                  visibleVariants,
+                  breadcrumb[breadcrumb.length - 1] || '当前目录',
+                );
+              }}
+              currentDirectoryLabel={breadcrumb.join(' / ')}
+              currentDirectoryPinned={
+                navSelection.type === 'character'
+                  ? pinnedCharacters.has(breadcrumb[0] ?? '')
+                  : visibleVariants.length > 0 &&
+                    visibleVariants.every(
+                      (v) =>
+                        pinnedAssetIds.has(v.assetId || v.id) ||
+                        pinnedAssetIds.has(v.id) ||
+                        pinnedCharacters.has(v.characterName),
+                    )
+              }
+              showThumbnails={showThumbnails}
+              onToggleShowThumbnails={handleToggleShowThumbnails}
             />
 
             {inspectorOpen && selectedVariant && <VersionInspector
@@ -5158,6 +5461,14 @@ export function App() {
               onPreviewShadow={(shadow) => void handlePreviewShadow(shadow)}
               onHydrateCommit={handleHydrateCommit}
               hydratingCommitId={hydratingCommitId}
+              canPinLocalCache={canPinLocalCache}
+              isPinnedLocalCache={Boolean(
+                pinnedAssetIds.has(selectedVariant.assetId || selectedVariant.id) ||
+                  pinnedAssetIds.has(selectedVariant.id) ||
+                  pinnedCharacters.has(selectedVariant.characterName),
+              )}
+              onTogglePinLocalCache={() => void handleTogglePinModelCache(selectedVariant)}
+              showThumbnails={showThumbnails}
             />}
           </>
         )}

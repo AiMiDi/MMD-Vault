@@ -32,6 +32,8 @@ import type {
   NasSpeedtestNetworkTier,
   NasSpeedtestRequest,
   NasSpeedtestResult,
+  PinCacheRequest,
+  PinCacheResponse,
   PlaceholderCommitSummary,
   RecordLessonRequest,
   RecordLessonResponse,
@@ -611,6 +613,18 @@ function normalizeMirrorConfig(cfg: EdgeMirrorConfig): EdgeMirrorConfig {
   return {
     ...cfg,
     uploadMode: normalizeMirrorUploadMode(cfg.uploadMode),
+    effectiveRemoteUrl:
+      typeof cfg.effectiveRemoteUrl === 'string'
+        ? cfg.effectiveRemoteUrl
+        : undefined,
+    inheritedRemoteTokenSet:
+      typeof cfg.inheritedRemoteTokenSet === 'boolean'
+        ? cfg.inheritedRemoteTokenSet
+        : undefined,
+    remoteSessionActive:
+      typeof cfg.remoteSessionActive === 'boolean'
+        ? cfg.remoteSessionActive
+        : undefined,
   };
 }
 
@@ -829,9 +843,16 @@ export const collabApi = {
   },
 
   async getMirrorConfig(): Promise<EdgeMirrorConfig> {
+    if (isTauriRuntime()) {
+      const cfg = await window.__TAURI_INTERNALS__!.invoke<EdgeMirrorConfig>(
+        'get_mirror_config_v2',
+        undefined,
+      );
+      return normalizeMirrorConfig(cfg);
+    }
     const cfg = await requestJson<EdgeMirrorConfig>('GET', '/api/v2/mirror/config', undefined, {
       baseUrl: getMirrorApiBaseUrl(),
-      skipRemoteAuth: isTauriRuntime(),
+      skipRemoteAuth: false,
     });
     return normalizeMirrorConfig(cfg);
   },
@@ -843,43 +864,87 @@ export const collabApi = {
       config.uploadMode !== undefined
         ? { ...config, uploadMode: normalizeMirrorUploadMode(config.uploadMode) }
         : config;
+    if (isTauriRuntime()) {
+      const saved = await window.__TAURI_INTERNALS__!.invoke<EdgeMirrorConfig>(
+        'save_mirror_config_v2',
+        { request: payload },
+      );
+      return normalizeMirrorConfig(saved);
+    }
     const saved = await requestJson<EdgeMirrorConfig>('PUT', '/api/v2/mirror/config', payload, {
       baseUrl: getMirrorApiBaseUrl(),
-      skipRemoteAuth: isTauriRuntime(),
+      skipRemoteAuth: false,
     });
     return normalizeMirrorConfig(saved);
   },
 
   async getMirrorStatus(): Promise<EdgeMirrorStatus> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<EdgeMirrorStatus>(
+        'get_mirror_status_v2',
+        undefined,
+      );
+    }
     return requestJson<EdgeMirrorStatus>('GET', '/api/v2/mirror/status', undefined, {
       baseUrl: getMirrorApiBaseUrl(),
-      skipRemoteAuth: isTauriRuntime(),
+      skipRemoteAuth: false,
     });
   },
 
   async triggerMirrorSync(payload?: MirrorSyncRequest): Promise<MirrorSyncResult> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<MirrorSyncResult>(
+        'trigger_mirror_sync_v2',
+        { request: payload ?? {} },
+      );
+    }
     return requestJson<MirrorSyncResult>('POST', '/api/v2/mirror/sync', payload ?? {}, {
       baseUrl: getMirrorApiBaseUrl(),
-      skipRemoteAuth: isTauriRuntime(),
+      skipRemoteAuth: false,
     });
   },
 
   async hydrateCommit(commitId: string): Promise<MirrorHydrateResult> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<MirrorHydrateResult>(
+        'hydrate_mirror_commit_v2',
+        { commitId },
+      );
+    }
     return requestJson<MirrorHydrateResult>(
       'POST',
       `/api/v2/mirror/hydrate/${encodeURIComponent(commitId)}`,
       {},
       {
         baseUrl: getMirrorApiBaseUrl(),
-        skipRemoteAuth: isTauriRuntime(),
+        skipRemoteAuth: false,
       },
     );
   },
 
   async evictMirrorCache(payload?: MirrorEvictRequest): Promise<MirrorEvictResult> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<MirrorEvictResult>(
+        'evict_mirror_cache_v2',
+        { request: payload ?? {} },
+      );
+    }
     return requestJson<MirrorEvictResult>('POST', '/api/v2/mirror/evict', payload ?? {}, {
       baseUrl: getMirrorApiBaseUrl(),
-      skipRemoteAuth: isTauriRuntime(),
+      skipRemoteAuth: false,
+    });
+  },
+
+  async pinAndCacheToLocal(req: PinCacheRequest): Promise<PinCacheResponse> {
+    if (isTauriRuntime()) {
+      return window.__TAURI_INTERNALS__!.invoke<PinCacheResponse>(
+        'pin_and_cache_to_local',
+        { request: req },
+      );
+    }
+    return requestJson<PinCacheResponse>('POST', '/api/v2/mirror/pin-cache', req, {
+      baseUrl: getMirrorApiBaseUrl(),
+      skipRemoteAuth: false,
     });
   },
 

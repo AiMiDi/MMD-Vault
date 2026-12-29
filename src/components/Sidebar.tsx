@@ -7,6 +7,7 @@ import {
   FolderKanban,
   HardDrive,
   Layers,
+  Pin,
   Plus,
   Settings,
   Tag,
@@ -19,6 +20,7 @@ import type {
   CharacterNode,
   CreateCategoryRequest,
   UpdateCategoryRequest,
+  VariantSummary,
   VaultStats,
 } from '../types/models';
 import {
@@ -53,6 +55,10 @@ interface SidebarProps {
   onCreateCategory?: (req: CreateCategoryRequest) => Promise<void>;
   onUpdateCategory?: (categoryId: string, req: UpdateCategoryRequest) => Promise<void>;
   onDeleteCategory?: (categoryId: string) => Promise<void>;
+  canPinLocalCache?: boolean;
+  pinnedCharacters?: ReadonlySet<string>;
+  onTogglePinCharacterCache?: (characterName: string) => void;
+  onPinSkinToCache?: (characterName: string, skinName: string, variants: VariantSummary[]) => void;
 }
 
 export function Sidebar({
@@ -72,6 +78,10 @@ export function Sidebar({
   onCreateCategory,
   onUpdateCategory,
   onDeleteCategory,
+  canPinLocalCache = false,
+  pinnedCharacters,
+  onTogglePinCharacterCache,
+  onPinSkinToCache,
 }: SidebarProps) {
   const [showTree, setShowTree] = useState(false);
   const [collapsedChars, setCollapsedChars] = useState<Record<string, boolean>>({});
@@ -488,6 +498,29 @@ export function Sidebar({
                         {charCount}
                       </span>
                     </button>
+                    {canPinLocalCache && onTogglePinCharacterCache && (() => {
+                      const isPinned = Boolean(pinnedCharacters?.has(ch.name));
+                      return (
+                        <button
+                          type="button"
+                          data-testid={`sidebar-pin-char-${ch.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTogglePinCharacterCache(ch.name);
+                          }}
+                          title={isPinned ? `取消「${ch.name}」本地缓存固定` : `将「${ch.name}」整个角色目录加入本地缓存`}
+                          aria-label={isPinned ? `取消固定 ${ch.name}` : `缓存目录 ${ch.name}`}
+                          aria-pressed={isPinned}
+                          className={`mr-1 p-1 rounded-md transition cursor-pointer shrink-0 ${
+                            isPinned
+                              ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25'
+                              : 'text-[#738096] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#9CC0FF] hover:bg-[#232C3E]'
+                          }`}
+                        >
+                          <Pin className="w-3 h-3" />
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   {!isCollapsed && (
@@ -498,34 +531,52 @@ export function Sidebar({
                           selection.characterId === ch.id &&
                           selection.skinId === skin.id;
                         return (
-                          <button
+                          <div
                             key={skin.id}
-                            type="button"
-                            onClick={() =>
-                              onSelect({
-                                type: 'skin',
-                                characterId: ch.id,
-                                skinId: skin.id,
-                              })
-                            }
-                            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-[12px] transition cursor-pointer ${
+                            className={`group/skin flex items-center rounded-md transition ${
                               isSkinActive
                                 ? 'bg-[#212C40] text-[#9CC0FF] font-medium shadow-[inset_0_0_0_1px_rgba(79,140,255,0.32)]'
                                 : 'text-[#A2ACB9] hover:text-[#ECEEF2] hover:bg-[#1B2029]'
                             }`}
                           >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <FolderKanban
-                                className={`w-3.5 h-3.5 shrink-0 ${
-                                  isSkinActive ? 'text-[#5E9BFF]' : 'text-[#677185]'
-                                }`}
-                              />
-                              <span className="truncate">{skin.name}</span>
-                            </span>
-                            <span className="font-mono-num text-[11px] text-[#737D91]">
-                              {skin.variants.length}
-                            </span>
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSelect({
+                                  type: 'skin',
+                                  characterId: ch.id,
+                                  skinId: skin.id,
+                                })
+                              }
+                              className="flex-1 flex items-center justify-between px-2.5 py-1.5 text-[12px] text-left min-w-0 cursor-pointer"
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <FolderKanban
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isSkinActive ? 'text-[#5E9BFF]' : 'text-[#677185]'
+                                  }`}
+                                />
+                                <span className="truncate">{skin.name}</span>
+                              </span>
+                              <span className="font-mono-num text-[11px] text-[#737D91]">
+                                {skin.variants.length}
+                              </span>
+                            </button>
+                            {canPinLocalCache && onPinSkinToCache && skin.variants.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onPinSkinToCache(ch.name, skin.name, skin.variants);
+                                }}
+                                title="将该目录模型加入本地缓存"
+                                aria-label={`缓存目录 ${ch.name}/${skin.name}`}
+                                className="mr-1 p-1 rounded opacity-0 group-hover/skin:opacity-100 focus:opacity-100 text-[#738096] hover:text-emerald-300 hover:bg-emerald-500/15 transition cursor-pointer shrink-0"
+                              >
+                                <Pin className="w-2.5 h-2.5" />
+                              </button>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
