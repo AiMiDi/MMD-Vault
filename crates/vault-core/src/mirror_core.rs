@@ -3,8 +3,8 @@ use crate::db::VaultDb;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
     AssetRecord, BlobPreviewGlbRecord, BranchCompositionRecord, Character, CommitSyncState,
-    FileRole, LayoutKind, PartSlotDefinition, PmxQuickStats, RefKind, RefRecord, Skin, SourceType,
-    Variant, Version, VersionFile,
+    FileRole, LayoutKind, PartSlotDefinition, PmxQuickStats, RefKind, RefRecord,
+    ReferenceMetaRecord, Skin, SourceType, Variant, Version, VersionFile,
 };
 use crate::skills_hub::SkillManifestEntry;
 use crate::v2_engine::validate_ref_name;
@@ -79,6 +79,8 @@ pub struct EdgeMirrorConfig {
     pub sync_thumbnails: bool,
     #[serde(default = "default_true")]
     pub sync_glb_previews: bool,
+    #[serde(default = "default_true")]
+    pub sync_references: bool,
     #[serde(default)]
     pub pinned_asset_ids: Vec<String>,
     #[serde(default)]
@@ -100,6 +102,7 @@ impl Default for EdgeMirrorConfig {
             sync_skills: true,
             sync_thumbnails: true,
             sync_glb_previews: true,
+            sync_references: true,
             pinned_asset_ids: Vec::new(),
             pinned_branches: Vec::new(),
         }
@@ -385,6 +388,8 @@ pub struct CatalogDeltaSummary {
     pub branch_compositions: Vec<BranchCompositionRecord>,
     pub part_slots: Vec<PartSlotDefinition>,
     pub preview_glbs: Vec<BlobPreviewGlbRecord>,
+    #[serde(default)]
+    pub reference_metas: Vec<ReferenceMetaRecord>,
     pub skill_manifest: Vec<SkillManifestEntry>,
 }
 
@@ -1434,6 +1439,23 @@ impl VaultDb {
         pinned_asset_ids: &[String],
         pinned_branches: &[String],
     ) -> VaultResult<Vec<BlobLruEntry>> {
+        self.list_evictable_blobs_lru_with_options(
+            local_node_id,
+            pinned_asset_ids,
+            pinned_branches,
+            true,
+        )
+    }
+
+    /// Lists LRU-ordered blobs eligible for edge-mirror cache eviction with optional
+    /// protection for blobs belonging to `reference` assets.
+    pub fn list_evictable_blobs_lru_with_options(
+        &self,
+        local_node_id: &str,
+        pinned_asset_ids: &[String],
+        pinned_branches: &[String],
+        protect_references: bool,
+    ) -> VaultResult<Vec<BlobLruEntry>> {
         let mut protected: HashSet<String> = self.list_all_skill_protected_blob_hashes()?;
         protected.extend(self.list_tool_bundle_referenced_hashes()?);
         protected.extend(self.list_project_referenced_hashes()?);
@@ -1447,10 +1469,29 @@ impl VaultDb {
             }
         }
 
-        // Protect thumbnails referenced inside version_files
+        // Protect non-reference thumbnails referenced inside version_files; reference thumbnails
+        // are governed by `protect_references` so blobs shared with a model thumbnail stay protected.
         {
             let mut stmt = self.connection().prepare(
-                "SELECT DISTINCT blake3_hash FROM version_files WHERE role = 'thumbnail'",
+                "SELECT DISTINCT vf.blake3_hash
+                 FROM version_files vf
+                 JOIN versions v ON v.id = vf.version_id
+                 LEFT JOIN assets a ON a.legacy_variant_id = v.variant_id OR a.id = v.variant_id
+                 WHERE vf.role = 'thumbnail' AND COALESCE(a.kind, 'model') != 'reference'",
+            )?;
+            for r in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                protected.insert(r?);
+            }
+        }
+
+        // Protect reference asset blobs when reference caching is enabled
+        if protect_references {
+            let mut stmt = self.connection().prepare(
+                "SELECT DISTINCT vf.blake3_hash
+                 FROM version_files vf
+                 JOIN versions v ON v.id = vf.version_id
+                 JOIN assets a ON a.legacy_variant_id = v.variant_id OR a.id = v.variant_id
+                 WHERE a.kind = 'reference'",
             )?;
             for r in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 protected.insert(r?);
@@ -1553,19 +1594,47 @@ impl VaultDb {
         server_node_id: &str,
         server_node_name: &str,
     ) -> VaultResult<CatalogDeltaSummary> {
+        self.get_catalog_delta_since_with_options(since, server_node_id, server_node_name, false)
+    }
+
+    pub fn get_catalog_delta_since_with_options(
+        &self,
+        since: Option<&str>,
+        server_node_id: &str,
+        server_node_name: &str,
+        include_all_references: bool,
+    ) -> VaultResult<CatalogDeltaSummary> {
         let since_clean = since.map(str::trim).filter(|s| !s.is_empty());
         let all_characters = self.list_all_characters_raw()?;
         let skins = self.list_all_skins_raw()?;
         let all_variants = self.list_variants()?;
         let all_assets = self.list_assets()?;
 
+        let mut reference_metas: Vec<ReferenceMetaRecord> =
+            self.list_all_reference_meta()?.into_values().collect();
+        reference_metas.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+
+        let ref_asset_ids: HashSet<String> = all_assets
+            .iter()
+            .filter(|a| a.kind == "reference")
+            .map(|a| a.id.clone())
+            .collect();
+        let ref_variant_ids: HashSet<String> = all_assets
+            .iter()
+            .filter(|a| a.kind == "reference")
+            .flat_map(|a| std::iter::once(a.id.clone()).chain(a.legacy_variant_id.clone()))
+            .collect();
+
         let mut versions: Vec<Version> = self
             .list_all_versions_raw()?
             .into_iter()
             .filter(|v| {
-                since_clean
-                    .map(|s| v.created_at.as_str() >= s || v.sync_updated_at.as_str() >= s)
-                    .unwrap_or(true)
+                let is_ref_version =
+                    include_all_references && ref_variant_ids.contains(&v.variant_id);
+                is_ref_version
+                    || since_clean
+                        .map(|s| v.created_at.as_str() >= s || v.sync_updated_at.as_str() >= s)
+                        .unwrap_or(true)
             })
             .collect();
         versions.sort_by(|a, b| {
@@ -1577,15 +1646,31 @@ impl VaultDb {
         let refs: Vec<RefRecord> = self
             .list_all_refs_raw()?
             .into_iter()
-            .filter(|r| since_clean.map(|s| r.updated_at.as_str() >= s).unwrap_or(true))
+            .filter(|r| {
+                let is_ref_ref = include_all_references && ref_asset_ids.contains(&r.asset_id);
+                is_ref_ref
+                    || since_clean
+                        .map(|s| r.updated_at.as_str() >= s)
+                        .unwrap_or(true)
+            })
             .collect();
 
         // Always include ancestor assets, variants, skins, and characters referenced by
-        // delta.versions or delta.refs even when those ancestors' own updated_at < since.
+        // delta.versions, delta.refs, or reference metadata even when their updated_at < since.
         let mut needed_variant_ids: HashSet<String> =
             versions.iter().map(|v| v.variant_id.clone()).collect();
         let mut needed_asset_ids: HashSet<String> =
             refs.iter().map(|r| r.asset_id.clone()).collect();
+        if let Some(s) = since_clean {
+            for rm in &reference_metas {
+                if include_all_references || rm.updated_at.as_str() >= s {
+                    needed_asset_ids.insert(rm.asset_id.clone());
+                }
+            }
+        }
+        if include_all_references {
+            needed_asset_ids.extend(ref_asset_ids.iter().cloned());
+        }
 
         let assets: Vec<AssetRecord> = all_assets
             .into_iter()
@@ -1709,6 +1794,7 @@ impl VaultDb {
             branch_compositions,
             part_slots,
             preview_glbs,
+            reference_metas,
             skill_manifest,
         })
     }
@@ -1970,11 +2056,28 @@ mod tests {
             sync_skills: true,
             sync_thumbnails: true,
             sync_glb_previews: true,
+            sync_references: true,
             pinned_asset_ids: vec!["asset-1".into()],
             pinned_branches: vec!["asset-1:main".into()],
         };
+        assert!(EdgeMirrorConfig::default().sync_references);
+        let legacy: EdgeMirrorConfig = serde_json::from_str(
+            r#"{
+                "nodeId": "legacy-edge",
+                "nodeName": "Legacy PC",
+                "mode": "edge_mirror",
+                "enabled": true,
+                "remoteUrl": "http://192.168.31.77:17420",
+                "syncSkills": true,
+                "syncThumbnails": true,
+                "syncGlbPreviews": true
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.sync_references);
         let saved = engine.save_edge_mirror_config(&cfg).unwrap();
         assert_eq!(saved.remote_url, "http://192.168.31.77:17420");
+        assert!(saved.sync_references);
 
         let app_settings = engine.db().load_app_settings(&AppSettings::default()).unwrap();
         assert!(!app_settings.extra.contains_key(EDGE_MIRROR_CONFIG_KEY));
@@ -1987,6 +2090,7 @@ mod tests {
         let reloaded = engine.get_edge_mirror_config().unwrap();
         assert_eq!(reloaded.remote_token, "secret-tok");
         assert_eq!(reloaded.node_name, "Home PC");
+        assert!(reloaded.sync_references);
 
         let state = EdgeMirrorState {
             last_sync_at: Some("2026-12-29T00:00:00Z".into()),
@@ -2636,5 +2740,400 @@ mod tests {
             )
             .unwrap();
         assert_eq!(lru_cnt2, 0);
+    }
+
+    #[test]
+    fn catalog_delta_include_all_references_pulls_old_reference_sets_and_metas() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let ref_img = b"reference front view png bytes".to_vec();
+        let ref_hash = CasStore::hash_bytes(&ref_img);
+        let ref_v1 = engine
+            .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                commit_id: "ref-old-c1".into(),
+                asset_id: None,
+                character_name: "Furina".into(),
+                skin_name: "Default".into(),
+                variant_name: "Turnaround".into(),
+                variant_work_dir: "D:/Refs/Furina".into(),
+                asset_kind: Some("reference".into()),
+                variant_tags: vec!["ref".into()],
+                branch_name: "main".into(),
+                parent_commit_ids: vec![],
+                version_label: "r1".into(),
+                message: "old reference set".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                origin_node_id: "nas-1".into(),
+                origin_node_name: "NAS".into(),
+                advance_branch_ref: true,
+                created_at: Some("2026-01-01T00:00:00Z".into()),
+                files: vec![PlaceholderFileInput {
+                    rel_path: "front.png".into(),
+                    blake3_hash: ref_hash.clone(),
+                    raw_size: ref_img.len() as u64,
+                    role: FileRole::Texture,
+                    layout: LayoutKind::WholeBlob,
+                    chunks: vec![],
+                }],
+            })
+            .unwrap();
+        let ref_asset_id = engine
+            .db()
+            .resolve_asset_ids(&ref_v1.variant_id)
+            .unwrap()
+            .0;
+        engine
+            .db()
+            .upsert_reference_meta(&ref_asset_id, "turnaround", "Furina", "Default", "front sheet")
+            .unwrap();
+
+        let ref_v2 = engine
+            .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                commit_id: "ref-old-c2".into(),
+                asset_id: None,
+                character_name: "Nahida".into(),
+                skin_name: "Default".into(),
+                variant_name: "Concept".into(),
+                variant_work_dir: "D:/Refs/Nahida".into(),
+                asset_kind: Some("reference".into()),
+                variant_tags: vec![],
+                branch_name: "main".into(),
+                parent_commit_ids: vec![],
+                version_label: "r1".into(),
+                message: "second old reference set".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                origin_node_id: "nas-1".into(),
+                origin_node_name: "NAS".into(),
+                advance_branch_ref: true,
+                created_at: Some("2026-01-02T00:00:00Z".into()),
+                files: vec![PlaceholderFileInput {
+                    rel_path: "sheet.png".into(),
+                    blake3_hash: CasStore::hash_bytes(b"nahida ref"),
+                    raw_size: 10,
+                    role: FileRole::Texture,
+                    layout: LayoutKind::WholeBlob,
+                    chunks: vec![],
+                }],
+            })
+            .unwrap();
+        let ref_asset_id_2 = engine
+            .db()
+            .resolve_asset_ids(&ref_v2.variant_id)
+            .unwrap()
+            .0;
+        engine
+            .db()
+            .upsert_reference_meta(&ref_asset_id_2, "concept", "Nahida", "Default", "old note")
+            .unwrap();
+
+        let model_v1 = engine
+            .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                commit_id: "model-old-c1".into(),
+                asset_id: None,
+                character_name: "Klee".into(),
+                skin_name: "Default".into(),
+                variant_name: "Main".into(),
+                variant_work_dir: "D:/Klee".into(),
+                asset_kind: Some("model".into()),
+                variant_tags: vec![],
+                branch_name: "main".into(),
+                parent_commit_ids: vec![],
+                version_label: "v1".into(),
+                message: "old model".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                origin_node_id: "nas-1".into(),
+                origin_node_name: "NAS".into(),
+                advance_branch_ref: true,
+                created_at: Some("2026-01-01T00:00:00Z".into()),
+                files: vec![],
+            })
+            .unwrap();
+        let model_asset_id = engine
+            .db()
+            .resolve_asset_ids(&model_v1.variant_id)
+            .unwrap()
+            .0;
+
+        // Age every timestamp behind `since`
+        let conn = engine.db().connection();
+        for sql in [
+            "UPDATE characters SET updated_at = '2026-01-01T00:00:00Z'",
+            "UPDATE variants SET updated_at = '2026-01-01T00:00:00Z'",
+            "UPDATE assets SET updated_at = '2026-01-01T00:00:00Z'",
+            "UPDATE versions SET sync_updated_at = '2026-01-01T00:00:00Z'",
+            "UPDATE refs SET updated_at = '2026-01-01T00:00:00Z'",
+            "UPDATE reference_meta SET updated_at = '2026-01-01T00:00:00Z'",
+        ] {
+            conn.execute(sql, []).unwrap();
+        }
+
+        // Without include_all_references: old versions/refs/assets are skipped, reference_metas still populated sorted
+        let plain_delta = engine
+            .get_catalog_delta_since(Some("2026-06-01T00:00:00Z"), "nas-1", "NAS")
+            .unwrap();
+        assert!(plain_delta.versions.is_empty());
+        assert!(plain_delta.refs.is_empty());
+        assert!(plain_delta.assets.is_empty());
+        let mut expected_meta_ids = vec![ref_asset_id.clone(), ref_asset_id_2.clone()];
+        expected_meta_ids.sort();
+        let actual_meta_ids: Vec<String> = plain_delta
+            .reference_metas
+            .iter()
+            .map(|m| m.asset_id.clone())
+            .collect();
+        assert_eq!(actual_meta_ids, expected_meta_ids);
+
+        // Updated reference_meta alone pulls its owning asset + ancestors even when include_all_references=false
+        conn.execute(
+            "UPDATE reference_meta SET updated_at = '2026-07-01T00:00:00Z' WHERE asset_id = ?1",
+            params![ref_asset_id],
+        )
+        .unwrap();
+        let meta_only_delta = engine
+            .get_catalog_delta_since_with_options(
+                Some("2026-06-01T00:00:00Z"),
+                "nas-1",
+                "NAS",
+                false,
+            )
+            .unwrap();
+        assert!(meta_only_delta.assets.iter().any(|a| a.id == ref_asset_id));
+        assert!(!meta_only_delta.assets.iter().any(|a| a.id == ref_asset_id_2));
+        assert!(!meta_only_delta.assets.iter().any(|a| a.id == model_asset_id));
+        conn.execute(
+            "UPDATE reference_meta SET updated_at = '2026-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+
+        // With include_all_references=true: ALL old reference sets, versions, refs, pending files,
+        // variants, characters, and reference_metas are returned while old model stays excluded
+        let ref_delta = engine
+            .get_catalog_delta_since_with_options(
+                Some("2026-06-01T00:00:00Z"),
+                "nas-1",
+                "NAS",
+                true,
+            )
+            .unwrap();
+        assert!(ref_delta.versions.iter().any(|v| v.id == "ref-old-c1"));
+        assert!(ref_delta.versions.iter().any(|v| v.id == "ref-old-c2"));
+        assert!(!ref_delta.versions.iter().any(|v| v.id == "model-old-c1"));
+        assert!(ref_delta.refs.iter().any(|r| r.asset_id == ref_asset_id));
+        assert!(ref_delta.refs.iter().any(|r| r.asset_id == ref_asset_id_2));
+        assert!(ref_delta.pending_files_by_commit.contains_key("ref-old-c1"));
+        assert!(ref_delta.pending_files_by_commit.contains_key("ref-old-c2"));
+        assert!(ref_delta.assets.iter().any(|a| a.id == ref_asset_id));
+        assert!(ref_delta.assets.iter().any(|a| a.id == ref_asset_id_2));
+        assert!(!ref_delta.assets.iter().any(|a| a.id == model_asset_id));
+        assert!(ref_delta.variants.iter().any(|v| v.id == ref_v1.variant_id));
+        assert!(ref_delta.variants.iter().any(|v| v.id == ref_v2.variant_id));
+        assert!(ref_delta.characters.iter().any(|c| c.name == "Furina"));
+        assert!(ref_delta.characters.iter().any(|c| c.name == "Nahida"));
+        assert!(!ref_delta.characters.iter().any(|c| c.name == "Klee"));
+        assert_eq!(ref_delta.reference_metas.len(), 2);
+        let ref_delta_meta_ids: Vec<String> = ref_delta
+            .reference_metas
+            .iter()
+            .map(|m| m.asset_id.clone())
+            .collect();
+        assert_eq!(ref_delta_meta_ids, expected_meta_ids);
+    }
+
+    #[test]
+    fn list_evictable_blobs_lru_respects_protect_references_option() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let ref_tex_bytes = b"reference texture bytes not marked thumbnail".to_vec();
+        let ref_tex_stored = engine
+            .cas()
+            .put_bytes(&ref_tex_bytes, Some("front.png"))
+            .unwrap();
+        let ref_thumb_bytes = b"reference thumbnail image bytes".to_vec();
+        let ref_thumb_stored = engine
+            .cas()
+            .put_bytes(&ref_thumb_bytes, Some("thumb.png"))
+            .unwrap();
+        let shared_thumb_bytes = b"shared thumbnail used by ref and model".to_vec();
+        let shared_thumb_stored = engine
+            .cas()
+            .put_bytes(&shared_thumb_bytes, Some("shared.png"))
+            .unwrap();
+        let model_bytes = b"model texture bytes evictable".to_vec();
+        let model_stored = engine
+            .cas()
+            .put_bytes(&model_bytes, Some("body.png"))
+            .unwrap();
+        let model_thumb_bytes = b"model thumbnail bytes always protected".to_vec();
+        let model_thumb_stored = engine
+            .cas()
+            .put_bytes(&model_thumb_bytes, Some("model_thumb.png"))
+            .unwrap();
+
+        for stored in [
+            &ref_tex_stored,
+            &ref_thumb_stored,
+            &shared_thumb_stored,
+            &model_stored,
+            &model_thumb_stored,
+        ] {
+            engine
+                .db()
+                .ensure_blob_present(
+                    &stored.blake3_hash,
+                    stored.raw_size,
+                    stored.stored_size,
+                    stored.compression,
+                )
+                .unwrap();
+            engine
+                .touch_blob_lru(&stored.blake3_hash, Some(false))
+                .unwrap();
+        }
+
+        engine
+            .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                commit_id: "ref-lru-c1".into(),
+                asset_id: None,
+                character_name: "Raiden".into(),
+                skin_name: "Default".into(),
+                variant_name: "Refs".into(),
+                variant_work_dir: "D:/Refs/Raiden".into(),
+                asset_kind: Some("reference".into()),
+                variant_tags: vec![],
+                branch_name: "main".into(),
+                parent_commit_ids: vec![],
+                version_label: "r1".into(),
+                message: "ref sheet".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                origin_node_id: "nas-1".into(),
+                origin_node_name: "NAS".into(),
+                advance_branch_ref: true,
+                created_at: None,
+                files: vec![
+                    PlaceholderFileInput {
+                        rel_path: "front.png".into(),
+                        blake3_hash: ref_tex_stored.blake3_hash.clone(),
+                        raw_size: ref_tex_stored.raw_size,
+                        role: FileRole::Texture,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: vec![],
+                    },
+                    PlaceholderFileInput {
+                        rel_path: "thumb.png".into(),
+                        blake3_hash: ref_thumb_stored.blake3_hash.clone(),
+                        raw_size: ref_thumb_stored.raw_size,
+                        role: FileRole::Thumbnail,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: vec![],
+                    },
+                    PlaceholderFileInput {
+                        rel_path: "shared.png".into(),
+                        blake3_hash: shared_thumb_stored.blake3_hash.clone(),
+                        raw_size: shared_thumb_stored.raw_size,
+                        role: FileRole::Thumbnail,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        engine.promote_remote_stub_commit("ref-lru-c1").unwrap();
+
+        engine
+            .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                commit_id: "model-lru-c1".into(),
+                asset_id: None,
+                character_name: "Yae".into(),
+                skin_name: "Default".into(),
+                variant_name: "Main".into(),
+                variant_work_dir: "D:/Yae".into(),
+                asset_kind: Some("model".into()),
+                variant_tags: vec![],
+                branch_name: "main".into(),
+                parent_commit_ids: vec![],
+                version_label: "v1".into(),
+                message: "model".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                origin_node_id: "nas-1".into(),
+                origin_node_name: "NAS".into(),
+                advance_branch_ref: true,
+                created_at: None,
+                files: vec![
+                    PlaceholderFileInput {
+                        rel_path: "body.png".into(),
+                        blake3_hash: model_stored.blake3_hash.clone(),
+                        raw_size: model_stored.raw_size,
+                        role: FileRole::Texture,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: vec![],
+                    },
+                    PlaceholderFileInput {
+                        rel_path: "model_thumb.png".into(),
+                        blake3_hash: model_thumb_stored.blake3_hash.clone(),
+                        raw_size: model_thumb_stored.raw_size,
+                        role: FileRole::Thumbnail,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: vec![],
+                    },
+                    PlaceholderFileInput {
+                        rel_path: "shared.png".into(),
+                        blake3_hash: shared_thumb_stored.blake3_hash.clone(),
+                        raw_size: shared_thumb_stored.raw_size,
+                        role: FileRole::Thumbnail,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        engine.promote_remote_stub_commit("model-lru-c1").unwrap();
+
+        // Default & explicit protect_references=true protect all reference blobs (Texture & Thumbnail)
+        // as well as model/shared thumbnails.
+        let protected_default = engine
+            .list_evictable_blobs_lru("edge-local", &[], &[])
+            .unwrap();
+        let protected_explicit = engine
+            .list_evictable_blobs_lru_with_options("edge-local", &[], &[], true)
+            .unwrap();
+        assert_eq!(protected_default.len(), 1);
+        assert_eq!(protected_default[0].blake3_hash, model_stored.blake3_hash);
+        assert_eq!(protected_explicit.len(), 1);
+        assert_eq!(protected_explicit[0].blake3_hash, model_stored.blake3_hash);
+
+        // protect_references=false makes reference-only Texture and Thumbnail blobs evictable,
+        // while model thumbnails and thumbnails shared with a model remain protected.
+        let unprotected = engine
+            .list_evictable_blobs_lru_with_options("edge-local", &[], &[], false)
+            .unwrap();
+        let hashes: HashSet<&str> = unprotected.iter().map(|e| e.blake3_hash.as_str()).collect();
+        assert!(hashes.contains(ref_tex_stored.blake3_hash.as_str()));
+        assert!(hashes.contains(ref_thumb_stored.blake3_hash.as_str()));
+        assert!(hashes.contains(model_stored.blake3_hash.as_str()));
+        assert!(!hashes.contains(model_thumb_stored.blake3_hash.as_str()));
+        assert!(!hashes.contains(shared_thumb_stored.blake3_hash.as_str()));
     }
 }

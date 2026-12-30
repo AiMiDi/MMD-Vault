@@ -634,6 +634,8 @@ export function normalizeMirrorUploadMode(raw: unknown): MirrorUploadMode {
 function normalizeMirrorConfig(cfg: EdgeMirrorConfig): EdgeMirrorConfig {
   return {
     ...cfg,
+    syncReferences:
+      typeof cfg.syncReferences === 'boolean' ? cfg.syncReferences : true,
     uploadMode: normalizeMirrorUploadMode(cfg.uploadMode),
     effectiveRemoteUrl:
       typeof cfg.effectiveRemoteUrl === 'string'
@@ -944,10 +946,15 @@ export const collabApi = {
   async saveMirrorConfig(
     config: Partial<EdgeMirrorConfig>,
   ): Promise<EdgeMirrorConfig> {
-    const payload =
-      config.uploadMode !== undefined
-        ? { ...config, uploadMode: normalizeMirrorUploadMode(config.uploadMode) }
-        : config;
+    const payload: Partial<EdgeMirrorConfig> = {
+      ...config,
+      ...(config.uploadMode !== undefined
+        ? { uploadMode: normalizeMirrorUploadMode(config.uploadMode) }
+        : {}),
+      ...(config.syncReferences !== undefined
+        ? { syncReferences: Boolean(config.syncReferences) }
+        : {}),
+    };
     if (isTauriRuntime()) {
       const saved = await window.__TAURI_INTERNALS__!.invoke<EdgeMirrorConfig>(
         'save_mirror_config_v2',

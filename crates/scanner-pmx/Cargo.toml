@@ -1,6 +1,6 @@
 [package]
 name = "scanner-pmx"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Pure-Rust PMX 2.0/2.1 binary parser & diff engine, workspace scanner, SavePoints adapter, launcher, and release packager"
 

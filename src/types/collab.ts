@@ -374,6 +374,7 @@ export interface EdgeMirrorConfig {
   syncSkills: boolean;
   syncThumbnails: boolean;
   syncGlbPreviews: boolean;
+  syncReferences: boolean;
   pinnedAssetIds: string[];
   pinnedCharacters?: string[];
   pinnedBranches: string[];
@@ -476,6 +477,8 @@ export interface MirrorSyncResult {
   pulledCommits?: number;
   pushedCommits?: number;
   hydratedCommits?: number;
+  hydratedReferences?: number;
+  cachedReferenceBlobs?: number;
   pulledSkills?: number;
   pushedSkills?: number;
   materializedSkills?: number;

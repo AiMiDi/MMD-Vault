@@ -293,6 +293,7 @@ function defaultMirrorConfig(): EdgeMirrorConfig {
     syncSkills: true,
     syncThumbnails: true,
     syncGlbPreviews: true,
+    syncReferences: true,
     pinnedAssetIds: [],
     pinnedBranches: [],
     uploadMode: 'placeholder_first',
@@ -1131,6 +1132,8 @@ export function SkillsCollabView({
       (cfg.remoteUrl ?? '').trim() || (cfg.effectiveRemoteUrl ?? '').trim();
     setMirrorConfig({
       ...cfg,
+      syncReferences:
+        typeof cfg.syncReferences === 'boolean' ? cfg.syncReferences : true,
       remoteUrl: resolvedRemoteUrl,
       uploadMode: normalizedUploadMode,
     });
@@ -1392,12 +1395,20 @@ export function SkillsCollabView({
     const assetId = newPinAssetId.trim();
     if (!assetId) return;
     const branchName = newPinBranch.trim() || undefined;
-    setPinTargets((prev) => {
-      if (prev.some((p) => p.assetId === assetId && (p.branchName || '') === (branchName || ''))) {
-        return prev;
-      }
-      return [...prev, { assetId, branchName }];
-    });
+    const alreadyExists = pinTargets.some(
+      (p) => p.assetId === assetId && (p.branchName || '') === (branchName || ''),
+    );
+    if (!alreadyExists) {
+      mirrorConfigDirtyRef.current = true;
+      setPinTargets((prev) => {
+        if (
+          prev.some((p) => p.assetId === assetId && (p.branchName || '') === (branchName || ''))
+        ) {
+          return prev;
+        }
+        return [...prev, { assetId, branchName }];
+      });
+    }
     setNewPinAssetId('');
     setNewPinBranch('');
   };
@@ -1480,6 +1491,7 @@ export function SkillsCollabView({
         syncSkills: mirrorConfig.syncSkills,
         syncThumbnails: mirrorConfig.syncThumbnails,
         syncGlbPreviews: mirrorConfig.syncGlbPreviews,
+        syncReferences: mirrorConfig.syncReferences,
         pinnedAssetIds,
         pinnedBranches,
         uploadMode,
@@ -1909,9 +1921,9 @@ export function SkillsCollabView({
                 </div>
               )}
 
-            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-hidden">
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)] overflow-hidden">
             {/* Left List */}
-            <div className="border-r border-[#222834] flex flex-col min-h-0 bg-[#12151B]">
+            <div className="min-w-0 border-r border-[#222834] flex flex-col min-h-0 bg-[#12151B]">
               <div className="p-3 border-b border-[#202632] space-y-2">
                 <form
                   onSubmit={(e) => {
@@ -2054,7 +2066,7 @@ export function SkillsCollabView({
             </div>
 
             {/* Right Detail / Editor Pane */}
-            <div className="min-h-0 overflow-y-auto p-5 space-y-4">
+            <div className="min-w-0 min-h-0 overflow-y-auto p-5 space-y-4">
               {editorMode !== 'none' ? (
                 <form
                   onSubmit={(e) => void handleSaveSkill(e)}
@@ -2339,8 +2351,8 @@ export function SkillsCollabView({
                   </div>
 
                   {/* File Tree + Content Viewer */}
-                  <div className="grid grid-cols-1 xl:grid-cols-[240px_1fr] gap-3">
-                    <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-2.5 space-y-1">
+                  <div className="grid grid-cols-1 xl:grid-cols-[240px_minmax(0,1fr)] gap-3">
+                    <div className="min-w-0 rounded-xl bg-[#14171D] border border-[#242B38] p-2.5 space-y-1">
                       <div className="px-1.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[#727C92]">
                         文件清单 ({selectedDetail.files.length})
                       </div>
@@ -2380,7 +2392,7 @@ export function SkillsCollabView({
                       })}
                     </div>
 
-                    <div className="rounded-xl bg-[#0D1015] border border-[#242B38] overflow-hidden flex flex-col">
+                    <div className="min-w-0 rounded-xl bg-[#0D1015] border border-[#242B38] overflow-hidden flex flex-col">
                       <div className="px-3 py-2 bg-[#14171D] border-b border-[#222834] flex items-center justify-between gap-2">
                         <span className="text-[11.5px] font-mono-num text-[#DCE4F2] truncate">
                           {activeFilePath}
@@ -2546,7 +2558,7 @@ export function SkillsCollabView({
                               二进制文件不支持文本预览，请下载后使用对应工具打开。
                             </p>
                           </div>
-                          <div className="w-full max-w-md rounded-lg bg-[#12161E] border border-[#232A38] px-3.5 py-2.5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-left text-[11px]">
+                          <div className="w-full max-w-md rounded-lg bg-[#12161E] border border-[#232A38] px-3.5 py-2.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-left text-[11px]">
                             <span className="text-[#78849A]">MIME 类型</span>
                             <span className="font-mono-num text-[#DCE4F2] break-all">
                               {activeFileEntry?.mimeType || 'application/octet-stream'}
@@ -2900,8 +2912,8 @@ export function SkillsCollabView({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-4">
-                <div className="space-y-4">
+              <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4">
+                <div className="min-w-0 space-y-4">
                   {/* Pending Candidates Queue */}
                   <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3">
                     <div className="flex items-center justify-between">
@@ -3098,7 +3110,7 @@ export function SkillsCollabView({
                 {/* Record Lesson Form */}
                 <form
                   onSubmit={(e) => void handleRecordLesson(e)}
-                  className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3 h-fit"
+                  className="min-w-0 rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3 h-fit"
                 >
                   <h2 className="text-[13px] font-semibold text-white flex items-center gap-1.5">
                     <Plus className="w-4 h-4 text-[#5E9BFF]" />
@@ -3443,7 +3455,7 @@ export function SkillsCollabView({
               {mirrorError && (
                 <div
                   data-testid="mirror-error-banner"
-                  className={`p-3 rounded-xl border text-[12px] flex items-start gap-2 ${
+                  className={`p-3 rounded-xl border text-[12px] flex items-start gap-2 overflow-hidden ${
                     mirrorErrorIsCfAccess
                       ? 'bg-amber-500/12 border-amber-400/40 text-amber-100'
                       : 'bg-rose-500/12 border-rose-400/35 text-rose-200'
@@ -3454,13 +3466,13 @@ export function SkillsCollabView({
                       mirrorErrorIsCfAccess ? 'text-amber-300' : 'text-rose-300'
                     }`}
                   />
-                  <div className="space-y-0.5 leading-snug">
+                  <div className="min-w-0 flex-1 space-y-0.5 leading-snug">
                     {mirrorErrorIsCfAccess && (
                       <div className="font-semibold text-amber-200">
                         检测到 Cloudflare Access 拦截（CF_ACCESS_REQUIRED）
                       </div>
                     )}
-                    <div>{mirrorError}</div>
+                    <div className="break-all [overflow-wrap:anywhere]">{mirrorError}</div>
                   </div>
                 </div>
               )}
@@ -3574,8 +3586,8 @@ export function SkillsCollabView({
                     </div>
 
                     {/* Container Mounts & Scale */}
-                    <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] gap-3">
-                      <div className="rounded-lg bg-[#0F1218] border border-[#222938] p-3 space-y-2">
+                    <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-3">
+                      <div className="min-w-0 rounded-lg bg-[#0F1218] border border-[#222938] p-3 space-y-2">
                         <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#7A869E]">
                           容器存储挂载
                         </div>
@@ -3617,7 +3629,7 @@ export function SkillsCollabView({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2">
+                      <div className="min-w-0 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2">
                         <div className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2">
                           <div className="text-[10.5px] text-[#7F899E]">已托管对象块</div>
                           <div className="font-mono-num text-[17px] font-semibold text-white mt-0.5">
@@ -3727,7 +3739,7 @@ export function SkillsCollabView({
                   {/* Cluster Known Nodes Overview Card */}
                   <div
                     data-testid="mirror-docker-nodes-card"
-                    className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
+                    className="min-w-0 overflow-hidden rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -3757,7 +3769,7 @@ export function SkillsCollabView({
                           <div
                             key={node.nodeId}
                             data-testid={`mirror-node-row-${node.nodeId}`}
-                            className="rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                            className="min-w-0 overflow-hidden rounded-lg bg-[#0F1218] border border-[#222938] px-3 py-2.5 flex flex-wrap items-center justify-between gap-3"
                           >
                             <div className="min-w-0 space-y-1 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
@@ -3766,7 +3778,7 @@ export function SkillsCollabView({
                                     node.online ? 'bg-emerald-400' : 'bg-slate-500'
                                   }`}
                                 />
-                                <span className="text-[12.5px] font-semibold text-white truncate">
+                                <span className="max-w-full text-[12.5px] font-semibold text-white truncate">
                                   {node.nodeName}
                                 </span>
                                 <span
@@ -3807,7 +3819,9 @@ export function SkillsCollabView({
                                   <span>同步 {formatRelativeTime(node.lastSyncAt)}</span>
                                 )}
                                 {node.lastAction && (
-                                  <span className="font-sans text-[#A6B4CD]">{node.lastAction}</span>
+                                  <span className="min-w-0 max-w-full font-sans text-[#A6B4CD] break-all [overflow-wrap:anywhere]">
+                                    {node.lastAction}
+                                  </span>
                                 )}
                               </div>
                             </div>
@@ -3873,7 +3887,7 @@ export function SkillsCollabView({
 
                   {/* Placeholder Upload Queue & Recent Logs */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2.5">
+                    <div className="min-w-0 overflow-hidden rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2.5">
                       <div className="flex items-center justify-between">
                         <h2 className="text-[13px] font-semibold text-white">
                           占位上传队列 ({placeholders.length})
@@ -3904,14 +3918,14 @@ export function SkillsCollabView({
                               <div
                                 key={ph.commitId}
                                 data-testid={`placeholder-item-${ph.commitId}`}
-                                className="p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-1.5"
+                                className="min-w-0 overflow-hidden p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-1.5"
                               >
                                 <div className="flex items-start justify-between gap-2">
-                                  <div className="min-w-0">
+                                  <div className="min-w-0 flex-1">
                                     <div className="text-[12px] font-semibold text-white truncate">
                                       {ph.characterName} / {ph.variantName} · {ph.versionLabel}
                                     </div>
-                                    <div className="text-[10.5px] font-mono-num text-[#8792A8]">
+                                    <div className="text-[10.5px] font-mono-num text-[#8792A8] truncate">
                                       {ph.branchName} · 来源 {ph.originNodeName || ph.originNodeId}
                                     </div>
                                   </div>
@@ -3924,7 +3938,7 @@ export function SkillsCollabView({
                                     取消占位
                                   </button>
                                 </div>
-                                <div className="flex items-center justify-between text-[10.5px] font-mono-num text-amber-200">
+                                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10.5px] font-mono-num text-amber-200">
                                   <span>
                                     {ph.syncState === 'uploading' ? `上传中 ${pct}%` : '待上传占位'} (
                                     {ph.uploadedFiles}/{ph.totalFiles})
@@ -3950,7 +3964,7 @@ export function SkillsCollabView({
                       )}
                     </div>
 
-                    <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2">
+                    <div className="min-w-0 overflow-hidden rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2">
                       <h2 className="text-[13px] font-semibold text-white">最近同步日志</h2>
                       {!mirrorStatus?.recentLog?.length ? (
                         <div className="text-[12px] text-[#788296] py-2">暂无同步日志。</div>
@@ -3972,7 +3986,7 @@ export function SkillsCollabView({
                               >
                                 {entry.level.toUpperCase()}
                               </span>
-                              <span className="flex-1 min-w-0 text-[#CBD5E8] break-words">
+                              <span className="flex-1 min-w-0 text-[#CBD5E8] break-all [overflow-wrap:anywhere]">
                                 {entry.message}
                               </span>
                               <span className="text-[10px] font-mono-num text-[#6E788E] shrink-0">
@@ -3990,7 +4004,7 @@ export function SkillsCollabView({
               {/* Local Working Directory & Software Environment Card */}
               <div
                 data-testid="mirror-local-storage-card"
-                className="rounded-xl bg-[#14171D] border border-[#2A364B] p-4 space-y-3.5"
+                className="min-w-0 overflow-hidden rounded-xl bg-[#14171D] border border-[#2A364B] p-4 space-y-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -4042,8 +4056,8 @@ export function SkillsCollabView({
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                <div className="grid grid-cols-1 md:grid-cols-2 items-end gap-3">
+                  <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                     <span className="flex items-center justify-between gap-2">
                       <span>镜像缓存仓库目录 (vaultRoot) · SQLite + 缩略图 + GLB</span>
                       {mirrorStatus?.localEnv && (
@@ -4073,7 +4087,7 @@ export function SkillsCollabView({
                       className="w-full h-8.5 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num read-only:opacity-75 focus:outline-none focus:border-[#4F8CFF]"
                     />
                   </label>
-                  <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                  <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                     <span className="flex items-center justify-between gap-2">
                       <span>工作区根目录 (workspaceRoot) · 模型工程 + 自动落盘技能</span>
                       {mirrorStatus?.localEnv && (
@@ -4107,7 +4121,7 @@ export function SkillsCollabView({
 
                 {mirrorStatus?.runtimeMode !== 'docker' && (
                   <>
-                    <div className="pt-2 border-t border-[#222B3C] grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="pt-2 border-t border-[#222B3C] grid grid-cols-1 md:grid-cols-2 items-end gap-3">
                       {(
                         [
                           {
@@ -4160,7 +4174,7 @@ export function SkillsCollabView({
                               ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
                               : 'bg-sky-500/15 border-sky-400/35 text-sky-200';
                         return (
-                          <label key={field.testId} className="space-y-1 text-[11px] text-[#9BA6BC]">
+                          <label key={field.testId} className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                             <span className="flex items-center justify-between gap-2">
                               <span>{field.label}</span>
                               <span
@@ -4225,7 +4239,7 @@ export function SkillsCollabView({
                     {mirrorStatus!.skillTargetDirs!.map((dir) => (
                       <code
                         key={dir}
-                        className="px-2 py-0.5 rounded bg-[#0F131C] border border-[#273247] font-mono-num text-[10.5px] text-[#AFC8F5]"
+                        className="max-w-full px-2 py-0.5 rounded bg-[#0F131C] border border-[#273247] font-mono-num text-[10.5px] text-[#AFC8F5] break-all [overflow-wrap:anywhere]"
                       >
                         {dir}
                       </code>
@@ -4409,11 +4423,15 @@ export function SkillsCollabView({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 xl:grid-cols-[1.2fr_1fr] gap-4">
+              <div
+                data-testid="mirror-config-logs-grid"
+                className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] gap-4"
+              >
                 {/* Config Form */}
                 <form
+                  data-testid="mirror-config-form"
                   onSubmit={(e) => void handleSaveMirrorConfig(e)}
-                  className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3.5"
+                  className="min-w-0 rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-3.5"
                 >
                   <div className="flex items-center justify-between">
                     <h2 className="text-[13px] font-semibold text-white flex items-center gap-1.5">
@@ -4424,9 +4442,10 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={mirrorConfig.enabled}
-                        onChange={(e) =>
-                          setMirrorConfig((prev) => ({ ...prev, enabled: e.target.checked }))
-                        }
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setMirrorConfig((prev) => ({ ...prev, enabled: e.target.checked }));
+                        }}
                         className="accent-[#4F8CFF]"
                       />
                       <span>启用镜像同步</span>
@@ -4434,7 +4453,7 @@ export function SkillsCollabView({
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>节点名称 (nodeName)</span>
                       <input
                         type="text"
@@ -4448,7 +4467,7 @@ export function SkillsCollabView({
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
                       />
                     </label>
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>节点角色 (mode)</span>
                       <select
                         value={mirrorConfig.mode}
@@ -4468,8 +4487,8 @@ export function SkillsCollabView({
                     </label>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                  <div className="grid grid-cols-1 md:grid-cols-2 items-end gap-2.5">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>远端 NAS URL</span>
                       <input
                         type="text"
@@ -4483,7 +4502,7 @@ export function SkillsCollabView({
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
                       />
                     </label>
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>
                         远端 Token{' '}
                         {mirrorConfig.remoteTokenSet && !clearToken ? (
@@ -4532,8 +4551,8 @@ export function SkillsCollabView({
                   )}
 
                   {/* Optional Cloudflare Access Service Token */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                  <div className="grid grid-cols-1 md:grid-cols-2 items-end gap-2.5">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>CF-Access-Client-Id（可选）</span>
                       <input
                         type="text"
@@ -4548,7 +4567,7 @@ export function SkillsCollabView({
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
                       />
                     </label>
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>
                         CF-Access-Client-Secret（可选）{' '}
                         {mirrorConfig.hasCfAccessSecret && !clearCfSecret && (
@@ -4577,7 +4596,10 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={clearCfSecret}
-                        onChange={(e) => setClearCfSecret(e.target.checked)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setClearCfSecret(e.target.checked);
+                        }}
                         className="accent-rose-400"
                       />
                       <span>清除已保存的 CF Access Secret</span>
@@ -4585,43 +4607,52 @@ export function SkillsCollabView({
                   )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>上传模式</span>
                       <select
                         value={uploadMode}
-                        onChange={(e) => setUploadMode(e.target.value as MirrorUploadMode)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setUploadMode(e.target.value as MirrorUploadMode);
+                        }}
                         className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
                       >
                         <option value="placeholder_first">先在 NAS 建占位快照再后台同步</option>
                         <option value="direct">直接同步</option>
                       </select>
                     </label>
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>缓存上限 (GB)</span>
                       <input
                         type="number"
                         min={1}
                         step={1}
                         value={maxCacheGb}
-                        onChange={(e) => setMaxCacheGb(e.target.value)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setMaxCacheGb(e.target.value);
+                        }}
                         className="w-full h-8 px-2.5 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white font-mono-num"
                       />
                     </label>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>同步方式</span>
                       <select
                         value={syncMode}
-                        onChange={(e) => setSyncMode(e.target.value as MirrorSyncMode)}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setSyncMode(e.target.value as MirrorSyncMode);
+                        }}
                         className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white"
                       >
                         <option value="manual">按需手动</option>
                         <option value="scheduled">定时同步</option>
                       </select>
                     </label>
-                    <label className="space-y-1 text-[11px] text-[#9BA6BC]">
+                    <label className="min-w-0 space-y-1 text-[11px] text-[#9BA6BC]">
                       <span>定时间隔</span>
                       <select
                         value={
@@ -4632,12 +4663,13 @@ export function SkillsCollabView({
                             : 15
                         }
                         disabled={syncMode !== 'scheduled'}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
                           setMirrorConfig((prev) => ({
                             ...prev,
                             syncIntervalMins: Number(e.target.value),
-                          }))
-                        }
+                          }));
+                        }}
                         className="w-full h-8 px-2 rounded-lg bg-[#0E1116] border border-[#283040] text-[12px] text-white disabled:opacity-50"
                       >
                         {SYNC_INTERVAL_OPTIONS.map((m) => (
@@ -4654,12 +4686,13 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={mirrorConfig.autoHydrateOnDemand}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
                           setMirrorConfig((prev) => ({
                             ...prev,
                             autoHydrateOnDemand: e.target.checked,
-                          }))
-                        }
+                          }));
+                        }}
                         className="accent-[#4F8CFF]"
                       />
                       <span>下载/预览时自动按需拉取本体</span>
@@ -4668,9 +4701,10 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={mirrorConfig.syncSkills}
-                        onChange={(e) =>
-                          setMirrorConfig((prev) => ({ ...prev, syncSkills: e.target.checked }))
-                        }
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setMirrorConfig((prev) => ({ ...prev, syncSkills: e.target.checked }));
+                        }}
                         className="accent-[#4F8CFF]"
                       />
                       <span>自动同步技能库</span>
@@ -4679,12 +4713,13 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={mirrorConfig.syncThumbnails}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
                           setMirrorConfig((prev) => ({
                             ...prev,
                             syncThumbnails: e.target.checked,
-                          }))
-                        }
+                          }));
+                        }}
                         className="accent-[#4F8CFF]"
                       />
                       <span>同步缩略图</span>
@@ -4693,15 +4728,32 @@ export function SkillsCollabView({
                       <input
                         type="checkbox"
                         checked={mirrorConfig.syncGlbPreviews}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
                           setMirrorConfig((prev) => ({
                             ...prev,
                             syncGlbPreviews: e.target.checked,
-                          }))
-                        }
+                          }));
+                        }}
                         className="accent-[#4F8CFF]"
                       />
                       <span>同步 GLB 预览</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid="mirror-sync-references-toggle"
+                        checked={mirrorConfig.syncReferences}
+                        onChange={(e) => {
+                          mirrorConfigDirtyRef.current = true;
+                          setMirrorConfig((prev) => ({
+                            ...prev,
+                            syncReferences: e.target.checked,
+                          }));
+                        }}
+                        className="accent-[#4F8CFF]"
+                      />
+                      <span>缓存参考图到本地</span>
                     </label>
                   </div>
 
@@ -4719,13 +4771,14 @@ export function SkillsCollabView({
                             <input
                               type="checkbox"
                               checked={t.enabled}
-                              onChange={() =>
+                              onChange={() => {
+                                mirrorConfigDirtyRef.current = true;
                                 setSkillSyncTargets((prev) =>
                                   prev.map((item, i) =>
                                     i === idx ? { ...item, enabled: !item.enabled } : item,
                                   ),
-                                )
-                              }
+                                );
+                              }}
                               className="accent-[#4F8CFF]"
                             />
                             <span className="font-mono-num">{t.client}</span>
@@ -4777,9 +4830,10 @@ export function SkillsCollabView({
                             </span>
                             <button
                               type="button"
-                              onClick={() =>
-                                setPinTargets((prev) => prev.filter((_, i) => i !== idx))
-                              }
+                              onClick={() => {
+                                mirrorConfigDirtyRef.current = true;
+                                setPinTargets((prev) => prev.filter((_, i) => i !== idx));
+                              }}
                               className="hover:text-white cursor-pointer"
                             >
                               <X className="w-3 h-3" />
@@ -4807,8 +4861,8 @@ export function SkillsCollabView({
                 </form>
 
                 {/* Right Column: Placeholder Upload Queue & Recent Logs */}
-                <div className="space-y-4">
-                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2.5">
+                <div data-testid="mirror-right-column" className="min-w-0 space-y-4">
+                  <div className="min-w-0 overflow-hidden rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <h2 className="text-[13px] font-semibold text-white">
                         占位上传队列 ({placeholders.length})
@@ -4839,14 +4893,14 @@ export function SkillsCollabView({
                             <div
                               key={ph.commitId}
                               data-testid={`placeholder-item-${ph.commitId}`}
-                              className="p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-1.5"
+                              className="min-w-0 overflow-hidden p-3 rounded-xl bg-[#0F1218] border border-amber-400/30 space-y-1.5"
                             >
                               <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
+                                <div className="min-w-0 flex-1">
                                   <div className="text-[12px] font-semibold text-white truncate">
                                     {ph.characterName} / {ph.variantName} · {ph.versionLabel}
                                   </div>
-                                  <div className="text-[10.5px] font-mono-num text-[#8792A8]">
+                                  <div className="text-[10.5px] font-mono-num text-[#8792A8] truncate">
                                     {ph.branchName} · 来源 {ph.originNodeName || ph.originNodeId}
                                   </div>
                                 </div>
@@ -4859,7 +4913,7 @@ export function SkillsCollabView({
                                   取消占位
                                 </button>
                               </div>
-                              <div className="flex items-center justify-between text-[10.5px] font-mono-num text-amber-200">
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10.5px] font-mono-num text-amber-200">
                                 <span>
                                   {ph.syncState === 'uploading' ? `上传中 ${pct}%` : '待上传占位'} (
                                   {ph.uploadedFiles}/{ph.totalFiles})
@@ -4885,7 +4939,10 @@ export function SkillsCollabView({
                     )}
                   </div>
 
-                  <div className="rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2">
+                  <div
+                    data-testid="mirror-recent-log-card"
+                    className="min-w-0 overflow-hidden rounded-xl bg-[#14171D] border border-[#242B38] p-4 space-y-2"
+                  >
                     <h2 className="text-[13px] font-semibold text-white">最近同步日志</h2>
                     {!mirrorStatus?.recentLog?.length ? (
                       <div className="text-[12px] text-[#788296] py-2">暂无同步日志。</div>
@@ -4907,7 +4964,7 @@ export function SkillsCollabView({
                             >
                               {entry.level.toUpperCase()}
                             </span>
-                            <span className="flex-1 min-w-0 text-[#CBD5E8] break-words">
+                            <span className="flex-1 min-w-0 text-[#CBD5E8] break-all [overflow-wrap:anywhere]">
                               {entry.message}
                             </span>
                             <span className="text-[10px] font-mono-num text-[#6E788E] shrink-0">

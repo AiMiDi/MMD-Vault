@@ -1573,6 +1573,21 @@ impl VaultEngine {
             .list_evictable_blobs_lru(local_node_id, pinned_asset_ids, pinned_branches)
     }
 
+    pub fn list_evictable_blobs_lru_with_options(
+        &self,
+        local_node_id: &str,
+        pinned_asset_ids: &[String],
+        pinned_branches: &[String],
+        protect_references: bool,
+    ) -> VaultResult<Vec<BlobLruEntry>> {
+        self.db.list_evictable_blobs_lru_with_options(
+            local_node_id,
+            pinned_asset_ids,
+            pinned_branches,
+            protect_references,
+        )
+    }
+
     pub fn get_catalog_delta_since(
         &self,
         since: Option<&str>,
@@ -1581,6 +1596,21 @@ impl VaultEngine {
     ) -> VaultResult<CatalogDeltaSummary> {
         self.db
             .get_catalog_delta_since(since, server_node_id, server_node_name)
+    }
+
+    pub fn get_catalog_delta_since_with_options(
+        &self,
+        since: Option<&str>,
+        server_node_id: &str,
+        server_node_name: &str,
+        include_all_references: bool,
+    ) -> VaultResult<CatalogDeltaSummary> {
+        self.db.get_catalog_delta_since_with_options(
+            since,
+            server_node_id,
+            server_node_name,
+            include_all_references,
+        )
     }
 }
 

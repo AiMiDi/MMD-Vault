@@ -1179,7 +1179,7 @@ export function ToolsAlignPanel({
                         )}
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2 items-center">
+                      <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-2 items-center">
                         <input
                           type="text"
                           autoComplete="off"
@@ -1188,7 +1188,7 @@ export function ToolsAlignPanel({
                           onChange={(e) => setBlenderSlug(e.target.value)}
                           aria-label="Blender 工具包 Slug"
                           placeholder="blender-5-3-addons"
-                          className="h-7.5 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-[11.5px] font-mono-num text-white focus:outline-none focus:border-[#4F8CFF]"
+                          className="min-w-0 h-7.5 px-2.5 rounded-lg bg-[#0B0E13] border border-[#273041] text-[11.5px] font-mono-num text-white focus:outline-none focus:border-[#4F8CFF]"
                         />
                         <label
                           className={`inline-flex items-center gap-1.5 text-[11px] select-none ${
@@ -1536,9 +1536,9 @@ export function ToolsAlignPanel({
             })}
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] min-h-[420px]">
+          <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] min-h-[420px]">
             {/* Left List */}
-            <div className="border-r border-[#222834] bg-[#11141A] p-2.5 space-y-1.5 overflow-y-auto max-h-[680px]">
+            <div className="min-w-0 border-r border-[#222834] bg-[#11141A] p-2.5 space-y-1.5 overflow-y-auto max-h-[680px]">
               {bundlesError && (
                 <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-400/35 text-[11.5px] text-rose-200">
                   {bundlesError}
@@ -1605,7 +1605,7 @@ export function ToolsAlignPanel({
             </div>
 
             {/* Right Detail Pane */}
-            <div className="p-4 space-y-4 overflow-y-auto max-h-[680px]">
+            <div className="min-w-0 p-4 space-y-4 overflow-y-auto max-h-[680px]">
               {detailLoading ? (
                 <div className="py-16 flex flex-col items-center gap-2 text-[#7D869A] text-[12px]">
                   <Loader2 className="w-5 h-5 animate-spin text-[#5E9BFF]" />

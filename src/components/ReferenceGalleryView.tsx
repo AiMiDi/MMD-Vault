@@ -2714,7 +2714,7 @@ export function ReferenceGalleryView({
               return (
                 <div
                   key={opt.key}
-                  className="grid grid-cols-[112px_1fr_auto] items-center gap-2"
+                  className="grid grid-cols-[112px_minmax(0,1fr)_auto] items-center gap-2"
                 >
                   <div className="flex flex-col min-w-0">
                     <span className="text-[12px] text-[#DCE4F5] font-medium truncate">
@@ -2735,7 +2735,7 @@ export function ReferenceGalleryView({
                       setTypeLabelDrafts((prev) => ({ ...prev, [opt.key]: val }));
                       if (typeLabelsError) setTypeLabelsError('');
                     }}
-                    className="w-full h-8 px-2.5 rounded-lg bg-[#0D1016] border border-[#262E3F] text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
+                    className="w-full min-w-0 h-8 px-2.5 rounded-lg bg-[#0D1016] border border-[#262E3F] text-[12px] text-white focus:outline-none focus:border-[#4F8CFF]"
                   />
                   <button
                     type="button"

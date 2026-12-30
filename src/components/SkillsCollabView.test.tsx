@@ -222,6 +222,7 @@ const SAMPLE_MIRROR_CONFIG: EdgeMirrorConfig = {
   syncSkills: true,
   syncThumbnails: true,
   syncGlbPreviews: true,
+  syncReferences: true,
   pinnedAssetIds: ['asset-taiho'],
   pinnedBranches: [],
 };
@@ -1444,5 +1445,280 @@ describe('SkillsCollabView', () => {
     });
     expect(await screen.findByText(/已补充 Blender 5\.x 参数说明/)).toBeInTheDocument();
     expect(screen.queryByTestId('skill-iterate-drawer')).not.toBeInTheDocument();
+  });
+
+  it('defaults syncReferences toggle to checked (even when omitted), marks dirty, and saves syncReferences: false', async () => {
+    const user = userEvent.setup();
+    const legacyConfig = { ...SAMPLE_MIRROR_CONFIG } as Partial<EdgeMirrorConfig>;
+    delete legacyConfig.syncReferences;
+    mockedApi.getMirrorConfig.mockResolvedValueOnce(legacyConfig as EdgeMirrorConfig);
+
+    render(<SkillsCollabView initialTab="mirror" />);
+
+    const toggle = await screen.findByTestId('mirror-sync-references-toggle');
+    expect(toggle).toBeChecked();
+    expect(screen.getByText('缓存参考图到本地')).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+
+    // Background refresh while dirty must NOT revert the unchecked toggle
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => {
+      expect(mockedApi.getMirrorConfig).toHaveBeenCalledTimes(2);
+    });
+    expect(toggle).not.toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: '保存镜像配置' }));
+    await waitFor(() => {
+      expect(mockedApi.saveMirrorConfig).toHaveBeenCalledTimes(1);
+    });
+    expect(mockedApi.saveMirrorConfig.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        syncReferences: false,
+      }),
+    );
+  });
+
+  it('prevents mirror config/logs grid collapse on long unbreakable URL log entries', async () => {
+    const longUrlMessage =
+      '请求失败：https://vault.990722337.xyz/api/v2/sync/catalog-delta?includeThumbnails=true&includeGlbPreviews=true';
+    mockedApi.getMirrorStatus.mockResolvedValueOnce({
+      ...SAMPLE_MIRROR_STATUS,
+      recentLog: [
+        {
+          timestamp: '2026-12-30T02:50:00Z',
+          level: 'error',
+          message: longUrlMessage,
+        },
+      ],
+    });
+
+    render(<SkillsCollabView initialTab="mirror" />);
+
+    const grid = await screen.findByTestId('mirror-config-logs-grid');
+    expect(grid).toHaveClass('xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]');
+    expect(grid).not.toHaveClass('xl:grid-cols-[1.2fr_1fr]');
+
+    const form = screen.getByTestId('mirror-config-form');
+    const rightCol = screen.getByTestId('mirror-right-column');
+    const logCard = screen.getByTestId('mirror-recent-log-card');
+    expect(form).toHaveClass('min-w-0');
+    expect(rightCol).toHaveClass('min-w-0');
+    expect(logCard).toHaveClass('min-w-0', 'overflow-hidden');
+
+    const logMsg = screen.getByText(longUrlMessage);
+    expect(logMsg).toHaveClass('break-all', '[overflow-wrap:anywhere]');
+
+    // Paired URL/Token and CF-Access rows align inputs at the bottom and shrink cleanly
+    const urlRow = screen.getByPlaceholderText('http://192.168.31.77:17420').closest('div');
+    const cfRow = screen.getByTestId('mirror-cf-id-input').closest('div');
+    expect(urlRow).toHaveClass('items-end');
+    expect(cfRow).toHaveClass('items-end');
+    expect(screen.getByPlaceholderText('http://192.168.31.77:17420').closest('label')).toHaveClass(
+      'min-w-0',
+    );
+    expect(screen.getByTestId('mirror-cf-id-input').closest('label')).toHaveClass('min-w-0');
+  });
+
+  it('hardens mirror error banner, placeholder items, localEnv grids, skillTargetDirs, and Docker knownNodes against overflow', async () => {
+    const longErrUrl =
+      '拉取目录失败：https://vault.990722337.xyz/api/v2/sync/catalog-delta?includeThumbnails=true&includeGlbPreviews=true&includeAllReferences=true';
+    const longBranch = 'feature/extremely-long-branch-name-without-spaces-0123456789abcdef';
+    const longSkillDir =
+      'C:\\Users\\Administrator\\AppData\\Local\\Programs\\ModelVault\\workspaces\\very-long-folder-name\\.agents\\skills';
+    const longAction =
+      'synced:https://vault.990722337.xyz/api/v2/sync/catalog-delta?cursor=2026-12-30T03:00:00Z';
+
+    mockedApi.listPlaceholders.mockResolvedValueOnce([
+      {
+        commitId: 'ph-long',
+        assetId: 'asset-taiho',
+        variantId: 'var-1',
+        characterName: '大凤',
+        skinName: '素体',
+        variantName: '主线',
+        branchName: longBranch,
+        versionLabel: 'v5',
+        syncState: 'uploading',
+        originNodeId: '11111111-2222-3333-4444-555555555555',
+        originNodeName: '',
+        uploadedFiles: 2,
+        totalFiles: 4,
+        uploadedBytes: 500,
+        totalBytes: 1000,
+        syncUpdatedAt: '2026-12-28T09:00:00Z',
+        createdAt: '2026-12-28T08:59:00Z',
+      },
+    ]);
+    mockedApi.getMirrorStatus.mockResolvedValueOnce({
+      ...SAMPLE_MIRROR_STATUS,
+      runtimeMode: 'desktop',
+      vaultRoot: 'D:\\MMD-Cache\\.vault',
+      workspaceRoot: 'D:\\MMD-Work',
+      skillTargetDirs: [longSkillDir],
+    });
+    mockedApi.getMirrorConfig.mockRejectedValueOnce(new Error(longErrUrl));
+
+    const { unmount } = render(<SkillsCollabView initialTab="mirror" />);
+
+    const errBanner = await screen.findByTestId('mirror-error-banner');
+    expect(errBanner).toHaveClass('overflow-hidden');
+    const errText = screen.getByText(longErrUrl);
+    expect(errText).toHaveClass('break-all', '[overflow-wrap:anywhere]');
+    expect(errText.parentElement).toHaveClass('min-w-0', 'flex-1');
+
+    const phItem = screen.getByTestId('placeholder-item-ph-long');
+    expect(phItem).toHaveClass('min-w-0', 'overflow-hidden');
+    expect(phItem.closest('.rounded-xl.bg-\\[\\#14171D\\]')).toHaveClass(
+      'min-w-0',
+      'overflow-hidden',
+    );
+    const branchOriginLine = screen.getByText(
+      `${longBranch} · 来源 11111111-2222-3333-4444-555555555555`,
+    );
+    expect(branchOriginLine).toHaveClass('truncate');
+    expect(branchOriginLine.parentElement).toHaveClass('min-w-0', 'flex-1');
+    expect(screen.getByText(/上传中 50%/).parentElement).toHaveClass('flex-wrap');
+
+    const localCard = screen.getByTestId('mirror-local-storage-card');
+    expect(localCard).toHaveClass('min-w-0', 'overflow-hidden');
+    expect(screen.getByText(longSkillDir)).toHaveClass(
+      'max-w-full',
+      'break-all',
+      '[overflow-wrap:anywhere]',
+    );
+    const vaultLabel = screen.getByTestId('mirror-vault-root-input').closest('label');
+    const blenderLabel = screen.getByTestId('mirror-blender-path-input').closest('label');
+    expect(vaultLabel).toHaveClass('min-w-0');
+    expect(vaultLabel?.parentElement).toHaveClass('items-end');
+    expect(blenderLabel).toHaveClass('min-w-0');
+    expect(blenderLabel?.parentElement).toHaveClass('items-end');
+
+    unmount();
+
+    // Docker mode: knownNodes + placeholder card
+    mockedApi.listPlaceholders.mockResolvedValueOnce([
+      {
+        commitId: 'ph-docker',
+        assetId: 'asset-taiho',
+        variantId: 'var-1',
+        characterName: '大凤',
+        skinName: '素体',
+        variantName: '主线',
+        branchName: longBranch,
+        versionLabel: 'v6',
+        syncState: 'placeholder',
+        originNodeId: 'node-he',
+        originNodeName: 'he-workstation-uuid-0123456789',
+        uploadedFiles: 0,
+        totalFiles: 2,
+        uploadedBytes: 0,
+        totalBytes: 2048,
+        syncUpdatedAt: '2026-12-28T09:00:00Z',
+        createdAt: '2026-12-28T08:59:00Z',
+      },
+    ]);
+    mockedApi.getMirrorStatus.mockResolvedValueOnce({
+      ...SAMPLE_MIRROR_STATUS,
+      runtimeMode: 'docker',
+      mode: 'primary',
+      nodeId: 'node-nas',
+      nodeName: 'nas',
+      vaultRoot: '/data/vault',
+      workspaceRoot: '/data/models',
+      knownNodes: [
+        {
+          nodeId: 'node-he',
+          nodeName: 'he-ultra-long-node-name-without-spaces-0123456789',
+          mode: 'edge_mirror',
+          lastSeenAt: '2026-12-30T03:00:00Z',
+          lastAction: longAction,
+          online: true,
+          isSelf: false,
+        },
+      ],
+    });
+
+    render(<SkillsCollabView initialTab="mirror" />);
+
+    const nodesCard = await screen.findByTestId('mirror-docker-nodes-card');
+    expect(nodesCard).toHaveClass('min-w-0', 'overflow-hidden');
+    const nodeRow = screen.getByTestId('mirror-node-row-node-he');
+    expect(nodeRow).toHaveClass('min-w-0', 'overflow-hidden');
+    expect(screen.getByText('he-ultra-long-node-name-without-spaces-0123456789')).toHaveClass(
+      'max-w-full',
+      'truncate',
+    );
+    expect(screen.getByText(longAction)).toHaveClass(
+      'min-w-0',
+      'max-w-full',
+      'break-all',
+      '[overflow-wrap:anywhere]',
+    );
+
+    const dockerPh = screen.getByTestId('placeholder-item-ph-docker');
+    expect(dockerPh).toHaveClass('min-w-0', 'overflow-hidden');
+    expect(dockerPh.closest('.rounded-xl.bg-\\[\\#14171D\\]')).toHaveClass(
+      'min-w-0',
+      'overflow-hidden',
+    );
+    expect(
+      screen.getByText(`${longBranch} · 来源 he-workstation-uuid-0123456789`),
+    ).toHaveClass('truncate');
+    expect(screen.getByText(/待上传占位/).parentElement).toHaveClass('flex-wrap');
+  });
+
+  it('marks mirror config dirty on uploadMode, maxCacheGb, syncMode, syncIntervalMins, skillSyncTargets, and pinTargets edits/removals', async () => {
+    const user = userEvent.setup();
+    render(<SkillsCollabView initialTab="mirror" />);
+
+    const uploadModeSelect = await screen.findByLabelText('上传模式');
+    const maxCacheInput = screen.getByLabelText('缓存上限 (GB)');
+    const syncModeSelect = screen.getByLabelText('同步方式');
+    const syncIntervalSelect = screen.getByLabelText('定时间隔');
+
+    await user.selectOptions(uploadModeSelect, 'direct');
+    await user.clear(maxCacheInput);
+    await user.type(maxCacheInput, '42');
+    await user.selectOptions(syncModeSelect, 'scheduled');
+    await user.selectOptions(syncIntervalSelect, '30');
+
+    const claudeToggle = screen.getByText('claude').closest('label')?.querySelector('input');
+    expect(claudeToggle).toBeTruthy();
+    await user.click(claudeToggle!);
+
+    await user.type(screen.getByPlaceholderText('资产 ID（如 asset-taiho）'), 'asset-bismarck');
+    await user.type(screen.getByPlaceholderText('分支（可选，如 main）'), 'dev');
+    await user.click(screen.getByRole('button', { name: '添加固定' }));
+    expect(screen.getByText('asset-bismarck:dev')).toBeInTheDocument();
+
+    // Refresh must preserve ALL unsaved edits
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => {
+      expect(mockedApi.getMirrorConfig).toHaveBeenCalledTimes(2);
+    });
+    expect(uploadModeSelect).toHaveValue('direct');
+    expect(maxCacheInput).toHaveValue(42);
+    expect(syncModeSelect).toHaveValue('scheduled');
+    expect(syncIntervalSelect).toHaveValue('30');
+    expect(claudeToggle).toBeChecked();
+    expect(screen.getByText('asset-bismarck:dev')).toBeInTheDocument();
+
+    // Save, then verify removing a pin target alone marks dirty and survives refresh
+    await user.click(screen.getByRole('button', { name: '保存镜像配置' }));
+    await waitFor(() => {
+      expect(mockedApi.saveMirrorConfig).toHaveBeenCalledTimes(1);
+    });
+    const removeBtn = screen.getByText('asset-taiho').parentElement?.querySelector('button');
+    expect(removeBtn).toBeTruthy();
+    await user.click(removeBtn!);
+    expect(screen.queryByText('asset-taiho')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => {
+      expect(mockedApi.getMirrorConfig).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.queryByText('asset-taiho')).not.toBeInTheDocument();
   });
 });
