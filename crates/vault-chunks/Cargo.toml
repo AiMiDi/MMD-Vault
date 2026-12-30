@@ -1,6 +1,6 @@
 [package]
 name = "vault-chunks"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Pure-Rust M3/M3G format classifier, deterministic Gear-hash FastCDC, RFC 8878 Zstd frame-boundary splitter, G3 VMD format-aware splitter, and reproducible storage benchmarks"
 

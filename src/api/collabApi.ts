@@ -501,6 +501,7 @@ async function requestJson<T>(
   try {
     response = await fetch(url, {
       method,
+      cache: 'no-store',
       credentials: 'same-origin',
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,

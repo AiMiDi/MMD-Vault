@@ -238,4 +238,62 @@ describe('ModelGrid thumbnails toggle & pin-to-local-cache controls', () => {
     await user.keyboard('{Escape}');
     expect(onSearchChange).toHaveBeenCalledWith('');
   });
+
+  it('renders library refresh button, calls onRefreshLibrary on click, and disables while refreshing', async () => {
+    const user = userEvent.setup();
+    const onRefreshLibrary = vi.fn();
+
+    const { rerender } = render(
+      <ModelGrid
+        breadcrumb={['全部模型']}
+        variants={[SAMPLE_VARIANT]}
+        selectedVariantId={null}
+        onSelectVariant={() => undefined}
+        sortKey="gallery"
+        onSortChange={() => undefined}
+        cardSize="medium"
+        onCardSizeChange={() => undefined}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        refreshingLibrary={false}
+        onScanWorkspace={() => undefined}
+        onRefreshLibrary={onRefreshLibrary}
+        hasActiveSearchOrFilter={false}
+        onResetFilters={() => undefined}
+      />,
+    );
+
+    const refreshBtn = screen.getByTestId('library-refresh-btn');
+    expect(refreshBtn).toBeEnabled();
+    expect(refreshBtn).toHaveTextContent('刷新');
+    expect(refreshBtn).toHaveAttribute('title', '刷新模型库、分类与版本列表');
+    await user.click(refreshBtn);
+    expect(onRefreshLibrary).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ModelGrid
+        breadcrumb={['全部模型']}
+        variants={[SAMPLE_VARIANT]}
+        selectedVariantId={null}
+        onSelectVariant={() => undefined}
+        sortKey="gallery"
+        onSortChange={() => undefined}
+        cardSize="medium"
+        onCardSizeChange={() => undefined}
+        workspaceRoot="F:\\blender"
+        scanning={false}
+        generatingThumbs={false}
+        refreshingLibrary={true}
+        onScanWorkspace={() => undefined}
+        onRefreshLibrary={onRefreshLibrary}
+        hasActiveSearchOrFilter={false}
+        onResetFilters={() => undefined}
+      />,
+    );
+
+    const busyBtn = screen.getByTestId('library-refresh-btn');
+    expect(busyBtn).toBeDisabled();
+    expect(busyBtn).toHaveTextContent('刷新中...');
+  });
 });

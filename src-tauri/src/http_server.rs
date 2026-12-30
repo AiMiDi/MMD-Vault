@@ -819,7 +819,10 @@ async fn handle_get_library(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.get_library_tree()).await?;
-    Ok(Json(res))
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(res),
+    ))
 }
 
 async fn handle_scan_workspace(
@@ -1657,7 +1660,10 @@ async fn handle_v2_list_assets(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.list_assets_v2()).await?;
-    Ok(Json(res))
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(res),
+    ))
 }
 
 async fn handle_v2_get_asset(
@@ -2860,7 +2866,10 @@ async fn handle_v2_list_categories(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.list_categories_v2()).await?;
-    Ok(Json(res))
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(res),
+    ))
 }
 
 async fn handle_v2_create_category(
@@ -2914,7 +2923,10 @@ async fn handle_v2_list_references(
     Query(query): Query<ListReferencesQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let res = run_blocking(move || state.list_references_v2(query)).await?;
-    Ok(Json(res))
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(res),
+    ))
 }
 
 async fn handle_v2_create_reference(
@@ -3475,6 +3487,59 @@ mod tests {
                     .unwrap()
                     .is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_endpoints_return_cache_control_no_store() {
+        use axum::http::Request;
+        use tempfile::TempDir;
+        use tower::ServiceExt;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "server",
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = build_router(state, None);
+
+        for uri in [
+            "/api/library",
+            "/api/v2/assets",
+            "/api/v2/categories",
+            "/api/v2/references",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "unexpected status for {uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "expected cache-control: no-store for {uri}"
+            );
         }
     }
 }

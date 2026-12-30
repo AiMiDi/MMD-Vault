@@ -663,6 +663,7 @@ async function callBackend<T>(
   try {
     response = await fetch(url, {
       method: httpMethod,
+      cache: 'no-store',
       credentials: 'same-origin',
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: httpBody !== undefined ? JSON.stringify(httpBody) : undefined,

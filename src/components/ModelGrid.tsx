@@ -17,6 +17,7 @@ import {
   ImageOff,
   LayoutGrid,
   Pin,
+  RefreshCw,
   ScanLine,
   Search,
   Sparkles,
@@ -59,7 +60,9 @@ interface ModelGridProps {
   workspaceRoot: string;
   scanning: boolean;
   generatingThumbs: boolean;
+  refreshingLibrary?: boolean;
   onScanWorkspace: () => void;
+  onRefreshLibrary?: () => void;
   onRefreshThumbnails?: () => void;
   hasActiveSearchOrFilter: boolean;
   onResetFilters: () => void;
@@ -336,7 +339,9 @@ export function ModelGrid({
   workspaceRoot,
   scanning,
   generatingThumbs,
+  refreshingLibrary = false,
   onScanWorkspace,
+  onRefreshLibrary,
   onRefreshThumbnails,
   hasActiveSearchOrFilter,
   onResetFilters,
@@ -573,6 +578,21 @@ export function ModelGrid({
                 <span className="hidden lg:inline">
                   {currentDirectoryPinned ? '已固定当前目录' : '缓存当前目录到本地'}
                 </span>
+              </button>
+            )}
+            {onRefreshLibrary && (
+              <button
+                type="button"
+                data-testid="library-refresh-btn"
+                onClick={onRefreshLibrary}
+                disabled={refreshingLibrary}
+                title="刷新模型库、分类与版本列表"
+                className="h-7 px-2.5 rounded-lg bg-[#171B23] hover:bg-[#202634] disabled:opacity-45 border border-[#272D3A] text-[11.5px] text-[#C8D0DF] flex items-center gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-[#8AB4FF] shrink-0 ${refreshingLibrary ? 'animate-spin' : ''}`}
+                />
+                <span>{refreshingLibrary ? '刷新中...' : '刷新'}</span>
               </button>
             )}
             {onRefreshThumbnails && <button

@@ -1721,4 +1721,47 @@ describe('SkillsCollabView', () => {
     });
     expect(screen.queryByText('asset-taiho')).not.toBeInTheDocument();
   });
+
+  it('invokes onLibraryDataChanged after full mirror sync and non-dry-run cache evict, but not on skills-only sync', async () => {
+    const user = userEvent.setup();
+    const onLibraryDataChanged = vi.fn();
+    mockedApi.evictMirrorCache.mockResolvedValue({
+      dryRun: false,
+      evictedBlobs: 2,
+      evictedChunks: 4,
+      demotedCommits: 1,
+      freedBytes: 1024,
+      remainingCacheBytes: 4096,
+    });
+
+    render(
+      <SkillsCollabView
+        initialTab="mirror"
+        onLibraryDataChanged={onLibraryDataChanged}
+      />,
+    );
+
+    await screen.findByRole('button', { name: '立即双向同步' });
+
+    await user.click(screen.getByRole('button', { name: '仅同步技能' }));
+    await waitFor(() => {
+      expect(mockedApi.triggerMirrorSync).toHaveBeenCalledWith({
+        direction: 'both',
+        includeSkills: true,
+        hydratePinned: false,
+      });
+    });
+    expect(onLibraryDataChanged).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '立即双向同步' }));
+    await waitFor(() => {
+      expect(onLibraryDataChanged).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(screen.getByRole('button', { name: /释放未固定缓存/ }));
+    await waitFor(() => {
+      expect(mockedApi.evictMirrorCache).toHaveBeenCalledWith({ dryRun: false });
+      expect(onLibraryDataChanged).toHaveBeenCalledTimes(2);
+    });
+  });
 });

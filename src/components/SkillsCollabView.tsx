@@ -90,6 +90,7 @@ export interface SkillsCollabViewProps {
   onNotify?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
   onOpenClientDownload?: () => void;
   onLocalConfigSaved?: () => Promise<void> | void;
+  onLibraryDataChanged?: () => void;
   liveTransfers?: LiveTransferStatus | null;
   isDockerServer?: boolean;
 }
@@ -356,6 +357,7 @@ export function SkillsCollabView({
   onNotify,
   onOpenClientDownload,
   onLocalConfigSaved,
+  onLibraryDataChanged,
   liveTransfers = null,
   isDockerServer: isDockerServerProp,
 }: SkillsCollabViewProps) {
@@ -1621,6 +1623,9 @@ export function SkillsCollabView({
         kind === 'skills' ? '技能同步已完成' : '双向同步已完成',
         `${baseDetail}${materializedNote}`,
       );
+      if (kind !== 'skills') {
+        onLibraryDataChanged?.();
+      }
       await loadMirrorTab();
     } catch (err) {
       notify('error', '触发同步失败', errMessage(err));
@@ -1640,6 +1645,7 @@ export function SkillsCollabView({
         `对象 ${res.evictedBlobs} · 分块 ${res.evictedChunks} · 释放 ${formatBytes(res.freedBytes)}`,
       );
       if (!dryRun) {
+        onLibraryDataChanged?.();
         await loadMirrorTab();
       }
     } catch (err) {
@@ -1654,6 +1660,7 @@ export function SkillsCollabView({
     try {
       await collabApi.cancelPlaceholder(commitId);
       notify('success', '已取消占位提交');
+      onLibraryDataChanged?.();
       const [ph, status] = await Promise.all([
         collabApi.listPlaceholders(),
         collabApi.getMirrorStatus(),

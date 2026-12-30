@@ -230,6 +230,15 @@ const EMPTY_SETTINGS: AppSettings = {
   extra: {},
 };
 
+const LIBRARY_SYNC_TASK_KINDS = new Set([
+  'mirror_sync',
+  'mirror_hydrate',
+  'pin_cache',
+  'hydrate',
+  'nas_push',
+  'nas_pull',
+]);
+
 export function matchesLibraryScope(kind: string, scope: LibraryScopeKey): boolean {
   const normalized = kind.trim().toLowerCase();
   if (scope === 'scenes') return normalized === 'scene';
@@ -499,6 +508,21 @@ export function App() {
 
   // Selected variant, detail & v2 DAG graph
   const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
+  const libraryReqSeqRef = useRef(0);
+  const libraryInFlightCountRef = useRef(0);
+  const lastLibraryLoadedAtRef = useRef(0);
+  const lastReturnRefreshAttemptRef = useRef(0);
+  const nonSilentRefreshCountRef = useRef(0);
+  const seenSucceededLibraryTasksRef = useRef<Set<string> | null>(null);
+  const [refreshingLibrary, setRefreshingLibrary] = useState(false);
+  const offlineDemoRef = useRef(offlineDemo);
+  offlineDemoRef.current = offlineDemo;
+  const authBlockedRef = useRef(false);
+  authBlockedRef.current = Boolean(authStatus?.authRequired && !authStatus?.authenticated);
+  const selectedVariantIdRef = useRef<string | null>(selectedVariantId);
+  selectedVariantIdRef.current = selectedVariantId;
+  const inspectorOpenRef = useRef(inspectorOpen);
+  inspectorOpenRef.current = inspectorOpen;
   const [variantDetail, setVariantDetail] = useState<VariantDetailResponse | null>(null);
   const [assetGraph, setAssetGraph] = useState<AssetGraphResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -690,6 +714,9 @@ export function App() {
   // Initial & manual reload
   const loadLibraryAndSettings = useCallback(
     async (silent = false) => {
+      const reqSeq = ++libraryReqSeqRef.current;
+      libraryInFlightCountRef.current += 1;
+      let reqSource: DataSourceMode = getActiveDataSource();
       try {
         if (isDesktopTauri) {
           await initDesktopLocalApiBaseUrl();
@@ -697,6 +724,7 @@ export function App() {
             vaultApi.getLocalSettingsDirect().catch(() => null),
             collabApi.getMirrorConfig().catch(() => null),
           ]);
+          if (reqSeq !== libraryReqSeqRef.current) return;
           if (mirrorCfg) {
             applyMirrorPinsFromConfig(mirrorCfg);
           }
@@ -746,7 +774,9 @@ export function App() {
           }
         }
 
+        if (reqSeq !== libraryReqSeqRef.current) return;
         const activeSource = getActiveDataSource();
+        reqSource = activeSource;
         const probedAuth = await vaultApi.getAuthStatus().catch((err) => {
           if (err instanceof ApiUnavailableError) throw err;
           if (err instanceof AuthRequiredError && err.errorCode === 'CF_ACCESS_REQUIRED') {
@@ -754,6 +784,7 @@ export function App() {
           }
           return null;
         });
+        if (reqSeq !== libraryReqSeqRef.current || getActiveDataSource() !== reqSource) return;
         if (probedAuth) {
           setAuthStatus(probedAuth);
           if (probedAuth.authenticated) {
@@ -776,9 +807,11 @@ export function App() {
           vaultApi.listAssetsV2().catch(() => []),
           shouldLoadRefs ? vaultApi.listReferences().catch(() => null) : Promise.resolve(null),
         ]);
+        if (reqSeq !== libraryReqSeqRef.current || getActiveDataSource() !== reqSource) return;
         setOfflineDemo(false);
         setAuthCfBlocked(false);
         setLibrary(lib);
+        lastLibraryLoadedAtRef.current = Date.now();
         setReferenceAssetIds(
           assetsV2.filter((a) => a.kind === 'reference').map((a) => a.id),
         );
@@ -867,6 +900,7 @@ export function App() {
           );
         }
       } catch (err) {
+        if (reqSeq !== libraryReqSeqRef.current || getActiveDataSource() !== reqSource) return;
         if (err instanceof AuthRequiredError) {
           const isCfBlock = err.errorCode === 'CF_ACCESS_REQUIRED';
           setOfflineDemo(false);
@@ -875,6 +909,7 @@ export function App() {
           const latest = isCfBlock
             ? null
             : await vaultApi.getAuthStatus().catch(() => null);
+          if (reqSeq !== libraryReqSeqRef.current || getActiveDataSource() !== reqSource) return;
           setAuthStatus(
             latest ?? {
               authRequired: true,
@@ -918,6 +953,7 @@ export function App() {
             vaultApi.demo.mediaTracks(),
             vaultApi.demo.references(),
           ]);
+          if (reqSeq !== libraryReqSeqRef.current || getActiveDataSource() !== reqSource) return;
           setLibrary(demoLib);
           // Never overwrite settings with fake Windows DEMO_SETTINGS when offline (#145)
           setCategories(demoCats.categories);
@@ -954,6 +990,8 @@ export function App() {
             err instanceof Error ? err.message : String(err),
           );
         }
+      } finally {
+        libraryInFlightCountRef.current = Math.max(0, libraryInFlightCountRef.current - 1);
       }
     },
     [isDesktopTauri, pushToast],
@@ -1121,17 +1159,6 @@ export function App() {
     [canPinLocalCache, pushToast],
   );
 
-  // Lightweight slice reloader for single-slice mutations (avoids firing all 7 endpoints)
-  const reloadLibrarySlice = useCallback(async () => {
-    if (offlineDemo) return;
-    try {
-      const lib = await vaultApi.getLibrary();
-      setLibrary(lib);
-    } catch {
-      // Non-fatal background slice refresh
-    }
-  }, [offlineDemo]);
-
   // Fetch variant detail + v2 DAG graph whenever selectedVariantId changes
   const loadVariantDetail = useCallback(
     async (variant: VariantSummary | null) => {
@@ -1191,6 +1218,127 @@ export function App() {
       }
     },
     [offlineDemo, capabilities.apiVersion, capabilities.supportsBranchGraph, pushToast],
+  );
+
+  // Refresh library tree, categories, asset kinds, references index, and open inspector detail
+  const reloadLibrarySlice = useCallback(
+    async (opts?: { rethrow?: boolean }): Promise<LibraryTreeResponse | null> => {
+      if (offlineDemoRef.current || authBlockedRef.current) return null;
+      const reqSeq = ++libraryReqSeqRef.current;
+      libraryInFlightCountRef.current += 1;
+      const reqSource = getActiveDataSource();
+      try {
+        const [lib, catRes, assetsV2] = await Promise.all([
+          vaultApi.getLibrary(),
+          vaultApi.listCategories().catch(() => null),
+          vaultApi.listAssetsV2().catch(() => null),
+        ]);
+        if (reqSeq !== libraryReqSeqRef.current || getActiveDataSource() !== reqSource) {
+          return null;
+        }
+        setLibrary(lib);
+        lastLibraryLoadedAtRef.current = Date.now();
+        const flatVariants = lib.characters.flatMap((c) => c.skins.flatMap((s) => s.variants));
+        if (assetsV2 !== null) {
+          setReferenceAssetIds(
+            assetsV2.filter((a) => a.kind === 'reference').map((a) => a.id),
+          );
+          const standaloneMedia = buildMediaAssetOptions(assetsV2, flatVariants);
+          setMediaAssets(standaloneMedia);
+          setSelectedMediaAssetId((prev) => {
+            if (prev && standaloneMedia.some((a) => a.id === prev)) {
+              return prev;
+            }
+            return standaloneMedia[0]?.id ?? null;
+          });
+        }
+        if (catRes) {
+          setCategories(catRes.categories);
+          const mergedCats: Record<string, string[]> = { ...catRes.assetCategories };
+          const mergedKinds: Record<string, string> = { ...(catRes.assetKinds ?? {}) };
+          if (assetsV2 !== null) {
+            for (const a of assetsV2) {
+              if (a.kind) {
+                mergedKinds[a.id] = a.kind;
+                if (a.legacyVariantId) mergedKinds[a.legacyVariantId] = a.kind;
+              }
+              if (a.categoryIds && a.categoryIds.length > 0) {
+                mergedCats[a.id] = a.categoryIds;
+                if (a.legacyVariantId) mergedCats[a.legacyVariantId] = a.categoryIds;
+              } else if (a.legacyVariantId && mergedCats[a.id]) {
+                mergedCats[a.legacyVariantId] = mergedCats[a.id];
+              }
+            }
+          }
+          for (const v of flatVariants) {
+            if (v.assetId && v.assetId !== v.id) {
+              if (mergedKinds[v.assetId]) mergedKinds[v.id] = mergedKinds[v.assetId];
+              if (mergedCats[v.assetId]) mergedCats[v.id] = mergedCats[v.assetId];
+            }
+          }
+          setAssetCategories(mergedCats);
+          setAssetKinds(mergedKinds);
+        } else if (assetsV2 !== null) {
+          const updatedKindAssetIds = new Set<string>();
+          const updatedCatAssetIds = new Set<string>();
+          for (const a of assetsV2) {
+            if (a.kind) updatedKindAssetIds.add(a.id);
+            if (a.categoryIds && a.categoryIds.length > 0) updatedCatAssetIds.add(a.id);
+          }
+          setAssetKinds((prev) => {
+            const next = { ...prev };
+            for (const a of assetsV2) {
+              if (a.kind) {
+                next[a.id] = a.kind;
+                if (a.legacyVariantId) next[a.legacyVariantId] = a.kind;
+              }
+            }
+            for (const v of flatVariants) {
+              if (v.assetId && v.assetId !== v.id && updatedKindAssetIds.has(v.assetId)) {
+                next[v.id] = next[v.assetId];
+              }
+            }
+            return next;
+          });
+          setAssetCategories((prev) => {
+            const next = { ...prev };
+            for (const a of assetsV2) {
+              if (a.categoryIds && a.categoryIds.length > 0) {
+                next[a.id] = a.categoryIds;
+                if (a.legacyVariantId) next[a.legacyVariantId] = a.categoryIds;
+              } else if (a.legacyVariantId && next[a.id]) {
+                next[a.legacyVariantId] = next[a.id];
+              }
+            }
+            for (const v of flatVariants) {
+              if (v.assetId && v.assetId !== v.id && updatedCatAssetIds.has(v.assetId)) {
+                next[v.id] = next[v.assetId];
+              }
+            }
+            return next;
+          });
+        }
+        if (inspectorOpenRef.current && selectedVariantIdRef.current) {
+          const freshVariant = flatVariants.find((v) => v.id === selectedVariantIdRef.current);
+          if (freshVariant) {
+            void loadVariantDetail(freshVariant);
+          }
+        }
+        return lib;
+      } catch (err) {
+        if (
+          opts?.rethrow &&
+          reqSeq === libraryReqSeqRef.current &&
+          getActiveDataSource() === reqSource
+        ) {
+          throw err;
+        }
+        return null;
+      } finally {
+        libraryInFlightCountRef.current = Math.max(0, libraryInFlightCountRef.current - 1);
+      }
+    },
+    [loadVariantDetail],
   );
 
   useEffect(() => {
@@ -3582,6 +3730,10 @@ export function App() {
         localRemoteConfig.cfAccessClientId,
         localRemoteConfig.cfAccessClientSecret,
       );
+      libraryReqSeqRef.current += 1;
+      lastLibraryLoadedAtRef.current = 0;
+      lastReturnRefreshAttemptRef.current = 0;
+      seenSucceededLibraryTasksRef.current = null;
       setActiveDataSource(nextMode);
       setDataSource(nextMode);
       void vaultApi
@@ -4804,6 +4956,162 @@ export function App() {
     return map;
   }, [library.characters]);
 
+  const handleRefreshLibrary = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (authBlockedRef.current) return;
+      const reqSource = getActiveDataSource();
+      if (!silent) {
+        nonSilentRefreshCountRef.current += 1;
+        setRefreshingLibrary(true);
+      }
+      try {
+        if (offlineDemoRef.current) {
+          await loadLibraryAndSettings(silent);
+          return;
+        }
+        const lib = await reloadLibrarySlice({ rethrow: !silent });
+        if (lib && referencesLoadedRef.current) {
+          void loadReferences(true);
+        }
+        if (!silent && lib) {
+          const variantCount = lib.characters.reduce(
+            (sum, ch) => sum + ch.skins.reduce((s, sk) => s + sk.variants.length, 0),
+            0,
+          );
+          pushToast('success', '模型库已刷新', `共 ${variantCount} 个模型变体`);
+        }
+      } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          if (getActiveDataSource() !== reqSource) return;
+          const capturedSeq = libraryReqSeqRef.current;
+          const isCfBlock = err.errorCode === 'CF_ACCESS_REQUIRED';
+          setOfflineDemo(false);
+          setAuthCfBlocked(isCfBlock);
+          setAuthNotice(err.message || '请先登录后访问 Model Vault');
+          const latest = isCfBlock
+            ? null
+            : await vaultApi.getAuthStatus().catch(() => null);
+          if (
+            capturedSeq !== libraryReqSeqRef.current ||
+            getActiveDataSource() !== reqSource
+          ) {
+            return;
+          }
+          setAuthStatus(
+            latest ?? {
+              authRequired: true,
+              authenticated: false,
+              authMethod: 'none',
+              needsSetup: err.needsSetup,
+              setupRequiresApiToken: false,
+              username: null,
+              hasPasswordAccount: !err.needsSetup,
+              hasApiToken: false,
+              hasEnvApiToken: false,
+              hasDbApiToken: false,
+              dbApiTokenPrefix: null,
+              activeSessions: 0,
+              mode: 'unknown',
+            },
+          );
+          return;
+        }
+        if (!silent) {
+          pushToast(
+            'error',
+            '刷新模型库失败',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } finally {
+        if (!silent) {
+          nonSilentRefreshCountRef.current = Math.max(0, nonSilentRefreshCountRef.current - 1);
+          if (nonSilentRefreshCountRef.current === 0) {
+            setRefreshingLibrary(false);
+          }
+        }
+      }
+    },
+    [loadLibraryAndSettings, reloadLibrarySlice, loadReferences, pushToast],
+  );
+
+  // Auto-refresh library when switching back to the library tab
+  const prevActiveViewRef = useRef<MainViewKey>(activeView);
+  useEffect(() => {
+    const prev = prevActiveViewRef.current;
+    prevActiveViewRef.current = activeView;
+    if (
+      activeView === 'library' &&
+      prev !== 'library' &&
+      !offlineDemoRef.current &&
+      !authBlockedRef.current
+    ) {
+      void reloadLibrarySlice();
+    }
+  }, [activeView, reloadLibrarySlice]);
+
+  // Auto-refresh library when a background sync/hydrate/push/pull/pin task succeeds (incl. fast <3.5s tasks)
+  useEffect(() => {
+    const tasks = liveTransfers?.tasks;
+    if (!tasks) return;
+    if (seenSucceededLibraryTasksRef.current === null) {
+      const initial = new Set<string>();
+      for (const task of tasks) {
+        if (LIBRARY_SYNC_TASK_KINDS.has(task.kind) && task.status === 'succeeded') {
+          initial.add(task.id);
+        }
+      }
+      seenSucceededLibraryTasksRef.current = initial;
+      return;
+    }
+    const seen = seenSucceededLibraryTasksRef.current;
+    let shouldRefresh = false;
+    for (const task of tasks) {
+      if (!LIBRARY_SYNC_TASK_KINDS.has(task.kind)) continue;
+      if (task.status === 'succeeded' && !seen.has(task.id)) {
+        seen.add(task.id);
+        shouldRefresh = true;
+      }
+    }
+    if (seen.size > 200) {
+      const liveIds = new Set(tasks.map((t) => t.id));
+      for (const id of seen) {
+        if (seen.size <= 200) break;
+        if (!liveIds.has(id)) seen.delete(id);
+      }
+    }
+    if (shouldRefresh && !offlineDemoRef.current && !authBlockedRef.current) {
+      void handleRefreshLibrary({ silent: true });
+    }
+  }, [liveTransfers, handleRefreshLibrary]);
+
+  // Auto-refresh library when window regains focus or becomes visible after >= 5s
+  useEffect(() => {
+    const maybeRefreshOnReturn = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (activeViewRef.current !== 'library') return;
+      if (offlineDemoRef.current || authBlockedRef.current) return;
+      if (libraryInFlightCountRef.current > 0) return;
+      const now = Date.now();
+      if (now - lastReturnRefreshAttemptRef.current < 5000) return;
+      if (
+        lastLibraryLoadedAtRef.current <= 0 ||
+        now - lastLibraryLoadedAtRef.current < 5000
+      ) {
+        return;
+      }
+      lastReturnRefreshAttemptRef.current = now;
+      void reloadLibrarySlice();
+    };
+    window.addEventListener('focus', maybeRefreshOnReturn);
+    document.addEventListener('visibilitychange', maybeRefreshOnReturn);
+    return () => {
+      window.removeEventListener('focus', maybeRefreshOnReturn);
+      document.removeEventListener('visibilitychange', maybeRefreshOnReturn);
+    };
+  }, [reloadLibrarySlice]);
+
   // Lazy load Wave 3 tabs when activated (guarded by *LoadedRef so empty results don't refetch-loop)
   useEffect(() => {
     if (
@@ -5343,6 +5651,7 @@ export function App() {
               onNotify={pushToast}
               onOpenClientDownload={() => setClientDownloadOpen(true)}
               onLocalConfigSaved={handleLocalConfigSaved}
+              onLibraryDataChanged={() => void handleRefreshLibrary({ silent: true })}
               liveTransfers={liveTransfers}
             />
           </Suspense>
@@ -5412,7 +5721,9 @@ export function App() {
               workspaceRoot={settings.workspaceRoot}
               scanning={scanning}
               generatingThumbs={generatingThumbs}
+              refreshingLibrary={refreshingLibrary}
               onScanWorkspace={handleScanWorkspace}
+              onRefreshLibrary={() => void handleRefreshLibrary({ silent: false })}
               onRefreshThumbnails={isDesktopTauri && dataSource === 'local' ? handleRefreshThumbnails : undefined}
               hasActiveSearchOrFilter={
                 searchQuery.trim().length > 0 ||
