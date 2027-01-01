@@ -955,6 +955,14 @@ export interface DeleteVersionsReport {
   remainingVersions: number;
 }
 
+export interface DeleteVariantResponse {
+  deleted: boolean;
+  variantId: string;
+  reclaimedBytes: number;
+  removedBlobs: number;
+  removedChunks: number;
+}
+
 // =============================================================================
 // M4L: PMX + VMD Read-Only Structural Analysis & Compatibility Preview
 // =============================================================================

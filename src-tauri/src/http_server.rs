@@ -73,6 +73,68 @@ const MAX_BLOB_PACK_ENTRIES: usize = 4_096;
 const MAX_BLOB_PACK_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BLOB_UPLOAD_BUNDLE_WIRE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CHUNK_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REFERENCE_IMAGE_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_VARIANT_THUMBNAIL_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+async fn read_upload_body_metered(
+    headers: &HeaderMap,
+    body: Body,
+    transfers: &crate::transfer_telemetry::TransferTelemetryHub,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Bytes, ApiError> {
+    let mut reserve_cap: usize = 0;
+    if let Some(cl_val) = headers.get(header::CONTENT_LENGTH) {
+        if let Ok(cl_str) = cl_val.to_str() {
+            if let Ok(cl) = cl_str.trim().parse::<u64>() {
+                if cl > max_bytes {
+                    return Err(ApiError {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: format!(
+                            "{label} exceeds {} MiB limit",
+                            max_bytes / (1024 * 1024)
+                        ),
+                        error_code: Some("PAYLOAD_TOO_LARGE"),
+                        extra: None,
+                    });
+                }
+                reserve_cap = cl.min(max_bytes).min(4 * 1024 * 1024) as usize;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(reserve_cap);
+    let mut total: u64 = 0;
+    let mut stream = std::pin::pin!(body.into_data_stream());
+    while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        match next {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    total = total.saturating_add(chunk.len() as u64);
+                    if total > max_bytes {
+                        return Err(ApiError {
+                            status: StatusCode::PAYLOAD_TOO_LARGE,
+                            message: format!(
+                                "{label} exceeds {} MiB limit",
+                                max_bytes / (1024 * 1024)
+                            ),
+                            error_code: Some("PAYLOAD_TOO_LARGE"),
+                            extra: None,
+                        });
+                    }
+                    transfers.record_upload_bytes(chunk.len() as u64);
+                    out.extend_from_slice(&chunk);
+                }
+            }
+            Err(err) => {
+                return Err(ApiError::bad_request(format!(
+                    "{label} body stream error: {err}"
+                )));
+            }
+        }
+    }
+    Ok(Bytes::from(out))
+}
 const MAX_BLOB_DOWNLOAD_BUNDLE_HASHES: usize = 1024;
 const MAX_BLOB_DOWNLOAD_BUNDLE_UNCOMPRESSED_BYTES: u64 = 48 * 1024 * 1024;
 const INCOMPRESSIBLE_STORED_THRESHOLD_BYTES: u64 = 256;
@@ -1605,13 +1667,21 @@ async fn handle_upload_variant_thumbnail(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ThumbnailSlotQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     let slot = query.slot.unwrap_or(0);
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
+    let body = read_upload_body_metered(
+        &headers,
+        body,
+        &state.transfers,
+        MAX_VARIANT_THUMBNAIL_UPLOAD_BYTES,
+        "Thumbnail upload",
+    )
+    .await?;
     let res = run_blocking(move || {
         state.upload_variant_thumbnail(&id, &body, content_type.as_deref(), slot)
     })
@@ -2089,11 +2159,18 @@ async fn handle_v2_put_chunk(
     AxumPath(hash): AxumPath<String>,
     Query(query): Query<PutChunkQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     let try_compress = !query.raw;
     let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
-    state.transfers.record_upload_bytes(body.len() as u64);
+    let body = read_upload_body_metered(
+        &headers,
+        body,
+        &state.transfers,
+        MAX_CHUNK_UPLOAD_BYTES,
+        "Chunk upload",
+    )
+    .await?;
     let res = run_blocking(move || {
         state.put_verified_chunk_v2_with_codec(
             &hash,
@@ -2644,8 +2721,11 @@ async fn handle_v2_put_preview_glb(
                     });
                     break;
                 }
-                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
-                    break;
+                if !chunk.is_empty() {
+                    state.transfers.record_upload_bytes(chunk.len() as u64);
+                    if tx.send(chunk).await.is_err() {
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -2942,12 +3022,20 @@ async fn handle_v2_upload_reference_image(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<UploadReferenceImageQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
+    let body = read_upload_body_metered(
+        &headers,
+        body,
+        &state.transfers,
+        MAX_REFERENCE_IMAGE_UPLOAD_BYTES,
+        "Reference image upload",
+    )
+    .await?;
     let res = run_blocking(move || {
         state.upload_reference_image_v2(
             &id,
@@ -3540,6 +3628,164 @@ mod tests {
                 Some("no-store"),
                 "expected cache-control: no-store for {uri}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn metered_upload_handlers_record_upload_bytes_and_enforce_limit() {
+        use axum::http::Request;
+        use tempfile::TempDir;
+        use tower::ServiceExt;
+
+        let make_state = |tmp: &TempDir, name: &str| {
+            let vault_root = tmp.path().join(format!("{name}_vault"));
+            let workspace = tmp.path().join(format!("{name}_ws"));
+            std::fs::create_dir_all(&workspace).unwrap();
+            Arc::new(
+                AppState::initialize_with_full_auth_options(
+                    Some(&vault_root),
+                    Some(&workspace),
+                    None,
+                    "server",
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+
+        let tmp = TempDir::new().unwrap();
+
+        // 1. PUT /api/v2/previews/glb/:source_hash records streamed bytes
+        {
+            let state = make_state(&tmp, "glb");
+            let app = build_router(Arc::clone(&state), None);
+            let source_hash = "a".repeat(64);
+            let mut json_chunk = br#"{"asset":{"version":"2.0"}}"#.to_vec();
+            json_chunk.resize(2048 - 20, b' ');
+            let total_len = (12 + 8 + json_chunk.len()) as u32;
+            let mut glb = Vec::with_capacity(total_len as usize);
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&total_len.to_le_bytes());
+            glb.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
+            glb.extend_from_slice(b"JSON");
+            glb.extend_from_slice(&json_chunk);
+
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v2/previews/glb/{source_hash}"))
+                        .header(header::CONTENT_TYPE, "model/gltf-binary")
+                        .body(Body::from(glb.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                state.transfers.snapshot_with_jobs(&[]).upload_bytes_per_sec,
+                (glb.len() as u64) / 2
+            );
+        }
+
+        // 2. PUT /api/v2/chunks/:hash records streamed bytes
+        {
+            let state = make_state(&tmp, "chunk");
+            let app = build_router(Arc::clone(&state), None);
+            let payload = vec![0x5Au8; 4096];
+            let chunk_hash = vault_core::CasStore::hash_bytes(&payload);
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v2/chunks/{chunk_hash}"))
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                state.transfers.snapshot_with_jobs(&[]).upload_bytes_per_sec,
+                (payload.len() as u64) / 2
+            );
+        }
+
+        // 3. POST /api/v2/references/:id/images records streamed bytes
+        {
+            let state = make_state(&tmp, "ref");
+            let app = build_router(Arc::clone(&state), None);
+            let created = state
+                .create_reference_v2(CreateReferenceRequest {
+                    title: "Telemetry Ref".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            // Minimal valid PNG signature + padding (even byte length)
+            let mut png = vec![
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I',
+                b'H', b'D', b'R',
+            ];
+            png.resize(128, 0);
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/api/v2/references/{}/images?fileName=test.png",
+                            created.asset_id
+                        ))
+                        .header(header::CONTENT_TYPE, "image/png")
+                        .body(Body::from(png.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                state.transfers.snapshot_with_jobs(&[]).upload_bytes_per_sec,
+                (png.len() as u64) / 2
+            );
+        }
+
+        // 4. read_upload_body_metered rejects oversized payloads with 413
+        {
+            let hub = crate::transfer_telemetry::TransferTelemetryHub::new();
+            let err = read_upload_body_metered(
+                &HeaderMap::new(),
+                Body::from(vec![1u8; 64]),
+                &hub,
+                32,
+                "Test upload",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(err.error_code, Some("PAYLOAD_TOO_LARGE"));
+            assert_eq!(hub.snapshot_with_jobs(&[]).upload_bytes_per_sec, 0);
+        }
+
+        // 5. read_upload_body_metered rejects Content-Length > max_bytes upfront before metering
+        {
+            let hub = crate::transfer_telemetry::TransferTelemetryHub::new();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("64"));
+            let err = read_upload_body_metered(
+                &headers,
+                Body::from(vec![1u8; 16]),
+                &hub,
+                32,
+                "Test upload",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(err.error_code, Some("PAYLOAD_TOO_LARGE"));
+            assert_eq!(hub.snapshot_with_jobs(&[]).upload_bytes_per_sec, 0);
         }
     }
 }

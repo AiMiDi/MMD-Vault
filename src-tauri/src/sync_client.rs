@@ -58,6 +58,7 @@ async fn upload_small_blob_batches(
     base_url: &str,
     auth: &RemoteAuthHeaders,
     items: Vec<UploadWorkItem>,
+    est_blob_wire: &HashMap<String, u64>,
     job_id: Option<&str>,
     upload_started: Instant,
     telemetry: &mut PushTelemetry,
@@ -118,6 +119,15 @@ async fn upload_small_blob_batches(
             .iter()
             .map(|it| match it {
                 UploadWorkItem::Blob { raw_size, .. } => *raw_size,
+                UploadWorkItem::Chunk { raw_size, .. } => *raw_size,
+            })
+            .sum();
+        let batch_est_wire: u64 = batch
+            .iter()
+            .map(|it| match it {
+                UploadWorkItem::Blob { hash, raw_size, .. } => {
+                    est_blob_wire.get(hash).copied().unwrap_or(*raw_size)
+                }
                 UploadWorkItem::Chunk { raw_size, .. } => *raw_size,
             })
             .sum();
@@ -183,14 +193,26 @@ async fn upload_small_blob_batches(
             return Ok((Vec::new(), true));
         };
 
-        let send_fut = apply_auth(
-            client
-                .post(format!("{base_url}/api/blobs/upload-bundle"))
-                .header("Content-Type", "application/zip")
-                .body(zip_bytes),
-            auth,
-        )
-        .send();
+        let zip_len = zip_bytes.len() as u64;
+        if let Some(tid) = transfer_task_id {
+            state.transfers.adjust_task_total_bytes(
+                tid,
+                crate::transfer_telemetry::wire_size_delta(zip_len, batch_est_wire),
+            );
+        }
+
+        let (req_builder, sent_wire) = crate::transfer_telemetry::with_counting_upload_body_tracked(
+            apply_auth(
+                client
+                    .post(format!("{base_url}/api/blobs/upload-bundle"))
+                    .header("Content-Type", "application/zip"),
+                auth,
+            ),
+            zip_bytes,
+            Arc::clone(&state.transfers),
+            transfer_task_id.map(ToOwned::to_owned),
+        );
+        let send_fut = req_builder.send();
 
         let resp_res = tokio::select! {
             r = send_fut => r,
@@ -206,6 +228,17 @@ async fn upload_small_blob_batches(
         let code = status.as_u16();
         if matches!(code, 404 | 405 | 501) {
             // Older NAS without /api/blobs/upload-bundle: seamlessly fall back to concurrent PUT.
+            drop(resp);
+            if let Some(tid) = transfer_task_id {
+                let actual_sent = sent_wire.load(std::sync::atomic::Ordering::Relaxed);
+                state.transfers.adjust_task_total_bytes(
+                    tid,
+                    crate::transfer_telemetry::wire_size_delta(
+                        batch_est_wire.saturating_add(actual_sent),
+                        zip_len,
+                    ),
+                );
+            }
             single_items.extend(batch);
             for rest in batch_iter {
                 single_items.extend(rest);
@@ -221,6 +254,16 @@ async fn upload_small_blob_batches(
                 && (text.contains("Invalid blake3 hash entry name")
                     || text.contains("Invalid blob hash entry name"));
             if is_legacy_zst_reject {
+                if let Some(tid) = transfer_task_id {
+                    let actual_sent = sent_wire.load(std::sync::atomic::Ordering::Relaxed);
+                    state.transfers.adjust_task_total_bytes(
+                        tid,
+                        crate::transfer_telemetry::wire_size_delta(
+                            batch_est_wire.saturating_add(actual_sent),
+                            zip_len,
+                        ),
+                    );
+                }
                 single_items.extend(batch);
                 for rest in batch_iter {
                     single_items.extend(rest);
@@ -234,11 +277,15 @@ async fn upload_small_blob_batches(
 
         telemetry.uploaded_items += batch_count;
         telemetry.uploaded_bytes += batch_raw_bytes;
+        telemetry.wire_uploaded_bytes = telemetry.wire_uploaded_bytes.saturating_add(zip_len);
         telemetry.current_item = format!("批量上传 {batch_count} 个小文件");
-        let elapsed = upload_started.elapsed().as_secs_f64().max(0.001);
-        telemetry.speed_bytes_per_sec = (telemetry.uploaded_bytes as f64 / elapsed) as u64;
+        telemetry.speed_bytes_per_sec = live_upload_speed_bps(
+            state,
+            transfer_task_id,
+            telemetry.wire_uploaded_bytes,
+            upload_started,
+        );
         if let Some(tid) = transfer_task_id {
-            state.transfers.record_task_upload_bytes(tid, batch_raw_bytes);
             let item_prog = if telemetry.total_items > 0 {
                 (telemetry.uploaded_items as f64 / telemetry.total_items as f64).min(1.0)
             } else {
@@ -1070,10 +1117,52 @@ struct PushTelemetry {
     total_items: u64,
     skipped_items: u64,
     uploaded_bytes: u64,
+    wire_uploaded_bytes: u64,
     total_upload_bytes: u64,
     saved_bytes: u64,
     speed_bytes_per_sec: u64,
     current_item: String,
+}
+
+fn estimate_upload_item_wire_bytes(cas: &vault_core::CasStore, item: &UploadWorkItem) -> u64 {
+    match item {
+        UploadWorkItem::Chunk { hash, raw_size, .. } => cas
+            .locate_existing_chunk(hash)
+            .ok()
+            .flatten()
+            .map(|(_path, _codec, stored_size)| stored_size)
+            .unwrap_or(*raw_size),
+        UploadWorkItem::Blob {
+            hash,
+            raw_size,
+            allow_zstd_codec,
+            ..
+        } => {
+            if *allow_zstd_codec {
+                cas.locate_existing_blob(hash)
+                    .ok()
+                    .flatten()
+                    .map(|(_path, _comp, stored_size)| stored_size)
+                    .unwrap_or(*raw_size)
+            } else {
+                *raw_size
+            }
+        }
+    }
+}
+
+fn live_upload_speed_bps(
+    state: &AppState,
+    transfer_task_id: Option<&str>,
+    wire_uploaded_bytes: u64,
+    upload_started: Instant,
+) -> u64 {
+    let elapsed = upload_started.elapsed().as_secs_f64().max(0.001);
+    let fallback_rate = (wire_uploaded_bytes as f64 / elapsed) as u64;
+    transfer_task_id
+        .map(|tid| state.transfers.task_upload_speed(tid))
+        .filter(|&rate| rate > 0)
+        .unwrap_or(fallback_rate)
 }
 
 impl PushTelemetry {
@@ -1084,6 +1173,7 @@ impl PushTelemetry {
             "totalItems": self.total_items,
             "skippedItems": self.skipped_items,
             "uploadedBytes": self.uploaded_bytes,
+            "wireUploadedBytes": self.wire_uploaded_bytes,
             "totalUploadBytes": self.total_upload_bytes,
             "savedBytes": self.saved_bytes,
             "speedBytesPerSec": self.speed_bytes_per_sec,
@@ -1206,12 +1296,54 @@ async fn upload_items_concurrently(
     }
 
     let upload_started = Instant::now();
+    let st_est = Arc::clone(&state);
+    let items_for_est = items.clone();
+    let (estimated_wire_total, est_wire_by_item, est_blob_wire) = tokio::task::spawn_blocking(
+        move || -> Result<(u64, HashMap<(bool, String), u64>, HashMap<String, u64>), ApiError> {
+            let cas = st_est.cas_snapshot()?;
+            let mut total: u64 = 0;
+            let mut by_item: HashMap<(bool, String), u64> =
+                HashMap::with_capacity(items_for_est.len());
+            let mut by_blob: HashMap<String, u64> = HashMap::new();
+            for it in &items_for_est {
+                let est = estimate_upload_item_wire_bytes(&cas, it);
+                total = total.saturating_add(est);
+                match it {
+                    UploadWorkItem::Chunk { hash, .. } => {
+                        by_item.insert((true, hash.clone()), est);
+                    }
+                    UploadWorkItem::Blob { hash, .. } => {
+                        by_item.insert((false, hash.clone()), est);
+                        by_blob.insert(hash.clone(), est);
+                    }
+                }
+            }
+            Ok((total, by_item, by_blob))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("Estimate upload wire size join error: {e}")))??;
+
+    if let Some(tid) = transfer_task_id {
+        state.transfers.update_task(
+            tid,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(estimated_wire_total)),
+            Some(0),
+            Some(Some(telemetry.total_items)),
+        );
+    }
+
     let (items, cancelled) = upload_small_blob_batches(
         &state,
         &client,
         &base_url,
         &auth,
         items,
+        &est_blob_wire,
         job_id.as_deref(),
         upload_started,
         telemetry,
@@ -1224,7 +1356,7 @@ async fn upload_items_concurrently(
     }
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
-    let mut join_set: JoinSet<Result<(u64, String), ApiError>> = JoinSet::new();
+    let mut join_set: JoinSet<Result<(u64, u64, String), ApiError>> = JoinSet::new();
 
     for item in items {
         if let Some(ref jid) = job_id {
@@ -1242,6 +1374,17 @@ async fn upload_items_concurrently(
         let url_base = base_url.clone();
         let task_auth = auth.clone();
         let jid_for_task = job_id.clone();
+        let tid_for_task = transfer_task_id.map(ToOwned::to_owned);
+        let est_wire = match &item {
+            UploadWorkItem::Chunk { hash, raw_size, .. } => est_wire_by_item
+                .get(&(true, hash.clone()))
+                .copied()
+                .unwrap_or(*raw_size),
+            UploadWorkItem::Blob { hash, raw_size, .. } => est_wire_by_item
+                .get(&(false, hash.clone()))
+                .copied()
+                .unwrap_or(*raw_size),
+        };
 
         join_set.spawn(async move {
             let _permit = permit;
@@ -1273,6 +1416,14 @@ async fn upload_items_concurrently(
                     .map_err(|e| ApiError::internal(e.to_string()))??;
 
                     let wire_len = payload.len() as u64;
+                    if wire_len != est_wire {
+                        if let Some(ref tid) = tid_for_task {
+                            st.transfers.adjust_task_total_bytes(
+                                tid,
+                                crate::transfer_telemetry::wire_size_delta(wire_len, est_wire),
+                            );
+                        }
+                    }
                     let mut req_builder = cli
                         .put(format!("{url_base}/api/v2/chunks/{hash}"))
                         .header("Content-Type", "application/octet-stream");
@@ -1281,12 +1432,17 @@ async fn upload_items_concurrently(
                             .header("X-Vault-Codec", "zstd")
                             .header("X-Vault-Raw-Size", raw_size.to_string());
                     }
-                    let resp = apply_auth(req_builder.body(payload), &task_auth)
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            ApiError::internal(format!("Failed uploading chunk {hash} to NAS: {e}"))
-                        })?;
+                    let resp = crate::transfer_telemetry::with_counting_upload_body(
+                        apply_auth(req_builder, &task_auth),
+                        payload,
+                        Arc::clone(&st.transfers),
+                        tid_for_task.clone(),
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        ApiError::internal(format!("Failed uploading chunk {hash} to NAS: {e}"))
+                    })?;
 
                     if !resp.status().is_success() {
                         let code = resp.status().as_u16();
@@ -1296,7 +1452,7 @@ async fn upload_items_concurrently(
                         )));
                     }
                     let reported_len = if raw_size > 0 { raw_size } else { wire_len };
-                    Ok((reported_len, label))
+                    Ok((reported_len, wire_len, label))
                 }
                 UploadWorkItem::Blob {
                     hash,
@@ -1320,11 +1476,16 @@ async fn upload_items_concurrently(
                     .await
                     .map_err(|e| ApiError::internal(e.to_string()))??;
 
-                    let reported_len = if raw_size > 0 {
-                        raw_size
-                    } else {
-                        payload.len() as u64
-                    };
+                    let wire_len = payload.len() as u64;
+                    let reported_len = if raw_size > 0 { raw_size } else { wire_len };
+                    if wire_len != est_wire {
+                        if let Some(ref tid) = tid_for_task {
+                            st.transfers.adjust_task_total_bytes(
+                                tid,
+                                crate::transfer_telemetry::wire_size_delta(wire_len, est_wire),
+                            );
+                        }
+                    }
                     let mut req_builder = cli
                         .put(format!("{url_base}/api/blobs/{hash}"))
                         .header("Content-Type", "application/octet-stream");
@@ -1333,12 +1494,17 @@ async fn upload_items_concurrently(
                             .header("X-Vault-Codec", "zstd")
                             .header("X-Vault-Raw-Size", reported_len.to_string());
                     }
-                    let resp = apply_auth(req_builder.body(payload), &task_auth)
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            ApiError::internal(format!("Failed uploading blob {hash} to NAS: {e}"))
-                        })?;
+                    let resp = crate::transfer_telemetry::with_counting_upload_body(
+                        apply_auth(req_builder, &task_auth),
+                        payload,
+                        Arc::clone(&st.transfers),
+                        tid_for_task.clone(),
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        ApiError::internal(format!("Failed uploading blob {hash} to NAS: {e}"))
+                    })?;
 
                     if !resp.status().is_success() {
                         let code = resp.status().as_u16();
@@ -1347,7 +1513,7 @@ async fn upload_items_concurrently(
                             "NAS PUT /api/blobs/{hash} failed (HTTP {code}): {text}"
                         )));
                     }
-                    Ok((reported_len, label))
+                    Ok((reported_len, wire_len, label))
                 }
             }
         });
@@ -1362,14 +1528,19 @@ async fn upload_items_concurrently(
         }
         let item_res = res.map_err(|e| ApiError::internal(format!("Upload task join error: {e}")))?;
         match item_res {
-            Ok((bytes_done, label)) => {
+            Ok((bytes_done, wire_done, label)) => {
                 telemetry.uploaded_items += 1;
                 telemetry.uploaded_bytes += bytes_done;
+                telemetry.wire_uploaded_bytes =
+                    telemetry.wire_uploaded_bytes.saturating_add(wire_done);
                 telemetry.current_item = label;
-                let elapsed = upload_started.elapsed().as_secs_f64().max(0.001);
-                telemetry.speed_bytes_per_sec = (telemetry.uploaded_bytes as f64 / elapsed) as u64;
+                telemetry.speed_bytes_per_sec = live_upload_speed_bps(
+                    &state,
+                    transfer_task_id,
+                    telemetry.wire_uploaded_bytes,
+                    upload_started,
+                );
                 if let Some(tid) = transfer_task_id {
-                    state.transfers.record_task_upload_bytes(tid, bytes_done);
                     let item_prog = if telemetry.total_items > 0 {
                         (telemetry.uploaded_items as f64 / telemetry.total_items as f64).min(1.0)
                     } else {
@@ -1533,6 +1704,7 @@ async fn execute_push_version_to_nas_inner(
             total_items: 0,
             skipped_items: 0,
             uploaded_bytes: 0,
+            wire_uploaded_bytes: 0,
             total_upload_bytes: 0,
             saved_bytes: 0,
             speed_bytes_per_sec: 0,
@@ -1916,6 +2088,7 @@ async fn execute_push_version_to_nas_inner(
         total_items: 0,
         skipped_items: 0,
         uploaded_bytes: 0,
+        wire_uploaded_bytes: 0,
         total_upload_bytes: 0,
         saved_bytes: 0,
         speed_bytes_per_sec: 0,
@@ -2592,7 +2765,15 @@ async fn sync_push_blend_preview_glbs(
         if !rec.generator.trim().is_empty() {
             req_builder = req_builder.header("X-Vault-Generator", rec.generator.trim());
         }
-        match apply_auth(req_builder.body(glb_bytes), auth).send().await {
+        match crate::transfer_telemetry::with_counting_upload_body(
+            apply_auth(req_builder, auth),
+            glb_bytes,
+            Arc::clone(&state.transfers),
+            None,
+        )
+        .send()
+        .await
+        {
             Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
                 tracing::warn!(
@@ -3762,18 +3943,21 @@ mod sync_gap_tests {
             total_items: items.len() as u64,
             skipped_items: 0,
             uploaded_bytes: 0,
+            wire_uploaded_bytes: 0,
             total_upload_bytes: blobs.iter().map(|(_, d)| d.len() as u64).sum(),
             saved_bytes: 0,
             speed_bytes_per_sec: 0,
             current_item: String::new(),
         };
 
+        let empty_est = HashMap::new();
         let (remaining_up, cancelled) = upload_small_blob_batches(
             &src_state,
             &client,
             &base_url,
             &auth,
             items,
+            &empty_est,
             None,
             Instant::now(),
             &mut telemetry,
@@ -3845,6 +4029,7 @@ mod sync_gap_tests {
             &u404,
             &auth,
             items_fb,
+            &empty_est,
             None,
             Instant::now(),
             &mut telemetry,
@@ -3903,6 +4088,7 @@ mod sync_gap_tests {
             &format!("http://{a400}"),
             &auth,
             items_400,
+            &empty_est,
             None,
             Instant::now(),
             &mut telemetry,
@@ -3917,5 +4103,495 @@ mod sync_gap_tests {
         h400.abort();
         h404.abort();
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compressed_upload_records_exact_wire_bytes_without_inflation_or_double_count() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (src_state, _) = setup_part_instance(
+            &tmp.path().join("src"),
+            "pc",
+            custom_slot("halo", "光环", PartSlotRole::Multi, &["halo"], 130),
+            None,
+        );
+
+        let wire_put_bytes = Arc::new(AtomicU64::new(0));
+        let wire_bundle_bytes = Arc::new(AtomicU64::new(0));
+        let cl_mismatch = Arc::new(AtomicU64::new(0));
+
+        let wp = Arc::clone(&wire_put_bytes);
+        let wb = Arc::clone(&wire_bundle_bytes);
+        let cm1 = Arc::clone(&cl_mismatch);
+        let cm2 = Arc::clone(&cl_mismatch);
+        let ok_app = axum::Router::new()
+            .route(
+                "/api/blobs/:hash",
+                axum::routing::put(
+                    move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                        let wp = Arc::clone(&wp);
+                        let cm = Arc::clone(&cm1);
+                        async move {
+                            let expected_cl = headers
+                                .get(axum::http::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse::<usize>().ok());
+                            if expected_cl != Some(body.len()) {
+                                cm.fetch_add(1, Ordering::Relaxed);
+                            }
+                            wp.fetch_add(body.len() as u64, Ordering::Relaxed);
+                            axum::http::StatusCode::OK
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/blobs/upload-bundle",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                        let wb = Arc::clone(&wb);
+                        let cm = Arc::clone(&cm2);
+                        async move {
+                            let expected_cl = headers
+                                .get(axum::http::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse::<usize>().ok());
+                            if expected_cl != Some(body.len()) {
+                                cm.fetch_add(1, Ordering::Relaxed);
+                            }
+                            wb.fetch_add(body.len() as u64, Ordering::Relaxed);
+                            axum::http::StatusCode::OK
+                        }
+                    },
+                ),
+            );
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_url = format!("http://{}", ok_listener.local_addr().unwrap());
+        let ok_srv = tokio::spawn(async move {
+            let _ = axum::serve(ok_listener, ok_app).await;
+        });
+
+        let client = build_http_client().unwrap();
+        let auth = RemoteAuthHeaders::default();
+
+        // Part A: Single highly compressible .zst blob upload
+        let single_raw = vec![b'A'; 256 * 1024];
+        let single_hash = vault_core::CasStore::hash_bytes(&single_raw);
+        src_state.put_verified_blob(&single_hash, &single_raw).unwrap();
+        let (_p, comp, single_stored_sz) = src_state
+            .cas_snapshot()
+            .unwrap()
+            .locate_existing_blob(&single_hash)
+            .unwrap()
+            .expect("single blob stored in CAS");
+        assert_eq!(comp, CompressionKind::Zstd);
+        assert!(single_stored_sz < (single_raw.len() as u64) / 10);
+
+        let tid_single = "test-wire-single";
+        src_state.transfers.start_task(
+            tid_single,
+            "nas_push",
+            "test single",
+            "upload",
+            None,
+            Some(1),
+            None,
+            false,
+        );
+        let mut tel_single = PushTelemetry {
+            phase: "uploading",
+            uploaded_items: 0,
+            total_items: 1,
+            skipped_items: 0,
+            uploaded_bytes: 0,
+            wire_uploaded_bytes: 0,
+            total_upload_bytes: single_raw.len() as u64,
+            saved_bytes: 0,
+            speed_bytes_per_sec: 0,
+            current_item: String::new(),
+        };
+        let (up_cnt, up_raw, cancelled) = upload_items_concurrently(
+            Arc::clone(&src_state),
+            client.clone(),
+            ok_url.clone(),
+            auth.clone(),
+            vec![UploadWorkItem::Blob {
+                hash: single_hash,
+                raw_size: single_raw.len() as u64,
+                label: "single.bin".to_string(),
+                allow_zstd_codec: true,
+            }],
+            None,
+            &mut tel_single,
+            None,
+            Some(tid_single),
+        )
+        .await
+        .unwrap();
+        assert!(!cancelled);
+        assert_eq!(up_cnt, 1);
+        assert_eq!(up_raw, single_raw.len() as u64);
+        assert_eq!(tel_single.uploaded_bytes, single_raw.len() as u64);
+        assert_eq!(wire_put_bytes.load(Ordering::Relaxed), single_stored_sz);
+        assert_eq!(tel_single.wire_uploaded_bytes, single_stored_sz);
+        assert_eq!(
+            tel_single
+                .to_json(None)
+                .get("wireUploadedBytes")
+                .and_then(|v| v.as_u64()),
+            Some(single_stored_sz)
+        );
+        assert_eq!(cl_mismatch.load(Ordering::Relaxed), 0);
+
+        let snap_single = src_state.transfers.snapshot_with_jobs(&[]);
+        let task_single = snap_single
+            .tasks
+            .iter()
+            .find(|t| t.id == tid_single)
+            .expect("single task present");
+        assert_eq!(task_single.transferred_bytes, single_stored_sz);
+        assert_eq!(task_single.total_bytes, Some(single_stored_sz));
+
+        // Part B: Batch of 4 highly compressible small .zst blobs packed into ZIP bundle
+        let bundle_blobs: Vec<(String, Vec<u8>)> = (0..4u8)
+            .map(|i| {
+                let raw = vec![b'B' + i; 64 * 1024];
+                let h = vault_core::CasStore::hash_bytes(&raw);
+                src_state.put_verified_blob(&h, &raw).unwrap();
+                (h, raw)
+            })
+            .collect();
+        let total_bundle_raw: u64 = bundle_blobs.iter().map(|(_, b)| b.len() as u64).sum();
+        let bundle_items: Vec<UploadWorkItem> = bundle_blobs
+            .iter()
+            .map(|(h, b)| UploadWorkItem::Blob {
+                hash: h.clone(),
+                raw_size: b.len() as u64,
+                label: format!("b-{h}.bin"),
+                allow_zstd_codec: true,
+            })
+            .collect();
+
+        let tid_bundle = "test-wire-bundle";
+        src_state.transfers.start_task(
+            tid_bundle,
+            "nas_push",
+            "test bundle",
+            "upload",
+            None,
+            Some(bundle_items.len() as u64),
+            None,
+            false,
+        );
+        let mut tel_bundle = PushTelemetry {
+            phase: "uploading",
+            uploaded_items: 0,
+            total_items: bundle_items.len() as u64,
+            skipped_items: 0,
+            uploaded_bytes: 0,
+            wire_uploaded_bytes: 0,
+            total_upload_bytes: total_bundle_raw,
+            saved_bytes: 0,
+            speed_bytes_per_sec: 0,
+            current_item: String::new(),
+        };
+        let (up_cnt, up_raw, cancelled) = upload_items_concurrently(
+            Arc::clone(&src_state),
+            client.clone(),
+            ok_url,
+            auth.clone(),
+            bundle_items.clone(),
+            None,
+            &mut tel_bundle,
+            None,
+            Some(tid_bundle),
+        )
+        .await
+        .unwrap();
+        assert!(!cancelled);
+        assert_eq!(up_cnt, 4);
+        assert_eq!(up_raw, total_bundle_raw);
+        assert_eq!(tel_bundle.uploaded_bytes, total_bundle_raw);
+        let actual_zip_wire = wire_bundle_bytes.load(Ordering::Relaxed);
+        assert!(actual_zip_wire > 0 && actual_zip_wire < total_bundle_raw / 10);
+        assert_eq!(tel_bundle.wire_uploaded_bytes, actual_zip_wire);
+        assert_eq!(cl_mismatch.load(Ordering::Relaxed), 0);
+
+        let snap_bundle = src_state.transfers.snapshot_with_jobs(&[]);
+        let task_bundle = snap_bundle
+            .tasks
+            .iter()
+            .find(|t| t.id == tid_bundle)
+            .expect("bundle task present");
+        assert_eq!(task_bundle.transferred_bytes, actual_zip_wire);
+        assert_eq!(task_bundle.total_bytes, Some(actual_zip_wire));
+
+        // Part C: 404 fallback on upload-bundle reconciles total_bytes so transferred_bytes <= total_bytes
+        let fb_bundle_wire = Arc::new(AtomicU64::new(0));
+        let fb_put_wire = Arc::new(AtomicU64::new(0));
+        let fbw = Arc::clone(&fb_bundle_wire);
+        let fpw = Arc::clone(&fb_put_wire);
+        let fb_app = axum::Router::new()
+            .route(
+                "/api/blobs/upload-bundle",
+                axum::routing::post(move |body: axum::body::Bytes| {
+                    let fbw = Arc::clone(&fbw);
+                    async move {
+                        fbw.fetch_add(body.len() as u64, Ordering::Relaxed);
+                        axum::http::StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/api/blobs/:hash",
+                axum::routing::put(move |body: axum::body::Bytes| {
+                    let fpw = Arc::clone(&fpw);
+                    async move {
+                        fpw.fetch_add(body.len() as u64, Ordering::Relaxed);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_url = format!("http://{}", fb_listener.local_addr().unwrap());
+        let fb_srv = tokio::spawn(async move {
+            let _ = axum::serve(fb_listener, fb_app).await;
+        });
+
+        let tid_fb = "test-wire-fallback";
+        src_state.transfers.start_task(
+            tid_fb,
+            "nas_push",
+            "test fallback",
+            "upload",
+            None,
+            Some(bundle_items.len() as u64),
+            None,
+            false,
+        );
+        let mut tel_fb = PushTelemetry {
+            phase: "uploading",
+            uploaded_items: 0,
+            total_items: bundle_items.len() as u64,
+            skipped_items: 0,
+            uploaded_bytes: 0,
+            wire_uploaded_bytes: 0,
+            total_upload_bytes: total_bundle_raw,
+            saved_bytes: 0,
+            speed_bytes_per_sec: 0,
+            current_item: String::new(),
+        };
+        let (fb_cnt, fb_raw, fb_cancelled) = upload_items_concurrently(
+            Arc::clone(&src_state),
+            client.clone(),
+            fb_url,
+            auth.clone(),
+            bundle_items,
+            None,
+            &mut tel_fb,
+            None,
+            Some(tid_fb),
+        )
+        .await
+        .unwrap();
+        assert!(!fb_cancelled);
+        assert_eq!(fb_cnt, 4);
+        assert_eq!(fb_raw, total_bundle_raw);
+        let fb_bundle_actual = fb_bundle_wire.load(Ordering::Relaxed);
+        let fb_put_actual = fb_put_wire.load(Ordering::Relaxed);
+        assert!(fb_put_actual > 0 && fb_put_actual < total_bundle_raw / 10);
+
+        let snap_fb = src_state.transfers.snapshot_with_jobs(&[]);
+        let task_fb = snap_fb
+            .tasks
+            .iter()
+            .find(|t| t.id == tid_fb)
+            .expect("fallback task present");
+        let fb_tot = task_fb.total_bytes.expect("fallback total_bytes present");
+        assert!(task_fb.transferred_bytes <= fb_tot);
+        assert_eq!(task_fb.transferred_bytes, fb_bundle_actual + fb_put_actual);
+
+        // Part D: Early-rejecting 404 server that does NOT drain a large (> 256 KiB) ZIP body
+        let large_blobs: Vec<(String, Vec<u8>)> = (0..4u32)
+            .map(|i| {
+                let mut state_rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1);
+                let mut raw = vec![0u8; 1024 * 1024];
+                for chunk in raw.chunks_exact_mut(8) {
+                    state_rng ^= state_rng << 13;
+                    state_rng ^= state_rng >> 7;
+                    state_rng ^= state_rng << 17;
+                    chunk.copy_from_slice(&state_rng.to_le_bytes());
+                }
+                let h = vault_core::CasStore::hash_bytes(&raw);
+                src_state.put_verified_blob(&h, &raw).unwrap();
+                (h, raw)
+            })
+            .collect();
+        let large_total_raw: u64 = large_blobs.iter().map(|(_, b)| b.len() as u64).sum();
+        let large_items: Vec<UploadWorkItem> = large_blobs
+            .iter()
+            .map(|(h, b)| UploadWorkItem::Blob {
+                hash: h.clone(),
+                raw_size: b.len() as u64,
+                label: format!("large-{h}.bin"),
+                allow_zstd_codec: true,
+            })
+            .collect();
+        let large_est_wire: u64 = {
+            let cas = src_state.cas_snapshot().unwrap();
+            large_items
+                .iter()
+                .map(|it| estimate_upload_item_wire_bytes(&cas, it))
+                .sum()
+        };
+
+        let early_zip_cl = Arc::new(AtomicU64::new(0));
+        let early_put_wire = Arc::new(AtomicU64::new(0));
+        let early_done = Arc::new(tokio::sync::Notify::new());
+        let ez = Arc::clone(&early_zip_cl);
+        let ep = Arc::clone(&early_put_wire);
+        let ed = Arc::clone(&early_done);
+        let early_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let early_url = format!("http://{}", early_listener.local_addr().unwrap());
+        let early_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = early_listener.accept().await else {
+                    break;
+                };
+                let ez = Arc::clone(&ez);
+                let ep = Arc::clone(&ep);
+                let ed = Arc::clone(&ed);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let cl: u64 = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if first_line.starts_with("POST /api/blobs/upload-bundle") {
+                        ez.store(cl, Ordering::Relaxed);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            )
+                            .await;
+                        let _ = sock.flush().await;
+                        // Keep socket open without reading the body until client finishes,
+                        // avoiding Windows TCP RST on unread buffered bytes.
+                        ed.notified().await;
+                    } else if first_line.starts_with("PUT /api/blobs/") {
+                        let mut got = (buf.len() - hdr_end) as u64;
+                        while got < cl {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            got += n as u64;
+                        }
+                        ep.fetch_add(got, Ordering::Relaxed);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                        let _ = sock.flush().await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let tid_early = "test-wire-early-404-fallback";
+        src_state.transfers.start_task(
+            tid_early,
+            "nas_push",
+            "test early 404 fallback",
+            "upload",
+            Some(large_est_wire),
+            Some(large_items.len() as u64),
+            None,
+            false,
+        );
+        let mut tel_early = PushTelemetry {
+            phase: "uploading",
+            uploaded_items: 0,
+            total_items: large_items.len() as u64,
+            skipped_items: 0,
+            uploaded_bytes: 0,
+            wire_uploaded_bytes: 0,
+            total_upload_bytes: large_total_raw,
+            saved_bytes: 0,
+            speed_bytes_per_sec: 0,
+            current_item: String::new(),
+        };
+        let (ec, er, ecancel) = upload_items_concurrently(
+            Arc::clone(&src_state),
+            client,
+            early_url,
+            auth,
+            large_items,
+            None,
+            &mut tel_early,
+            None,
+            Some(tid_early),
+        )
+        .await
+        .unwrap();
+        early_done.notify_waiters();
+        assert!(!ecancel);
+        assert_eq!(ec, 4);
+        assert_eq!(er, large_total_raw);
+        let zip_declared_len = early_zip_cl.load(Ordering::Relaxed);
+        let put_actual = early_put_wire.load(Ordering::Relaxed);
+        assert!(zip_declared_len > 256 * 1024);
+        assert_eq!(put_actual, large_est_wire);
+
+        let before_finish = src_state
+            .transfers
+            .snapshot_with_jobs(&[])
+            .tasks
+            .into_iter()
+            .find(|t| t.id == tid_early)
+            .expect("early 404 task present");
+        let early_bundle_sent = before_finish.transferred_bytes.saturating_sub(put_actual);
+        assert!(
+            early_bundle_sent < zip_declared_len,
+            "expected early 404 to stop before full ZIP: sent={early_bundle_sent}, zip_len={zip_declared_len}"
+        );
+        assert_eq!(before_finish.total_bytes, Some(before_finish.transferred_bytes));
+
+        src_state
+            .transfers
+            .finish_task(tid_early, "succeeded", "done");
+        let after_finish = src_state
+            .transfers
+            .snapshot_with_jobs(&[])
+            .tasks
+            .into_iter()
+            .find(|t| t.id == tid_early)
+            .expect("early 404 task present after finish");
+        assert_eq!(after_finish.transferred_bytes, before_finish.transferred_bytes);
+        assert_eq!(after_finish.total_bytes, Some(after_finish.transferred_bytes));
+
+        early_srv.abort();
+        fb_srv.abort();
+        ok_srv.abort();
     }
 }

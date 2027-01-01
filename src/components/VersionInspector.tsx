@@ -90,6 +90,7 @@ interface VersionInspectorProps {
   onOpenPreview3d?: (commit: GraphCommitNode) => void;
   onOpenMerge: () => void;
   onOpenPruneHistory?: () => void;
+  onOpenDeleteModel?: (variant: VariantSummary) => void;
   onDeleteRef?: (kind: RefKind, name: string) => void;
   onToggleRelease: (version: VersionRecord) => void;
   onImportSavePoints: () => void;
@@ -179,6 +180,7 @@ export function VersionInspector({
   onOpenPreview3d,
   onOpenMerge,
   onOpenPruneHistory,
+  onOpenDeleteModel,
   onDeleteRef,
   onToggleRelease,
   onImportSavePoints,
@@ -533,7 +535,7 @@ export function VersionInspector({
       aria-pressed={expanded}
       aria-label={expanded ? '还原侧栏' : '放大到当前页'}
       title={expanded ? '还原为右侧窄栏视图' : '放大到当前页以宽屏浏览分支图'}
-      className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0 ${
+      className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap ${
         expanded
           ? 'bg-[#21304A] hover:bg-[#2A3E60] border-[#4F8CFF]/55 text-[#B4D0FF]'
           : 'bg-[#171C26] hover:bg-[#212938] border-[#2C3548] text-[#B8C4D8] hover:text-white'
@@ -553,96 +555,142 @@ export function VersionInspector({
     </button>
   );
 
-  const headerTopRow = (
-    <div className="flex items-start justify-between gap-2">
-      <div className="min-w-0">
+  const headerActionButtons = (
+    <>
+      {canPinLocalCache && onTogglePinLocalCache && (
+        <button
+          type="button"
+          data-testid="inspector-pin-cache-btn"
+          onClick={onTogglePinLocalCache}
+          aria-pressed={isPinnedLocalCache}
+          className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap ${
+            isPinnedLocalCache
+              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+              : 'bg-[#1A2538] hover:bg-[#23324D] border-[#314A73] text-[#BBD7FF] hover:text-white'
+          }`}
+        >
+          <Pin className="w-3 h-3 shrink-0" />
+          <span>{isPinnedLocalCache ? '已固定缓存' : '固定到本地缓存'}</span>
+        </button>
+      )}
+      <button
+        type="button"
+        data-testid="inspector-copy-ai-ref"
+        onClick={() => void handleCopyHeaderAiRef()}
+        title={`复制 AI 引用路径：${activeAiRefPreview}`}
+        className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap ${
+          copiedHeaderRef
+            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+            : 'bg-[#1A2233] hover:bg-[#24324D] border-[#2E3C59] text-[#A8C6FF] hover:text-white'
+        }`}
+      >
+        {copiedHeaderRef ? (
+          <>
+            <Check className="w-3 h-3 shrink-0" />
+            <span>已复制</span>
+          </>
+        ) : (
+          <>
+            <Copy className="w-3 h-3 shrink-0" />
+            <span>复制引用</span>
+          </>
+        )}
+      </button>
+      {expandToggleButton}
+      {onOpenDeleteModel && (
+        <button
+          type="button"
+          data-testid="inspector-delete-model-btn"
+          onClick={() => onOpenDeleteModel(variant)}
+          title="从当前库删除整个模型及其全部版本"
+          className="h-6 px-2 rounded-md bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/35 text-[10.5px] font-medium text-rose-200 hover:text-rose-100 flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+        >
+          <Trash2 className="w-3 h-3 shrink-0" />
+          <span>删除模型</span>
+        </button>
+      )}
+    </>
+  );
+
+  const headerStatusBadges = (
+    <div className="flex items-center gap-1 shrink-0 flex-wrap">
+      <InspectorAvailabilityBadge availability={effectiveAvailability} />
+      {selectedCommit?.isRelease && (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
+          <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+          正式版
+        </span>
+      )}
+    </div>
+  );
+
+  const closeHeaderButton = onClose ? (
+    <button
+      type="button"
+      onClick={onClose}
+      aria-label="收起详情"
+      className="rounded-md p-1.5 hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer shrink-0"
+    >
+      <X size={15} />
+    </button>
+  ) : null;
+
+  const headerTopRow = expanded ? (
+    <div data-testid="inspector-header-top-row" className="flex items-start justify-between gap-3">
+      <div className="min-w-[160px] flex-1">
         <div className="text-[11px] text-[#7D889D] truncate">
           {variant.characterName} / {variant.skinName}
         </div>
-        <div className={`flex items-center gap-2 mt-0.5 ${expanded ? 'flex-wrap' : ''}`}>
+        <div className="flex items-center gap-2 mt-0.5 flex-wrap">
           <h2
-            className={`${expanded ? 'text-[16px]' : 'text-[14.5px]'} font-semibold text-[#F3F6FB] truncate`}
+            className="text-[16px] font-semibold text-[#F3F6FB] truncate"
             title={variant.name}
           >
             {variant.name}
           </h2>
-          {expanded && (
-            <div className="flex items-center gap-1 shrink-0">
-              <InspectorAvailabilityBadge availability={effectiveAvailability} />
-              {selectedCommit?.isRelease && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
-                  <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
-                  正式版
-                </span>
-              )}
-            </div>
-          )}
+          {headerStatusBadges}
         </div>
       </div>
-      <div className={`flex shrink-0 ${expanded ? 'items-center gap-1.5' : 'flex-col items-end gap-1'}`}>
-        <div className="flex items-center gap-1 flex-wrap justify-end">
-          {canPinLocalCache && onTogglePinLocalCache && (
-            <button
-              type="button"
-              data-testid="inspector-pin-cache-btn"
-              onClick={onTogglePinLocalCache}
-              aria-pressed={isPinnedLocalCache}
-              className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                isPinnedLocalCache
-                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
-                  : 'bg-[#1A2538] hover:bg-[#23324D] border-[#314A73] text-[#BBD7FF] hover:text-white'
-              }`}
-            >
-              <Pin className="w-3 h-3 shrink-0" />
-              <span>{isPinnedLocalCache ? '已固定缓存' : '固定到本地缓存'}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            data-testid="inspector-copy-ai-ref"
-            onClick={() => void handleCopyHeaderAiRef()}
-            title={`复制 AI 引用路径：${activeAiRefPreview}`}
-            className={`h-6 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-              copiedHeaderRef
-                ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
-                : 'bg-[#1A2233] hover:bg-[#24324D] border-[#2E3C59] text-[#A8C6FF] hover:text-white'
-            }`}
+      <div className="flex items-start gap-1.5 min-w-0 justify-end">
+        <div
+          data-testid="inspector-header-actions"
+          className="flex items-center gap-1.5 flex-wrap justify-end min-w-0"
+        >
+          {headerActionButtons}
+        </div>
+        {closeHeaderButton}
+      </div>
+    </div>
+  ) : (
+    <div data-testid="inspector-header-top-row" className="space-y-2">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] text-[#7D889D] truncate">
+            {variant.characterName} / {variant.skinName}
+          </div>
+          <h2
+            className="text-[14.5px] font-semibold text-[#F3F6FB] truncate mt-0.5"
+            title={variant.name}
           >
-            {copiedHeaderRef ? (
-              <>
-                <Check className="w-3 h-3 shrink-0" />
-                <span>已复制</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3 h-3 shrink-0" />
-                <span>复制引用</span>
-              </>
-            )}
-          </button>
-          {expandToggleButton}
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="收起详情"
-              className="rounded-md p-1.5 hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
-            >
-              <X size={15} />
-            </button>
+            {variant.name}
+          </h2>
+        </div>
+        {closeHeaderButton}
+      </div>
+      <div
+        data-testid="inspector-header-actions"
+        className="flex flex-wrap items-center gap-1.5 w-full"
+      >
+        {headerActionButtons}
+        <div className="flex items-center gap-1 flex-wrap ml-auto">
+          <InspectorAvailabilityBadge availability={effectiveAvailability} />
+          {selectedCommit?.isRelease && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
+              <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
+              正式版
+            </span>
           )}
         </div>
-        {!expanded && (
-          <div className="flex items-center gap-1">
-            <InspectorAvailabilityBadge availability={effectiveAvailability} />
-            {selectedCommit?.isRelease && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F5B942]/15 border border-[#F5B942]/40 text-[#FFD57A] text-[10px] font-semibold">
-                <Star className="w-2.5 h-2.5 fill-[#F5B942] text-[#F5B942]" />
-                正式版
-              </span>
-            )}
-          </div>
-        )}
       </div>
     </div>
   );

@@ -893,6 +893,15 @@ impl VaultDb {
             );
             CREATE INDEX IF NOT EXISTS idx_project_refs_slug_kind ON project_refs(project_slug, kind, name);
             CREATE INDEX IF NOT EXISTS idx_project_refs_target ON project_refs(target_revision_id);
+
+            -- v0.4.3 Deletion tombstones for mirror sync reconciliation
+            CREATE TABLE IF NOT EXISTS deletion_tombstones (
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_deletion_tombstones_type_at ON deletion_tombstones(entity_type, deleted_at);
             ",
         )?;
 
@@ -1240,6 +1249,32 @@ impl VaultDb {
         file_counts: Option<&FileRoleCounts>,
         savepoints_count: Option<u64>,
     ) -> VaultResult<Variant> {
+        self.upsert_variant_with_id(
+            None,
+            skin_id,
+            name,
+            work_dir,
+            thumbnail_path,
+            tags,
+            pmx_stats,
+            file_counts,
+            savepoints_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_variant_with_id(
+        &self,
+        preferred_id: Option<&str>,
+        skin_id: &str,
+        name: &str,
+        work_dir: &str,
+        thumbnail_path: Option<&str>,
+        tags: Option<&[String]>,
+        pmx_stats: Option<&PmxQuickStats>,
+        file_counts: Option<&FileRoleCounts>,
+        savepoints_count: Option<u64>,
+    ) -> VaultResult<Variant> {
         let now = Utc::now().to_rfc3339();
         // Match first by work_dir, then by (skin_id, name) so re-categorized folders keep version history intact.
         let existing: Option<Variant> = self
@@ -1313,10 +1348,34 @@ impl VaultDb {
             v.file_counts = new_counts;
             v.savepoints_count = new_sp_count;
             v.updated_at = now;
+            self.clear_deletion_tombstone("variant", &v.id)?;
             return Ok(v);
         }
 
-        let id = Uuid::new_v4().to_string();
+        let id = match preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => {
+                let var_exists: Option<i64> = self
+                    .conn
+                    .query_row("SELECT 1 FROM variants WHERE id = ?1", params![pid], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                let asset_conflict: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM assets WHERE id = ?1 AND (legacy_variant_id IS NULL OR legacy_variant_id != ?1)",
+                        params![pid],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if var_exists.is_some() || asset_conflict.is_some() {
+                    Uuid::new_v4().to_string()
+                } else {
+                    pid.to_string()
+                }
+            }
+            None => Uuid::new_v4().to_string(),
+        };
         let tags_vec = tags.map(|t| t.to_vec()).unwrap_or_default();
         let counts = file_counts.cloned().unwrap_or_default();
         let sp_count = savepoints_count.unwrap_or(0);
@@ -1347,6 +1406,7 @@ impl VaultDb {
              VALUES (?1, 'model', ?2, ?1, 'workspace', 'active', NULL, ?3, ?4)",
             params![id, name, now, now],
         )?;
+        self.clear_deletion_tombstone("variant", &id)?;
 
         Ok(Variant {
             id,
@@ -1588,45 +1648,251 @@ impl VaultDb {
     }
 
     pub fn delete_variant(&self, variant_id: &str, force: bool) -> VaultResult<()> {
-        let _ = self.get_variant(variant_id)?;
-        let ver_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM versions WHERE variant_id = ?1",
-            params![variant_id],
-            |row| row.get(0),
-        )?;
-        if ver_count > 0 && !force {
-            return Err(VaultError::Conflict(format!(
-                "Variant {variant_id} has {ver_count} version(s); pass force=true to delete"
-            )));
+        self.delete_variant_with_tombstone(variant_id, force, true)
+    }
+
+    pub fn delete_variant_with_tombstone(
+        &self,
+        variant_id: &str,
+        force: bool,
+        record_tombstone: bool,
+    ) -> VaultResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: VaultResult<()> = (|| {
+            let variant = self.get_variant(variant_id)?;
+            let skin_id = variant.skin_id;
+            let character_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT character_id FROM skins WHERE id = ?1",
+                    params![skin_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let ver_count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM versions WHERE variant_id = ?1",
+                params![variant_id],
+                |row| row.get(0),
+            )?;
+            if ver_count > 0 && !force {
+                return Err(VaultError::Conflict(format!(
+                    "Variant {variant_id} has {ver_count} version(s); pass force=true to delete"
+                )));
+            }
+            let external_blockers = self.list_variant_external_blockers(variant_id)?;
+            if !external_blockers.is_empty() {
+                return Err(VaultError::Conflict(format!(
+                    "Variant {variant_id} is referenced by other assets or active jobs: {}",
+                    external_blockers.join("; ")
+                )));
+            }
+            let deleted_commit_ids: Vec<String> = if record_tombstone {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM versions WHERE variant_id = ?1")?;
+                let rows = stmt.query_map(params![variant_id], |row| row.get::<_, String>(0))?;
+                let mut ids = Vec::new();
+                for r in rows {
+                    ids.push(r?);
+                }
+                ids
+            } else {
+                Vec::new()
+            };
+            // Remove this asset's refs and self-owned provenance rows in the same transaction
+            // as its backing variant (external references were already rejected above).
+            // Deleting self-owned rows upfront avoids immediate ON DELETE RESTRICT failures
+            // when a same-variant commit references an earlier same-variant commit or asset.
+            self.conn.execute(
+                "DELETE FROM refs WHERE asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1)",
+                params![variant_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM dependencies WHERE owner_commit_id IN (SELECT id FROM versions WHERE variant_id = ?1)",
+                params![variant_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM assembly_slots WHERE owner_commit_id IN (SELECT id FROM versions WHERE variant_id = ?1)",
+                params![variant_id],
+            )?;
+            self.conn
+                .execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
+            self.conn.execute(
+                "DELETE FROM skins WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM variants WHERE skin_id = ?1)",
+                params![skin_id],
+            )?;
+            if let Some(ref cid) = character_id {
+                let char_deleted = self.conn.execute(
+                    "DELETE FROM characters WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM skins WHERE character_id = ?1)",
+                    params![cid],
+                )?;
+                if char_deleted == 0 {
+                    let cur_cover: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT cover_path FROM characters WHERE id = ?1",
+                            params![cid],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    let cur_cover_trimmed = cur_cover
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let del_thumb = variant
+                        .thumbnail_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let del_sec = variant
+                        .secondary_thumbnail_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(cover) = cur_cover_trimmed {
+                        if Some(cover) == del_thumb || Some(cover) == del_sec {
+                            let replacement: Option<String> = self
+                                .conn
+                                .query_row(
+                                    "SELECT v.thumbnail_path
+                                     FROM variants v
+                                     JOIN skins s ON s.id = v.skin_id
+                                     WHERE s.character_id = ?1
+                                       AND v.thumbnail_path IS NOT NULL
+                                       AND TRIM(v.thumbnail_path) != ''
+                                     ORDER BY v.updated_at DESC, v.id ASC
+                                     LIMIT 1",
+                                    params![cid],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            let now = Utc::now().to_rfc3339();
+                            self.conn.execute(
+                                "UPDATE characters SET cover_path = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![replacement, now, cid],
+                            )?;
+                        }
+                    }
+                }
+            }
+            if record_tombstone {
+                let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                self.conn.execute(
+                    "INSERT INTO deletion_tombstones (entity_type, entity_id, deleted_at)
+                     VALUES ('variant', ?1, ?2)
+                     ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+                    params![variant_id, now],
+                )?;
+                for cid in &deleted_commit_ids {
+                    self.conn.execute(
+                        "INSERT INTO deletion_tombstones (entity_type, entity_id, deleted_at)
+                         VALUES ('commit', ?1, ?2)
+                         ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+                        params![cid, now],
+                    )?;
+                }
+            }
+            self.recompute_blob_ref_counts()?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
         }
-        let external_blockers = self.list_variant_external_blockers(variant_id)?;
-        if !external_blockers.is_empty() {
-            return Err(VaultError::Conflict(format!(
-                "Variant {variant_id} is referenced by other assets or active jobs: {}",
-                external_blockers.join("; ")
-            )));
-        }
-        let transaction = self.conn.unchecked_transaction()?;
-        // Remove this asset's refs and self-owned provenance rows in the same transaction
-        // as its backing variant (external references were already rejected above).
-        // Deleting self-owned rows upfront avoids immediate ON DELETE RESTRICT failures
-        // when a same-variant commit references an earlier same-variant commit or asset.
-        transaction.execute(
-            "DELETE FROM refs WHERE asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1)",
-            params![variant_id],
+    }
+
+    pub(crate) fn clear_deletion_tombstone(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+    ) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM deletion_tombstones WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
         )?;
-        transaction.execute(
-            "DELETE FROM dependencies WHERE owner_commit_id IN (SELECT id FROM versions WHERE variant_id = ?1)",
-            params![variant_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM assembly_slots WHERE owner_commit_id IN (SELECT id FROM versions WHERE variant_id = ?1)",
-            params![variant_id],
-        )?;
-        transaction.execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
-        self.recompute_blob_ref_counts()?;
-        transaction.commit()?;
         Ok(())
+    }
+
+    pub fn list_deletion_tombstones(
+        &self,
+        entity_type: &str,
+        since: Option<&str>,
+    ) -> VaultResult<Vec<String>> {
+        let live_guard = match entity_type {
+            "variant" => " AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.id = deletion_tombstones.entity_id)",
+            "commit" => " AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.id = deletion_tombstones.entity_id)",
+            _ => "",
+        };
+        if let Some(s) = since.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                let since_utc = since_dt.with_timezone(&Utc);
+                let sql = format!(
+                    "SELECT entity_id, deleted_at FROM deletion_tombstones
+                     WHERE entity_type = ?1{live_guard}"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![entity_type], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut matched: Vec<(Option<chrono::DateTime<Utc>>, String, String)> = Vec::new();
+                for r in rows {
+                    let (entity_id, deleted_at) = r?;
+                    match chrono::DateTime::parse_from_rfc3339(deleted_at.trim()) {
+                        Ok(dt) => {
+                            let dt_utc = dt.with_timezone(&Utc);
+                            if dt_utc >= since_utc {
+                                matched.push((Some(dt_utc), deleted_at, entity_id));
+                            }
+                        }
+                        Err(_) => {
+                            if deleted_at.as_str() >= s {
+                                matched.push((None, deleted_at, entity_id));
+                            }
+                        }
+                    }
+                }
+                matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+                return Ok(matched.into_iter().map(|(_, _, id)| id).collect());
+            }
+            let sql = format!(
+                "SELECT entity_id FROM deletion_tombstones
+                 WHERE entity_type = ?1 AND deleted_at >= ?2{live_guard}
+                 ORDER BY deleted_at ASC, entity_id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![entity_type, s], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        } else {
+            let sql = format!(
+                "SELECT entity_id, deleted_at FROM deletion_tombstones
+                 WHERE entity_type = ?1{live_guard}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![entity_type], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut matched: Vec<(Option<chrono::DateTime<Utc>>, String, String)> = Vec::new();
+            for r in rows {
+                let (entity_id, deleted_at) = r?;
+                let parsed = chrono::DateTime::parse_from_rfc3339(deleted_at.trim())
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc));
+                matched.push((parsed, deleted_at, entity_id));
+            }
+            matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            Ok(matched.into_iter().map(|(_, _, id)| id).collect())
+        }
     }
 
     /// Checks whether any version belonging to `variant_id` is locked by another asset's
@@ -1636,9 +1902,13 @@ impl VaultDb {
         let dep_cnt: i64 = self.conn.query_row(
             "SELECT COUNT(*)
              FROM dependencies d
-             JOIN versions tv ON tv.id = d.target_commit_id
              JOIN versions ov ON ov.id = d.owner_commit_id
-             WHERE tv.variant_id = ?1 AND ov.variant_id != ?1",
+             LEFT JOIN versions tv ON tv.id = d.target_commit_id
+             WHERE ov.variant_id != ?1
+               AND (
+                   tv.variant_id = ?1
+                   OR d.target_asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1)
+               )",
             params![variant_id],
             |row| row.get(0),
         )?;
@@ -1648,9 +1918,13 @@ impl VaultDb {
         let asm_cnt: i64 = self.conn.query_row(
             "SELECT COUNT(*)
              FROM assembly_slots a
-             JOIN versions tv ON tv.id = a.target_commit_id
              JOIN versions ov ON ov.id = a.owner_commit_id
-             WHERE tv.variant_id = ?1 AND ov.variant_id != ?1",
+             LEFT JOIN versions tv ON tv.id = a.target_commit_id
+             WHERE ov.variant_id != ?1
+               AND (
+                   tv.variant_id = ?1
+                   OR a.target_asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1)
+               )",
             params![variant_id],
             |row| row.get(0),
         )?;
@@ -1660,9 +1934,13 @@ impl VaultDb {
         let media_cnt: i64 = self.conn.query_row(
             "SELECT COUNT(*)
              FROM media_tracks m
-             JOIN versions tv ON tv.id = m.target_commit_id
              JOIN versions pv ON pv.id = m.project_commit_id
-             WHERE tv.variant_id = ?1 AND pv.variant_id != ?1",
+             LEFT JOIN versions tv ON tv.id = m.target_commit_id
+             WHERE pv.variant_id != ?1
+               AND (
+                   tv.variant_id = ?1
+                   OR (m.target_asset_id IS NOT NULL AND m.target_asset_id IN (SELECT id FROM assets WHERE legacy_variant_id = ?1))
+               )",
             params![variant_id],
             |row| row.get(0),
         )?;
@@ -2496,6 +2774,7 @@ impl VaultDb {
                 v.sync_updated_at,
             ],
         )?;
+        self.clear_deletion_tombstone("commit", &v.id)?;
         Ok(())
     }
 
@@ -5022,6 +5301,7 @@ impl VaultDb {
     ) -> VaultResult<(String, String)> {
         if let Some(pid) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok((aid, Some(vid))) = self.resolve_asset_ids(pid) {
+                self.clear_deletion_tombstone("variant", &vid)?;
                 return Ok((aid, vid));
             }
             let ch = self.upsert_character(character_name, None, None, None)?;
@@ -5037,6 +5317,7 @@ impl VaultDb {
                 )
                 .optional()?;
             if let Some(vid) = existing {
+                self.clear_deletion_tombstone("variant", &vid)?;
                 let (aid, _) = self.resolve_asset_ids(&vid)?;
                 return Ok((aid, vid));
             }
@@ -5052,6 +5333,7 @@ impl VaultDb {
                  VALUES (?1, 'model', ?2, ?1, 'sync', 'active', ?3, ?3)",
                 params![pid, variant_name, now],
             )?;
+            self.clear_deletion_tombstone("variant", pid)?;
             return Ok((pid.to_string(), pid.to_string()));
         }
 

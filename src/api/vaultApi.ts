@@ -60,6 +60,7 @@ import type {
   CreateReferenceVersionRequest,
   CreateShelfRequest,
   CreateVersionRequest,
+  DeleteVariantResponse,
   DeleteVersionsReport,
   DeleteVersionsRequest,
   DependentBranchSummary,
@@ -630,6 +631,40 @@ export async function fetchBlobArrayBuffer(
   return buf;
 }
 
+function isMissingTauriCommandError(err: unknown, tauriCmd: string): boolean {
+  const msg = (
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err ?? '')
+  ).toLowerCase();
+  if (!msg) return false;
+  const escaped = tauriCmd.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return (
+    new RegExp(`command\\s+['"\`]?${escaped}['"\`]?\\s+not found`).test(msg) ||
+    msg.includes('command not found') ||
+    msg.includes('unknown command') ||
+    msg.includes('unregistered command')
+  );
+}
+
+function toBackendError(err: unknown): Error {
+  if (err instanceof Error) return err;
+  if (typeof err === 'string') return new Error(err);
+  if (
+    err &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message: unknown }).message === 'string'
+  ) {
+    return new Error((err as { message: string }).message);
+  }
+  return new Error(String(err));
+}
+
 async function callBackend<T>(
   tauriCmd: string,
   tauriArgs: Record<string, unknown> | undefined,
@@ -641,6 +676,9 @@ async function callBackend<T>(
     try {
       return await window.__TAURI_INTERNALS__!.invoke<T>(tauriCmd, tauriArgs);
     } catch (err) {
+      if (httpMethod === 'DELETE' && !isMissingTauriCommandError(err, tauriCmd)) {
+        throw toBackendError(err);
+      }
       // Fallback to local HTTP API if command is not registered yet or running hybrid
       console.warn(`[vaultApi] Tauri invoke "${tauriCmd}" failed, falling back to HTTP:`, err);
     }
@@ -1767,6 +1805,22 @@ export const vaultApi = {
       thumbnailPath: String(data.thumbnailPath ?? ''),
       previewImages: Array.isArray(data.previewImages) ? data.previewImages.map(String) : [],
       sizeBytes: Number(data.sizeBytes ?? file.size ?? 0),
+    };
+  },
+
+  async deleteVariant(variantId: string, force = true): Promise<DeleteVariantResponse> {
+    const data = await callBackend<Record<string, unknown> | undefined>(
+      'delete_variant',
+      { variantId, force },
+      'DELETE',
+      `/api/variants/${encodeURIComponent(variantId)}?force=${force ? 'true' : 'false'}`,
+    );
+    return {
+      deleted: Boolean(data?.deleted ?? true),
+      variantId: String(data?.variantId ?? variantId),
+      reclaimedBytes: Number(data?.reclaimedBytes ?? 0),
+      removedBlobs: Number(data?.removedBlobs ?? 0),
+      removedChunks: Number(data?.removedChunks ?? 0),
     };
   },
 

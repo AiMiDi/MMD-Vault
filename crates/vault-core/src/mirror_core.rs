@@ -194,6 +194,8 @@ pub struct CreatePlaceholderCommitInput {
     pub commit_id: String,
     #[serde(default)]
     pub asset_id: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
     pub character_name: String,
     #[serde(default)]
     pub skin_name: Option<String>,
@@ -315,6 +317,8 @@ pub struct RemoteStubCommitInput {
     pub commit_id: String,
     #[serde(default)]
     pub asset_id: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
     pub character_name: String,
     #[serde(default)]
     pub skin_name: String,
@@ -391,6 +395,10 @@ pub struct CatalogDeltaSummary {
     #[serde(default)]
     pub reference_metas: Vec<ReferenceMetaRecord>,
     pub skill_manifest: Vec<SkillManifestEntry>,
+    #[serde(default, rename = "deletedVariantIds")]
+    pub deleted_variant_ids: Vec<String>,
+    #[serde(default, rename = "deletedCommitIds")]
+    pub deleted_commit_ids: Vec<String>,
 }
 
 // -----------------------------------------------------------------------------
@@ -508,6 +516,7 @@ impl VaultDb {
         // Resolve/create character, skin, variant, and asset
         let (asset_id, variant_id) = self.ensure_asset_for_sync_stub(
             input.asset_id.as_deref(),
+            input.variant_id.as_deref(),
             &input.character_name,
             input.skin_name.as_deref().unwrap_or("默认"),
             input.variant_name.as_deref().unwrap_or("主版本"),
@@ -1075,6 +1084,7 @@ impl VaultDb {
 
         let (asset_id, variant_id) = self.ensure_asset_for_sync_stub(
             input.asset_id.as_deref(),
+            input.variant_id.as_deref(),
             &input.character_name,
             if input.skin_name.trim().is_empty() {
                 "默认"
@@ -1090,6 +1100,8 @@ impl VaultDb {
             input.asset_kind.as_deref(),
             &input.variant_tags,
         )?;
+        self.clear_deletion_tombstone("variant", &variant_id)?;
+        self.clear_deletion_tombstone("commit", &commit_id)?;
 
         let now = Utc::now().to_rfc3339();
         let created_at = input
@@ -1778,6 +1790,8 @@ impl VaultDb {
         let part_slots = self.get_part_slot_registry().unwrap_or_default();
         let preview_glbs = self.list_all_blob_preview_glbs()?;
         let skill_manifest = self.get_skills_manifest(None)?.skills;
+        let deleted_variant_ids = self.list_deletion_tombstones("variant", since_clean)?;
+        let deleted_commit_ids = self.list_deletion_tombstones("commit", since_clean)?;
 
         Ok(CatalogDeltaSummary {
             server_node_id: server_node_id.to_string(),
@@ -1796,6 +1810,8 @@ impl VaultDb {
             preview_glbs,
             reference_metas,
             skill_manifest,
+            deleted_variant_ids,
+            deleted_commit_ids,
         })
     }
 
@@ -1856,6 +1872,7 @@ impl VaultDb {
     fn ensure_asset_for_sync_stub(
         &self,
         preferred_asset_id: Option<&str>,
+        preferred_variant_id: Option<&str>,
         character_name: &str,
         skin_name: &str,
         variant_name: &str,
@@ -1881,7 +1898,8 @@ impl VaultDb {
             None,
         )?;
         let sk = self.upsert_skin(&ch.id, skin_name.trim(), None, None)?;
-        let var = self.upsert_variant(
+        let var = self.upsert_variant_with_id(
+            preferred_variant_id.or(preferred_asset_id),
             &sk.id,
             variant_name.trim(),
             work_dir,
@@ -2131,6 +2149,7 @@ mod tests {
             .create_placeholder_commit(CreatePlaceholderCommitInput {
                 commit_id: "commit-ph-1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Alice".into(),
                 skin_name: Some("Default".into()),
                 variant_name: Some("Main".into()),
@@ -2232,6 +2251,7 @@ mod tests {
             .create_placeholder_commit(CreatePlaceholderCommitInput {
                 commit_id: "commit-ph-2".into(),
                 asset_id: Some(ph.asset_id.clone()),
+                variant_id: None,
                 character_name: "Alice".into(),
                 skin_name: Some("Default".into()),
                 variant_name: Some("Main".into()),
@@ -2271,6 +2291,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "remote-c1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Bob".into(),
                 skin_name: "Default".into(),
                 variant_name: "Main".into(),
@@ -2398,6 +2419,7 @@ mod tests {
             .create_placeholder_commit(CreatePlaceholderCommitInput {
                 commit_id: "delta-c1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Lumine".into(),
                 skin_name: Some("Traveler".into()),
                 variant_name: Some("Main".into()),
@@ -2447,6 +2469,7 @@ mod tests {
                 .create_placeholder_commit(CreatePlaceholderCommitInput {
                     commit_id: id.into(),
                     asset_id: Some(c1.asset_id.clone()),
+                    variant_id: None,
                     character_name: "Lumine".into(),
                     skin_name: Some("Traveler".into()),
                     variant_name: Some("Main".into()),
@@ -2512,6 +2535,7 @@ mod tests {
             .create_placeholder_commit(CreatePlaceholderCommitInput {
                 commit_id: "chunk-ph-1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Ganyu".into(),
                 skin_name: Some("Default".into()),
                 variant_name: Some("Main".into()),
@@ -2604,6 +2628,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "stub-manifest-1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Keqing".into(),
                 skin_name: "Default".into(),
                 variant_name: "Main".into(),
@@ -2679,6 +2704,7 @@ mod tests {
             .create_placeholder_commit(CreatePlaceholderCommitInput {
                 commit_id: "lru-ph-1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Albedo".into(),
                 skin_name: Some("Default".into()),
                 variant_name: Some("Main".into()),
@@ -2753,6 +2779,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "ref-old-c1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Furina".into(),
                 skin_name: "Default".into(),
                 variant_name: "Turnaround".into(),
@@ -2796,6 +2823,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "ref-old-c2".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Nahida".into(),
                 skin_name: "Default".into(),
                 variant_name: "Concept".into(),
@@ -2839,6 +2867,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "model-old-c1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Klee".into(),
                 skin_name: "Default".into(),
                 variant_name: "Main".into(),
@@ -3009,6 +3038,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "ref-lru-c1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Raiden".into(),
                 skin_name: "Default".into(),
                 variant_name: "Refs".into(),
@@ -3062,6 +3092,7 @@ mod tests {
             .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                 commit_id: "model-lru-c1".into(),
                 asset_id: None,
+                variant_id: None,
                 character_name: "Yae".into(),
                 skin_name: "Default".into(),
                 variant_name: "Main".into(),
@@ -3135,5 +3166,440 @@ mod tests {
         assert!(hashes.contains(model_stored.blake3_hash.as_str()));
         assert!(!hashes.contains(model_thumb_stored.blake3_hash.as_str()));
         assert!(!hashes.contains(shared_thumb_stored.blake3_hash.as_str()));
+    }
+
+    #[test]
+    fn delete_variant_prunes_empty_parents_records_tombstone_and_clears_on_recreate() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        // 1. Solo character/skin/variant: deleting variant prunes skin & character and records tombstone.
+        let ch_solo = engine
+            .db()
+            .upsert_character("SoloChar", None, None, None)
+            .unwrap();
+        let sk_solo = engine
+            .db()
+            .upsert_skin(&ch_solo.id, "SoloSkin", None, None)
+            .unwrap();
+        let var_solo = engine
+            .db()
+            .upsert_variant(
+                &sk_solo.id,
+                "SoloVar",
+                "models/solo",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        engine.db().delete_variant(&var_solo.id, true).unwrap();
+        assert!(engine.db().get_variant(&var_solo.id).is_err());
+        let tree_after_solo = engine.get_library_tree().unwrap();
+        assert!(!tree_after_solo.characters.iter().any(|c| c.id == ch_solo.id));
+        assert!(engine
+            .db()
+            .list_deletion_tombstones("variant", None)
+            .unwrap()
+            .contains(&var_solo.id));
+
+        let delta_all = engine
+            .get_catalog_delta_since_with_options(None, "nas-1", "NAS", false)
+            .unwrap();
+        assert!(delta_all.deleted_variant_ids.contains(&var_solo.id));
+        let delta_json = serde_json::to_value(&delta_all).unwrap();
+        let emitted = delta_json["deletedVariantIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+        assert!(emitted.contains(&var_solo.id.as_str()));
+
+        let delta_future = engine
+            .get_catalog_delta_since_with_options(
+                Some("2999-01-01T00:00:00Z"),
+                "nas-1",
+                "NAS",
+                false,
+            )
+            .unwrap();
+        assert!(delta_future.deleted_variant_ids.is_empty());
+
+        // Backward compat: omitting deletedVariantIds deserializes to empty Vec.
+        let mut legacy_json = delta_json;
+        legacy_json.as_object_mut().unwrap().remove("deletedVariantIds");
+        let parsed: CatalogDeltaSummary = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed.deleted_variant_ids.is_empty());
+
+        // 2. Sibling variants & skins are preserved; only empty skin is pruned.
+        let ch_sib = engine
+            .db()
+            .upsert_character("SibChar", None, None, None)
+            .unwrap();
+        let sk_keep = engine
+            .db()
+            .upsert_skin(&ch_sib.id, "KeepSkin", None, None)
+            .unwrap();
+        let sk_drop = engine
+            .db()
+            .upsert_skin(&ch_sib.id, "DropSkin", None, None)
+            .unwrap();
+        let var_keep = engine
+            .db()
+            .upsert_variant(
+                &sk_keep.id,
+                "KeepVar",
+                "models/keep",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let var_drop = engine
+            .db()
+            .upsert_variant(
+                &sk_keep.id,
+                "DropVar",
+                "models/drop",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let var_skin_only = engine
+            .db()
+            .upsert_variant(
+                &sk_drop.id,
+                "SkinOnlyVar",
+                "models/skin_only",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        engine.db().delete_variant(&var_drop.id, true).unwrap();
+        let tree_mid = engine.get_library_tree().unwrap();
+        let sib_node = tree_mid
+            .characters
+            .iter()
+            .find(|c| c.id == ch_sib.id)
+            .unwrap();
+        assert!(sib_node.skins.iter().any(|s| s.id == sk_keep.id));
+        assert!(engine.db().get_variant(&var_keep.id).is_ok());
+
+        engine.db().delete_variant(&var_skin_only.id, true).unwrap();
+        let tree_end = engine.get_library_tree().unwrap();
+        let sib_node_end = tree_end
+            .characters
+            .iter()
+            .find(|c| c.id == ch_sib.id)
+            .unwrap();
+        assert!(!sib_node_end.skins.iter().any(|s| s.id == sk_drop.id));
+        assert!(sib_node_end.skins.iter().any(|s| s.id == sk_keep.id));
+
+        // 3. Re-creating via create_or_update_remote_stub_commit clears the old tombstone.
+        engine
+            .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                commit_id: "recreated-c1".into(),
+                asset_id: Some(var_solo.id.clone()),
+                variant_id: None,
+                character_name: "SoloChar".into(),
+                skin_name: "SoloSkin".into(),
+                variant_name: "SoloVar".into(),
+                variant_work_dir: "models/solo".into(),
+                asset_kind: Some("model".into()),
+                variant_tags: vec![],
+                branch_name: "main".into(),
+                parent_commit_ids: vec![],
+                version_label: "v1".into(),
+                message: "recreated".into(),
+                is_release: false,
+                source_type: SourceType::Snapshot,
+                source_ref: None,
+                thumbnail_path: None,
+                pmx_stats: None,
+                origin_node_id: "nas-1".into(),
+                origin_node_name: "NAS".into(),
+                advance_branch_ref: true,
+                created_at: None,
+                files: vec![],
+            })
+            .unwrap();
+        let tombstones_after = engine
+            .db()
+            .list_deletion_tombstones("variant", None)
+            .unwrap();
+        assert!(!tombstones_after.contains(&var_solo.id));
+        assert!(tombstones_after.contains(&var_drop.id));
+        assert!(tombstones_after.contains(&var_skin_only.id));
+
+        // 4. record_tombstone = false leaves no tombstone.
+        engine
+            .db()
+            .delete_variant_with_tombstone(&var_keep.id, true, false)
+            .unwrap();
+        assert!(engine.db().get_variant(&var_keep.id).is_err());
+        assert!(!engine
+            .db()
+            .list_deletion_tombstones("variant", None)
+            .unwrap()
+            .contains(&var_keep.id));
+    }
+
+    #[test]
+    fn ensure_synced_variant_and_insert_version_clear_tombstones_and_guard_live() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let (aid, vid) = engine
+            .db()
+            .ensure_synced_variant_with_id(Some("sync-v1"), "C1", "S1", "V1", "models/sync_v1")
+            .unwrap();
+        assert_eq!(aid, "sync-v1");
+        assert_eq!(vid, "sync-v1");
+
+        let ver = Version {
+            id: "sync-c1".into(),
+            variant_id: vid.clone(),
+            parent_version_id: None,
+            branch_name: "main".into(),
+            version_label: "v1".into(),
+            message: "initial".into(),
+            is_release: false,
+            source_type: SourceType::Snapshot,
+            source_ref: None,
+            thumbnail_path: None,
+            total_raw_size: 0,
+            total_stored_size: 0,
+            file_count: 0,
+            pmx_stats: None,
+            created_at: Utc::now().to_rfc3339(),
+            sync_state: CommitSyncState::Complete,
+            origin_node_id: "nas-1".into(),
+            origin_node_name: "NAS".into(),
+            uploaded_files: 0,
+            total_files: 0,
+            uploaded_bytes: 0,
+            total_bytes: 0,
+            sync_updated_at: Utc::now().to_rfc3339(),
+        };
+        engine.db().insert_version(&ver).unwrap();
+
+        // Deleting records both variant and commit tombstones.
+        engine.db().delete_variant(&vid, true).unwrap();
+        assert!(engine
+            .db()
+            .list_deletion_tombstones("variant", None)
+            .unwrap()
+            .contains(&vid));
+        assert!(engine
+            .db()
+            .list_deletion_tombstones("commit", None)
+            .unwrap()
+            .contains(&ver.id));
+
+        let delta = engine
+            .get_catalog_delta_since_with_options(None, "nas-1", "NAS", false)
+            .unwrap();
+        assert!(delta.deleted_variant_ids.contains(&vid));
+        assert!(delta.deleted_commit_ids.contains(&ver.id));
+        let mut legacy_json = serde_json::to_value(&delta).unwrap();
+        assert!(legacy_json.get("deletedCommitIds").is_some());
+        legacy_json.as_object_mut().unwrap().remove("deletedCommitIds");
+        let parsed_legacy: CatalogDeltaSummary = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed_legacy.deleted_commit_ids.is_empty());
+
+        // Re-creating via ensure_synced_variant_with_id clears the stale variant tombstone.
+        engine
+            .db()
+            .ensure_synced_variant_with_id(Some("sync-v1"), "C1", "S1", "V1", "models/sync_v1")
+            .unwrap();
+        assert!(!engine
+            .db()
+            .list_deletion_tombstones("variant", None)
+            .unwrap()
+            .contains(&vid));
+
+        // Even if a stale tombstone exists for a live variant or live commit, list_deletion_tombstones excludes it.
+        engine.db().insert_version(&ver).unwrap();
+        // insert_version itself cleared the commit tombstone:
+        assert!(!engine
+            .db()
+            .list_deletion_tombstones("commit", None)
+            .unwrap()
+            .contains(&ver.id));
+
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        engine
+            .db()
+            .connection()
+            .execute(
+                "INSERT INTO deletion_tombstones (entity_type, entity_id, deleted_at) VALUES ('variant', ?1, ?2)",
+                params![vid, now],
+            )
+            .unwrap();
+        engine
+            .db()
+            .connection()
+            .execute(
+                "INSERT INTO deletion_tombstones (entity_type, entity_id, deleted_at) VALUES ('commit', ?1, ?2)",
+                params![ver.id, now],
+            )
+            .unwrap();
+        let delta_live = engine
+            .get_catalog_delta_since_with_options(None, "nas-1", "NAS", false)
+            .unwrap();
+        assert!(!delta_live.deleted_variant_ids.contains(&vid));
+        assert!(!delta_live.deleted_commit_ids.contains(&ver.id));
+
+        // upsert_variant_with_id must not collide with an existing assets.id whose legacy_variant_id is NULL.
+        engine
+            .db()
+            .connection()
+            .execute(
+                "INSERT INTO assets (id, kind, name, legacy_variant_id, origin, status, created_at, updated_at)
+                 VALUES ('colliding-id', 'model', 'OrphanAsset', NULL, 'sync', 'active', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        let ch = engine.db().upsert_character("C2", None, None, None).unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "S2", None, None).unwrap();
+        let var_col = engine
+            .db()
+            .upsert_variant_with_id(
+                Some("colliding-id"),
+                &sk.id,
+                "ColVar",
+                "models/col_var",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_ne!(var_col.id, "colliding-id");
+        assert!(engine.db().resolve_asset_ids(&var_col.id).is_ok());
+
+        // list_variant_external_blockers catches asset-only media_tracks with NULL target_commit_id.
+        let owner_var = engine
+            .db()
+            .upsert_variant(&sk.id, "OwnerVar", "models/owner", None, None, None, None, None)
+            .unwrap();
+        let owner_ver = Version {
+            id: "owner-c1".into(),
+            variant_id: owner_var.id.clone(),
+            ..ver.clone()
+        };
+        engine.db().insert_version(&owner_ver).unwrap();
+        let (target_aid, _) = engine.db().resolve_asset_ids(&var_col.id).unwrap();
+        engine
+            .db()
+            .connection()
+            .execute(
+                "INSERT INTO media_tracks (id, project_commit_id, track_kind, track_name, target_asset_id, target_commit_id, metadata_json)
+                 VALUES ('mt-1', ?1, 'prop', 'Track1', ?2, NULL, '{}')",
+                params![owner_ver.id, target_aid],
+            )
+            .unwrap();
+        let blockers = engine.db().list_variant_external_blockers(&var_col.id).unwrap();
+        assert!(blockers.iter().any(|b| b.contains("演出轨道")));
+        assert!(engine.db().delete_variant(&var_col.id, true).is_err());
+    }
+
+    #[test]
+    fn deletion_tombstones_rfc3339_utc_comparison_and_character_cover_reseed() {
+        let dir = tempdir().unwrap();
+        let engine = VaultEngine::open(dir.path()).unwrap();
+
+        let conn = engine.db().connection();
+        for (id, ts) in [
+            ("v-before", "2026-05-01T11:59:59.999999999Z"),
+            ("v-earlier-plus8", "2026-05-01T19:59:59+08:00"),
+            ("v-equal-plus8", "2026-05-01T20:00:00+08:00"),
+            ("v-after-offset-frac", "2026-05-01T12:00:00.500000000+00:00"),
+        ] {
+            conn.execute(
+                "INSERT INTO deletion_tombstones (entity_type, entity_id, deleted_at) VALUES ('variant', ?1, ?2)",
+                params![id, ts],
+            )
+            .unwrap();
+        }
+        let filtered = engine
+            .db()
+            .list_deletion_tombstones("variant", Some("2026-05-01T12:00:00Z"))
+            .unwrap();
+        assert_eq!(filtered, vec!["v-equal-plus8", "v-after-offset-frac"]);
+
+        // Surviving character cover_path is re-seeded from a sibling variant, then cleared if no sibling has a thumb.
+        let ch = engine
+            .db()
+            .upsert_character("CoverChar", None, None, Some("thumbs/v1.png"))
+            .unwrap();
+        let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+        let v1 = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "V1",
+                "models/cover_v1",
+                Some("thumbs/v1.png"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let v2 = engine
+            .db()
+            .upsert_variant(
+                &sk.id,
+                "V2",
+                "models/cover_v2",
+                Some("thumbs/v2.png"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let _v3 = engine
+            .db()
+            .upsert_variant(&sk.id, "V3", "models/cover_v3", None, None, None, None, None)
+            .unwrap();
+
+        engine.db().delete_variant(&v1.id, true).unwrap();
+        let cover_after_v1: Option<String> = engine
+            .db()
+            .connection()
+            .query_row(
+                "SELECT cover_path FROM characters WHERE id = ?1",
+                params![ch.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cover_after_v1.as_deref(), Some("thumbs/v2.png"));
+
+        engine.db().delete_variant(&v2.id, true).unwrap();
+        let cover_after_v2: Option<String> = engine
+            .db()
+            .connection()
+            .query_row(
+                "SELECT cover_path FROM characters WHERE id = ?1",
+                params![ch.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cover_after_v2, None);
     }
 }

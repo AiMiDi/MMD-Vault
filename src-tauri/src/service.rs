@@ -1118,7 +1118,7 @@ impl AppState {
         }
     }
 
-    fn active_pinned_hashes(&self) -> HashSet<String> {
+    pub(crate) fn active_pinned_hashes(&self) -> HashSet<String> {
         if let Ok(mut map) = self.recent_upload_pins.lock() {
             let now = Instant::now();
             map.retain(|_, exp| *exp > now);
@@ -2632,7 +2632,7 @@ impl AppState {
         })
     }
 
-    fn remove_cached_variant_thumbnails(&self, variant_id: &str) {
+    pub(crate) fn remove_cached_variant_thumbnails(&self, variant_id: &str) {
         let Ok(cas) = self.cas_snapshot() else {
             return;
         };
@@ -2666,13 +2666,21 @@ impl AppState {
         let pinned = self.active_pinned_hashes();
         let reclaim = {
             let engine = self.lock_engine()?;
+            let mut unpin_ids = vec![variant_id.to_string()];
+            if let Ok((aid, _)) = engine.db().resolve_asset_ids(variant_id) {
+                if !aid.is_empty() && aid != variant_id {
+                    unpin_ids.push(aid);
+                }
+            }
             let released = engine.db().list_variant_file_hashes(variant_id)?;
             engine.db().delete_variant(variant_id, force)?;
-            engine.sweep_unreferenced_storage_with_options(
+            let reclaim = engine.sweep_unreferenced_storage_with_options(
                 &pinned,
                 Some(&released),
                 vault_core::ORPHAN_DISK_GRACE,
-            )?
+            )?;
+            unpin_mirror_asset_ids(&engine, &unpin_ids);
+            reclaim
         };
         self.remove_cached_variant_thumbnails(variant_id);
         Ok(DeleteVariantResponse {
@@ -5552,6 +5560,11 @@ impl AppState {
                 Some(&released),
                 vault_core::ORPHAN_DISK_GRACE,
             )?;
+            let mut unpin_ids = vec![variant_id.clone()];
+            if !asset.id.is_empty() && asset.id != variant_id {
+                unpin_ids.push(asset.id);
+            }
+            unpin_mirror_asset_ids(&engine, &unpin_ids);
             (variant_id, reclaim)
         };
         self.remove_cached_variant_thumbnails(&variant_id);
@@ -6090,4 +6103,115 @@ fn build_pmx_texture_hash_map(
         }
     }
     map
+}
+
+pub(crate) fn unpin_mirror_asset_ids(engine: &VaultEngine, ids: &[String]) {
+    let mut targets: HashSet<String> = HashSet::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        targets.insert(trimmed.to_string());
+        if let Ok((aid, vid_opt)) = engine.db().resolve_asset_ids(trimmed) {
+            if !aid.trim().is_empty() {
+                targets.insert(aid.trim().to_string());
+            }
+            if let Some(vid) = vid_opt {
+                if !vid.trim().is_empty() {
+                    targets.insert(vid.trim().to_string());
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    if let Ok(mut cfg) = engine.get_edge_mirror_config() {
+        let before_assets = cfg.pinned_asset_ids.len();
+        cfg.pinned_asset_ids
+            .retain(|id| !targets.contains(id.trim()));
+        let before_branches = cfg.pinned_branches.len();
+        cfg.pinned_branches.retain(|spec| {
+            spec.split_once(':')
+                .map(|(aid, _)| !targets.contains(aid.trim()))
+                .unwrap_or(true)
+        });
+        if cfg.pinned_asset_ids.len() != before_assets
+            || cfg.pinned_branches.len() != before_branches
+        {
+            let _ = engine.save_edge_mirror_config(&cfg);
+        }
+    }
+    if let Ok(Some(raw)) = engine
+        .db()
+        .get_setting(vault_core::VaultDb::EDGE_MIRROR_PREFS_SETTING_KEY)
+    {
+        if let Ok(mut prefs_val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let mut changed = false;
+            if let Some(arr) = prefs_val
+                .get_mut("pinnedTargets")
+                .and_then(|v| v.as_array_mut())
+            {
+                let before = arr.len();
+                arr.retain(|target| {
+                    let Some(obj) = target.as_object() else {
+                        return true;
+                    };
+                    let kind = obj
+                        .get("kind")
+                        .or_else(|| obj.get("type"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let asset_id_opt = obj
+                        .get("assetId")
+                        .or_else(|| {
+                            if kind == "asset" {
+                                obj.get("value").or_else(|| obj.get("target"))
+                            } else {
+                                None
+                            }
+                        })
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(aid) = asset_id_opt {
+                        if targets.contains(aid) {
+                            return false;
+                        }
+                    }
+                    let branch_spec_opt = obj
+                        .get("branchName")
+                        .or_else(|| obj.get("branch"))
+                        .or_else(|| {
+                            if kind == "branch" {
+                                obj.get("value").or_else(|| obj.get("target"))
+                            } else {
+                                None
+                            }
+                        })
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| s.contains(':'));
+                    if let Some(spec) = branch_spec_opt {
+                        if let Some((aid, _)) = spec.split_once(':') {
+                            if targets.contains(aid.trim()) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+                changed = arr.len() != before;
+            }
+            if changed {
+                if let Ok(json) = serde_json::to_string(&prefs_val) {
+                    let _ = engine
+                        .db()
+                        .set_setting(vault_core::VaultDb::EDGE_MIRROR_PREFS_SETTING_KEY, &json);
+                }
+            }
+        }
+    }
 }

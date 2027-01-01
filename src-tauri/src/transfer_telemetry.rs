@@ -1,12 +1,18 @@
+use axum::body::Bytes;
 use chrono::Utc;
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use vault_core::JobRecord;
+
+const UPLOAD_STREAM_CHUNK_BYTES: usize = 32 * 1024;
 
 const BUCKET_COUNT: usize = 20;
 const BUCKET_MS: u64 = 100; // 20 x 100ms = 2.0s rolling window
@@ -438,6 +444,45 @@ impl TransferTelemetryHub {
         }
     }
 
+    pub fn adjust_task_total_bytes(&self, id: &str, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            let tick = guard.current_tick();
+            if let Some(entry) = guard.tasks.get_mut(id) {
+                if let Some(cur) = entry.item.total_bytes {
+                    let next = if delta >= 0 {
+                        cur.saturating_add(delta as u64)
+                    } else {
+                        cur.saturating_sub(delta.unsigned_abs())
+                    };
+                    entry.item.total_bytes = Some(next);
+                    let up = entry.up_meter.bytes_per_sec(tick);
+                    let down = entry.down_meter.bytes_per_sec(tick);
+                    entry.item.upload_bytes_per_sec = up;
+                    entry.item.download_bytes_per_sec = down;
+                    entry.item.eta_seconds = if entry.item.status == "running" {
+                        compute_eta(entry.item.transferred_bytes, entry.item.total_bytes, up.max(down))
+                    } else {
+                        None
+                    };
+                    entry.item.updated_at = Utc::now().to_rfc3339();
+                }
+            }
+        }
+    }
+
+    pub fn task_upload_speed(&self, id: &str) -> u64 {
+        if let Ok(mut guard) = self.inner.lock() {
+            let tick = guard.current_tick();
+            if let Some(entry) = guard.tasks.get_mut(id) {
+                return entry.up_meter.bytes_per_sec(tick);
+            }
+        }
+        0
+    }
+
     pub fn finish_task(&self, id: &str, status: &str, message: impl Into<String>) {
         if let Ok(mut guard) = self.inner.lock() {
             let tick = guard.current_tick();
@@ -590,6 +635,112 @@ impl<R: Read> Read for CountingDownloadReader<R> {
     }
 }
 
+/// Computes the signed byte delta `actual - expected`, clamped cleanly to `i64::MIN..=i64::MAX`.
+pub fn wire_size_delta(actual: u64, expected: u64) -> i64 {
+    (actual as i128)
+        .saturating_sub(expected as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Zero-copy chunked upload stream that records outgoing bytes into `TransferTelemetryHub`
+/// only as each 32 KiB slice is actually pulled by the HTTP transport.
+pub struct CountingUploadStream {
+    remaining: Bytes,
+    hub: Arc<TransferTelemetryHub>,
+    task_id: Option<String>,
+    sent: Arc<AtomicU64>,
+}
+
+impl CountingUploadStream {
+    pub fn new(
+        bytes: impl Into<Bytes>,
+        hub: Arc<TransferTelemetryHub>,
+        task_id: Option<String>,
+    ) -> Self {
+        Self::new_tracked(bytes, hub, task_id, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn new_tracked(
+        bytes: impl Into<Bytes>,
+        hub: Arc<TransferTelemetryHub>,
+        task_id: Option<String>,
+        sent: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            remaining: bytes.into(),
+            hub,
+            task_id,
+            sent,
+        }
+    }
+}
+
+impl Stream for CountingUploadStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.remaining.is_empty() {
+            return Poll::Ready(None);
+        }
+        let take = this.remaining.len().min(UPLOAD_STREAM_CHUNK_BYTES);
+        let chunk = this.remaining.split_to(take);
+        let chunk_len = chunk.len() as u64;
+        if let Some(ref tid) = this.task_id {
+            this.hub.record_task_upload_bytes(tid, chunk_len);
+        } else {
+            this.hub.record_upload_bytes(chunk_len);
+        }
+        this.sent.fetch_add(chunk_len, Ordering::Relaxed);
+        Poll::Ready(Some(Ok(chunk)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining.len();
+        let chunks = if len == 0 {
+            0
+        } else {
+            (len + UPLOAD_STREAM_CHUNK_BYTES - 1) / UPLOAD_STREAM_CHUNK_BYTES
+        };
+        (chunks, Some(chunks))
+    }
+}
+
+/// Attaches `bytes` to a `reqwest::RequestBuilder` with an explicit `Content-Length` header
+/// (preventing chunked encoding) and streams it via `CountingUploadStream`, returning a shared
+/// counter of the exact wire bytes actually pulled by the HTTP transport before completion or abort.
+pub fn with_counting_upload_body_tracked(
+    builder: reqwest::RequestBuilder,
+    bytes: impl Into<Bytes>,
+    hub: Arc<TransferTelemetryHub>,
+    task_id: Option<String>,
+) -> (reqwest::RequestBuilder, Arc<AtomicU64>) {
+    let data: Bytes = bytes.into();
+    let len = data.len() as u64;
+    let sent = Arc::new(AtomicU64::new(0));
+    let builder = builder.header(reqwest::header::CONTENT_LENGTH, len);
+    let builder = if len == 0 {
+        builder.body(reqwest::Body::default())
+    } else {
+        builder.body(reqwest::Body::wrap_stream(
+            CountingUploadStream::new_tracked(data, hub, task_id, Arc::clone(&sent)),
+        ))
+    };
+    (builder, sent)
+}
+
+/// Attaches `bytes` to a `reqwest::RequestBuilder` with an explicit `Content-Length` header
+/// (preventing chunked encoding) and streams it via `CountingUploadStream` so upload telemetry
+/// tracks real wire consumption rather than pre-flight buffer sizes.
+pub fn with_counting_upload_body(
+    builder: reqwest::RequestBuilder,
+    bytes: impl Into<Bytes>,
+    hub: Arc<TransferTelemetryHub>,
+    task_id: Option<String>,
+) -> reqwest::RequestBuilder {
+    with_counting_upload_body_tracked(builder, bytes, hub, task_id).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +863,265 @@ mod tests {
         hub.start_task("plain", "nas_push", "普通任务", "upload", None, None, None, true);
         assert!(!hub.cancel_task("plain"));
         assert!(!hub.is_task_cancelled("plain"));
+    }
+
+    #[tokio::test]
+    async fn counting_upload_stream_yields_32kib_slices_and_stops_on_drop() {
+        let hub = Arc::new(TransferTelemetryHub::new());
+        hub.start_task(
+            "up-1",
+            "nas_push",
+            "Streaming upload",
+            "upload",
+            Some(UPLOAD_STREAM_CHUNK_BYTES as u64 * 2 + 100),
+            None,
+            None,
+            false,
+        );
+
+        let payload = vec![0xABu8; UPLOAD_STREAM_CHUNK_BYTES * 2 + 100];
+        let mut stream = CountingUploadStream::new(
+            payload.clone(),
+            Arc::clone(&hub),
+            Some("up-1".to_string()),
+        );
+        assert_eq!(stream.size_hint(), (3, Some(3)));
+
+        // Nothing recorded before the first poll
+        assert_eq!(hub.snapshot_with_jobs(&[]).tasks[0].transferred_bytes, 0);
+        assert_eq!(hub.snapshot_with_jobs(&[]).upload_bytes_per_sec, 0);
+
+        let c1 = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.len(), UPLOAD_STREAM_CHUNK_BYTES);
+        assert_eq!(
+            hub.snapshot_with_jobs(&[]).tasks[0].transferred_bytes,
+            UPLOAD_STREAM_CHUNK_BYTES as u64
+        );
+        assert_eq!(stream.size_hint(), (2, Some(2)));
+
+        let c2 = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.len(), UPLOAD_STREAM_CHUNK_BYTES);
+        assert_eq!(
+            hub.snapshot_with_jobs(&[]).tasks[0].transferred_bytes,
+            (UPLOAD_STREAM_CHUNK_BYTES * 2) as u64
+        );
+
+        let c3 = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c3.len(), 100);
+        assert_eq!(
+            hub.snapshot_with_jobs(&[]).tasks[0].transferred_bytes,
+            payload.len() as u64
+        );
+        assert_eq!(stream.size_hint(), (0, Some(0)));
+        assert!(
+            std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                .await
+                .is_none()
+        );
+
+        // Dropping mid-stream stops recording unpulled bytes
+        let hub_drop = Arc::new(TransferTelemetryHub::new());
+        let mut drop_stream = CountingUploadStream::new(
+            vec![0xCDu8; UPLOAD_STREAM_CHUNK_BYTES * 3 + 50],
+            Arc::clone(&hub_drop),
+            None,
+        );
+        let first = std::future::poll_fn(|cx| Pin::new(&mut drop_stream).poll_next(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), UPLOAD_STREAM_CHUNK_BYTES);
+        drop(drop_stream);
+        let expected_bps = ((UPLOAD_STREAM_CHUNK_BYTES as f64) / WINDOW_SECS).round() as u64;
+        assert_eq!(hub_drop.snapshot_with_jobs(&[]).upload_bytes_per_sec, expected_bps);
+    }
+
+    #[tokio::test]
+    async fn counting_upload_stream_empty_bytes_yields_none_and_records_zero() {
+        let hub = Arc::new(TransferTelemetryHub::new());
+        hub.start_task(
+            "empty-up",
+            "nas_push",
+            "Empty upload",
+            "upload",
+            Some(0),
+            None,
+            None,
+            false,
+        );
+        let mut stream = CountingUploadStream::new(
+            Bytes::new(),
+            Arc::clone(&hub),
+            Some("empty-up".to_string()),
+        );
+        assert_eq!(stream.size_hint(), (0, Some(0)));
+        assert!(
+            std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                .await
+                .is_none()
+        );
+        let snap = hub.snapshot_with_jobs(&[]);
+        assert_eq!(snap.upload_bytes_per_sec, 0);
+        assert_eq!(snap.tasks[0].transferred_bytes, 0);
+    }
+
+    #[test]
+    fn adjust_task_total_bytes_and_task_upload_speed_handle_bounds() {
+        let hub = TransferTelemetryHub::new();
+        hub.start_task(
+            "t-total",
+            "nas_push",
+            "Total adjust",
+            "upload",
+            Some(10_000),
+            None,
+            None,
+            false,
+        );
+        hub.record_task_upload_bytes("t-total", 2_000);
+        let speed = hub.task_upload_speed("t-total");
+        assert_eq!(speed, 1_000);
+        assert_eq!(hub.task_upload_speed("missing"), 0);
+
+        hub.adjust_task_total_bytes("t-total", 4_000);
+        let snap1 = hub.snapshot_with_jobs(&[]);
+        assert_eq!(snap1.tasks[0].total_bytes, Some(14_000));
+        assert_eq!(snap1.tasks[0].eta_seconds, Some(12));
+
+        hub.adjust_task_total_bytes("t-total", -6_000);
+        let snap2 = hub.snapshot_with_jobs(&[]);
+        assert_eq!(snap2.tasks[0].total_bytes, Some(8_000));
+        assert_eq!(snap2.tasks[0].eta_seconds, Some(6));
+
+        // Saturating lower and upper bounds
+        hub.adjust_task_total_bytes("t-total", i64::MIN);
+        assert_eq!(hub.snapshot_with_jobs(&[]).tasks[0].total_bytes, Some(0));
+        assert_eq!(hub.snapshot_with_jobs(&[]).tasks[0].eta_seconds, None);
+
+        hub.adjust_task_total_bytes("t-total", i64::MAX);
+        hub.adjust_task_total_bytes("t-total", i64::MAX);
+        hub.adjust_task_total_bytes("t-total", 10);
+        assert_eq!(
+            hub.snapshot_with_jobs(&[]).tasks[0].total_bytes,
+            Some(u64::MAX)
+        );
+
+        // None total_bytes stays None
+        hub.start_task("t-none", "nas_push", "No total", "upload", None, None, None, false);
+        hub.adjust_task_total_bytes("t-none", 500);
+        let none_item = hub
+            .snapshot_with_jobs(&[])
+            .tasks
+            .into_iter()
+            .find(|t| t.id == "t-none")
+            .unwrap();
+        assert_eq!(none_item.total_bytes, None);
+    }
+
+    #[test]
+    fn wire_size_delta_clamps_extreme_u64_differences() {
+        assert_eq!(wire_size_delta(150, 100), 50);
+        assert_eq!(wire_size_delta(100, 150), -50);
+        assert_eq!(wire_size_delta(42, 42), 0);
+        assert_eq!(wire_size_delta(u64::MAX, 0), i64::MAX);
+        assert_eq!(wire_size_delta(0, u64::MAX), i64::MIN);
+        assert_eq!(wire_size_delta(u64::MAX, u64::MAX), 0);
+    }
+
+    #[tokio::test]
+    async fn tracked_upload_body_records_partial_sent_bytes_on_early_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Raw server reads only HTTP headers and replies 404 immediately with Connection: close
+        // without draining the large request body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                )
+                .await;
+            let _ = sock.flush().await;
+            // Keep socket open without reading the body until client observes 404,
+            // avoiding Windows TCP RST on unread buffered bytes.
+            let _ = done_rx.await;
+        });
+
+        let hub = Arc::new(TransferTelemetryHub::new());
+        let task_id = "early-404-task".to_string();
+        let est_wire: u64 = 3 * 1024 * 1024;
+        let payload = vec![0x5Au8; 4 * 1024 * 1024];
+        let payload_len = payload.len() as u64;
+        hub.start_task(
+            &task_id,
+            "nas_push",
+            "Early reject test",
+            "upload",
+            Some(est_wire),
+            Some(1),
+            None,
+            false,
+        );
+        hub.adjust_task_total_bytes(&task_id, wire_size_delta(payload_len, est_wire));
+
+        let client = reqwest::Client::new();
+        let (req, sent_wire) = with_counting_upload_body_tracked(
+            client
+                .post(format!("http://{addr}/api/blobs/upload-bundle"))
+                .header("Content-Type", "application/zip"),
+            payload,
+            Arc::clone(&hub),
+            Some(task_id.clone()),
+        );
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        drop(resp);
+        let _ = done_tx.send(());
+
+        let actual_sent = sent_wire.load(Ordering::Relaxed);
+        assert!(
+            actual_sent < payload_len,
+            "expected early 404 to abort before draining body: actual_sent={actual_sent}, payload_len={payload_len}"
+        );
+
+        // Reconcile total_bytes as fallback branches do.
+        hub.adjust_task_total_bytes(
+            &task_id,
+            wire_size_delta(est_wire.saturating_add(actual_sent), payload_len),
+        );
+        // Simulate fallback completing with exact est_wire bytes sent.
+        hub.record_task_upload_bytes(&task_id, est_wire);
+        hub.finish_task(&task_id, "succeeded", "done");
+
+        let snap = hub.snapshot_with_jobs(&[]);
+        let task = snap.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(task.transferred_bytes, actual_sent + est_wire);
+        assert_eq!(task.total_bytes, Some(actual_sent + est_wire));
+
+        let _ = srv.await;
     }
 }

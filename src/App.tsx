@@ -11,6 +11,7 @@ import {
   HeadMovedError,
   initDesktopLocalApiBaseUrl,
   isTauriRuntime,
+  isUsingRemoteNasSource,
   setActiveDataSource,
   setRemoteSourceConfig,
   V1_FALLBACK_CAPABILITIES,
@@ -102,6 +103,9 @@ const MergeModal = lazy(() =>
 const Preview3DModal = lazy(() =>
   import('./components/modals/Preview3DModal').then((m) => ({ default: m.Preview3DModal })),
 );
+const DeleteModelModal = lazy(() =>
+  import('./components/modals/DeleteModelModal').then((m) => ({ default: m.DeleteModelModal })),
+);
 const PruneHistoryModal = lazy(() =>
   import('./components/modals/PruneHistoryModal').then((m) => ({ default: m.PruneHistoryModal })),
 );
@@ -151,6 +155,7 @@ import type {
   CreateReferenceVersionRequest,
   CreateShelfRequest,
   CreateVersionRequest,
+  DeleteVariantResponse,
   DeleteVersionsReport,
   DeleteVersionsRequest,
   DependentBranchSummary,
@@ -335,6 +340,8 @@ export function App() {
 
   // Core library & connection state
   const [library, setLibrary] = useState<LibraryTreeResponse>(EMPTY_LIBRARY);
+  const libraryRef = useRef<LibraryTreeResponse>(library);
+  libraryRef.current = library;
   const [settings, setSettings] = useState<AppSettings>(EMPTY_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(false);
@@ -367,6 +374,13 @@ export function App() {
     anchorVersionId?: string | null;
     isReference?: boolean;
     onAfterComplete?: () => void;
+  } | null>(null);
+  const [deleteModelTarget, setDeleteModelTarget] = useState<{
+    variant: VariantSummary;
+    versionCount: number;
+    sourceMode: DataSourceMode;
+    isRemoteNas: boolean;
+    sourceScopeLabel: string;
   } | null>(null);
   const [compatPmxChoices, setCompatPmxChoices] = useState<CompatFileChoice[]>([]);
   const [compatVmdChoices, setCompatVmdChoices] = useState<CompatFileChoice[]>([]);
@@ -413,6 +427,8 @@ export function App() {
   const [partsIndexing, setPartsIndexing] = useState(false);
   const partsLoadedRef = useRef(false);
   const savedAssembliesLoadedRef = useRef(false);
+  const loadPartsRef = useRef<(() => Promise<void>) | null>(null);
+  const loadSavedAssembliesRef = useRef<(() => Promise<void>) | null>(null);
 
   const [mediaData, setMediaData] = useState<MediaTracksResponse | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
@@ -465,6 +481,8 @@ export function App() {
 
   // Navigation, search, filter, sort
   const [navSelection, setNavSelection] = useState<NavSelection>({ type: 'all' });
+  const navSelectionRef = useRef<NavSelection>(navSelection);
+  navSelectionRef.current = navSelection;
   const [searchQuery, setSearchQuery] = useState('');
   const [quickFilter, setQuickFilter] = useState<QuickFilterKey>('all');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -702,6 +720,26 @@ export function App() {
   const nasConfigured = !isNasServer && Boolean(settings.remoteVaultUrl?.trim());
   const canPinLocalCache = !offlineDemo && (isDesktopTauri || !isNasServer);
 
+  const resolveDeleteScope = useCallback(() => {
+    const sourceMode = getActiveDataSource();
+    if (offlineDemo) {
+      return {
+        sourceMode,
+        isRemoteNas: false,
+        sourceScopeLabel: '本机缓存库',
+      };
+    }
+    const mode = (serverHealth?.mode ?? capabilities.mode ?? '').toLowerCase();
+    const isRemoteNas = isDesktopTauri
+      ? isUsingRemoteNasSource()
+      : mode === 'docker' || mode === 'nas' || mode === 'server' || !canLaunchDesktop;
+    return {
+      sourceMode,
+      isRemoteNas,
+      sourceScopeLabel: isRemoteNas ? 'NAS 远端库' : '本机缓存库',
+    };
+  }, [offlineDemo, isDesktopTauri, serverHealth?.mode, capabilities.mode, canLaunchDesktop]);
+
   const applyMirrorPinsFromConfig = useCallback(
     (cfg: { pinnedAssetIds?: string[]; pinnedCharacters?: string[] } | null) => {
       if (!cfg) return;
@@ -766,9 +804,11 @@ export function App() {
               (localCfg?.extra?.preferredDataSource !== 'local' &&
                 mirrorCfg?.mode === 'edge_mirror'))
           ) {
+            setDeleteModelTarget(null);
             setActiveDataSource('nas');
             setDataSource('nas');
           } else if (getActiveDataSource() === 'nas' && !effectiveUrl) {
+            setDeleteModelTarget(null);
             setActiveDataSource('local');
             setDataSource('local');
           }
@@ -1176,6 +1216,7 @@ export function App() {
           vaultApi.demo.variantDetail(variant.id),
           vaultApi.demo.assetGraph(variant.id),
         ]);
+        if (request !== detailRequest.current) return;
         setVariantDetail(demo);
         setAssetGraph(demoGraph);
         setSelectedVersionId(demo?.variant.activeVersionId ?? demo?.versions[0]?.id ?? null);
@@ -2850,6 +2891,298 @@ export function App() {
     [offlineDemo, loadStorageStats, loadLibraryAndSettings, pushToast],
   );
 
+  const handleConfirmDeleteModel = useCallback(
+    async (variantId: string): Promise<DeleteVariantResponse> => {
+      const currentScope = resolveDeleteScope();
+      if (
+        deleteModelTarget &&
+        (getActiveDataSource() !== deleteModelTarget.sourceMode ||
+          currentScope.isRemoteNas !== deleteModelTarget.isRemoteNas)
+      ) {
+        throw new Error('数据源已切换，请重新确认后再删除');
+      }
+
+      const existingVariant =
+        deleteModelTarget?.variant.id === variantId
+          ? deleteModelTarget.variant
+          : (allVariants.find((v) => v.id === variantId) ?? null);
+      const targetName = existingVariant?.name ?? variantId;
+      const targetAssetId = existingVariant?.assetId;
+      const targetGraphAssetId =
+        assetGraph &&
+        (assetGraph.asset.legacyVariantId === variantId ||
+          assetGraph.asset.id === (targetAssetId ?? variantId))
+          ? assetGraph.asset.id
+          : undefined;
+      const targetCharacterName = existingVariant?.characterName;
+      const fallbackRemovedVersions = Math.max(
+        0,
+        existingVariant?.versionCount ?? 0,
+        variantDetail?.variant.id === variantId ? variantDetail.versions.length : 0,
+        targetGraphAssetId ? (assetGraph?.commits.length ?? 0) : 0,
+      );
+      const wasPinned =
+        pinnedAssetIds.has(variantId) ||
+        (targetAssetId ? pinnedAssetIds.has(targetAssetId) : false) ||
+        (targetGraphAssetId ? pinnedAssetIds.has(targetGraphAssetId) : false) ||
+        (targetCharacterName ? pinnedCharacters.has(targetCharacterName) : false);
+
+      const pruneDeletedVariantFromLibrary = (prev: LibraryTreeResponse) => {
+        let removedVersions = 0;
+        let foundVariant = false;
+        const characters = prev.characters
+          .map((ch) => ({
+            ...ch,
+            skins: ch.skins
+              .map((sk) => {
+                const kept = sk.variants.filter((v) => {
+                  if (v.id === variantId) {
+                    foundVariant = true;
+                    removedVersions += v.versionCount ?? 0;
+                    return false;
+                  }
+                  return true;
+                });
+                return { ...sk, variants: kept };
+              })
+              .filter((sk) => sk.variants.length > 0),
+          }))
+          .filter((ch) => ch.skins.length > 0);
+        const totalVariants = characters.reduce(
+          (acc, ch) => acc + ch.skins.reduce((sAcc, sk) => sAcc + sk.variants.length, 0),
+          0,
+        );
+        const versionDelta = foundVariant ? removedVersions : fallbackRemovedVersions;
+        const next: LibraryTreeResponse = {
+          ...prev,
+          characters,
+          stats: {
+            ...prev.stats,
+            totalCharacters: characters.length,
+            totalVariants,
+            totalVersions: Math.max(0, prev.stats.totalVersions - versionDelta),
+          },
+        };
+        const currentNav = navSelectionRef.current;
+        const charStillExists =
+          currentNav.type === 'character' || currentNav.type === 'skin'
+            ? characters.some((ch) => ch.id === currentNav.characterId)
+            : true;
+        const skinStillExists =
+          currentNav.type === 'skin'
+            ? characters.some(
+                (ch) =>
+                  ch.id === currentNav.characterId &&
+                  ch.skins.some((sk) => sk.id === currentNav.skinId),
+              )
+            : true;
+        return {
+          next,
+          shouldResetNav:
+            (currentNav.type === 'character' && !charStillExists) ||
+            (currentNav.type === 'skin' && !skinStillExists),
+        };
+      };
+
+      const applyPostDeleteCleanup = () => {
+        const deletedAssetIds = new Set(
+          [variantId, targetAssetId, targetGraphAssetId].filter((id): id is string => Boolean(id)),
+        );
+        const wasSelected = selectedVariantIdRef.current === variantId;
+
+        // 1. Optimistically prune deleted variant from library & reset empty navSelection
+        //    BEFORE clearing selectedVariantId so auto-selection never re-selects the deleted ID.
+        const prunedSnapshot = pruneDeletedVariantFromLibrary(libraryRef.current);
+        libraryRef.current = prunedSnapshot.next;
+        setLibrary((prev) => pruneDeletedVariantFromLibrary(prev).next);
+        if (prunedSnapshot.shouldResetNav) {
+          const resetNav: NavSelection = { type: 'all' };
+          navSelectionRef.current = resetNav;
+          setNavSelection(resetNav);
+        }
+
+        // 2. Close delete modal and clear/cancel inspector & detail fetch
+        setDeleteModelTarget(null);
+        if (wasSelected) {
+          detailRequest.current += 1;
+          selectedVariantIdRef.current = null;
+          setSelectedVariantId(null);
+          setVariantDetail(null);
+          setAssetGraph(null);
+          setSelectedVersionId(null);
+          setCompareSelection([]);
+          setDetailLoading(false);
+          setInspectorOpen(false);
+          setInspectorExpanded(false);
+        }
+
+        // 3. Abort/close variant-scoped modals & preview/compare states
+        const previewTargetsDeleted =
+          wasSelected ||
+          Boolean(
+            preview3dCommitId &&
+              (variantDetail?.versions.some((v) => v.id === preview3dCommitId) ||
+                assetGraph?.commits.some((c) => c.id === preview3dCommitId)),
+          );
+        if (previewTargetsDeleted) {
+          previewRequest.current?.abort();
+          setPreview3dOpen(false);
+          setPreview3dLoading(false);
+          setPreview3dSourcesLoading(false);
+          setPreview3dData(null);
+          setPreview3dSources(null);
+          setPreview3dActiveTab(undefined);
+          setPreview3dActiveShadowId(null);
+          setPreview3dCommitId(null);
+          setPreview3dError(null);
+        }
+        if (wasSelected) {
+          setCompareOpen(false);
+          setCompareResult(null);
+          setCompareError(null);
+          setRestoreTarget(null);
+          setBranchModalCommit(null);
+          downloadRequest.current += 1;
+          setDownloadModalCommit(null);
+          setMergeOpen(false);
+          setSnapshotOpen(false);
+          setSnapshotInitMarkShadowSynced(false);
+          setSnapshotDefaultBranch(undefined);
+          setHeadConflict(null);
+          setTexturesOpen(false);
+          setTextures([]);
+          setExportOpen(false);
+          setExportResult(null);
+          setBranchSyncModal({ open: false, tab: 'sync', composition: null });
+        }
+        setPruneHistoryTarget((prev) =>
+          prev && deletedAssetIds.has(prev.assetId) ? null : prev,
+        );
+
+        // 4. Prune orphaned coverChoices from state and localStorage
+        setCoverChoices((prev) => {
+          if (!(variantId in prev)) return prev;
+          const next = { ...prev };
+          delete next[variantId];
+          try {
+            localStorage.setItem(coverKey, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+          return next;
+        });
+
+        // 5. Invalidate parts / savedAssemblies caches so ghost items never linger
+        partsLoadedRef.current = false;
+        savedAssembliesLoadedRef.current = false;
+        setParts([]);
+        setSavedAssemblies([]);
+        if (activeViewRef.current === 'parts') {
+          void loadPartsRef.current?.();
+        } else if (activeViewRef.current === 'outfit') {
+          void loadPartsRef.current?.();
+          void loadSavedAssembliesRef.current?.();
+        }
+      };
+
+      if (offlineDemo) {
+        applyPostDeleteCleanup();
+        pushToast(
+          'success',
+          `已删除模型「${targetName}」`,
+          '离线演示模式：已释放 0 B（回收 0 对象 / 0 分块）',
+        );
+        return {
+          deleted: true,
+          variantId,
+          reclaimedBytes: 0,
+          removedBlobs: 0,
+          removedChunks: 0,
+        };
+      }
+
+      const reqSource = deleteModelTarget?.sourceMode ?? getActiveDataSource();
+      let res: DeleteVariantResponse;
+      try {
+        res = await vaultApi.deleteVariant(variantId, true);
+      } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          const capturedSeq = libraryReqSeqRef.current;
+          const isCfBlock = err.errorCode === 'CF_ACCESS_REQUIRED';
+          setDeleteModelTarget(null);
+          setOfflineDemo(false);
+          setAuthCfBlocked(isCfBlock);
+          setAuthNotice(err.message || '请先登录后访问 Model Vault');
+          const latest = isCfBlock
+            ? null
+            : await vaultApi.getAuthStatus().catch(() => null);
+          if (
+            capturedSeq === libraryReqSeqRef.current &&
+            getActiveDataSource() === reqSource
+          ) {
+            setAuthStatus(
+              latest ?? {
+                authRequired: true,
+                authenticated: false,
+                authMethod: 'none',
+                needsSetup: err.needsSetup,
+                setupRequiresApiToken: false,
+                username: null,
+                hasPasswordAccount: !err.needsSetup,
+                hasApiToken: false,
+                hasEnvApiToken: false,
+                hasDbApiToken: false,
+                dbApiTokenPrefix: null,
+                activeSessions: 0,
+                mode: 'unknown',
+              },
+            );
+          }
+          return {
+            deleted: false,
+            variantId,
+            reclaimedBytes: 0,
+            removedBlobs: 0,
+            removedChunks: 0,
+          };
+        }
+        throw err;
+      }
+
+      applyPostDeleteCleanup();
+      pushToast(
+        'success',
+        `已删除模型「${targetName}」`,
+        `已释放 ${formatBytes(res.reclaimedBytes)}（回收 ${res.removedBlobs} 对象 / ${res.removedChunks} 分块）`,
+      );
+      await loadLibraryAndSettings(true);
+      await loadStorageStats();
+      if (wasPinned && canPinLocalCache) {
+        await collabApi
+          .getMirrorConfig()
+          .then((cfg) => applyMirrorPinsFromConfig(cfg))
+          .catch(() => undefined);
+      }
+      return res;
+    },
+    [
+      resolveDeleteScope,
+      deleteModelTarget,
+      allVariants,
+      assetGraph,
+      variantDetail,
+      preview3dCommitId,
+      pinnedAssetIds,
+      pinnedCharacters,
+      offlineDemo,
+      pushToast,
+      loadLibraryAndSettings,
+      loadStorageStats,
+      canPinLocalCache,
+      applyMirrorPinsFromConfig,
+    ],
+  );
+
   useEffect(() => {
     if (activeView === 'workspace' && !workspaceStatus) {
       void loadWorkspaceStatus(false);
@@ -3206,6 +3539,7 @@ export function App() {
       setPartsLoading(false);
     }
   }, [offlineDemo, pushToast]);
+  loadPartsRef.current = loadParts;
 
   const handleIndexCurrentCommitParts = useCallback(async () => {
     if (!selectedCommit) return;
@@ -3295,6 +3629,7 @@ export function App() {
       setSavedAssembliesLoading(false);
     }
   }, [offlineDemo, pushToast]);
+  loadSavedAssembliesRef.current = loadSavedAssemblies;
 
   const handleUpsertBranchComposition = useCallback(
     async (targetAssetId: string, req: UpsertBranchCompositionInput) => {
@@ -3678,6 +4013,7 @@ export function App() {
       await handleSaveRemoteDirect(remote);
       const url = remote.remoteVaultUrl.trim();
       if (url) {
+        setDeleteModelTarget(null);
         setActiveDataSource('nas');
         setDataSource('nas');
         void vaultApi
@@ -3736,6 +4072,7 @@ export function App() {
       seenSucceededLibraryTasksRef.current = null;
       setActiveDataSource(nextMode);
       setDataSource(nextMode);
+      setDeleteModelTarget(null);
       void vaultApi
         .updateLocalSettingsDirect({ extra: { preferredDataSource: nextMode } })
         .catch(() => undefined);
@@ -5854,6 +6191,30 @@ export function App() {
                   versions: sourceList,
                 });
               }}
+              onOpenDeleteModel={(v) => {
+                const graphCount =
+                  assetGraph &&
+                  (assetGraph.asset.legacyVariantId === v.id ||
+                    assetGraph.asset.id === (v.assetId ?? v.id))
+                    ? assetGraph.commits.length
+                    : undefined;
+                const detailCount =
+                  variantDetail?.variant.id === v.id
+                    ? variantDetail.versions.length
+                    : undefined;
+                const scope = resolveDeleteScope();
+                setDeleteModelTarget({
+                  variant: v,
+                  versionCount: Math.max(
+                    graphCount ?? 0,
+                    detailCount ?? 0,
+                    v.versionCount ?? 0,
+                  ),
+                  sourceMode: scope.sourceMode,
+                  isRemoteNas: scope.isRemoteNas,
+                  sourceScopeLabel: scope.sourceScopeLabel,
+                });
+              }}
               onDeleteRef={(kind, name) => void handleDeleteRef(kind, name)}
               onToggleRelease={handleToggleRelease}
               onImportSavePoints={handleImportSavePoints}
@@ -6255,6 +6616,18 @@ export function App() {
               await loadLibraryAndSettings(true);
               await loadStorageStats();
             }}
+          />
+        )}
+
+        {deleteModelTarget && (
+          <DeleteModelModal
+            open={Boolean(deleteModelTarget)}
+            onClose={() => setDeleteModelTarget(null)}
+            variant={deleteModelTarget.variant}
+            versionCount={deleteModelTarget.versionCount}
+            sourceScopeLabel={deleteModelTarget.sourceScopeLabel}
+            isRemoteNas={deleteModelTarget.isRemoteNas}
+            onConfirmDelete={handleConfirmDeleteModel}
           />
         )}
 

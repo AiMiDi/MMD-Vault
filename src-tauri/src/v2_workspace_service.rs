@@ -1046,21 +1046,125 @@ pub async fn drain_outbox_to_remote(
                 })
                 .unwrap_or_default();
 
+            let missing_whole_files: Vec<String> = missing_files
+                .iter()
+                .filter(|fhash| !bundle.chunked_file_hashes.contains(*fhash))
+                .cloned()
+                .collect();
+            let total_upload_items = (missing_chunks.len() + missing_whole_files.len()) as u64;
+
+            struct OutboxUploadTaskGuard {
+                transfers: Arc<crate::transfer_telemetry::TransferTelemetryHub>,
+                id: String,
+                active: bool,
+            }
+            impl OutboxUploadTaskGuard {
+                fn finish(&mut self, status: &str, message: impl Into<String>) {
+                    if self.active {
+                        self.active = false;
+                        self.transfers.finish_task(&self.id, status, message);
+                    }
+                }
+            }
+            impl Drop for OutboxUploadTaskGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.transfers
+                            .finish_task(&self.id, "failed", "同步工作区提交中断或失败");
+                    }
+                }
+            }
+
+            let mut upload_task_guard = OutboxUploadTaskGuard {
+                transfers: Arc::clone(&state.transfers),
+                id: format!("outbox-push-{}", uuid::Uuid::new_v4()),
+                active: false,
+            };
+            let mut est_chunk_sizes: HashMap<String, u64> = HashMap::new();
+            let mut est_file_sizes: HashMap<String, u64> = HashMap::new();
+            if total_upload_items > 0 {
+                let mut est_total_bytes = 0u64;
+                for chash in &missing_chunks {
+                    let sz = bundle
+                        .chunk_raw_sizes
+                        .get(&chash.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0);
+                    est_chunk_sizes.insert(chash.clone(), sz);
+                    est_total_bytes = est_total_bytes.saturating_add(sz);
+                }
+                for fhash in &missing_whole_files {
+                    let sz = bundle
+                        .file_raw_sizes
+                        .get(&fhash.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0);
+                    est_file_sizes.insert(fhash.clone(), sz);
+                    est_total_bytes = est_total_bytes.saturating_add(sz);
+                }
+                state.transfers.start_task(
+                    &upload_task_guard.id,
+                    "outbox_push",
+                    "同步工作区提交 → NAS",
+                    "upload",
+                    Some(est_total_bytes),
+                    Some(total_upload_items),
+                    None,
+                    false,
+                );
+                upload_task_guard.active = true;
+            }
+            let mut completed_upload_items = 0u64;
+
             // 2. Upload missing chunks via PUT /api/v2/chunks/:hash
             let mut upload_failed = false;
             for chash in &missing_chunks {
-                let raw_chunk = state.read_chunk_raw_v2(chash)?;
+                let st_read = Arc::clone(&state);
+                let chash_read = chash.clone();
+                let raw_chunk =
+                    tokio::task::spawn_blocking(move || st_read.read_chunk_raw_v2(&chash_read))
+                        .await
+                        .map_err(|e| ApiError::internal(format!("Chunk read join error: {e}")))??;
                 let len = raw_chunk.len() as u64;
-                match apply_token(
-                    client.put(format!("{remote_url}/api/v2/chunks/{chash}")),
-                    &auth,
+                let est = est_chunk_sizes.get(chash).copied().unwrap_or(0);
+                if upload_task_guard.active && len != est {
+                    state.transfers.adjust_task_total_bytes(
+                        &upload_task_guard.id,
+                        crate::transfer_telemetry::wire_size_delta(len, est),
+                    );
+                }
+                let task_id_opt = upload_task_guard
+                    .active
+                    .then(|| upload_task_guard.id.clone());
+                match crate::transfer_telemetry::with_counting_upload_body(
+                    apply_token(
+                        client.put(format!("{remote_url}/api/v2/chunks/{chash}")),
+                        &auth,
+                    ),
+                    raw_chunk,
+                    Arc::clone(&state.transfers),
+                    task_id_opt,
                 )
-                .body(raw_chunk)
                 .send()
                 .await
                 {
                     Ok(r) if r.status().is_success() => {
                         uploaded_bytes += len;
+                        completed_upload_items += 1;
+                        if upload_task_guard.active {
+                            state.transfers.update_task(
+                                &upload_task_guard.id,
+                                Some("uploading"),
+                                Some(&format!(
+                                    "上传分块 {completed_upload_items}/{total_upload_items}"
+                                )),
+                                Some(completed_upload_items as f64 / total_upload_items as f64),
+                                None,
+                                None,
+                                Some(completed_upload_items),
+                                Some(Some(total_upload_items)),
+                            );
+                        }
                     }
                     Ok(r) => {
                         let msg =
@@ -1072,17 +1176,20 @@ pub async fn drain_outbox_to_remote(
                             Some(&msg),
                             false,
                         );
+                        upload_task_guard.finish("failed", &msg);
                         upload_failed = true;
                         break;
                     }
                     Err(e) => {
+                        let msg = e.to_string();
                         let _ = state.update_outbox_entry(
                             &ob.id,
                             "pending",
                             Some("OFFLINE"),
-                            Some(&e.to_string()),
+                            Some(&msg),
                             false,
                         );
+                        upload_task_guard.finish("failed", &msg);
                         upload_failed = true;
                         break;
                     }
@@ -1094,22 +1201,54 @@ pub async fn drain_outbox_to_remote(
             }
 
             // 3. Upload missing whole-blob files via PUT /api/blobs/:hash
-            for fhash in &missing_files {
-                if bundle.chunked_file_hashes.contains(fhash) {
-                    continue;
-                }
-                let raw_bytes = state.read_archived_file_bytes_v2(fhash)?;
+            for fhash in &missing_whole_files {
+                let st_read = Arc::clone(&state);
+                let fhash_read = fhash.clone();
+                let raw_bytes = tokio::task::spawn_blocking(move || {
+                    st_read.read_archived_file_bytes_v2(&fhash_read)
+                })
+                .await
+                .map_err(|e| ApiError::internal(format!("Archived file read join error: {e}")))??;
                 let len = raw_bytes.len() as u64;
-                match apply_token(
-                    client.put(format!("{remote_url}/api/blobs/{fhash}")),
-                    &auth,
+                let est = est_file_sizes.get(fhash).copied().unwrap_or(0);
+                if upload_task_guard.active && len != est {
+                    state.transfers.adjust_task_total_bytes(
+                        &upload_task_guard.id,
+                        crate::transfer_telemetry::wire_size_delta(len, est),
+                    );
+                }
+                let task_id_opt = upload_task_guard
+                    .active
+                    .then(|| upload_task_guard.id.clone());
+                match crate::transfer_telemetry::with_counting_upload_body(
+                    apply_token(
+                        client.put(format!("{remote_url}/api/blobs/{fhash}")),
+                        &auth,
+                    ),
+                    raw_bytes,
+                    Arc::clone(&state.transfers),
+                    task_id_opt,
                 )
-                .body(raw_bytes)
                 .send()
                 .await
                 {
                     Ok(r) if r.status().is_success() => {
                         uploaded_bytes += len;
+                        completed_upload_items += 1;
+                        if upload_task_guard.active {
+                            state.transfers.update_task(
+                                &upload_task_guard.id,
+                                Some("uploading"),
+                                Some(&format!(
+                                    "上传文件 {completed_upload_items}/{total_upload_items}"
+                                )),
+                                Some(completed_upload_items as f64 / total_upload_items as f64),
+                                None,
+                                None,
+                                Some(completed_upload_items),
+                                Some(Some(total_upload_items)),
+                            );
+                        }
                     }
                     Ok(r) => {
                         let msg =
@@ -1121,17 +1260,20 @@ pub async fn drain_outbox_to_remote(
                             Some(&msg),
                             false,
                         );
+                        upload_task_guard.finish("failed", &msg);
                         upload_failed = true;
                         break;
                     }
                     Err(e) => {
+                        let msg = e.to_string();
                         let _ = state.update_outbox_entry(
                             &ob.id,
                             "pending",
                             Some("OFFLINE"),
-                            Some(&e.to_string()),
+                            Some(&msg),
                             false,
                         );
+                        upload_task_guard.finish("failed", &msg);
                         upload_failed = true;
                         break;
                     }
@@ -1153,13 +1295,15 @@ pub async fn drain_outbox_to_remote(
             {
                 Ok(r) => r,
                 Err(e) => {
+                    let msg = e.to_string();
                     let _ = state.update_outbox_entry(
                         &ob.id,
                         "pending",
                         Some("OFFLINE"),
-                        Some(&e.to_string()),
+                        Some(&msg),
                         false,
                     );
+                    upload_task_guard.finish("failed", &msg);
                     failed += 1;
                     break;
                 }
@@ -1168,6 +1312,10 @@ pub async fn drain_outbox_to_remote(
             if fin_resp.status().is_success() {
                 state.update_outbox_entry(&ob.id, "confirmed", None, None, false)?;
                 state.mark_copy_remote_head(copy_id, Some(&ob.commit_id))?;
+                upload_task_guard.finish(
+                    "succeeded",
+                    format!("已同步 {completed_upload_items} 项至 NAS"),
+                );
                 confirmed += 1;
             } else if fin_resp.status().as_u16() == 409 {
                 let body_text = fin_resp.text().await.unwrap_or_default();
@@ -1182,12 +1330,14 @@ pub async fn drain_outbox_to_remote(
                     .and_then(|v| v.as_str())
                     .unwrap_or(&body_text);
                 state.update_outbox_entry(&ob.id, "conflict", Some(code), Some(msg), false)?;
+                upload_task_guard.finish("failed", msg);
                 stopped_on_conflict = true;
                 break;
             } else {
                 let code = format!("HTTP_{}", fin_resp.status().as_u16());
                 let body_text = fin_resp.text().await.unwrap_or_default();
                 state.update_outbox_entry(&ob.id, "failed", Some(&code), Some(&body_text), false)?;
+                upload_task_guard.finish("failed", &body_text);
                 failed += 1;
                 break;
             }

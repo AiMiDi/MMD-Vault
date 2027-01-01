@@ -1645,9 +1645,12 @@ async fn handle_remote_proxy(
                 extra: None,
             })?;
         if !req_bytes.is_empty() {
-            state.transfers.record_upload_bytes(req_bytes.len() as u64);
-            // Zero-copy pass of Bytes into reqwest::Body
-            req_builder = req_builder.body(req_bytes);
+            req_builder = crate::transfer_telemetry::with_counting_upload_body(
+                req_builder,
+                req_bytes,
+                Arc::clone(&state.transfers),
+                None,
+            );
         }
     }
 
@@ -2917,23 +2920,27 @@ async fn execute_mirror_sync_inner(
     if do_push {
         let st_local = Arc::clone(&state);
         let local_node_id = cfg.node_id.clone();
-        let local_commits = run_blocking(move || {
+        let local_commits: Vec<(String, String)> = run_blocking(move || {
             let engine = st_local.lock_engine()?;
             let vers = engine.db().list_all_versions_raw()?;
-            let ids: Vec<String> = vers
+            let ids = vers
                 .into_iter()
                 .filter(|v| {
                     v.sync_state == CommitSyncState::Complete
                         && (v.origin_node_id.is_empty() || v.origin_node_id == local_node_id)
                 })
-                .map(|v| v.id)
+                .map(|v| (v.id, v.variant_id))
                 .collect();
             Ok(ids)
         })
         .await?;
 
-        // Ask remote catalog delta to skip commits already complete remotely
-        let remote_complete_ids: HashSet<String> = match apply_node_identity_headers(
+        // Ask remote catalog delta to skip commits already complete remotely and avoid resurrecting deleted variants/commits.
+        let (remote_complete_ids, remote_deleted_variant_ids, remote_deleted_commit_ids): (
+            HashSet<String>,
+            HashSet<String>,
+            HashSet<String>,
+        ) = match apply_node_identity_headers(
             apply_mirror_auth(
                 client.get(format!("{remote_url}/api/v2/sync/catalog-delta?includeThumbnails=false&includeGlbPreviews=false&includeReferences=false")),
                 &auth,
@@ -2947,24 +2954,74 @@ async fn execute_mirror_sync_inner(
                 .json::<serde_json::Value>()
                 .await
                 .ok()
-                .and_then(|v| v.get("versions").and_then(|a| a.as_array()).cloned())
-                .map(|arr| {
-                    arr.into_iter()
-                        .filter(|v| {
-                            v.get("syncState")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("complete")
-                                == "complete"
+                .map(|v| {
+                    let mut complete = HashSet::new();
+                    let mut live_variants = HashSet::new();
+                    let mut live_commits = HashSet::new();
+                    if let Some(arr) = v.get("versions").and_then(|a| a.as_array()) {
+                        for item in arr {
+                            if let Some(cid) = item.get("id").and_then(|s| s.as_str()) {
+                                live_commits.insert(cid.to_string());
+                                if item
+                                    .get("syncState")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("complete")
+                                    == "complete"
+                                {
+                                    complete.insert(cid.to_string());
+                                }
+                            }
+                            if let Some(vid) = item.get("variantId").and_then(|s| s.as_str()) {
+                                live_variants.insert(vid.to_string());
+                            }
+                        }
+                    }
+                    if let Some(arr) = v.get("variants").and_then(|a| a.as_array()) {
+                        for item in arr {
+                            if let Some(vid) = item.get("id").and_then(|s| s.as_str()) {
+                                live_variants.insert(vid.to_string());
+                            }
+                        }
+                    }
+                    let deleted_variants: HashSet<String> = v
+                        .get("deletedVariantIds")
+                        .and_then(|a| a.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str())
+                                .filter(|id| !live_variants.contains(*id))
+                                .map(ToOwned::to_owned)
+                                .collect()
                         })
-                        .filter_map(|v| v.get("id").and_then(|s| s.as_str()).map(ToOwned::to_owned))
-                        .collect()
+                        .unwrap_or_default();
+                    let deleted_commits: HashSet<String> = v
+                        .get("deletedCommitIds")
+                        .and_then(|a| a.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str())
+                                .filter(|id| !live_commits.contains(*id))
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (complete, deleted_variants, deleted_commits)
                 })
                 .unwrap_or_default(),
-            _ => HashSet::new(),
+            _ => (HashSet::new(), HashSet::new(), HashSet::new()),
         };
 
-        for vid in local_commits {
+        for (vid, variant_id) in local_commits {
             if remote_complete_ids.contains(&vid) {
+                continue;
+            }
+            if remote_deleted_commit_ids.contains(&vid)
+                || remote_deleted_variant_ids.contains(&variant_id)
+            {
+                logs.push((
+                    "info".to_string(),
+                    format!("跳过推送提交 {vid}：所属模型 {variant_id} 或提交已在远端删除"),
+                ));
                 continue;
             }
             match push_version_to_nas(
@@ -2996,6 +3053,7 @@ async fn execute_mirror_sync_inner(
                     remote_manifest,
                     &mut skill_baselines,
                     &mut logs,
+                    sync_tid,
                 )
                 .await;
                 pushed_skills = cnt;
@@ -3027,6 +3085,9 @@ async fn execute_mirror_sync_inner(
         }
         if applied.references_backfilled_ok {
             mark_ref_backfill = true;
+        }
+        for w in applied.warnings {
+            logs.push(("warn".to_string(), w));
         }
         let synced_ref_active_versions = applied.synced_ref_active_versions;
         let preview_glbs = applied.preview_glbs;
@@ -3267,6 +3328,7 @@ struct AppliedCatalogDelta {
     skill_manifest: Vec<vault_core::SkillManifestEntry>,
     synced_ref_active_versions: HashMap<String, String>,
     references_backfilled_ok: bool,
+    warnings: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3307,6 +3369,7 @@ async fn pull_and_apply_remote_catalog_delta(
     let mut skill_manifest: Vec<vault_core::SkillManifestEntry> = Vec::new();
     let mut synced_ref_active_versions: HashMap<String, String> = HashMap::new();
     let mut references_backfilled_ok = false;
+    let mut warnings: Vec<String> = Vec::new();
 
     for attempt in 0..2 {
         let mut qs = format!(
@@ -3371,8 +3434,153 @@ async fn pull_and_apply_remote_catalog_delta(
         skill_manifest = delta.skill_manifest.clone();
 
         let st_upsert = Arc::clone(state);
-        let (stubs_written, thumb_paths, batch_ref_active, unresolved_ref_metas) =
-            run_blocking(move || {
+        let (
+            stubs_written,
+            thumb_paths,
+            batch_ref_active,
+            unresolved_ref_metas,
+            cleaned_thumb_ids,
+            batch_warnings,
+        ) = run_blocking(move || {
+        // Reconcile remote deletions BEFORE upserting incoming delta rows so a variant
+        // deleted-then-recreated under the same work_dir / (skin, name) deletes V_OLD first
+        // and then cleanly inserts V_NEW with the remote UUID.
+        let mut cleaned_thumb_ids: Vec<String> = Vec::new();
+        let mut batch_warnings: Vec<String> = Vec::new();
+        if !delta.deleted_variant_ids.is_empty() || !delta.deleted_commit_ids.is_empty() {
+            let live_variant_ids: HashSet<&str> = delta
+                .versions
+                .iter()
+                .map(|v| v.variant_id.as_str())
+                .chain(delta.variants.iter().map(|v| v.id.as_str()))
+                .collect();
+            let live_commit_ids: HashSet<&str> =
+                delta.versions.iter().map(|v| v.id.as_str()).collect();
+            let del_commit_set: HashSet<&str> = delta
+                .deleted_commit_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !live_commit_ids.contains(*s))
+                .collect();
+
+            // Acquire storage write guard BEFORE engine mutex (consistent with service::delete_variant / gc_v2).
+            let _io_write = st_upsert.acquire_storage_write()?;
+            let pinned_hashes = st_upsert.active_pinned_hashes();
+            let engine = st_upsert.lock_engine()?;
+            let local_node_id = engine
+                .get_edge_mirror_config()
+                .map(|c| c.node_id)
+                .unwrap_or_default();
+
+            let mut candidate_vids: Vec<String> = Vec::new();
+            let mut seen_candidate_vids: HashSet<String> = HashSet::new();
+            for del_vid in &delta.deleted_variant_ids {
+                let del_vid = del_vid.trim();
+                if del_vid.is_empty() || live_variant_ids.contains(del_vid) {
+                    continue;
+                }
+                if engine.db().get_variant(del_vid).is_ok()
+                    && seen_candidate_vids.insert(del_vid.to_string())
+                {
+                    candidate_vids.push(del_vid.to_string());
+                }
+            }
+            if !del_commit_set.is_empty() {
+                let mut commit_matched_vids: HashSet<String> = HashSet::new();
+                for cid in &del_commit_set {
+                    if let Ok(local_v) = engine.db().get_version(cid) {
+                        commit_matched_vids.insert(local_v.variant_id);
+                    }
+                }
+                for local_vid in commit_matched_vids {
+                    if live_variant_ids.contains(local_vid.as_str())
+                        || seen_candidate_vids.contains(&local_vid)
+                    {
+                        continue;
+                    }
+                    let local_vers = match engine.db().list_versions(&local_vid) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            batch_warnings.push(format!(
+                                "读取远端已删除提交所属模型 {local_vid} 本地提交失败: {e}"
+                            ));
+                            continue;
+                        }
+                    };
+                    if !local_vers.is_empty()
+                        && local_vers
+                            .iter()
+                            .all(|v| del_commit_set.contains(v.id.as_str()))
+                        && seen_candidate_vids.insert(local_vid.clone())
+                    {
+                        candidate_vids.push(local_vid);
+                    }
+                }
+            }
+
+            let mut released_hashes: HashSet<String> = HashSet::new();
+            let mut batch_unpin_ids: Vec<String> = Vec::new();
+            for del_vid in &candidate_vids {
+                let local_vers = match engine.db().list_versions(del_vid) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        batch_warnings.push(format!(
+                            "读取远端已删除模型 {del_vid} 本地提交失败: {e}"
+                        ));
+                        continue;
+                    }
+                };
+                // Protect only local-origin commits (empty or local node_id) that are not remote stubs
+                // (consistent with push & LRU eviction guards); hydrated remote copies and auto-hydrated
+                // reference sets are cleaned up when the remote deletes them.
+                let has_protected_local = local_vers.iter().any(|v| {
+                    v.sync_state != CommitSyncState::RemoteStub
+                        && (v.origin_node_id.is_empty()
+                            || (!local_node_id.is_empty() && v.origin_node_id == local_node_id))
+                });
+                if has_protected_local {
+                    batch_warnings.push(format!(
+                        "远端已删除模型 {del_vid}，但本地包含本地创建的提交，已跳过自动删除"
+                    ));
+                    continue;
+                }
+                let mut unpin_ids = vec![del_vid.clone()];
+                if let Ok((aid, _)) = engine.db().resolve_asset_ids(del_vid) {
+                    if !aid.is_empty() && aid != *del_vid {
+                        unpin_ids.push(aid);
+                    }
+                }
+                let var_hashes = engine
+                    .db()
+                    .list_variant_file_hashes(del_vid)
+                    .unwrap_or_default();
+                match engine.db().delete_variant_with_tombstone(del_vid, true, false) {
+                    Ok(()) => {
+                        released_hashes.extend(var_hashes);
+                        batch_unpin_ids.extend(unpin_ids);
+                        cleaned_thumb_ids.push(del_vid.clone());
+                    }
+                    Err(e) => {
+                        batch_warnings.push(format!(
+                            "清理远端已删除模型 {del_vid} 失败（已忽略，不中断同步）: {e}"
+                        ));
+                    }
+                }
+            }
+            if !batch_unpin_ids.is_empty() {
+                crate::service::unpin_mirror_asset_ids(&engine, &batch_unpin_ids);
+            }
+            if !cleaned_thumb_ids.is_empty() {
+                if let Err(e) = engine.sweep_unreferenced_storage_with_options(
+                    &pinned_hashes,
+                    Some(&released_hashes),
+                    vault_core::ORPHAN_DISK_GRACE,
+                ) {
+                    batch_warnings.push(format!("回收远端已删除模型本地缓存失败: {e}"));
+                }
+            }
+        }
+
         let engine = st_upsert.lock_engine()?;
         let char_by_id: HashMap<String, String> = delta
             .characters
@@ -3480,6 +3688,7 @@ async fn pull_and_apply_remote_catalog_delta(
                     .ok()
                     .map(|(aid, _)| aid)
             });
+            let preferred_variant_id = Some(ver.variant_id.clone());
             let resolved_asset_kind = remote_asset_opt.map(|a| a.kind.clone());
 
             if matches!(
@@ -3496,6 +3705,7 @@ async fn pull_and_apply_remote_catalog_delta(
                         engine.create_placeholder_commit(CreatePlaceholderCommitInput {
                             commit_id: ver.id.clone(),
                             asset_id: resolved_asset_id.clone(),
+                            variant_id: preferred_variant_id.clone(),
                             character_name: char_name,
                             skin_name: Some(skin_name),
                             variant_name: Some(var_name),
@@ -3542,6 +3752,7 @@ async fn pull_and_apply_remote_catalog_delta(
                 engine.create_or_update_remote_stub_commit(RemoteStubCommitInput {
                     commit_id: ver.id.clone(),
                     asset_id: resolved_asset_id,
+                    variant_id: preferred_variant_id,
                     character_name: char_name,
                     skin_name,
                     variant_name: var_name,
@@ -3685,7 +3896,8 @@ async fn pull_and_apply_remote_catalog_delta(
                             if let Ok(sk) =
                                 engine.db().upsert_skin(&ch.id, &sk_name, None, None)
                             {
-                                if let Ok(local_v) = engine.db().upsert_variant(
+                                if let Ok(local_v) = engine.db().upsert_variant_with_id(
+                                    Some(rv.id.as_str()),
                                     &sk.id,
                                     &rv.name,
                                     &rv.work_dir,
@@ -3876,9 +4088,21 @@ async fn pull_and_apply_remote_catalog_delta(
             }
         }
 
-        Ok((stubs_written, thumbs, batch_ref_active, unresolved_ref_metas))
+        Ok((
+            stubs_written,
+            thumbs,
+            batch_ref_active,
+            unresolved_ref_metas,
+            cleaned_thumb_ids,
+            batch_warnings,
+        ))
     })
     .await?;
+
+        for del_vid in &cleaned_thumb_ids {
+            state.remove_cached_variant_thumbnails(del_vid);
+        }
+        warnings.extend(batch_warnings);
 
         total_stubs_written = total_stubs_written.saturating_add(stubs_written);
         all_thumb_paths.extend(thumb_paths);
@@ -3901,6 +4125,7 @@ async fn pull_and_apply_remote_catalog_delta(
         skill_manifest,
         synced_ref_active_versions,
         references_backfilled_ok,
+        warnings,
     })
 }
 
@@ -3972,6 +4197,7 @@ async fn sync_push_skills_nonfatal(
     remote_manifest: &[vault_core::SkillManifestEntry],
     baselines: &mut HashMap<String, SyncedSkillBaseline>,
     logs: &mut Vec<(String, String)>,
+    transfer_task_id: Option<&str>,
 ) -> (u64, bool) {
     let st = Arc::clone(state);
     let local_manifest = match run_blocking(move || {
@@ -4111,19 +4337,36 @@ async fn sync_push_skills_nonfatal(
             }
         }
 
+        let payload_vec = match serde_json::to_vec(&serde_json::json!({
+            "sourceNode": node_name,
+            "force": false,
+            "skills": [skill_item],
+        })) {
+            Ok(v) => v,
+            Err(e) => {
+                logs.push((
+                    "warn".to_string(),
+                    format!("序列化技能 {} 推送负载失败: {e}", local.slug),
+                ));
+                continue;
+            }
+        };
+
         let mut push_req = apply_mirror_auth(
             client
                 .post(format!("{remote_url}/api/v2/skills/sync/push"))
-                .json(&serde_json::json!({
-                    "sourceNode": node_name,
-                    "force": false,
-                    "skills": [skill_item],
-                })),
+                .header(reqwest::header::CONTENT_TYPE, "application/json"),
             auth,
         );
         if let Some(node) = local_node {
             push_req = apply_node_identity_headers(push_req, node);
         }
+        push_req = crate::transfer_telemetry::with_counting_upload_body(
+            push_req,
+            payload_vec,
+            Arc::clone(&state.transfers),
+            transfer_task_id.map(ToOwned::to_owned),
+        );
         match push_req.send().await {
             Ok(r) if r.status().is_success() => {
                 if let Ok(val) = r.json::<serde_json::Value>().await {
@@ -7754,6 +7997,7 @@ mod tests {
                 .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                     commit_id: "ref-tex-stub-1".into(),
                     asset_id: Some(tex_aid),
+                    variant_id: None,
                     character_name: "_参考图库".into(),
                     skin_name: "参考图集".into(),
                     variant_name: "Alice Texture Ref".into(),
@@ -7801,6 +8045,7 @@ mod tests {
                 .create_or_update_remote_stub_commit(RemoteStubCommitInput {
                     commit_id: "model-stub-1".into(),
                     asset_id: None,
+                    variant_id: None,
                     character_name: "Bob".into(),
                     skin_name: "Default".into(),
                     variant_name: "Main".into(),
@@ -8464,5 +8709,945 @@ mod tests {
         let cas = dst.cas_snapshot().unwrap();
         assert!(cas.locate_existing_blob(&hash_a).unwrap().is_some());
         assert!(cas.locate_existing_blob(&hash_b).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_proxy_records_upload_bytes_only_when_upstream_reads_body() {
+        let tmp = TempDir::new().unwrap();
+        let payload = vec![0x33u8; 128 * 1024];
+
+        // 1. Unreachable upstream: MUST record 0 upload bytes.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let desktop_dead = make_test_state(&tmp, "proxy_dead", "desktop");
+        {
+            let engine = desktop_dead.lock_engine().unwrap();
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.remote_url = format!("http://127.0.0.1:{dead_port}");
+            engine.save_edge_mirror_config(&cfg).unwrap();
+        }
+        let app_dead = crate::http_server::build_router(Arc::clone(&desktop_dead), None);
+        let dead_resp = app_dead
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/remote-proxy/api/echo")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dead_resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            desktop_dead.transfers.snapshot_with_jobs(&[]).upload_bytes_per_sec,
+            0,
+            "failed upstream connect must not record phantom upload bytes"
+        );
+
+        // 2. Live upstream reading full body: MUST send Content-Length and record exact bytes.
+        let saw_content_length = Arc::new(Mutex::new(None::<u64>));
+        let saw_cl_srv = Arc::clone(&saw_content_length);
+        let upstream = Router::new().route(
+            "/api/echo",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let saw_cl_srv = Arc::clone(&saw_cl_srv);
+                async move {
+                    let cl = headers
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    *saw_cl_srv.lock().unwrap() = cl;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(body.len().to_string()))
+                        .unwrap()
+                }
+            }),
+        );
+        let (remote_url, srv_handle) = spawn_axum_server(upstream).await;
+
+        let desktop_live = make_test_state(&tmp, "proxy_live", "desktop");
+        {
+            let engine = desktop_live.lock_engine().unwrap();
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.remote_url = remote_url;
+            engine.save_edge_mirror_config(&cfg).unwrap();
+        }
+        let app_live = crate::http_server::build_router(Arc::clone(&desktop_live), None);
+        let live_resp = app_live
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/remote-proxy/api/echo")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_resp.status(), StatusCode::OK);
+        let echoed = to_bytes(live_resp.into_body(), 1024).await.unwrap();
+        assert_eq!(std::str::from_utf8(&echoed).unwrap(), payload.len().to_string());
+        assert_eq!(*saw_content_length.lock().unwrap(), Some(payload.len() as u64));
+        assert_eq!(
+            desktop_live.transfers.snapshot_with_jobs(&[]).upload_bytes_per_sec,
+            (payload.len() as u64) / 2
+        );
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_sync_reconciles_deleted_variants_and_prevents_resurrection() {
+        let tmp = TempDir::new().unwrap();
+        let nas = make_test_state(&tmp, "del_nas", "server");
+        let edge = make_test_state(&tmp, "del_edge", "desktop");
+
+        // Seed two models on NAS: var_a (will stay RemoteStub on edge) and var_b (edge will add a local Complete commit).
+        let bytes_a = b"model A payload bytes for delete reconciliation".to_vec();
+        let hash_a = CasStore::hash_bytes(&bytes_a);
+        nas.put_verified_blob(&hash_a, &bytes_a).unwrap();
+
+        let bytes_b = b"model B payload bytes for delete reconciliation".to_vec();
+        let hash_b = CasStore::hash_bytes(&bytes_b);
+        nas.put_verified_blob(&hash_b, &bytes_b).unwrap();
+
+        let (var_a_id, var_b_id) = {
+            let engine = nas.lock_engine().unwrap();
+            let ch = engine.db().upsert_character("DelChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+            let va = engine
+                .db()
+                .upsert_variant(&sk.id, "DelStub", "models/del_a", None, None, None, None, None)
+                .unwrap();
+            let vb = engine
+                .db()
+                .upsert_variant(&sk.id, "DelComplete", "models/del_b", None, None, None, None, None)
+                .unwrap();
+
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "nas-del-a-1".into(),
+                    asset_id: Some(va.id.clone()),
+                    variant_id: None,
+                    character_name: "DelChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DelStub".into(),
+                    variant_work_dir: "models/del_a".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "a1".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "a.pmx".into(),
+                        blake3_hash: hash_a.clone(),
+                        raw_size: bytes_a.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("nas-del-a-1").unwrap();
+
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "nas-del-b-1".into(),
+                    asset_id: Some(vb.id.clone()),
+                    variant_id: None,
+                    character_name: "DelChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DelComplete".into(),
+                    variant_work_dir: "models/del_b".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "b1".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "b.pmx".into(),
+                        blake3_hash: hash_b.clone(),
+                        raw_size: bytes_b.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("nas-del-b-1").unwrap();
+
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.pinned_asset_ids.push(va.id.clone());
+            engine.save_edge_mirror_config(&cfg).unwrap();
+
+            (va.id, vb.id)
+        };
+
+        let app = crate::http_server::build_router(Arc::clone(&nas), None);
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+
+        {
+            let engine = edge.lock_engine().unwrap();
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.remote_url = remote_url.clone();
+            cfg.sync_references = false;
+            cfg.sync_skills = false;
+            cfg.sync_glb_previews = false;
+            cfg.pinned_asset_ids.push(var_a_id.clone());
+            engine.save_edge_mirror_config(&cfg).unwrap();
+        }
+
+        // Initial pull populates both RemoteStub variants on edge with matching variant IDs.
+        let pull_res = execute_mirror_sync_inner(Arc::clone(&edge), "pull".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(pull_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        let fake_thumb_a = edge.cas_snapshot().unwrap().thumbnails_dir().join(format!("{var_a_id}.png"));
+        std::fs::create_dir_all(fake_thumb_a.parent().unwrap()).unwrap();
+        std::fs::write(&fake_thumb_a, sample_png(9)).unwrap();
+
+        // Add a local Complete commit on edge for var_b to simulate unsynced local work.
+        let local_b_bytes = b"edge local complete commit for model B".to_vec();
+        let local_b_hash = CasStore::hash_bytes(&local_b_bytes);
+        edge.put_verified_blob(&local_b_hash, &local_b_bytes).unwrap();
+        let local_b_commit_id = "edge-local-b-complete".to_string();
+        {
+            let engine = edge.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&var_a_id).is_ok());
+            assert!(engine.db().get_variant(&var_b_id).is_ok());
+            let edge_node_id = engine.get_edge_mirror_config().unwrap().node_id;
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: local_b_commit_id.clone(),
+                    asset_id: Some(var_b_id.clone()),
+                    variant_id: None,
+                    character_name: "DelChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DelComplete".into(),
+                    variant_work_dir: "models/del_b".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v2-local".into(),
+                    message: "edge local complete".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: edge_node_id,
+                    origin_node_name: "Edge".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "b_local.pmx".into(),
+                        blake3_hash: local_b_hash.clone(),
+                        raw_size: local_b_bytes.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit(&local_b_commit_id).unwrap();
+        }
+
+        // Delete both variants on NAS via service::delete_variant.
+        nas.delete_variant(&var_a_id, true).unwrap();
+        nas.delete_variant(&var_b_id, true).unwrap();
+        {
+            let engine = nas.lock_engine().unwrap();
+            let nas_cfg = engine.get_edge_mirror_config().unwrap();
+            assert!(
+                !nas_cfg.pinned_asset_ids.contains(&var_a_id),
+                "service::delete_variant must unpin deleted variant"
+            );
+        }
+
+        // Verify NAS catalog-delta emits deletedVariantIds.
+        let delta_json: serde_json::Value = reqwest::get(format!(
+            "{remote_url}/api/v2/sync/catalog-delta?includeThumbnails=false&includeGlbPreviews=false&includeReferences=false"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let deleted_ids: Vec<String> = delta_json
+            .get("deletedVariantIds")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        assert!(deleted_ids.contains(&var_a_id));
+        assert!(deleted_ids.contains(&var_b_id));
+
+        // Run full bidirectional mirror sync on edge.
+        let sync_res = execute_mirror_sync_inner(Arc::clone(&edge), "both".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(sync_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(sync_res.get("pushedCommits").and_then(|v| v.as_u64()), Some(0));
+
+        // var_a (RemoteStub only) must be deleted locally, thumbnail removed, unpinned, with no bogus local tombstone.
+        assert!(!fake_thumb_a.exists());
+        {
+            let engine = edge.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&var_a_id).is_err());
+            let edge_cfg = engine.get_edge_mirror_config().unwrap();
+            assert!(!edge_cfg.pinned_asset_ids.contains(&var_a_id));
+            assert!(
+                !engine
+                    .db()
+                    .list_deletion_tombstones("variant", None)
+                    .unwrap()
+                    .contains(&var_a_id)
+            );
+            // var_b (has local Complete commit) must be preserved locally.
+            assert!(engine.db().get_variant(&var_b_id).is_ok());
+            assert!(engine.db().get_version(&local_b_commit_id).is_ok());
+        }
+
+        // var_b must NOT have been re-uploaded / resurrected back onto NAS.
+        {
+            let engine = nas.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&var_b_id).is_err());
+            assert!(engine.db().get_version(&local_b_commit_id).is_err());
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_delete_then_recreate_same_workdir_preserves_new_variant() {
+        let tmp = TempDir::new().unwrap();
+        let nas = make_test_state(&tmp, "p0_nas", "server");
+        let edge = make_test_state(&tmp, "p0_edge", "desktop");
+
+        let bytes_old = b"old version pmx payload".to_vec();
+        let hash_old = CasStore::hash_bytes(&bytes_old);
+        nas.put_verified_blob(&hash_old, &bytes_old).unwrap();
+
+        let v_old_id = {
+            let engine = nas.lock_engine().unwrap();
+            let ch = engine.db().upsert_character("ReChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+            let v_old = engine
+                .db()
+                .upsert_variant(&sk.id, "SameName", "models/re_same", None, None, None, None, None)
+                .unwrap();
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "re-c-old".into(),
+                    asset_id: Some(v_old.id.clone()),
+                    variant_id: Some(v_old.id.clone()),
+                    character_name: "ReChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "SameName".into(),
+                    variant_work_dir: "models/re_same".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "old".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "old.pmx".into(),
+                        blake3_hash: hash_old.clone(),
+                        raw_size: bytes_old.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("re-c-old").unwrap();
+            v_old.id
+        };
+
+        let app = crate::http_server::build_router(Arc::clone(&nas), None);
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+        {
+            let engine = edge.lock_engine().unwrap();
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.remote_url = remote_url.clone();
+            cfg.sync_references = false;
+            cfg.sync_skills = false;
+            cfg.sync_glb_previews = false;
+            engine.save_edge_mirror_config(&cfg).unwrap();
+        }
+
+        // First pull gets V_OLD / C_OLD.
+        let r1 = execute_mirror_sync_inner(Arc::clone(&edge), "pull".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r1.get("ok").and_then(|v| v.as_bool()), Some(true));
+        {
+            let engine = edge.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&v_old_id).is_ok());
+            assert!(engine.db().get_version("re-c-old").is_ok());
+        }
+
+        // Delete V_OLD on NAS, then recreate same work_dir/name with a new UUID V_NEW / C_NEW.
+        nas.delete_variant(&v_old_id, true).unwrap();
+        let bytes_new = b"recreated new version pmx payload".to_vec();
+        let hash_new = CasStore::hash_bytes(&bytes_new);
+        nas.put_verified_blob(&hash_new, &bytes_new).unwrap();
+        let v_new_id = {
+            let engine = nas.lock_engine().unwrap();
+            let ch = engine.db().upsert_character("ReChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+            let v_new = engine
+                .db()
+                .upsert_variant(&sk.id, "SameName", "models/re_same", None, None, None, None, None)
+                .unwrap();
+            assert_ne!(v_new.id, v_old_id);
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "re-c-new".into(),
+                    asset_id: Some(v_new.id.clone()),
+                    variant_id: Some(v_new.id.clone()),
+                    character_name: "ReChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "SameName".into(),
+                    variant_work_dir: "models/re_same".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "new".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "new.pmx".into(),
+                        blake3_hash: hash_new.clone(),
+                        raw_size: bytes_new.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("re-c-new").unwrap();
+            v_new.id
+        };
+
+        // Incremental pull MUST delete V_OLD first and cleanly insert V_NEW + C_NEW.
+        let r2 = execute_mirror_sync_inner(Arc::clone(&edge), "pull".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r2.get("ok").and_then(|v| v.as_bool()), Some(true));
+        {
+            let engine = edge.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&v_old_id).is_err());
+            assert!(engine.db().get_version("re-c-old").is_err());
+            assert!(engine.db().get_variant(&v_new_id).is_ok());
+            let c_new = engine.db().get_version("re-c-new").unwrap();
+            assert_eq!(c_new.variant_id, v_new_id);
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_delete_cleans_hydrated_model_and_reference_set_and_sweeps_cas() {
+        let tmp = TempDir::new().unwrap();
+        let nas = make_test_state(&tmp, "hyd_nas", "server");
+        let edge = make_test_state(&tmp, "hyd_edge", "desktop");
+
+        let hyd_bytes = b"hydrated remote model payload bytes 12345".to_vec();
+        let hyd_hash = CasStore::hash_bytes(&hyd_bytes);
+        nas.put_verified_blob(&hyd_hash, &hyd_bytes).unwrap();
+
+        let ref_bytes = sample_png(21);
+        let ref_hash = CasStore::hash_bytes(&ref_bytes);
+        nas.put_verified_blob(&ref_hash, &ref_bytes).unwrap();
+
+        let (v_hyd_id, ref_aid, v_ref_id, v_ref0_id) = {
+            let engine = nas.lock_engine().unwrap();
+            let ch = engine.db().upsert_character("HydChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+            let v_hyd = engine
+                .db()
+                .upsert_variant(&sk.id, "HydModel", "models/hyd_model", None, None, None, None, None)
+                .unwrap();
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "hyd-c1".into(),
+                    asset_id: Some(v_hyd.id.clone()),
+                    variant_id: Some(v_hyd.id.clone()),
+                    character_name: "HydChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "HydModel".into(),
+                    variant_work_dir: "models/hyd_model".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "hyd".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "hyd.pmx".into(),
+                        blake3_hash: hyd_hash.clone(),
+                        raw_size: hyd_bytes.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("hyd-c1").unwrap();
+
+            let rch = engine.db().upsert_character("_参考图库", None, None, None).unwrap();
+            let rsk = engine.db().upsert_skin(&rch.id, "参考图集", None, None).unwrap();
+            let v_ref = engine
+                .db()
+                .upsert_variant(&rsk.id, "RefSet1", "refs/ref_set_1", None, None, None, None, None)
+                .unwrap();
+            let (ref_aid, _) = engine.db().resolve_asset_ids(&v_ref.id).unwrap();
+            engine.db().set_asset_kind(&ref_aid, "reference").unwrap();
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "ref-hyd-c1".into(),
+                    asset_id: Some(ref_aid.clone()),
+                    variant_id: Some(v_ref.id.clone()),
+                    character_name: "_参考图库".into(),
+                    skin_name: "参考图集".into(),
+                    variant_name: "RefSet1".into(),
+                    variant_work_dir: "refs/ref_set_1".into(),
+                    asset_kind: Some("reference".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "r1".into(),
+                    message: "ref1".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "front.png".into(),
+                        blake3_hash: ref_hash.clone(),
+                        raw_size: ref_bytes.len() as u64,
+                        role: vault_core::FileRole::Texture,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("ref-hyd-c1").unwrap();
+            engine
+                .db()
+                .upsert_reference_meta(&ref_aid, "turnaround", "HydChar", "Default", "")
+                .unwrap();
+
+            // 0-version reference set must also keep NAS variant ID on Edge pull.
+            let v_ref0 = engine
+                .db()
+                .upsert_variant(&rsk.id, "EmptyRef", "refs/empty_ref", None, None, None, None, None)
+                .unwrap();
+            let (ref0_aid, _) = engine.db().resolve_asset_ids(&v_ref0.id).unwrap();
+            engine.db().set_asset_kind(&ref0_aid, "reference").unwrap();
+
+            // Pin reference on NAS across all three pin lists to verify delete_reference_v2 unpins.
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.pinned_asset_ids.push(ref_aid.clone());
+            cfg.pinned_branches.push(format!("{ref_aid}:main"));
+            engine.save_edge_mirror_config(&cfg).unwrap();
+            let mut prefs = load_mirror_prefs(&engine);
+            prefs.pinned_targets.push(serde_json::json!({ "assetId": ref_aid }));
+            prefs.pinned_targets.push(serde_json::json!({ "assetId": ref_aid, "branchName": "main" }));
+            save_mirror_prefs(&engine, &prefs);
+
+            (v_hyd.id, ref_aid, v_ref.id, v_ref0.id)
+        };
+
+        let app = crate::http_server::build_router(Arc::clone(&nas), None);
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+        {
+            let engine = edge.lock_engine().unwrap();
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.remote_url = remote_url.clone();
+            cfg.sync_references = true;
+            cfg.sync_skills = false;
+            cfg.sync_glb_previews = false;
+            cfg.pinned_asset_ids.push(v_hyd_id.clone());
+            cfg.pinned_branches.push(format!("{v_hyd_id}:main"));
+            engine.save_edge_mirror_config(&cfg).unwrap();
+            let mut prefs = load_mirror_prefs(&engine);
+            prefs.pinned_targets.push(serde_json::json!({ "assetId": v_hyd_id }));
+            save_mirror_prefs(&engine, &prefs);
+        }
+
+        let r1 = execute_mirror_sync_inner(Arc::clone(&edge), "pull".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r1.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        // Hydrate V_HYD on Edge (keeping remote origin_node_id == "nas").
+        edge.put_verified_blob(&hyd_hash, &hyd_bytes).unwrap();
+        edge.unpin_cas_hashes([hyd_hash.as_str()]);
+        {
+            let engine = edge.lock_engine().unwrap();
+            engine.promote_remote_stub_commit("hyd-c1").unwrap();
+            // Verify 0-version ref set preserved NAS variant ID.
+            assert!(engine.db().get_variant(&v_ref0_id).is_ok());
+            // Verify ref blob was auto-hydrated (or ensure present).
+            assert!(engine.db().get_version("ref-hyd-c1").unwrap().origin_node_id == "nas");
+        }
+        edge.put_verified_blob(&ref_hash, &ref_bytes).unwrap();
+        edge.unpin_cas_hashes([ref_hash.as_str()]);
+        {
+            let engine = edge.lock_engine().unwrap();
+            let _ = engine.promote_remote_stub_commit("ref-hyd-c1");
+            assert!(engine.cas().locate_existing_blob(&hyd_hash).unwrap().is_some());
+            assert!(engine.cas().locate_existing_blob(&ref_hash).unwrap().is_some());
+        }
+
+        // Delete model, reference set, and 0-version reference set on NAS.
+        nas.delete_variant(&v_hyd_id, true).unwrap();
+        nas.delete_reference_v2(&ref_aid).unwrap();
+        nas.delete_variant(&v_ref0_id, true).unwrap();
+        {
+            let engine = nas.lock_engine().unwrap();
+            let nas_cfg = engine.get_edge_mirror_config().unwrap();
+            assert!(!nas_cfg.pinned_asset_ids.contains(&ref_aid));
+            assert!(nas_cfg.pinned_branches.is_empty());
+            let nas_prefs = load_mirror_prefs(&engine);
+            assert!(nas_prefs.pinned_targets.is_empty());
+        }
+
+        // Pull on Edge: hydrated model, hydrated reference set, and 0-version ref set must all be deleted,
+        // unpinned everywhere, and CAS blobs swept immediately!
+        let r2 = execute_mirror_sync_inner(Arc::clone(&edge), "both".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r2.get("ok").and_then(|v| v.as_bool()), Some(true));
+        {
+            let engine = edge.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&v_hyd_id).is_err());
+            assert!(engine.db().get_variant(&v_ref_id).is_err());
+            assert!(engine.db().get_variant(&v_ref0_id).is_err());
+            assert!(engine.cas().locate_existing_blob(&hyd_hash).unwrap().is_none());
+            assert!(engine.cas().locate_existing_blob(&ref_hash).unwrap().is_none());
+            let edge_cfg = engine.get_edge_mirror_config().unwrap();
+            assert!(!edge_cfg.pinned_asset_ids.contains(&v_hyd_id));
+            assert!(edge_cfg.pinned_branches.is_empty());
+            let edge_prefs = load_mirror_prefs(&engine);
+            assert!(edge_prefs.pinned_targets.is_empty());
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_delete_divergent_pre_v043_variant_ids_via_deleted_commit_ids() {
+        let tmp = TempDir::new().unwrap();
+        let nas = make_test_state(&tmp, "div_nas", "server");
+        let edge = make_test_state(&tmp, "div_edge", "desktop");
+
+        let div_bytes = b"divergent remote model bytes".to_vec();
+        let div_hash = CasStore::hash_bytes(&div_bytes);
+        nas.put_verified_blob(&div_hash, &div_bytes).unwrap();
+        edge.put_verified_blob(&div_hash, &div_bytes).unwrap();
+        edge.unpin_cas_hashes([div_hash.as_str()]);
+
+        let loc_bytes = b"divergent local-origin model bytes".to_vec();
+        let loc_hash = CasStore::hash_bytes(&loc_bytes);
+        nas.put_verified_blob(&loc_hash, &loc_bytes).unwrap();
+        edge.put_verified_blob(&loc_hash, &loc_bytes).unwrap();
+        edge.unpin_cas_hashes([loc_hash.as_str()]);
+
+        let (nas_div_vid, nas_loc_vid) = {
+            let engine = nas.lock_engine().unwrap();
+            let ch = engine.db().upsert_character("DivChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+            let v1 = engine
+                .db()
+                .upsert_variant(&sk.id, "DivStub", "models/div_stub", None, None, None, None, None)
+                .unwrap();
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "div-c1".into(),
+                    asset_id: Some(v1.id.clone()),
+                    variant_id: Some(v1.id.clone()),
+                    character_name: "DivChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DivStub".into(),
+                    variant_work_dir: "models/div_stub".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "div1".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "div1.pmx".into(),
+                        blake3_hash: div_hash.clone(),
+                        raw_size: div_bytes.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("div-c1").unwrap();
+
+            let v2 = engine
+                .db()
+                .upsert_variant(&sk.id, "DivLocal", "models/div_local", None, None, None, None, None)
+                .unwrap();
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "div-c2".into(),
+                    asset_id: Some(v2.id.clone()),
+                    variant_id: Some(v2.id.clone()),
+                    character_name: "DivChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DivLocal".into(),
+                    variant_work_dir: "models/div_local".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "div2".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "div2.pmx".into(),
+                        blake3_hash: loc_hash.clone(),
+                        raw_size: loc_bytes.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("div-c2").unwrap();
+            (v1.id, v2.id)
+        };
+
+        // Pre-seed Edge with DIVERGENT local variant IDs (simulating pre-v0.4.3 Edge sync).
+        let (edge_div_vid, edge_loc_vid) = {
+            let engine = edge.lock_engine().unwrap();
+            let edge_node_id = engine.get_edge_mirror_config().unwrap().node_id;
+            let ch = engine.db().upsert_character("DivChar", None, None, None).unwrap();
+            let sk = engine.db().upsert_skin(&ch.id, "Default", None, None).unwrap();
+            let v1_edge = engine
+                .db()
+                .upsert_variant_with_id(
+                    Some("edge-random-div-1"),
+                    &sk.id,
+                    "DivStub",
+                    "models/div_stub",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_ne!(v1_edge.id, nas_div_vid);
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "div-c1".into(),
+                    asset_id: Some(v1_edge.id.clone()),
+                    variant_id: Some(v1_edge.id.clone()),
+                    character_name: "DivChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DivStub".into(),
+                    variant_work_dir: "models/div_stub".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "div1".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: "nas".into(),
+                    origin_node_name: "NAS".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "div1.pmx".into(),
+                        blake3_hash: div_hash.clone(),
+                        raw_size: div_bytes.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("div-c1").unwrap();
+
+            let v2_edge = engine
+                .db()
+                .upsert_variant_with_id(
+                    Some("edge-random-div-2"),
+                    &sk.id,
+                    "DivLocal",
+                    "models/div_local",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_ne!(v2_edge.id, nas_loc_vid);
+            engine
+                .create_or_update_remote_stub_commit(RemoteStubCommitInput {
+                    commit_id: "div-c2".into(),
+                    asset_id: Some(v2_edge.id.clone()),
+                    variant_id: Some(v2_edge.id.clone()),
+                    character_name: "DivChar".into(),
+                    skin_name: "Default".into(),
+                    variant_name: "DivLocal".into(),
+                    variant_work_dir: "models/div_local".into(),
+                    asset_kind: Some("model".into()),
+                    variant_tags: Vec::new(),
+                    branch_name: "main".into(),
+                    parent_commit_ids: Vec::new(),
+                    version_label: "v1".into(),
+                    message: "div2".into(),
+                    is_release: false,
+                    source_type: vault_core::SourceType::Snapshot,
+                    source_ref: None,
+                    thumbnail_path: None,
+                    pmx_stats: None,
+                    origin_node_id: edge_node_id,
+                    origin_node_name: "Edge".into(),
+                    advance_branch_ref: true,
+                    created_at: None,
+                    files: vec![PlaceholderFileInput {
+                        rel_path: "div2.pmx".into(),
+                        blake3_hash: loc_hash.clone(),
+                        raw_size: loc_bytes.len() as u64,
+                        role: vault_core::FileRole::Pmx,
+                        layout: LayoutKind::WholeBlob,
+                        chunks: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            engine.promote_remote_stub_commit("div-c2").unwrap();
+            (v1_edge.id, v2_edge.id)
+        };
+
+        // Delete both on NAS.
+        nas.delete_variant(&nas_div_vid, true).unwrap();
+        nas.delete_variant(&nas_loc_vid, true).unwrap();
+
+        let app = crate::http_server::build_router(Arc::clone(&nas), None);
+        let (remote_url, srv_handle) = spawn_axum_server(app).await;
+        {
+            let engine = edge.lock_engine().unwrap();
+            let mut cfg = engine.get_edge_mirror_config().unwrap();
+            cfg.remote_url = remote_url;
+            cfg.sync_references = false;
+            cfg.sync_skills = false;
+            cfg.sync_glb_previews = false;
+            engine.save_edge_mirror_config(&cfg).unwrap();
+        }
+
+        let res = execute_mirror_sync_inner(Arc::clone(&edge), "both".into(), Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res.get("pushedCommits").and_then(|v| v.as_u64()), Some(0));
+
+        {
+            let engine = edge.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&edge_div_vid).is_err());
+            assert!(engine.cas().locate_existing_blob(&div_hash).unwrap().is_none());
+            // Local-origin divergent variant is preserved locally and NOT pushed back to NAS.
+            assert!(engine.db().get_variant(&edge_loc_vid).is_ok());
+            assert!(engine.db().get_version("div-c2").is_ok());
+        }
+        {
+            let engine = nas.lock_engine().unwrap();
+            assert!(engine.db().get_variant(&nas_loc_vid).is_err());
+            assert!(engine.db().get_version("div-c2").is_err());
+        }
+
+        srv_handle.abort();
     }
 }

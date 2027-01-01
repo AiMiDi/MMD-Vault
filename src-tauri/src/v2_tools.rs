@@ -5,7 +5,7 @@ use crate::sync_client::{
     apply_remote_auth, detect_cloudflare_access_block, preview_utf8, same_origin_redirect_policy,
     RemoteAuthHeaders,
 };
-use crate::transfer_telemetry::CountingDownloadReader;
+use crate::transfer_telemetry::{wire_size_delta, CountingDownloadReader};
 use crate::v2_downloads::build_content_disposition;
 use crate::v2_mirror::{detect_local_software_paths_with_state, resolve_remote_tool_endpoint};
 use crate::v2_streaming::body_from_blocking_reader;
@@ -1899,6 +1899,21 @@ struct PushNasOutcome {
     packed_batch_count: usize,
 }
 
+fn estimate_missing_wire_sizes(state: &AppState, items: &[(String, u64)]) -> HashMap<String, u64> {
+    let mut map = HashMap::with_capacity(items.len());
+    let cas = state.cas_snapshot().ok();
+    for (hash, raw_size) in items {
+        let est = cas
+            .as_ref()
+            .and_then(|c| c.locate_existing_blob(hash).ok().flatten())
+            .map(|(_, _, stored_size)| stored_size)
+            .unwrap_or(*raw_size);
+        map.insert(hash.clone(), est);
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn push_single_blob_to_nas(
     state: &Arc<AppState>,
     client: &reqwest::Client,
@@ -1906,6 +1921,8 @@ async fn push_single_blob_to_nas(
     auth: &RemoteAuthHeaders,
     hash: &str,
     raw_size: u64,
+    est_wire_size: u64,
+    task_id: &str,
     cancel_flag: &AtomicBool,
     cancel_notify: &tokio::sync::Notify,
 ) -> Result<u64, PushNasError> {
@@ -1935,6 +1952,11 @@ async fn push_single_blob_to_nas(
     }
 
     let wire_len = payload.len() as u64;
+    if wire_len != est_wire_size {
+        state
+            .transfers
+            .adjust_task_total_bytes(task_id, wire_size_delta(wire_len, est_wire_size));
+    }
     let reported_raw = if raw_size > 0 { raw_size } else { wire_len };
     let mut req_builder = client
         .put(format!("{base_url}/api/blobs/{hash}"))
@@ -1945,7 +1967,13 @@ async fn push_single_blob_to_nas(
             .header("X-Vault-Raw-Size", reported_raw.to_string());
     }
     let resp = await_cancellable(
-        apply_remote_auth(req_builder.body(payload), auth).send(),
+        crate::transfer_telemetry::with_counting_upload_body(
+            apply_remote_auth(req_builder, auth),
+            payload,
+            Arc::clone(&state.transfers),
+            Some(task_id.to_string()),
+        )
+        .send(),
         cancel_flag,
         cancel_notify,
     )
@@ -1981,6 +2009,7 @@ async fn push_single_blob_to_nas(
     Ok(wire_len)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push_blobs_concurrent_fallback(
     state: &Arc<AppState>,
     client: &reqwest::Client,
@@ -1988,6 +2017,7 @@ async fn push_blobs_concurrent_fallback(
     auth: &RemoteAuthHeaders,
     hashes: Vec<String>,
     unique_map: &HashMap<String, (u64, String)>,
+    est_wire_map: &HashMap<String, u64>,
     task_id: &str,
     total_missing_count: usize,
     completed_so_far: &mut usize,
@@ -2018,16 +2048,30 @@ async fn push_blobs_concurrent_fallback(
             .get(&hash)
             .cloned()
             .unwrap_or((0, hash.clone()));
+        let est_wire_size = est_wire_map.get(&hash).copied().unwrap_or(raw_size);
         let st = Arc::clone(state);
         let cli = client.clone();
         let burl = base_url.to_string();
         let a = auth.clone();
+        let tid = task_id.to_string();
         let cf = Arc::clone(cancel_flag);
         let cn = Arc::clone(cancel_notify);
 
         join_set.spawn(async move {
             let _permit = permit;
-            let res = push_single_blob_to_nas(&st, &cli, &burl, &a, &hash, raw_size, &cf, &cn).await;
+            let res = push_single_blob_to_nas(
+                &st,
+                &cli,
+                &burl,
+                &a,
+                &hash,
+                raw_size,
+                est_wire_size,
+                &tid,
+                &cf,
+                &cn,
+            )
+            .await;
             (label, res)
         });
     }
@@ -2042,7 +2086,6 @@ async fn push_blobs_concurrent_fallback(
             Ok((label, Ok(wire_len))) => {
                 *completed_so_far += 1;
                 *uploaded_bytes = uploaded_bytes.saturating_add(wire_len);
-                state.transfers.record_task_upload_bytes(task_id, wire_len);
                 let prog = 0.45 + 0.45 * (*completed_so_far as f64 / total_missing_count.max(1) as f64);
                 state.transfers.update_task(
                     task_id,
@@ -2249,9 +2292,21 @@ async fn push_bundle_to_remote_nas(
     }
 
     let skipped_blobs = all_hashes.len().saturating_sub(missing_hashes.len());
-    let total_missing_bytes: u64 = missing_hashes
+    let est_wire_map: HashMap<String, u64> = if missing_hashes.is_empty() {
+        HashMap::new()
+    } else {
+        let st_est = Arc::clone(state);
+        let items: Vec<(String, u64)> = missing_hashes
+            .iter()
+            .map(|h| (h.clone(), unique_map.get(h).map(|(sz, _)| *sz).unwrap_or(0)))
+            .collect();
+        tokio::task::spawn_blocking(move || estimate_missing_wire_sizes(&st_est, &items))
+            .await
+            .map_err(|e| PushNasError::Failed(format!("估算待上传字节数异常: {e}")))?
+    };
+    let total_est_wire_bytes: u64 = missing_hashes
         .iter()
-        .filter_map(|h| unique_map.get(h).map(|(sz, _)| *sz))
+        .map(|h| est_wire_map.get(h).copied().unwrap_or(0))
         .sum();
     let total_missing_count = missing_hashes.len();
     state.transfers.update_task(
@@ -2262,7 +2317,7 @@ async fn push_bundle_to_remote_nas(
         )),
         Some(if missing_hashes.is_empty() { 0.9 } else { 0.45 }),
         Some(0),
-        Some(Some(total_missing_bytes)),
+        Some(Some(total_est_wire_bytes)),
         Some(0),
         Some(Some(total_missing_count as u64)),
     );
@@ -2339,6 +2394,14 @@ async fn push_bundle_to_remote_nas(
             return Err(PushNasError::Cancelled);
         }
 
+        let batch_est_wire: u64 = batch_hashes
+            .iter()
+            .map(|h| est_wire_map.get(h).copied().unwrap_or(0))
+            .sum();
+        state
+            .transfers
+            .adjust_task_total_bytes(task_id, wire_size_delta(zip_len, batch_est_wire));
+
         state.transfers.update_task(
             task_id,
             Some("uploading"),
@@ -2354,27 +2417,33 @@ async fn push_bundle_to_remote_nas(
             None,
         );
 
-        let resp = await_cancellable(
+        let (req_builder, sent_wire) = crate::transfer_telemetry::with_counting_upload_body_tracked(
             apply_remote_auth(
                 client
                     .post(format!("{base_url}/api/v2/tools/blobs/upload-bundle"))
-                    .header("Content-Type", "application/zip")
-                    .body(zip_bytes),
+                    .header("Content-Type", "application/zip"),
                 auth,
-            )
-            .send(),
-            cancel_flag,
-            cancel_notify,
-        )
-        .await
-        .ok_or(PushNasError::Cancelled)?
-        .map_err(|e| PushNasError::Failed(format!("上传工具压缩包失败: {e}")))?;
+            ),
+            zip_bytes,
+            Arc::clone(&state.transfers),
+            Some(task_id.to_string()),
+        );
+        let resp = await_cancellable(req_builder.send(), cancel_flag, cancel_notify)
+            .await
+            .ok_or(PushNasError::Cancelled)?
+            .map_err(|e| PushNasError::Failed(format!("上传工具压缩包失败: {e}")))?;
 
         let status = resp.status();
         // Graceful fallback for older NAS without upload-bundle endpoint.
         if status == reqwest::StatusCode::NOT_FOUND
             || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
         {
+            drop(resp);
+            let actual_sent = sent_wire.load(Ordering::Relaxed);
+            state.transfers.adjust_task_total_bytes(
+                task_id,
+                wire_size_delta(batch_est_wire.saturating_add(actual_sent), zip_len),
+            );
             fallback_hashes.extend(batch_hashes);
             continue;
         }
@@ -2404,6 +2473,11 @@ async fn push_bundle_to_remote_nas(
                 && (preview.contains("Invalid blob hash entry name")
                     || preview.contains("Invalid blake3 hash entry name"));
             if is_legacy_zst_reject {
+                let actual_sent = sent_wire.load(Ordering::Relaxed);
+                state.transfers.adjust_task_total_bytes(
+                    task_id,
+                    wire_size_delta(batch_est_wire.saturating_add(actual_sent), zip_len),
+                );
                 fallback_hashes.extend(batch_hashes);
                 continue;
             }
@@ -2418,7 +2492,6 @@ async fn push_bundle_to_remote_nas(
         packed_batch_count += 1;
         uploaded_blobs += batch_count;
         uploaded_bytes = uploaded_bytes.saturating_add(zip_len);
-        state.transfers.record_task_upload_bytes(task_id, zip_len);
         let prog = 0.45 + 0.45 * (uploaded_blobs as f64 / total_missing_count.max(1) as f64);
         state.transfers.update_task(
             task_id,
@@ -2446,6 +2519,7 @@ async fn push_bundle_to_remote_nas(
             auth,
             fallback_hashes,
             &unique_map,
+            &est_wire_map,
             task_id,
             total_missing_count,
             &mut uploaded_blobs,
@@ -3338,6 +3412,12 @@ pub async fn pack_and_upload_tool_bundle(
         format!("{action_label}（{file_count} 个文件）。")
     };
 
+    if remote_error.is_some() {
+        // Avoid finish_task("succeeded") clamping transferred_bytes up to unsent total_bytes.
+        state
+            .transfers
+            .update_task(&task_id, None, None, None, None, Some(None), None, None);
+    }
     task_guard.finish("succeeded", message.clone());
 
     Ok(PackUploadToolResult {
@@ -5266,5 +5346,188 @@ mod tests {
         assert_eq!(fb.blender_versions[0].version, "4.2");
         assert!(!fb.blender_versions[0].config_dir_exists);
         assert!(!fb.blender_versions[0].is_portable);
+    }
+
+    #[tokio::test]
+    async fn pack_upload_streams_exact_wire_bytes_without_inflation_or_double_counting() {
+        let tmp = TempDir::new().unwrap();
+
+        let nas_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("nas_vault")),
+                Some(&tmp.path().join("nas_ws")),
+                None,
+                "docker",
+            )
+            .unwrap(),
+        );
+        let nas_router = crate::http_server::build_router(Arc::clone(&nas_state), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nas_url = format!("http://{}", listener.local_addr().unwrap());
+        let nas_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, nas_router).await;
+        });
+
+        let pc_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("pc_vault")),
+                Some(&tmp.path().join("pc_ws")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        let mut settings = pc_state.get_settings().unwrap();
+        settings.remote_vault_url = nas_url;
+        pc_state.update_settings(settings).unwrap();
+
+        let src_dir = tmp.path().join("compressible_addon");
+        let addon_dir = src_dir.join("scripts").join("addons").join("demo");
+        fs::create_dir_all(&addon_dir).unwrap();
+        let raw_payload = "# TOOL_COMPRESSIBLE_PAYLOAD_0123456789ABCDEF\n".repeat(12_000);
+        let raw_size = raw_payload.len() as u64;
+        fs::write(addon_dir.join("__init__.py"), raw_payload.as_bytes()).unwrap();
+
+        let res = pack_and_upload_tool_bundle(
+            Arc::clone(&pc_state),
+            PackUploadToolRequest {
+                slug: "wire-telemetry-tool".into(),
+                name: "Wire Telemetry Tool".into(),
+                kind: "blender_addons".into(),
+                target_app: "Blender".into(),
+                target_version: Some("4.2".into()),
+                description: None,
+                changelog: Some("compressible upload".into()),
+                source_dir: src_dir.to_string_lossy().to_string(),
+                selected_items: Some(vec!["scripts/addons/demo".into()]),
+                include_blender_config: Some(false),
+                push_to_nas: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(res.remote_synced, "remote error: {:?}", res.remote_error);
+        assert_eq!(res.packed_batch_count, 1);
+        assert!(res.packed_archive_bytes > 0);
+        assert_eq!(res.uploaded_bytes, res.packed_archive_bytes);
+        assert!(
+            res.packed_archive_bytes * 5 < raw_size,
+            "expected compressed wire bytes ({}) to be much smaller than raw ({raw_size})",
+            res.packed_archive_bytes
+        );
+
+        let snap = pc_state.live_transfer_status();
+        let task = snap
+            .tasks
+            .iter()
+            .find(|t| t.kind == "tool_upload")
+            .expect("tool_upload task should exist");
+        assert_eq!(task.status, "succeeded");
+        assert_eq!(task.total_bytes, Some(res.packed_archive_bytes));
+        assert_eq!(task.transferred_bytes, res.packed_archive_bytes);
+
+        nas_task.abort();
+
+        // Fallback path: upload-bundle returns 404 after draining body, then single PUT sends raw/zst.
+        use std::sync::atomic::AtomicU64;
+        let bundle_wire = Arc::new(AtomicU64::new(0));
+        let put_wire = Arc::new(AtomicU64::new(0));
+        let bw = Arc::clone(&bundle_wire);
+        let pw = Arc::clone(&put_wire);
+        let fb_router = Router::new()
+            .route(
+                "/api/blobs/check",
+                post(|Json(req): Json<BlobCheckRequest>| async move {
+                    Json(BlobCheckResponse {
+                        existing: Vec::new(),
+                        missing: req.hashes,
+                    })
+                }),
+            )
+            .route(
+                "/api/v2/tools/blobs/upload-bundle",
+                post(move |body: axum::body::Bytes| {
+                    let bw = Arc::clone(&bw);
+                    async move {
+                        bw.fetch_add(body.len() as u64, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, "not supported")
+                    }
+                }),
+            )
+            .route(
+                "/api/blobs/:hash",
+                axum::routing::put(move |body: axum::body::Bytes| {
+                    let pw = Arc::clone(&pw);
+                    async move {
+                        pw.fetch_add(body.len() as u64, Ordering::SeqCst);
+                        Json(serde_json::json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/tools/:slug",
+                axum::routing::put(|| async {
+                    Json(serde_json::json!({ "ok": true }))
+                }),
+            );
+
+        let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_url = format!("http://{}", fb_listener.local_addr().unwrap());
+        let fb_task = tokio::spawn(async move {
+            let _ = axum::serve(fb_listener, fb_router).await;
+        });
+
+        let fb_pc_state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("fb_pc_vault")),
+                Some(&tmp.path().join("fb_pc_ws")),
+                None,
+                "desktop",
+            )
+            .unwrap(),
+        );
+        let mut fb_settings = fb_pc_state.get_settings().unwrap();
+        fb_settings.remote_vault_url = fb_url;
+        fb_pc_state.update_settings(fb_settings).unwrap();
+
+        let fb_res = pack_and_upload_tool_bundle(
+            Arc::clone(&fb_pc_state),
+            PackUploadToolRequest {
+                slug: "wire-telemetry-tool-fb".into(),
+                name: "Wire Telemetry Tool FB".into(),
+                kind: "blender_addons".into(),
+                target_app: "Blender".into(),
+                target_version: Some("4.2".into()),
+                description: None,
+                changelog: Some("fallback upload".into()),
+                source_dir: src_dir.to_string_lossy().to_string(),
+                selected_items: Some(vec!["scripts/addons/demo".into()]),
+                include_blender_config: Some(false),
+                push_to_nas: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(fb_res.remote_synced, "fb remote error: {:?}", fb_res.remote_error);
+        assert_eq!(fb_res.packed_batch_count, 0);
+        let zip_sent = bundle_wire.load(Ordering::SeqCst);
+        let put_sent = put_wire.load(Ordering::SeqCst);
+        assert!(zip_sent > 0 && put_sent > 0);
+        assert_eq!(fb_res.uploaded_bytes, put_sent);
+        assert!(put_sent * 5 < raw_size);
+
+        let fb_snap = fb_pc_state.live_transfer_status();
+        let fb_task_item = fb_snap
+            .tasks
+            .iter()
+            .find(|t| t.kind == "tool_upload")
+            .expect("fallback tool_upload task should exist");
+        assert_eq!(fb_task_item.status, "succeeded");
+        assert_eq!(fb_task_item.total_bytes, Some(zip_sent + put_sent));
+        assert_eq!(fb_task_item.transferred_bytes, zip_sent + put_sent);
+
+        fb_task.abort();
     }
 }
