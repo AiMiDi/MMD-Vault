@@ -457,13 +457,37 @@ pub struct V2SyncBundle {
     pub label_by_hash: HashMap<String, String>,
 }
 
-const UPLOAD_PIN_TTL: Duration = Duration::from_secs(10 * 60);
+const UPLOAD_PIN_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone)]
 struct AuthCache {
     has_password_account: bool,
     db_api_token_hash: Option<String>,
     active_sessions: Vec<(String, String, chrono::DateTime<chrono::Utc>)>,
+}
+
+struct UploadPinMap {
+    pins: HashMap<String, Instant>,
+    last_prune: Instant,
+}
+
+impl UploadPinMap {
+    fn new() -> Self {
+        Self {
+            pins: HashMap::new(),
+            last_prune: Instant::now(),
+        }
+    }
+
+    fn maybe_prune(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last_prune);
+        if elapsed >= Duration::from_secs(5)
+            || (self.pins.len() > 8192 && elapsed >= Duration::from_secs(1))
+        {
+            self.pins.retain(|_, exp| *exp > now);
+            self.last_prune = now;
+        }
+    }
 }
 
 pub struct AppState {
@@ -480,7 +504,7 @@ pub struct AppState {
     storage_io_gate: RwLock<()>,
     /// Short-TTL hash pins protecting blobs/chunks across multi-request upload flows
     /// (`check_blobs`/`check_chunks`/`sync_prepare`/`put_blob`/`put_chunk` -> `receive_version`/`sync_finalize`).
-    recent_upload_pins: Mutex<HashMap<String, Instant>>,
+    recent_upload_pins: Mutex<UploadPinMap>,
     settings: Mutex<AppSettings>,
     defaults: AppSettings,
     api_token: Option<String>,
@@ -604,7 +628,7 @@ impl AppState {
             cas: RwLock::new(cas),
             auth_cache: RwLock::new(None),
             storage_io_gate: RwLock::new(()),
-            recent_upload_pins: Mutex::new(HashMap::new()),
+            recent_upload_pins: Mutex::new(UploadPinMap::new()),
             settings: Mutex::new(settings),
             defaults,
             api_token: clean_token,
@@ -1080,14 +1104,14 @@ impl AppState {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        if let Ok(mut map) = self.recent_upload_pins.lock() {
+        if let Ok(mut state) = self.recent_upload_pins.lock() {
             let now = Instant::now();
-            map.retain(|_, exp| *exp > now);
+            state.maybe_prune(now);
             let expires = now + UPLOAD_PIN_TTL;
             for h in hashes {
                 let clean = h.as_ref().trim().to_ascii_lowercase();
                 if !clean.is_empty() {
-                    map.insert(clean, expires);
+                    state.pins.insert(clean, expires);
                 }
             }
         }
@@ -1106,23 +1130,24 @@ impl AppState {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        if let Ok(mut map) = self.recent_upload_pins.lock() {
+        if let Ok(mut state) = self.recent_upload_pins.lock() {
             let now = Instant::now();
-            map.retain(|_, exp| *exp > now);
+            state.maybe_prune(now);
             for h in hashes {
                 let clean = h.as_ref().trim().to_ascii_lowercase();
                 if !clean.is_empty() {
-                    map.remove(&clean);
+                    state.pins.remove(&clean);
                 }
             }
         }
     }
 
     pub(crate) fn active_pinned_hashes(&self) -> HashSet<String> {
-        if let Ok(mut map) = self.recent_upload_pins.lock() {
+        if let Ok(mut state) = self.recent_upload_pins.lock() {
             let now = Instant::now();
-            map.retain(|_, exp| *exp > now);
-            map.keys().cloned().collect()
+            state.pins.retain(|_, exp| *exp > now);
+            state.last_prune = now;
+            state.pins.keys().cloned().collect()
         } else {
             HashSet::new()
         }
@@ -2262,27 +2287,108 @@ impl AppState {
                 orphans
             };
 
-        // Phase 3: Only decompress orphans OUTSIDE lock, then register in a tiny SQLite lock
+        // Phase 3: Only decompress orphans OUTSIDE lock, then register in a tiny SQLite lock.
+        // If an orphan `.zst` fails verification, report it as missing so the client re-uploads cleanly.
+        let mut corrupt_orphans = HashSet::new();
+        let mut corrupt_to_delete: Vec<(String, vault_core::CompressionKind)> = Vec::new();
         if !missing_in_db.is_empty() {
             let mut recovered = Vec::with_capacity(missing_in_db.len());
             for (h, comp, stored_size) in missing_in_db {
-                let raw_size = cas
-                    .read_blob_bytes(&h, Some(comp))
-                    .map(|b| b.len() as u64)
-                    .unwrap_or(stored_size);
+                // Stream-verify zstd orphans via vault-core's 64 KiB buffered decoder instead of
+                // loading entire blobs into RAM; uncompressed blobs already equal `stored_size`.
+                let raw_size = match comp {
+                    vault_core::CompressionKind::None => stored_size,
+                    vault_core::CompressionKind::Zstd => match cas.verify_blob(&h, comp) {
+                        Ok(sz) => sz,
+                        Err(err) => {
+                            tracing::warn!(
+                                "check_blobs: orphan zstd blob '{h}' failed verification; marking missing for re-upload: {err}"
+                            );
+                            if is_corruption_verify_error(&err) {
+                                corrupt_to_delete.push((h.clone(), comp));
+                            }
+                            corrupt_orphans.insert(h);
+                            continue;
+                        }
+                    },
+                };
                 recovered.push((h, raw_size, stored_size, comp));
             }
-            let engine = self.lock_engine()?;
-            for (h, raw_size, stored_size, comp) in recovered {
-                let _ = engine
-                    .db()
-                    .ensure_blob_present(&h, raw_size, stored_size, comp);
+            if !recovered.is_empty() {
+                let engine = self.lock_engine()?;
+                for (h, raw_size, stored_size, comp) in recovered {
+                    let _ = engine
+                        .db()
+                        .ensure_blob_present(&h, raw_size, stored_size, comp);
+                }
             }
         }
 
-        let existing: Vec<String> = existing_on_disk.into_iter().map(|(h, _, _)| h).collect();
-        // Pin existing blobs briefly so a concurrent delete/GC cannot remove them before receive-version commits
+        let mut existing = Vec::with_capacity(existing_on_disk.len());
+        let mut pending_missing = Vec::new();
+        for (h, _, _) in existing_on_disk {
+            if corrupt_orphans.contains(&h) {
+                pending_missing.push(h);
+            } else {
+                existing.push(h);
+            }
+        }
+        // Pin existing blobs briefly BEFORE releasing `_io_read` so a concurrent delete/GC cannot
+        // remove any verified blob during the lock upgrade window below.
         self.pin_cas_hashes(&existing);
+
+        // Remove corrupt untracked orphans under exclusive `storage_io_gate` write lock so a
+        // concurrent upload cannot short-circuit onto a corrupt `.zst` via `locate_existing_blob`
+        // and permanently register it in SQLite (and so in-flight uploads are never deleted).
+        if !corrupt_to_delete.is_empty() {
+            drop(_io_read);
+            let _io_write = self.acquire_storage_write()?;
+            let cas = self.cas_snapshot()?;
+            let pinned = self.active_pinned_hashes();
+            let confirmed_orphans: Vec<(String, vault_core::CompressionKind)> = {
+                let engine = self.lock_engine()?;
+                let mut confirmed = Vec::new();
+                for (h, comp) in corrupt_to_delete {
+                    if pinned.contains(&h) {
+                        tracing::warn!(
+                            "check_blobs: skipped deleting corrupt orphan blob '{h}' ({comp:?}) because it is actively pinned"
+                        );
+                        continue;
+                    }
+                    if engine.db().get_blob(&h)?.is_none() {
+                        confirmed.push((h, comp));
+                    }
+                }
+                confirmed
+            };
+            for (h, comp) in confirmed_orphans {
+                match cas.verify_blob(&h, comp) {
+                    Err(ref err) if is_corruption_verify_error(err) => {
+                        match cas.delete_blob_file(&h, comp) {
+                            Ok(true) => {
+                                tracing::warn!(
+                                    "check_blobs: removed corrupt untracked orphan blob '{h}' ({comp:?}) before marking missing"
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(del_err) => {
+                                tracing::warn!(
+                                    "check_blobs: failed to remove corrupt untracked orphan blob '{h}' ({comp:?}): {del_err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "check_blobs: skipped deleting orphan blob '{h}' ({comp:?}) due to non-corruption error: {err}"
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+
+        missing.extend(pending_missing);
         Ok(BlobCheckResponse { existing, missing })
     }
 
@@ -3232,14 +3338,38 @@ impl AppState {
         codec: Option<&str>,
         expected_raw_size: Option<u64>,
     ) -> Result<PutChunkResponse, ApiError> {
+        self.put_verified_chunk_v2_with_codec_capped(
+            expected_hash,
+            data,
+            try_compress,
+            codec,
+            expected_raw_size,
+            None,
+        )
+    }
+
+    /// Same as `put_verified_chunk_v2_with_codec`, plus an optional streaming decompression upper
+    /// bound (`max_raw_bytes`) enforced mid-loop inside `vault-core` for `.zst` chunk payloads.
+    pub fn put_verified_chunk_v2_with_codec_capped(
+        &self,
+        expected_hash: &str,
+        data: &[u8],
+        try_compress: bool,
+        codec: Option<&str>,
+        expected_raw_size: Option<u64>,
+        max_raw_bytes: Option<u64>,
+    ) -> Result<PutChunkResponse, ApiError> {
         // Phase 1: BLAKE3 verify (+ optional Zstd compress OR streaming Zstd verify) + atomic disk write 100% LOCK-FREE!
         let _io_read = self.acquire_storage_read()?;
         self.pin_cas_hashes([expected_hash]);
         let cas = self.cas_snapshot()?;
         let info = match codec.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
-            Some("zstd") => {
-                cas.put_chunk_precompressed_zstd_verified(expected_hash, data, expected_raw_size)?
-            }
+            Some("zstd") => cas.put_chunk_precompressed_zstd_verified_capped(
+                expected_hash,
+                data,
+                expected_raw_size,
+                max_raw_bytes,
+            )?,
             Some("") | Some("none") | Some("raw") | None => {
                 if let Some(exp) = expected_raw_size {
                     if data.len() as u64 != exp {
@@ -6213,5 +6343,32 @@ pub(crate) fn unpin_mirror_asset_ids(engine: &VaultEngine, ids: &[String]) {
                 }
             }
         }
+    }
+}
+
+/// Returns `true` only when `cas.verify_blob` failed due to payload corruption (hash mismatch or
+/// pure Zstd/data decode error), excluding transient/OS errors such as `PermissionDenied`,
+/// `NotFound`, `WouldBlock`, `Interrupted`, or any `std::io::Error` carrying a `raw_os_error()`.
+pub(crate) fn is_corruption_verify_error(err: &vault_core::VaultError) -> bool {
+    match err {
+        vault_core::VaultError::IntegrityMismatch { .. } => true,
+        vault_core::VaultError::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            ) {
+                return false;
+            }
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::Other
+            ) && io_err.raw_os_error().is_none()
+        }
+        _ => false,
     }
 }

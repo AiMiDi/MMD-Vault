@@ -12237,4 +12237,207 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn check_blobs_removes_corrupt_untracked_zst_orphan_and_allows_clean_reupload() {
+        use vault_core::{CasStore, CompressionKind, VaultDb, VaultError};
+
+        // Unit checks on `is_corruption_verify_error` error classification
+        assert!(service::is_corruption_verify_error(
+            &VaultError::IntegrityMismatch {
+                hash: "aa".repeat(32),
+                actual: "bb".repeat(32),
+            }
+        ));
+        assert!(service::is_corruption_verify_error(&VaultError::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame")
+        )));
+        assert!(service::is_corruption_verify_error(&VaultError::Io(
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated zst")
+        )));
+        assert!(service::is_corruption_verify_error(&VaultError::Io(
+            std::io::Error::new(std::io::ErrorKind::Other, "Unknown frame descriptor")
+        )));
+        for excluded in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            assert!(
+                !service::is_corruption_verify_error(&VaultError::Io(std::io::Error::new(
+                    excluded,
+                    "transient"
+                ))),
+                "expected {excluded:?} to NOT be treated as corruption"
+            );
+        }
+        assert!(!service::is_corruption_verify_error(&VaultError::Io(
+            std::io::Error::from_raw_os_error(5)
+        )));
+        assert!(!service::is_corruption_verify_error(&VaultError::BlobMissing {
+            hash: "aa".repeat(32),
+            path: std::path::PathBuf::from("missing.zst"),
+        }));
+
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let ws_dir = tmp.path().join("ws");
+        let helper_vault = tmp.path().join("helper_vault");
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        // Produce genuine `.zst` bytes via vault-core without adding zstd as a src-tauri dep
+        let helper_cas = CasStore::new(&helper_vault).unwrap();
+        let encode_zst = |raw: &[u8]| -> Vec<u8> {
+            let info = helper_cas.put_bytes(raw, Some("data.bin")).unwrap();
+            assert_eq!(info.compression, CompressionKind::Zstd);
+            let (bytes, comp) = helper_cas
+                .read_raw_blob_on_disk(&info.blake3_hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(comp, CompressionKind::Zstd);
+            bytes
+        };
+
+        let state = Arc::new(
+            AppState::initialize_with_options(Some(&vault_dir), Some(&ws_dir), None, "desktop")
+                .unwrap(),
+        );
+        let cas = state.cas_snapshot().unwrap();
+        let app = http_server::build_router(Arc::clone(&state), None);
+        let db_has_blob = |h: &str| -> bool {
+            let db = VaultDb::open(&cas.db_path()).unwrap();
+            db.get_blob(h).unwrap().is_some()
+        };
+
+        // 1) Corrupt invalid-zstd orphan (no SQLite row, not pinned)
+        let raw_a = b"corrupt zstd orphan recovery payload A ".repeat(64);
+        let hash_a = CasStore::hash_bytes(&raw_a);
+        let path_a = cas.blob_path(&hash_a, CompressionKind::Zstd).unwrap();
+        fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+        fs::write(&path_a, b"not-a-valid-zstd-frame").unwrap();
+
+        // 2) Valid zstd frame that decompresses to wrong bytes (IntegrityMismatch, no SQLite row)
+        let raw_b = b"corrupt integrity mismatch orphan payload B ".repeat(64);
+        let hash_b = CasStore::hash_bytes(&raw_b);
+        let zst_b = encode_zst(&raw_b);
+        let wrong_zst_b = encode_zst(&b"wrong-content-for-hash-b ".repeat(32));
+        let path_b = cas.blob_path(&hash_b, CompressionKind::Zstd).unwrap();
+        fs::create_dir_all(path_b.parent().unwrap()).unwrap();
+        fs::write(&path_b, &wrong_zst_b).unwrap();
+
+        // 3) Pinned corrupt orphan (must NEVER be deleted while pinned)
+        let raw_pinned = b"pinned corrupt orphan payload ".repeat(64);
+        let hash_pinned = CasStore::hash_bytes(&raw_pinned);
+        let path_pinned = cas.blob_path(&hash_pinned, CompressionKind::Zstd).unwrap();
+        fs::create_dir_all(path_pinned.parent().unwrap()).unwrap();
+        fs::write(&path_pinned, b"pinned-bad-zst").unwrap();
+        state.pin_cas_hashes([hash_pinned.as_str()]);
+
+        // 4) Valid untracked orphan (must be recovered into SQLite and reported existing)
+        let raw_valid = b"valid untracked orphan payload ".repeat(64);
+        let hash_valid = CasStore::hash_bytes(&raw_valid);
+        let zst_valid = encode_zst(&raw_valid);
+        let path_valid = cas.blob_path(&hash_valid, CompressionKind::Zstd).unwrap();
+        fs::create_dir_all(path_valid.parent().unwrap()).unwrap();
+        fs::write(&path_valid, &zst_valid).unwrap();
+
+        // Run check_blobs
+        let resp = state
+            .check_blobs(api_types::BlobCheckRequest {
+                hashes: vec![
+                    hash_a.clone(),
+                    hash_b.clone(),
+                    hash_pinned.clone(),
+                    hash_valid.clone(),
+                ],
+            })
+            .unwrap();
+
+        assert!(resp.missing.contains(&hash_a), "hash_a must be missing");
+        assert!(resp.missing.contains(&hash_b), "hash_b must be missing");
+        assert!(resp.missing.contains(&hash_pinned), "hash_pinned must be missing");
+        assert!(resp.existing.contains(&hash_valid), "hash_valid must be existing");
+        assert!(!path_a.exists(), "corrupt orphan zst path_a must be deleted");
+        assert!(!path_b.exists(), "integrity-mismatch orphan path_b must be deleted");
+        assert!(
+            path_pinned.exists(),
+            "pinned orphan path_pinned must NOT be deleted while actively pinned"
+        );
+        assert!(path_valid.exists(), "valid orphan path_valid must remain on disk");
+        assert!(!db_has_blob(&hash_a));
+        assert!(!db_has_blob(&hash_b));
+        assert!(db_has_blob(&hash_valid));
+
+        // Re-upload hash_a via raw HTTP PUT /api/blobs/:hash
+        let put_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{hash_a}"))
+                    .header("x-vault-raw-size", raw_a.len().to_string())
+                    .body(Body::from(raw_a.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_a.status(), StatusCode::OK);
+        let body_a: Value = serde_json::from_slice(
+            &put_a.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            body_a["existed"], false,
+            "put_a must write fresh blob, not dedup corrupt orphan: {body_a}"
+        );
+        assert_eq!(body_a["blake3Hash"], hash_a);
+        assert_eq!(body_a["rawSize"], raw_a.len() as u64);
+        assert_eq!(
+            cas.verify_blob(&hash_a, CompressionKind::Zstd).unwrap(),
+            raw_a.len() as u64
+        );
+        assert!(db_has_blob(&hash_a));
+
+        // Re-upload hash_b via precompressed Zstd HTTP PUT /api/blobs/:hash
+        let put_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{hash_b}"))
+                    .header("x-vault-codec", "zstd")
+                    .header("x-vault-raw-size", raw_b.len().to_string())
+                    .body(Body::from(zst_b))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_b.status(), StatusCode::OK);
+        let body_b: Value = serde_json::from_slice(
+            &put_b.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            body_b["existed"], false,
+            "put_b must write fresh blob, not dedup corrupt orphan: {body_b}"
+        );
+        assert_eq!(body_b["blake3Hash"], hash_b);
+        assert_eq!(body_b["rawSize"], raw_b.len() as u64);
+        assert_eq!(
+            cas.verify_blob(&hash_b, CompressionKind::Zstd).unwrap(),
+            raw_b.len() as u64
+        );
+        assert!(db_has_blob(&hash_b));
+
+        // Re-running check_blobs now reports both recovered blobs as existing
+        let resp2 = state
+            .check_blobs(api_types::BlobCheckRequest {
+                hashes: vec![hash_a.clone(), hash_b.clone()],
+            })
+            .unwrap();
+        assert!(resp2.missing.is_empty());
+        assert!(resp2.existing.contains(&hash_a));
+        assert!(resp2.existing.contains(&hash_b));
+    }
 }

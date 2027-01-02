@@ -1170,8 +1170,8 @@ fn remote_proxy_client() -> Result<&'static reqwest::Client, ApiError> {
     match CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .map_err(|e| e.to_string())
     }) {

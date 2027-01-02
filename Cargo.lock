@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "model-manager"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4692,7 +4692,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "blake3",
  "chrono",

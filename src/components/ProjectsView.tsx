@@ -64,6 +64,11 @@ export interface ProjectsViewProps {
   onOpenFolder?: (localDir: string) => void;
 }
 
+const PROJECT_FILES_INITIAL_LIMIT = 200;
+const PROJECT_FILES_LOAD_STEP = 500;
+const PROJECT_FILES_LARGE_STEP = 2000;
+const PROJECT_FILES_SHOW_ALL_CAP = 5000;
+
 const PROJECT_STATUS_OPTIONS: Array<{ key: '' | ProjectStatus; label: string }> = [
   { key: '', label: '全部' },
   { key: 'planning', label: '规划中' },
@@ -336,8 +341,12 @@ export function ProjectsView({
   const [restoreResult, setRestoreResult] = useState<ProjectRestoreApplyResult | null>(null);
   const [cancellingTaskId, setCancellingTaskId] = useState<string | null>(null);
 
-  // ---------- File List Filter ----------
+  // ---------- File List Filter & Pagination ----------
   const [fileFilter, setFileFilter] = useState('');
+  const [fileLimitState, setFileLimitState] = useState<{ key: string; limit: number }>({
+    key: '',
+    limit: PROJECT_FILES_INITIAL_LIMIT,
+  });
 
   // Sequence guards
   const listReqSeqRef = useRef(0);
@@ -533,6 +542,7 @@ export function ProjectsView({
     setLastPruneResult(null);
     setRefViewMode('snapshot');
     setFileFilter('');
+    setFileLimitState({ key: '', limit: PROJECT_FILES_INITIAL_LIMIT });
   }, [selectedSlug, effectiveScope]);
 
   // Sync pack/restore dirs and branch when selected project changes
@@ -726,6 +736,7 @@ export function ProjectsView({
     setRefViewMode('snapshot');
     setRestorePreview(null);
     setRestoreResult(null);
+    setFileLimitState({ key: '', limit: PROJECT_FILES_INITIAL_LIMIT });
     void loadProjectDetail(selectedSlug, nextRev);
   };
 
@@ -781,6 +792,7 @@ export function ProjectsView({
       setDepReport(null);
       setRestorePreview(null);
       setRestoreResult(null);
+      setFileLimitState({ key: '', limit: PROJECT_FILES_INITIAL_LIMIT });
       detailReqSeqRef.current += 1;
       setSelectedDetail(detail);
       setSelectedRevisionNo(
@@ -1037,6 +1049,7 @@ export function ProjectsView({
       setDepReport(null);
       setRestorePreview(null);
       setRestoreResult(null);
+      setFileLimitState({ key: '', limit: PROJECT_FILES_INITIAL_LIMIT });
       detailReqSeqRef.current += 1;
       setSelectedDetail(detail);
       setSelectedRevisionNo(
@@ -1530,16 +1543,43 @@ export function ProjectsView({
     );
   }, [selectedDetail, selectedRevisionNo]);
 
-  const filteredFiles = useMemo(() => {
+  const activeRevisionKey =
+    selectedRevisionMeta?.id ??
+    selectedDetail?.viewedRevisionNo ??
+    selectedRevisionNo ??
+    null;
+
+  const detailSlug = selectedDetail?.project.slug ?? '';
+  const currentLimitKey = `${effectiveScope}\0${detailSlug}\0${activeRevisionKey ?? ''}\0${fileFilter}`;
+  const effectiveVisibleFileLimit =
+    fileLimitState.key === currentLimitKey
+      ? fileLimitState.limit
+      : PROJECT_FILES_INITIAL_LIMIT;
+
+  const indexedFiles = useMemo(() => {
     const files = selectedDetail?.files ?? [];
+    return files.map((file) => ({
+      file,
+      searchText: `${file.relPath}\n${file.fileRole}\n${file.blake3Hash}`.toLowerCase(),
+    }));
+  }, [selectedDetail?.files]);
+
+  const filteredFiles = useMemo(() => {
     const q = fileFilter.trim().toLowerCase();
-    if (!q) return files;
-    return files.filter(
-      (f) =>
-        f.relPath.toLowerCase().includes(q) ||
-        f.fileRole.toLowerCase().includes(q),
-    );
-  }, [selectedDetail, fileFilter]);
+    if (!q) return selectedDetail?.files ?? [];
+    const out: (typeof indexedFiles)[number]['file'][] = [];
+    for (let i = 0; i < indexedFiles.length; i += 1) {
+      if (indexedFiles[i].searchText.includes(q)) {
+        out.push(indexedFiles[i].file);
+      }
+    }
+    return out;
+  }, [indexedFiles, selectedDetail?.files, fileFilter]);
+
+  const visibleFiles = useMemo(
+    () => filteredFiles.slice(0, effectiveVisibleFileLimit),
+    [filteredFiles, effectiveVisibleFileLimit],
+  );
 
   const nextRevNo = useMemo(() => {
     if (!selectedProject) return 1;
@@ -3136,8 +3176,11 @@ export function ProjectsView({
                       data-testid="project-file-filter-input"
                       aria-label="搜索工程文件"
                       value={fileFilter}
-                      onChange={(e) => setFileFilter(e.target.value)}
-                      placeholder="搜索文件名、路径或类型…"
+                      onChange={(e) => {
+                        setFileFilter(e.target.value);
+                        setFileLimitState({ key: '', limit: PROJECT_FILES_INITIAL_LIMIT });
+                      }}
+                      placeholder="搜索文件名、路径、类型或哈希…"
                       className="w-full h-7 pl-8 pr-2 rounded-md bg-[#0B0E13] border border-[#273041] text-[11px] text-white placeholder:text-[#667085] focus:outline-none focus:border-[#4F8CFF]"
                     />
                   </div>
@@ -3150,11 +3193,12 @@ export function ProjectsView({
                         : '没有匹配的文件。'}
                     </div>
                   ) : (
-                    filteredFiles.map((f) => {
+                    visibleFiles.map((f) => {
                       const rm = fileRoleMeta(f.fileRole);
                       return (
                         <div
                           key={f.relPath}
+                          data-testid="project-file-row"
                           className="px-4 py-1.5 flex items-center justify-between gap-3 text-[11.5px] hover:bg-[#141923]"
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -3184,6 +3228,94 @@ export function ProjectsView({
                     })
                   )}
                 </div>
+                {filteredFiles.length > effectiveVisibleFileLimit && (() => {
+                  const shown = Math.min(effectiveVisibleFileLimit, filteredFiles.length);
+                  const remaining = filteredFiles.length - effectiveVisibleFileLimit;
+                  const loadMoreCount = Math.min(PROJECT_FILES_LOAD_STEP, remaining);
+                  const isHuge = filteredFiles.length > PROJECT_FILES_SHOW_ALL_CAP;
+                  const largeStepCount = Math.min(PROJECT_FILES_LARGE_STEP, remaining);
+                  return (
+                    <div
+                      data-testid="project-files-pagination"
+                      className="px-4 py-2 bg-[#12161E] border-t border-[#202632] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-[#9AA8C1] font-mono-num">
+                        <span>
+                          已显示 {shown} / {filteredFiles.length} 个文件
+                        </span>
+                        {isHuge && (
+                          <span className="font-sans text-[10.5px] text-amber-300/85">
+                            建议输入关键词过滤，或分批加载
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="project-files-load-more"
+                          onClick={() =>
+                            setFileLimitState((prev) => {
+                              const current =
+                                prev.key === currentLimitKey
+                                  ? prev.limit
+                                  : PROJECT_FILES_INITIAL_LIMIT;
+                              return {
+                                key: currentLimitKey,
+                                limit: Math.min(
+                                  filteredFiles.length,
+                                  current + PROJECT_FILES_LOAD_STEP,
+                                ),
+                              };
+                            })
+                          }
+                          className="h-6.5 px-2.5 rounded-md bg-[#1D273A] hover:bg-[#273550] border border-[#314466] text-[11px] font-medium text-[#D6E6FF] cursor-pointer"
+                        >
+                          再加载 {loadMoreCount} 项
+                        </button>
+                        {isHuge ? (
+                          remaining > PROJECT_FILES_LOAD_STEP && (
+                            <button
+                              type="button"
+                              data-testid="project-files-load-more-large"
+                              onClick={() =>
+                                setFileLimitState((prev) => {
+                                  const current =
+                                    prev.key === currentLimitKey
+                                      ? prev.limit
+                                      : PROJECT_FILES_INITIAL_LIMIT;
+                                  return {
+                                    key: currentLimitKey,
+                                    limit: Math.min(
+                                      filteredFiles.length,
+                                      current + PROJECT_FILES_LARGE_STEP,
+                                    ),
+                                  };
+                                })
+                              }
+                              className="h-6.5 px-2.5 rounded-md bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C374C] text-[11px] text-[#B8C6DF] cursor-pointer"
+                            >
+                              再加载 {largeStepCount} 项
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="project-files-show-all"
+                            onClick={() =>
+                              setFileLimitState({
+                                key: currentLimitKey,
+                                limit: filteredFiles.length,
+                              })
+                            }
+                            className="h-6.5 px-2.5 rounded-md bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C374C] text-[11px] text-[#B8C6DF] cursor-pointer"
+                          >
+                            显示全部 ({filteredFiles.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </section>
             </>
           )}

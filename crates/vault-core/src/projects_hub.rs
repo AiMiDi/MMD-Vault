@@ -585,7 +585,10 @@ pub struct ProjectDependencyReport {
 // Internal Helpers & Row Mappers
 // -----------------------------------------------------------------------------
 
+const MAX_CHANGED_FILES_SAMPLE: usize = 2_000;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ChangedFilesDiff {
     #[serde(default)]
     added: Vec<String>,
@@ -593,6 +596,14 @@ struct ChangedFilesDiff {
     modified: Vec<String>,
     #[serde(default)]
     removed: Vec<String>,
+    #[serde(default)]
+    added_count: usize,
+    #[serde(default)]
+    modified_count: usize,
+    #[serde(default)]
+    removed_count: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 struct PreparedProjectMeta {
@@ -747,10 +758,17 @@ fn compute_changed_files_diff(
     let Some(parent) = parent_files else {
         let mut added: Vec<String> = current_files.iter().map(|f| f.rel_path.clone()).collect();
         added.sort();
+        let added_count = added.len();
+        let truncated = added_count > MAX_CHANGED_FILES_SAMPLE;
+        added.truncate(MAX_CHANGED_FILES_SAMPLE);
         return ChangedFilesDiff {
             added,
             modified: Vec::new(),
             removed: Vec::new(),
+            added_count,
+            modified_count: 0,
+            removed_count: 0,
+            truncated,
         };
     };
 
@@ -785,10 +803,23 @@ fn compute_changed_files_diff(
     added.sort();
     modified.sort();
     removed.sort();
+    let added_count = added.len();
+    let modified_count = modified.len();
+    let removed_count = removed.len();
+    let truncated = added_count > MAX_CHANGED_FILES_SAMPLE
+        || modified_count > MAX_CHANGED_FILES_SAMPLE
+        || removed_count > MAX_CHANGED_FILES_SAMPLE;
+    added.truncate(MAX_CHANGED_FILES_SAMPLE);
+    modified.truncate(MAX_CHANGED_FILES_SAMPLE);
+    removed.truncate(MAX_CHANGED_FILES_SAMPLE);
     ChangedFilesDiff {
         added,
         modified,
         removed,
+        added_count,
+        modified_count,
+        removed_count,
+        truncated,
     }
 }
 
@@ -1329,14 +1360,54 @@ impl VaultDb {
     }
 
     fn list_project_files_raw(&self, revision_id: &str) -> VaultResult<Vec<ProjectFileEntry>> {
-        let mut stmt = self.connection().prepare(
-            "SELECT rel_path, blake3_hash, raw_size, file_role, is_executable
-             FROM project_revision_files
-             WHERE revision_id = ?1
-             ORDER BY rel_path ASC",
-        )?;
-        let rows = stmt.query_map(params![revision_id], map_project_file_entry)?;
-        rows.collect::<Result<_, _>>().map_err(Into::into)
+        self.list_project_files_paginated_raw(revision_id, None, None)
+    }
+
+    fn list_project_files_paginated_raw(
+        &self,
+        revision_id: &str,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> VaultResult<Vec<ProjectFileEntry>> {
+        let conn = self.connection();
+        match (limit, offset) {
+            (None, None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT rel_path, blake3_hash, raw_size, file_role, is_executable
+                     FROM project_revision_files
+                     WHERE revision_id = ?1
+                     ORDER BY rel_path ASC",
+                )?;
+                let rows = stmt.query_map(params![revision_id], map_project_file_entry)?;
+                rows.collect::<Result<_, _>>().map_err(Into::into)
+            }
+            (Some(lim), off_opt) => {
+                let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
+                let off_i64 = i64::try_from(off_opt.unwrap_or(0)).unwrap_or(i64::MAX);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT rel_path, blake3_hash, raw_size, file_role, is_executable
+                     FROM project_revision_files
+                     WHERE revision_id = ?1
+                     ORDER BY rel_path ASC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows =
+                    stmt.query_map(params![revision_id, lim_i64, off_i64], map_project_file_entry)?;
+                rows.collect::<Result<_, _>>().map_err(Into::into)
+            }
+            (None, Some(off)) => {
+                let off_i64 = i64::try_from(off).unwrap_or(i64::MAX);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT rel_path, blake3_hash, raw_size, file_role, is_executable
+                     FROM project_revision_files
+                     WHERE revision_id = ?1
+                     ORDER BY rel_path ASC
+                     LIMIT -1 OFFSET ?2",
+                )?;
+                let rows = stmt.query_map(params![revision_id, off_i64], map_project_file_entry)?;
+                rows.collect::<Result<_, _>>().map_err(Into::into)
+            }
+        }
     }
 
     fn list_project_references_raw(
@@ -1475,11 +1546,92 @@ impl VaultDb {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
+    pub fn list_project_refs_by_slug(&self, slug: &str) -> VaultResult<Vec<ProjectRefRecord>> {
+        let slug_clean = slug.trim();
+        let exists: Option<i64> = self
+            .connection()
+            .query_row(
+                "SELECT 1 FROM projects WHERE slug = ?1 AND deleted_at IS NULL",
+                params![slug_clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(VaultError::NotFound(format!(
+                "Project not found: {slug_clean}"
+            )));
+        }
+        self.list_project_refs_raw(slug_clean)
+    }
+
     pub fn get_project(
         &self,
         slug: &str,
         revision_no: Option<u64>,
         include_deleted: bool,
+    ) -> VaultResult<ProjectDetail> {
+        self.get_project_inner(slug, revision_no, None, include_deleted, true, None, None)
+    }
+
+    pub fn get_project_detail(
+        &self,
+        slug: &str,
+        revision_id: Option<&str>,
+    ) -> VaultResult<ProjectDetail> {
+        self.get_project_detail_with_options(slug, revision_id, true, None, None)
+    }
+
+    pub fn get_project_detail_with_options(
+        &self,
+        slug: &str,
+        revision_id: Option<&str>,
+        include_files: bool,
+        files_offset: Option<usize>,
+        files_limit: Option<usize>,
+    ) -> VaultResult<ProjectDetail> {
+        self.get_project_inner(
+            slug,
+            None,
+            revision_id,
+            false,
+            include_files,
+            files_offset,
+            files_limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_project_with_options(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        revision_id: Option<&str>,
+        include_deleted: bool,
+        include_files: bool,
+        files_offset: Option<usize>,
+        files_limit: Option<usize>,
+    ) -> VaultResult<ProjectDetail> {
+        self.get_project_inner(
+            slug,
+            revision_no,
+            revision_id,
+            include_deleted,
+            include_files,
+            files_offset,
+            files_limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_project_inner(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        revision_id: Option<&str>,
+        include_deleted: bool,
+        include_files: bool,
+        files_offset: Option<usize>,
+        files_limit: Option<usize>,
     ) -> VaultResult<ProjectDetail> {
         let slug_clean = slug.trim();
         let project = self
@@ -1489,26 +1641,47 @@ impl VaultDb {
         let refs = self.list_project_refs_raw(slug_clean)?;
         hydrate_revision_refs(&mut revisions, &refs);
 
-        let target_rev = match revision_no {
-            Some(rev_no) => {
-                let rev = revisions
-                    .iter()
-                    .find(|r| r.revision_no == rev_no)
-                    .ok_or_else(|| {
-                        VaultError::NotFound(format!(
-                            "Revision {rev_no} not found for project '{slug_clean}'"
-                        ))
-                    })?;
-                Some(rev)
-            }
-            None => project
+        let target_rev = if let Some(rev_no) = revision_no {
+            let rev = revisions
+                .iter()
+                .find(|r| r.revision_no == rev_no)
+                .ok_or_else(|| {
+                    VaultError::NotFound(format!(
+                        "Revision {rev_no} not found for project '{slug_clean}'"
+                    ))
+                })?;
+            Some(rev)
+        } else if let Some(rev_id) = revision_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let rev = revisions
+                .iter()
+                .find(|r| r.id == rev_id)
+                .or_else(|| {
+                    rev_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| revisions.iter().find(|r| r.revision_no == n))
+                })
+                .ok_or_else(|| {
+                    VaultError::NotFound(format!(
+                        "Revision '{rev_id}' not found for project '{slug_clean}'"
+                    ))
+                })?;
+            Some(rev)
+        } else {
+            project
                 .current_revision_id
                 .as_deref()
-                .and_then(|cid| revisions.iter().find(|r| r.id == cid)),
+                .and_then(|cid| revisions.iter().find(|r| r.id == cid))
         };
-        let files = match target_rev {
-            Some(rev) => self.list_project_files_raw(&rev.id)?,
-            None => Vec::new(),
+        let files = if include_files {
+            match target_rev {
+                Some(rev) => {
+                    self.list_project_files_paginated_raw(&rev.id, files_offset, files_limit)?
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
         let references = self.list_project_references_raw(slug_clean)?;
         let viewed_revision_no = target_rev.map(|r| r.revision_no);
@@ -1732,18 +1905,25 @@ impl VaultDb {
         let tx_res: VaultResult<()> = (|| {
             // Re-verify blob existence and exact raw_size inside BEGIN IMMEDIATE to prevent
             // TOCTOU races with GC/sweep and reject spoofed manifest sizes.
-            for f in &prepared_files {
-                let blob = self
-                    .get_blob(&f.blake3_hash)?
-                    .ok_or_else(|| VaultError::BlobMissing {
-                        path: PathBuf::from(format!("blobs/{}", f.blake3_hash)),
-                        hash: f.blake3_hash.clone(),
-                    })?;
-                if blob.raw_size != f.raw_size {
-                    return Err(VaultError::InvalidArgument(format!(
-                        "raw_size mismatch for '{}' ({}): manifest declared {}, blob has {}",
-                        f.rel_path, f.blake3_hash, f.raw_size, blob.raw_size
-                    )));
+            {
+                let mut blob_stmt =
+                    conn.prepare_cached("SELECT raw_size FROM blobs WHERE blake3_hash = ?1")?;
+                for f in &prepared_files {
+                    let blob_raw_size: Option<i64> = blob_stmt
+                        .query_row(params![&f.blake3_hash], |row| row.get(0))
+                        .optional()?;
+                    let blob_raw_size = blob_raw_size
+                        .map(|v| v.max(0) as u64)
+                        .ok_or_else(|| VaultError::BlobMissing {
+                            path: PathBuf::from(format!("blobs/{}", f.blake3_hash)),
+                            hash: f.blake3_hash.clone(),
+                        })?;
+                    if blob_raw_size != f.raw_size {
+                        return Err(VaultError::InvalidArgument(format!(
+                            "raw_size mismatch for '{}' ({}): manifest declared {}, blob has {}",
+                            f.rel_path, f.blake3_hash, f.raw_size, blob_raw_size
+                        )));
+                    }
                 }
             }
 
@@ -1994,20 +2174,22 @@ impl VaultDb {
                     ],
                 )?;
 
-                for f in &prepared_files {
-                    conn.execute(
+                {
+                    let mut insert_file_stmt = conn.prepare_cached(
                         "INSERT INTO project_revision_files (
                             revision_id, rel_path, blake3_hash, raw_size, file_role, is_executable
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
+                    )?;
+                    for f in &prepared_files {
+                        insert_file_stmt.execute(params![
                             rev_id,
                             f.rel_path,
                             f.blake3_hash,
                             f.raw_size as i64,
                             f.file_role,
                             if f.is_executable { 1 } else { 0 },
-                        ],
-                    )?;
+                        ])?;
+                    }
                 }
 
                 conn.execute(
@@ -2487,18 +2669,25 @@ impl VaultDb {
             let target_files = self.list_project_files_raw(&target_rev.id)?;
 
             // Verify all target blobs exist with exact sizes before writing the rollback revision.
-            for f in &target_files {
-                let blob = self
-                    .get_blob(&f.blake3_hash)?
-                    .ok_or_else(|| VaultError::BlobMissing {
-                        path: PathBuf::from(format!("blobs/{}", f.blake3_hash)),
-                        hash: f.blake3_hash.clone(),
-                    })?;
-                if blob.raw_size != f.raw_size {
-                    return Err(VaultError::InvalidArgument(format!(
-                        "raw_size mismatch for '{}' ({}): manifest declared {}, blob has {}",
-                        f.rel_path, f.blake3_hash, f.raw_size, blob.raw_size
-                    )));
+            {
+                let mut blob_stmt =
+                    conn.prepare_cached("SELECT raw_size FROM blobs WHERE blake3_hash = ?1")?;
+                for f in &target_files {
+                    let blob_raw_size: Option<i64> = blob_stmt
+                        .query_row(params![&f.blake3_hash], |row| row.get(0))
+                        .optional()?;
+                    let blob_raw_size = blob_raw_size
+                        .map(|v| v.max(0) as u64)
+                        .ok_or_else(|| VaultError::BlobMissing {
+                            path: PathBuf::from(format!("blobs/{}", f.blake3_hash)),
+                            hash: f.blake3_hash.clone(),
+                        })?;
+                    if blob_raw_size != f.raw_size {
+                        return Err(VaultError::InvalidArgument(format!(
+                            "raw_size mismatch for '{}' ({}): manifest declared {}, blob has {}",
+                            f.rel_path, f.blake3_hash, f.raw_size, blob_raw_size
+                        )));
+                    }
                 }
             }
 
@@ -2574,7 +2763,12 @@ impl VaultDb {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&project.source_node)
                 .to_string();
-            let total_bytes: u64 = target_files.iter().map(|f| f.raw_size).sum();
+            let total_bytes: u64 = target_files
+                .iter()
+                .try_fold(0u64, |acc, f| acc.checked_add(f.raw_size))
+                .ok_or_else(|| {
+                    VaultError::InvalidArgument("Project total_bytes overflow".to_string())
+                })?;
             let total_bytes_i64 = i64::try_from(total_bytes).map_err(|_| {
                 VaultError::InvalidArgument("Project total_bytes exceeds i64 range".to_string())
             })?;
@@ -2609,20 +2803,22 @@ impl VaultDb {
                 ],
             )?;
 
-            for f in &target_files {
-                conn.execute(
+            {
+                let mut insert_file_stmt = conn.prepare_cached(
                     "INSERT INTO project_revision_files (
                         revision_id, rel_path, blake3_hash, raw_size, file_role, is_executable
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
+                )?;
+                for f in &target_files {
+                    insert_file_stmt.execute(params![
                         rev_id,
                         f.rel_path,
                         f.blake3_hash,
                         f.raw_size as i64,
                         f.file_role,
                         if f.is_executable { 1 } else { 0 },
-                    ],
-                )?;
+                    ])?;
+                }
             }
 
             self.upsert_project_ref_in_tx(
@@ -3574,7 +3770,10 @@ impl VaultDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CreateVersionInput, FileRole, SnapshotFileInput, SourceType};
+    use crate::models::{
+        CompressionKind, CreateVersionInput, FileRole, SnapshotFileInput, SourceType,
+        UpdateVariantInput,
+    };
     use crate::tools_hub::{ToolBundleFileRefInput, UpsertToolBundleRevisionInput};
     use crate::VaultEngine;
     use std::fs;
@@ -4983,5 +5182,315 @@ mod tests {
             .unwrap();
         assert!(!d_cleared.revisions[0].is_release);
         assert_eq!(d_cleared.revisions[0].version_label, "");
+    }
+
+    #[test]
+    fn project_refs_and_detail_pagination_and_no_files() {
+        let tmp = tempdir().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let (h1, s1) = stage_blob(&engine, b"file-1", "f1.txt");
+        let (h2, s2) = stage_blob(&engine, b"file-2", "f2.txt");
+
+        let files: Vec<ProjectFileRefInput> = (0..5)
+            .map(|i| ProjectFileRefInput {
+                rel_path: format!("dir/file_{i:02}.txt"),
+                blake3_hash: if i % 2 == 0 { h1.clone() } else { h2.clone() },
+                raw_size: if i % 2 == 0 { s1 } else { s2 },
+                file_role: None,
+                is_executable: false,
+            })
+            .collect();
+
+        let d1 = engine
+            .upsert_project_revision(UpsertProjectRevisionInput {
+                slug: "paged-proj".into(),
+                name: "Paged".into(),
+                project_type: "general".into(),
+                status: "in_progress".into(),
+                description: String::new(),
+                tags: vec![],
+                local_dir: String::new(),
+                cover_path: String::new(),
+                source_node: "node-a".into(),
+                metadata: None,
+                changelog: "r1".into(),
+                expected_revision_no: None,
+                files,
+                references: None,
+                branch_name: None,
+                parent_revision_no: None,
+                version_label: None,
+                is_release: None,
+                force_new_revision: false,
+            })
+            .unwrap();
+        let r1_id = d1.revisions[0].id.clone();
+
+        engine
+            .create_project_ref(
+                "paged-proj",
+                CreateProjectRefInput {
+                    kind: "tag".into(),
+                    name: "v1".into(),
+                    target_revision_no: 1,
+                    force: false,
+                },
+            )
+            .unwrap();
+
+        let refs = engine.list_project_refs_by_slug("paged-proj").unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().any(|r| r.kind == "branch" && r.name == "main"));
+        assert!(refs.iter().any(|r| r.kind == "tag" && r.name == "v1"));
+        assert!(matches!(
+            engine.list_project_refs_by_slug("missing-proj"),
+            Err(VaultError::NotFound(_))
+        ));
+
+        let no_files = engine
+            .get_project_detail_with_options("paged-proj", Some(&r1_id), false, None, None)
+            .unwrap();
+        assert!(no_files.files.is_empty());
+        assert_eq!(no_files.project.file_count, 5);
+        assert_eq!(no_files.viewed_revision_no, Some(1));
+
+        let page1 = engine
+            .get_project_detail_with_options("paged-proj", None, true, Some(1), Some(2))
+            .unwrap();
+        let names1: Vec<&str> = page1.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(names1, vec!["dir/file_01.txt", "dir/file_02.txt"]);
+
+        let tail = engine
+            .get_project_detail_with_options("paged-proj", Some("1"), true, Some(3), None)
+            .unwrap();
+        let names_tail: Vec<&str> = tail.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(names_tail, vec!["dir/file_03.txt", "dir/file_04.txt"]);
+
+        let full = engine
+            .get_project_detail("paged-proj", Some(&r1_id))
+            .unwrap();
+        assert_eq!(full.files.len(), 5);
+    }
+
+    #[test]
+    fn changed_files_json_caps_sample_and_keeps_exact_counts() {
+        let total = MAX_CHANGED_FILES_SAMPLE + 250;
+        let current: Vec<ProjectFileEntry> = (0..total)
+            .map(|i| ProjectFileEntry {
+                rel_path: format!("a/{i:05}.bin"),
+                blake3_hash: "a".repeat(64),
+                raw_size: 1,
+                file_role: "other".into(),
+                is_executable: false,
+            })
+            .collect();
+
+        let init_diff = compute_changed_files_diff(None, &current);
+        assert_eq!(init_diff.added.len(), MAX_CHANGED_FILES_SAMPLE);
+        assert_eq!(init_diff.added_count, total);
+        assert_eq!(init_diff.modified_count, 0);
+        assert_eq!(init_diff.removed_count, 0);
+        assert!(init_diff.truncated);
+
+        let init_json: serde_json::Value = serde_json::to_value(&init_diff).unwrap();
+        assert_eq!(init_json["addedCount"], total);
+        assert_eq!(init_json["truncated"], true);
+
+        let parent: Vec<(String, String)> = (0..total)
+            .map(|i| (format!("old/{i:05}.bin"), "b".repeat(64)))
+            .chain((0..total).map(|i| (format!("mod/{i:05}.bin"), "c".repeat(64))))
+            .collect();
+        let next: Vec<ProjectFileEntry> = (0..total)
+            .map(|i| ProjectFileEntry {
+                rel_path: format!("new/{i:05}.bin"),
+                blake3_hash: "d".repeat(64),
+                raw_size: 1,
+                file_role: "other".into(),
+                is_executable: false,
+            })
+            .chain((0..total).map(|i| ProjectFileEntry {
+                rel_path: format!("mod/{i:05}.bin"),
+                blake3_hash: "e".repeat(64),
+                raw_size: 1,
+                file_role: "other".into(),
+                is_executable: false,
+            }))
+            .collect();
+
+        let diff = compute_changed_files_diff(Some(&parent), &next);
+        assert_eq!(diff.added.len(), MAX_CHANGED_FILES_SAMPLE);
+        assert_eq!(diff.modified.len(), MAX_CHANGED_FILES_SAMPLE);
+        assert_eq!(diff.removed.len(), MAX_CHANGED_FILES_SAMPLE);
+        assert_eq!(diff.added_count, total);
+        assert_eq!(diff.modified_count, total);
+        assert_eq!(diff.removed_count, total);
+        assert!(diff.truncated);
+
+        let small_diff = compute_changed_files_diff(None, &current[..3]);
+        assert!(!small_diff.truncated);
+        let small_json: serde_json::Value = serde_json::to_value(&small_diff).unwrap();
+        assert!(small_json.get("truncated").is_none());
+        assert_eq!(small_json["addedCount"], 3);
+    }
+
+    #[test]
+    fn ensure_blobs_present_batch_and_move_variant_pruning() {
+        let tmp = tempdir().unwrap();
+        let engine = VaultEngine::open(tmp.path().join("vault")).unwrap();
+        let db = engine.db();
+
+        // ensure_blobs_present_batch inserts new rows idempotently in a single transaction
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let batch = vec![
+            (h1.clone(), 123, 100, CompressionKind::Zstd),
+            (h2.clone(), 456, 456, CompressionKind::None),
+            (h1.clone(), 999, 999, CompressionKind::None), // ignored duplicate
+        ];
+        db.ensure_blobs_present_batch(&batch).unwrap();
+        db.ensure_blobs_present_batch(&[]).unwrap();
+
+        let b1 = db.get_blob(&h1).unwrap().unwrap();
+        assert_eq!(b1.raw_size, 123);
+        assert_eq!(b1.stored_size, 100);
+        assert_eq!(b1.compression, CompressionKind::Zstd);
+        let b2 = db.get_blob(&h2).unwrap().unwrap();
+        assert_eq!(b2.raw_size, 456);
+        assert_eq!(b2.stored_size, 456);
+        assert_eq!(b2.compression, CompressionKind::None);
+        let layout_count: i64 = db
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM file_layouts WHERE file_hash IN (?1, ?2)",
+                params![h1, h2],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(layout_count, 2);
+
+        // Unrelated pre-existing empty character & empty skin must NEVER be pruned
+        let unrelated_char = db
+            .upsert_character("UnrelatedEmpty", None, None, None)
+            .unwrap();
+        let holder_char = db
+            .upsert_character("HolderWithEmptySkin", None, None, None)
+            .unwrap();
+        let unrelated_skin = db
+            .upsert_skin(&holder_char.id, "EmptySkin", None, None)
+            .unwrap();
+
+        // Case 1: moving the sole variant out prunes BOTH its vacated old skin and character
+        let solo_char = db
+            .upsert_character("SoloOld", None, None, Some("solo.png"))
+            .unwrap();
+        let solo_skin = db.upsert_skin(&solo_char.id, "Default", None, None).unwrap();
+        let solo_var = db
+            .upsert_variant(&solo_skin.id, "SoloVar", "D:/solo", Some("solo.png"), None, None, None, None)
+            .unwrap();
+        let moved_solo = db
+            .update_variant_metadata(
+                &solo_var.id,
+                UpdateVariantInput {
+                    character_name: Some("SilverPalace".into()),
+                    skin_name: Some("SoloOld".into()),
+                    name: None,
+                    work_dir: None,
+                    tags: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(moved_solo.character_name, "SilverPalace");
+        assert_eq!(moved_solo.skin_name, "SoloOld");
+
+        let old_solo_char_exists: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT id FROM characters WHERE id = ?1",
+                params![solo_char.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(old_solo_char_exists.is_none());
+        let old_solo_skin_exists: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT id FROM skins WHERE id = ?1",
+                params![solo_skin.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(old_solo_skin_exists.is_none());
+
+        // Case 2: moving one variant out of a multi-variant character prunes only the vacated skin
+        // and re-seeds the surviving character's cover_path from a surviving sibling variant.
+        let shared_char = db
+            .upsert_character("SharedOld", None, None, Some("moved_sec.png"))
+            .unwrap();
+        let s_moved = db.upsert_skin(&shared_char.id, "SkinA", None, None).unwrap();
+        let s_stay = db.upsert_skin(&shared_char.id, "SkinB", None, None).unwrap();
+        let v_moved = db
+            .upsert_variant(&s_moved.id, "Moved", "D:/moved", Some("moved.png"), None, None, None, None)
+            .unwrap();
+        db.update_variant_secondary_thumbnail(&v_moved.id, Some("moved_sec.png"))
+            .unwrap();
+        let _v_stay = db
+            .upsert_variant(&s_stay.id, "Stay", "D:/stay", Some("stay.png"), None, None, None, None)
+            .unwrap();
+
+        db.update_variant_metadata(
+            &v_moved.id,
+            UpdateVariantInput {
+                character_name: Some("SilverPalace".into()),
+                skin_name: Some("Moved".into()),
+                name: None,
+                work_dir: None,
+                tags: None,
+            },
+        )
+        .unwrap();
+
+        let s_moved_exists: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT id FROM skins WHERE id = ?1",
+                params![s_moved.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(s_moved_exists.is_none());
+        let shared_cover: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT cover_path FROM characters WHERE id = ?1",
+                params![shared_char.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_cover.as_deref(), Some("stay.png"));
+
+        // Unrelated empty character & skin remain untouched
+        let unrelated_char_exists: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT id FROM characters WHERE id = ?1",
+                params![unrelated_char.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(unrelated_char_exists.is_some());
+        let unrelated_skin_exists: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT id FROM skins WHERE id = ?1",
+                params![unrelated_skin.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(unrelated_skin_exists.is_some());
     }
 }

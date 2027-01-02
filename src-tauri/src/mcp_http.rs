@@ -1435,7 +1435,10 @@ fn frozen_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "slug": { "type": "string", "description": "工程 slug" },
                     "revisionNo": { "type": "integer", "minimum": 1, "description": "可选：查看指定修订号" },
-                    "includeDependencies": { "type": "boolean", "description": "可选：同时返回依赖健康检查报告" }
+                    "includeDependencies": { "type": "boolean", "description": "可选：同时返回依赖健康检查报告" },
+                    "includeFiles": { "type": "boolean", "description": "可选：是否返回文件清单（默认 true；超大工程可设为 false）" },
+                    "filesOffset": { "type": "integer", "minimum": 0, "description": "可选：文件清单分页偏移量（默认 0）" },
+                    "filesLimit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "可选：文件清单每页数量（默认 500，范围 1..=5000）" }
                 },
                 "required": ["slug"],
                 "additionalProperties": false
@@ -2500,29 +2503,29 @@ async fn call_mcp_tool_local(
                 )?;
                 let mut val = serde_json::to_value(&list).unwrap_or(Value::Null);
                 if let Some(arr) = val.get_mut("projects").and_then(Value::as_array_mut) {
-                    for item in arr.iter_mut() {
-                        if let Some(slug) = item
-                            .get("slug")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                        {
-                            if let Ok(detail) =
-                                crate::v2_projects::get_project_sync(&st, &slug, None, false)
+                    if let Ok(engine) = st.lock_engine() {
+                        let db = engine.db();
+                        for item in arr.iter_mut() {
+                            if let Some(slug) = item
+                                .get("slug")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
                             {
-                                let compact_refs: Vec<Value> = detail
-                                    .refs
-                                    .into_iter()
-                                    .map(|r| {
-                                        json!({
-                                            "kind": r.kind,
-                                            "name": r.name,
-                                            "targetRevisionNo": r.target_revision_no,
-                                            "isProtected": r.is_protected,
+                                if let Ok(refs) = db.list_project_refs_by_slug(&slug) {
+                                    let compact_refs: Vec<Value> = refs
+                                        .into_iter()
+                                        .map(|r| {
+                                            json!({
+                                                "kind": r.kind,
+                                                "name": r.name,
+                                                "targetRevisionNo": r.target_revision_no,
+                                                "isProtected": r.is_protected,
+                                            })
                                         })
-                                    })
-                                    .collect();
-                                if let Some(obj) = item.as_object_mut() {
-                                    obj.insert("refs".to_string(), Value::Array(compact_refs));
+                                        .collect();
+                                    if let Some(obj) = item.as_object_mut() {
+                                        obj.insert("refs".to_string(), Value::Array(compact_refs));
+                                    }
                                 }
                             }
                         }
@@ -2554,11 +2557,79 @@ async fn call_mcp_tool_local(
                 .get("includeDependencies")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let include_files = match args.get("includeFiles") {
+                None | Some(Value::Null) => true,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        return Err((
+                            -32602,
+                            "Invalid 'includeFiles': expected boolean".to_string(),
+                        ));
+                    }
+                },
+            };
+            let files_offset = match args.get("filesOffset") {
+                None | Some(Value::Null) => 0usize,
+                Some(v) => match v.as_u64() {
+                    Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                    None => {
+                        return Err((
+                            -32602,
+                            "Invalid 'filesOffset': expected integer >= 0".to_string(),
+                        ));
+                    }
+                },
+            };
+            let files_limit = match args.get("filesLimit") {
+                None | Some(Value::Null) => 500usize,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => (n.min(5000)) as usize,
+                    _ => {
+                        return Err((
+                            -32602,
+                            "Invalid 'filesLimit': expected integer >= 1".to_string(),
+                        ));
+                    }
+                },
+            };
             let st = Arc::clone(state);
             let res = run_blocking_skill(move || {
-                let detail =
-                    crate::v2_projects::get_project_sync(&st, &slug, revision_no, false)?;
+                let detail = crate::v2_projects::get_project_with_options_sync(
+                    &st,
+                    &slug,
+                    revision_no,
+                    false,
+                    include_files,
+                    if include_files {
+                        Some(files_offset)
+                    } else {
+                        None
+                    },
+                    if include_files {
+                        Some(files_limit)
+                    } else {
+                        None
+                    },
+                )?;
+                let total_files: u64 = detail
+                    .viewed_revision_no
+                    .and_then(|vno| detail.revisions.iter().find(|r| r.revision_no == vno))
+                    .map(|r| r.file_count as u64)
+                    .unwrap_or(detail.project.file_count as u64);
+                let returned_files = detail.files.len() as u64;
+                let files_truncated = if include_files {
+                    (files_offset as u64).saturating_add(returned_files) < total_files
+                } else {
+                    total_files > 0
+                };
                 let mut val = serde_json::to_value(detail).unwrap_or(Value::Null);
+                if let Some(map) = val.as_object_mut() {
+                    map.insert("totalFiles".to_string(), json!(total_files));
+                    map.insert("filesOffset".to_string(), json!(files_offset));
+                    map.insert("filesLimit".to_string(), json!(files_limit));
+                    map.insert("filesTruncated".to_string(), json!(files_truncated));
+                }
                 if include_dependencies {
                     let deps = crate::v2_projects::check_project_dependencies_sync(&st, &slug)?;
                     if let Some(map) = val.as_object_mut() {

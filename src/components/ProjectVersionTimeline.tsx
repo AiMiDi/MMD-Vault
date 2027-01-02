@@ -68,27 +68,54 @@ const BRANCH_PALETTE = [
 ];
 
 const RELEASE_GOLD = '#F5B942';
+const DIFF_BUCKET_INITIAL_LIMIT = 200;
+const DIFF_BUCKET_LOAD_STEP = 500;
+
+type DiffBucketKey = 'added' | 'modified' | 'removed';
+
+const INITIAL_DIFF_BUCKET_LIMITS: Record<DiffBucketKey, number> = {
+  added: DIFF_BUCKET_INITIAL_LIMIT,
+  modified: DIFF_BUCKET_INITIAL_LIMIT,
+  removed: DIFF_BUCKET_INITIAL_LIMIT,
+};
 
 interface ChangedFilesSummary {
   added: number;
   modified: number;
   removed: number;
+  truncated: boolean;
+  sampleCount: number;
 }
 
 type InlineFormState =
   | { revNo: number; mode: 'edit' | 'branch' | 'tag' | 'rollback' }
   | null;
 
+function toNonNegativeInt(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0
+    ? Math.floor(val)
+    : fallback;
+}
+
 function parseChangedFiles(raw: string | undefined): ChangedFilesSummary | null {
   if (!raw || !raw.trim()) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') return null;
-    const added = Array.isArray(parsed.added) ? parsed.added.length : 0;
-    const modified = Array.isArray(parsed.modified) ? parsed.modified.length : 0;
-    const removed = Array.isArray(parsed.removed) ? parsed.removed.length : 0;
+    const addedArrLen = Array.isArray(parsed.added) ? parsed.added.length : 0;
+    const modifiedArrLen = Array.isArray(parsed.modified) ? parsed.modified.length : 0;
+    const removedArrLen = Array.isArray(parsed.removed) ? parsed.removed.length : 0;
+    const added = toNonNegativeInt(parsed.addedCount, addedArrLen);
+    const modified = toNonNegativeInt(parsed.modifiedCount, modifiedArrLen);
+    const removed = toNonNegativeInt(parsed.removedCount, removedArrLen);
+    const truncated =
+      parsed.truncated === true ||
+      added > addedArrLen ||
+      modified > modifiedArrLen ||
+      removed > removedArrLen;
+    const sampleCount = addedArrLen + modifiedArrLen + removedArrLen;
     if (added === 0 && modified === 0 && removed === 0) return null;
-    return { added, modified, removed };
+    return { added, modified, removed, truncated, sampleCount };
   } catch {
     return null;
   }
@@ -140,6 +167,7 @@ function renderFileDiffRow(
   return (
     <div
       key={`${kind}:${item.relPath}`}
+      data-testid={`diff-file-row-${kind}`}
       className={`px-2.5 py-1.5 rounded border flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num ${style.rowCls}`}
     >
       <div className="flex items-center gap-2 min-w-0">
@@ -279,6 +307,20 @@ export function ProjectVersionTimeline({
   const [keepLatestCount, setKeepLatestCount] = useState(5);
 
   const [formHint, setFormHint] = useState<string | null>(null);
+  const [diffBucketLimitState, setDiffBucketLimitState] = useState<{
+    slug: string;
+    diff: ProjectRevisionDiff | null;
+    limits: Record<DiffBucketKey, number>;
+  }>({
+    slug: projectSlug,
+    diff: diffResult,
+    limits: INITIAL_DIFF_BUCKET_LIMITS,
+  });
+
+  const effectiveDiffBucketLimits =
+    diffBucketLimitState.slug === projectSlug && diffBucketLimitState.diff === diffResult
+      ? diffBucketLimitState.limits
+      : INITIAL_DIFF_BUCKET_LIMITS;
 
   useEffect(() => {
     setBranchFilter('');
@@ -287,6 +329,14 @@ export function ProjectVersionTimeline({
     setShowPrunePanel(false);
     setFormHint(null);
   }, [projectSlug]);
+
+  const changedFilesByRevId = useMemo(() => {
+    const map = new Map<string, ChangedFilesSummary | null>();
+    for (const rev of revisions) {
+      map.set(rev.id, parseChangedFiles(rev.changedFilesJson));
+    }
+    return map;
+  }, [revisions]);
 
   useEffect(() => {
     const validSet = new Set(revisions.map((r) => r.revisionNo));
@@ -794,9 +844,50 @@ export function ProjectVersionTimeline({
                   </div>
                 ) : (
                   <div className="max-h-[220px] overflow-y-auto space-y-1 pr-0.5">
-                    {diffResult.addedFiles.map((f) => renderFileDiffRow(f, 'added'))}
-                    {diffResult.modifiedFiles.map((f) => renderFileDiffRow(f, 'modified'))}
-                    {diffResult.removedFiles.map((f) => renderFileDiffRow(f, 'removed'))}
+                    {([
+                      { key: 'added' as const, label: '新增', items: diffResult.addedFiles },
+                      { key: 'modified' as const, label: '修改', items: diffResult.modifiedFiles },
+                      { key: 'removed' as const, label: '删除', items: diffResult.removedFiles },
+                    ]).map(({ key, label, items }) => {
+                      if (items.length === 0) return null;
+                      const limit = effectiveDiffBucketLimits[key];
+                      const remaining = items.length - limit;
+                      const loadMoreCount = Math.min(DIFF_BUCKET_LOAD_STEP, remaining);
+                      return (
+                        <div key={key} className="space-y-1">
+                          {items.slice(0, limit).map((f) => renderFileDiffRow(f, key))}
+                          {remaining > 0 && (
+                            <button
+                              type="button"
+                              data-testid={`diff-bucket-load-more-${key}`}
+                              aria-label={`${label}：展开更多 (+${loadMoreCount}) · 剩余 ${remaining} 项`}
+                              onClick={() =>
+                                setDiffBucketLimitState((prev) => {
+                                  const currentLimits =
+                                    prev.slug === projectSlug && prev.diff === diffResult
+                                      ? prev.limits
+                                      : INITIAL_DIFF_BUCKET_LIMITS;
+                                  return {
+                                    slug: projectSlug,
+                                    diff: diffResult,
+                                    limits: {
+                                      ...currentLimits,
+                                      [key]: Math.min(
+                                        items.length,
+                                        currentLimits[key] + DIFF_BUCKET_LOAD_STEP,
+                                      ),
+                                    },
+                                  };
+                                })
+                              }
+                              className="w-full py-1.5 px-2.5 rounded border border-dashed border-[#334666] bg-[#111824] hover:bg-[#192336] text-[10.5px] font-mono-num text-[#BBD3FA] cursor-pointer"
+                            >
+                              {label} · 展开更多 (+{loadMoreCount}) · 剩余 {remaining} 项
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -839,7 +930,7 @@ export function ProjectVersionTimeline({
             const isCompared = compareSelection.includes(rev.revisionNo);
             const compareDisabled = !isCompared && compareSelection.length >= 2;
             const { branchNames, tagNames } = getRefsForRevision(rev);
-            const changed = parseChangedFiles(rev.changedFilesJson);
+            const changed = changedFilesByRevId.get(rev.id) ?? null;
             const rowForm = inlineForm?.revNo === rev.revisionNo ? inlineForm.mode : null;
 
             return (
@@ -1022,7 +1113,7 @@ export function ProjectVersionTimeline({
                               {rev.fileCount} 文件 · {formatBytes(rev.totalBytes)}
                             </span>
                             {changed && (
-                              <span className="inline-flex items-center gap-1.5">
+                              <span className="inline-flex flex-wrap items-center gap-1.5">
                                 {changed.added > 0 && (
                                   <span className="text-emerald-300">+{changed.added}</span>
                                 )}
@@ -1031,6 +1122,16 @@ export function ProjectVersionTimeline({
                                 )}
                                 {changed.removed > 0 && (
                                   <span className="text-rose-300">-{changed.removed}</span>
+                                )}
+                                {changed.truncated && (
+                                  <span
+                                    data-testid={`project-rev-changed-truncated-${rev.revisionNo}`}
+                                    className="font-sans text-[10px] text-amber-300/80"
+                                  >
+                                    {changed.sampleCount > 0
+                                      ? `仅展示前 ${changed.sampleCount} 项变更示例`
+                                      : '变更明细已截断'}
+                                  </span>
                                 )}
                               </span>
                             )}

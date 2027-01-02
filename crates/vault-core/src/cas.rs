@@ -208,9 +208,32 @@ impl CasStore {
         zstd_bytes: &[u8],
         expected_raw_size: Option<u64>,
     ) -> VaultResult<StoredChunkInfo> {
+        self.put_chunk_precompressed_zstd_verified_capped(
+            expected_hash,
+            zstd_bytes,
+            expected_raw_size,
+            None,
+        )
+    }
+
+    /// Same as `put_chunk_precompressed_zstd_verified`, plus an optional streaming decompression
+    /// upper bound (`max_raw_bytes`) enforced mid-loop alongside `expected_raw_size`.
+    pub fn put_chunk_precompressed_zstd_verified_capped(
+        &self,
+        expected_hash: &str,
+        zstd_bytes: &[u8],
+        expected_raw_size: Option<u64>,
+        max_raw_bytes: Option<u64>,
+    ) -> VaultResult<StoredChunkInfo> {
         let expected_lower = expected_hash.trim().to_ascii_lowercase();
         validate_hash(&expected_lower)?;
-        let raw_size = verify_zstd_stream_blake3(zstd_bytes, &expected_lower, expected_raw_size, true)?;
+        let raw_size = verify_zstd_stream_blake3(
+            zstd_bytes,
+            &expected_lower,
+            expected_raw_size,
+            max_raw_bytes,
+            true,
+        )?;
 
         if let Some((_path, codec, stored_size)) = self.locate_existing_chunk(&expected_lower)? {
             return Ok(StoredChunkInfo {
@@ -568,7 +591,7 @@ impl CasStore {
         let expected_lower = expected_hash.trim().to_ascii_lowercase();
         validate_hash(&expected_lower)?;
         let raw_size =
-            verify_zstd_stream_blake3(zstd_bytes, &expected_lower, expected_raw_size, false)?;
+            verify_zstd_stream_blake3(zstd_bytes, &expected_lower, expected_raw_size, None, false)?;
 
         if let Some((_path, comp, stored_size)) = self.locate_existing_blob(&expected_lower)? {
             return Ok(StoredBlobInfo {
@@ -621,8 +644,9 @@ impl CasStore {
     }
 
     /// Same as `put_blob_file_verified`, plus an optional streaming decompression upper bound
-    /// (`max_raw_bytes`) enforced mid-loop alongside `expected_raw_size` and
-    /// `MAX_UNBOUNDED_ZSTD_VERIFY_BYTES`.
+    /// (`max_raw_bytes`) enforced mid-loop alongside `expected_raw_size`. Falls back to
+    /// `MAX_UNBOUNDED_ZSTD_VERIFY_BYTES` only when both `expected_raw_size` and `max_raw_bytes`
+    /// are `None`.
     pub fn put_blob_file_verified_capped(
         &self,
         expected_hash: &str,
@@ -1093,6 +1117,7 @@ fn verify_zstd_stream_blake3(
     zstd_bytes: &[u8],
     expected_lower: &str,
     expected_raw_size: Option<u64>,
+    max_raw_bytes: Option<u64>,
     as_chunk: bool,
 ) -> VaultResult<u64> {
     if zstd_bytes.len() < 4 || &zstd_bytes[0..4] != b"\x28\xB5\x2F\xFD" {
@@ -1110,7 +1135,7 @@ fn verify_zstd_stream_blake3(
         io::Cursor::new(zstd_bytes),
         expected_lower,
         expected_raw_size,
-        None,
+        max_raw_bytes,
         as_chunk,
     )
 }
@@ -1140,6 +1165,17 @@ fn verify_zstd_file_blake3(
     verify_zstd_reader_blake3(chained, expected_lower, expected_raw_size, max_raw_bytes, as_chunk)
 }
 
+fn compute_effective_zstd_max_raw(
+    expected_raw_size: Option<u64>,
+    max_raw_bytes: Option<u64>,
+) -> u64 {
+    [expected_raw_size, max_raw_bytes]
+        .into_iter()
+        .flatten()
+        .reduce(u64::min)
+        .unwrap_or(MAX_UNBOUNDED_ZSTD_VERIFY_BYTES)
+}
+
 fn verify_zstd_reader_blake3<R: Read>(
     reader: R,
     expected_lower: &str,
@@ -1159,10 +1195,7 @@ fn verify_zstd_reader_blake3<R: Read>(
         }
     })?;
 
-    let effective_max_raw = [expected_raw_size, max_raw_bytes]
-        .into_iter()
-        .flatten()
-        .fold(MAX_UNBOUNDED_ZSTD_VERIFY_BYTES, u64::min);
+    let effective_max_raw = compute_effective_zstd_max_raw(expected_raw_size, max_raw_bytes);
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; IO_BUF_SIZE];
     let mut raw_size: u64 = 0;
@@ -1399,5 +1432,67 @@ mod tests {
         assert_eq!(info.compression, CompressionKind::Zstd);
         assert!(cas.locate_existing_blob(&big_hash).unwrap().is_none());
         assert_eq!(MAX_UNBOUNDED_ZSTD_VERIFY_BYTES, 4 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn zstd_effective_max_raw_respects_explicit_gt_4gib_and_defaults_unbounded() {
+        let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+        let six_gib: u64 = 6 * 1024 * 1024 * 1024;
+        let one_gib: u64 = 1024 * 1024 * 1024;
+
+        // Explicit sizes above 4 GiB must NOT be clamped down to MAX_UNBOUNDED_ZSTD_VERIFY_BYTES.
+        assert_eq!(compute_effective_zstd_max_raw(Some(five_gib), None), five_gib);
+        assert_eq!(compute_effective_zstd_max_raw(None, Some(five_gib)), five_gib);
+        assert_eq!(
+            compute_effective_zstd_max_raw(Some(five_gib), Some(six_gib)),
+            five_gib
+        );
+        assert_eq!(
+            compute_effective_zstd_max_raw(Some(five_gib), Some(one_gib)),
+            one_gib
+        );
+        // Only fall back to 4 GiB when both explicit bounds are None.
+        assert_eq!(
+            compute_effective_zstd_max_raw(None, None),
+            MAX_UNBOUNDED_ZSTD_VERIFY_BYTES
+        );
+
+        // Verify end-to-end through verify_zstd_reader_blake3 that expected_raw_size = 5 GiB
+        // reports the exact 5 GiB expectation rather than clamping to 4 GiB.
+        let sample = b"hello >4GiB bound";
+        let sample_zst = zstd::stream::encode_all(io::Cursor::new(sample), 1).unwrap();
+        let sample_hash = CasStore::hash_bytes(sample);
+        let err = verify_zstd_reader_blake3(
+            io::Cursor::new(&sample_zst),
+            &sample_hash,
+            Some(five_gib),
+            None,
+            false,
+        )
+        .unwrap_err();
+        match err {
+            VaultError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains(&format!("expected {five_gib}")),
+                    "expected 5 GiB mismatch message, got: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument raw size mismatch, got {other:?}"),
+        }
+
+        // And with explicit expected_raw_size = 5 GiB plus tighter max_raw_bytes = 8,
+        // mid-loop abort still triggers at 8 bytes.
+        let err_capped = verify_zstd_reader_blake3(
+            io::Cursor::new(&sample_zst),
+            &sample_hash,
+            Some(five_gib),
+            Some(8),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_capped,
+            VaultError::IntegrityMismatch { ref actual, .. } if actual == "decompressed-size-exceeded>8"
+        ));
     }
 }

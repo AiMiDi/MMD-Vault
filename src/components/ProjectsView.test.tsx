@@ -1,7 +1,9 @@
+import { Profiler } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectsView } from './ProjectsView';
+import { ProjectVersionTimeline } from './ProjectVersionTimeline';
 import { TopHeader } from './TopHeader';
 import type { LiveTransferStatus } from '../types/collab';
 import type { LibraryTreeResponse } from '../types/models';
@@ -1718,5 +1720,587 @@ describe('ProjectsView', () => {
     // Toggling back to snapshot r1 still shows original snapshot reference
     await user.click(screen.getByTestId('project-refs-toggle-snapshot'));
     expect(screen.getByText('历史快照专属引用')).toBeInTheDocument();
+  });
+
+  it('paginates large file lists, supports memoized search including hash, resets on filter/project/revision changes, and guards >5000 file lists', async () => {
+    const user = userEvent.setup();
+
+    const files350 = Array.from({ length: 350 }, (_, idx) => ({
+      relPath: `assets/item_${String(idx).padStart(4, '0')}.${idx % 2 === 0 ? 'png' : 'uasset'}`,
+      blake3Hash: idx === 349 ? 'deadbeefcafebabe0000111122223333' : `hash${String(idx).padStart(8, '0')}`,
+      rawSize: 1024 + idx,
+      fileRole: idx % 2 === 0 ? 'image' : 'other',
+      isExecutable: false,
+    }));
+
+    const detail350: ProjectDetail = {
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        slug: 'proj-350',
+        name: '350 文件工程',
+        fileCount: 350,
+        currentRevisionNo: 2,
+      },
+      files: files350,
+      revisions: [
+        {
+          id: 'rev-350-2',
+          projectSlug: 'proj-350',
+          revisionNo: 2,
+          contentHash: 'cccc',
+          changelog: '最新版本',
+          sourceNode: 'win',
+          fileCount: 350,
+          totalBytes: 400000,
+          changedFilesJson: JSON.stringify({
+            added: ['a.png', 'b.png'],
+            modified: ['c.uasset'],
+            removed: [],
+            addedCount: 5000,
+            modifiedCount: 2500,
+            removedCount: 120,
+            truncated: true,
+          }),
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'rev-350-1',
+          projectSlug: 'proj-350',
+          revisionNo: 1,
+          contentHash: 'bbbb',
+          changelog: '旧版快照',
+          sourceNode: 'win',
+          fileCount: 350,
+          totalBytes: 400000,
+          changedFilesJson: '{bad json',
+          createdAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+      references: [],
+    };
+
+    const files5005 = Array.from({ length: 5005 }, (_, idx) => ({
+      relPath: `huge/tex_${idx}.png`,
+      blake3Hash: `b${idx}`,
+      rawSize: 512,
+      fileRole: 'image',
+      isExecutable: false,
+    }));
+
+    const detailHuge: ProjectDetail = {
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        slug: 'proj-huge',
+        name: '超大工程 5005',
+        fileCount: 5005,
+        currentRevisionNo: 1,
+      },
+      files: files5005,
+      revisions: [],
+      references: [],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/proj-huge')) return makeJsonResponse(detailHuge);
+      if (url.includes('/api/v2/projects/proj-350?revisionNo=1')) {
+        return makeJsonResponse({ ...detail350, viewedRevisionNo: 1 });
+      }
+      if (url.includes('/api/v2/projects/proj-350')) return makeJsonResponse(detail350);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({
+          projects: [detail350.project, detailHuge.project],
+          total: 2,
+        });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+
+    // Initially capped at 200 rows with pagination bar
+    const pagination = await screen.findByTestId('project-files-pagination');
+    expect(pagination).toHaveTextContent('已显示 200 / 350 个文件');
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(200);
+    expect(screen.getByTestId('project-files-load-more')).toHaveTextContent('再加载 150 项');
+    expect(screen.getByTestId('project-files-show-all')).toHaveTextContent('显示全部 (350)');
+
+    // Truncated changedFilesJson shows exact counts + sample hint; malformed JSON does not crash
+    expect(screen.getByTestId('project-rev-row-2')).toHaveTextContent('+5000');
+    expect(screen.getByTestId('project-rev-row-2')).toHaveTextContent('~2500');
+    expect(screen.getByTestId('project-rev-row-2')).toHaveTextContent('-120');
+    expect(screen.getByTestId('project-rev-changed-truncated-2')).toHaveTextContent(
+      '仅展示前 3 项变更示例',
+    );
+    expect(screen.getByTestId('project-rev-row-1')).toBeInTheDocument();
+
+    // Load more reveals all 350 rows and hides pagination footer
+    await user.click(screen.getByTestId('project-files-load-more'));
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(350);
+    expect(screen.queryByTestId('project-files-pagination')).not.toBeInTheDocument();
+
+    // Filtering resets visible limit back to 200 (searching "assets/" matches all 350)
+    const searchInput = screen.getByTestId('project-file-filter-input');
+    await user.type(searchInput, 'assets/');
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(200);
+    expect(screen.getByTestId('project-files-pagination')).toHaveTextContent('已显示 200 / 350 个文件');
+
+    // Hash search finds the 350th item via precomputed search index
+    fireEvent.change(searchInput, { target: { value: 'DEADBEEF' } });
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(1);
+    expect(screen.getByText('assets/item_0349.uasset')).toBeInTheDocument();
+
+    // Clear filter -> still capped at 200; expand to 350, then switch revision -> resets to 200
+    fireEvent.change(searchInput, { target: { value: '' } });
+    await user.click(screen.getByTestId('project-files-show-all'));
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(350);
+    await user.click(screen.getByText('旧版快照'));
+    await waitFor(() => {
+      expect(screen.getAllByTestId('project-file-row')).toHaveLength(200);
+    });
+
+    // Huge project (>5000 files) hides show-all button and shows batch +2000 & filter hint
+    await user.click(screen.getByTestId('project-card-proj-huge'));
+    const hugePagination = await screen.findByTestId('project-files-pagination');
+    expect(hugePagination).toHaveTextContent('已显示 200 / 5005 个文件');
+    expect(hugePagination).toHaveTextContent('建议输入关键词过滤，或分批加载');
+    expect(screen.queryByTestId('project-files-show-all')).not.toBeInTheDocument();
+    expect(screen.getByTestId('project-files-load-more')).toHaveTextContent('再加载 500 项');
+    expect(screen.getByTestId('project-files-load-more-large')).toHaveTextContent('再加载 2000 项');
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(200);
+  });
+
+  it('caps diff buckets to 200 rows each and expands cleanly in +500 steps', async () => {
+    const user = userEvent.setup();
+
+    const makeDiffItems = (prefix: string, count: number, role: string, delta: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        relPath: `${prefix}/file_${String(idx).padStart(4, '0')}.dat`,
+        fileRole: role,
+        oldHash: delta <= 0 ? `old-${idx}` : null,
+        newHash: delta >= 0 ? `new-${idx}` : null,
+        oldSize: delta <= 0 ? 1024 : null,
+        newSize: delta >= 0 ? 1024 : null,
+        sizeDelta: delta,
+      }));
+
+    const bigDiff: ProjectRevisionDiff = {
+      projectSlug: 'ep01-mv',
+      fromRevisionNo: 1,
+      toRevisionNo: 2,
+      fromBranch: 'main',
+      toBranch: 'main',
+      fromLabel: 'v1',
+      toLabel: 'v2',
+      addedFiles: makeDiffItems('add', 800, 'image', 1024),
+      modifiedFiles: makeDiffItems('mod', 250, 'blend', 0),
+      removedFiles: makeDiffItems('rem', 210, 'other', -1024),
+      unchangedCount: 10,
+      totalSizeDelta: 800 * 1024 - 210 * 1024,
+      refDiffs: [],
+    };
+
+    const detailWithRevs: ProjectDetail = {
+      project: { ...SAMPLE_PROJECT_SUMMARY, currentRevisionNo: 2, activeBranch: 'main' },
+      files: [],
+      revisions: [
+        {
+          id: 'r2',
+          projectSlug: 'ep01-mv',
+          revisionNo: 2,
+          branchName: 'main',
+          contentHash: 'h2',
+          changelog: '大变更',
+          sourceNode: 'win',
+          fileCount: 1000,
+          totalBytes: 1024000,
+          changedFilesJson: JSON.stringify({
+            added: ['add/file_0000.dat'],
+            modified: [],
+            removed: [],
+            addedCount: 800,
+            modifiedCount: 250,
+            removedCount: 210,
+            truncated: true,
+          }),
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'r1',
+          projectSlug: 'ep01-mv',
+          revisionNo: 1,
+          branchName: 'main',
+          contentHash: 'h1',
+          changelog: '初始',
+          sourceNode: 'win',
+          fileCount: 500,
+          totalBytes: 512000,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+      references: [],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/ep01-mv/compare')) return makeJsonResponse(bigDiff);
+      if (url.includes('/api/v2/projects/ep01-mv')) return makeJsonResponse(detailWithRevs);
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [detailWithRevs.project], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    render(<ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />);
+
+    await user.click(await screen.findByTestId('project-rev-compare-1'));
+    await user.click(screen.getByTestId('project-rev-compare-2'));
+    await user.click(screen.getByTestId('project-compare-run-btn'));
+
+    const diffPanel = await screen.findByTestId('project-diff-panel');
+    expect(within(diffPanel).getAllByTestId('diff-file-row-added')).toHaveLength(200);
+    expect(within(diffPanel).getAllByTestId('diff-file-row-modified')).toHaveLength(200);
+    expect(within(diffPanel).getAllByTestId('diff-file-row-removed')).toHaveLength(200);
+
+    // Added bucket expands 200 -> 700 -> 800 with distinct accessible names per bucket
+    const addMoreBtn = within(diffPanel).getByRole('button', {
+      name: '新增：展开更多 (+500) · 剩余 600 项',
+    });
+    expect(addMoreBtn).toHaveAttribute('data-testid', 'diff-bucket-load-more-added');
+    expect(addMoreBtn).toHaveTextContent('新增 · 展开更多 (+500) · 剩余 600 项');
+    expect(
+      within(diffPanel).getByRole('button', { name: '修改：展开更多 (+50) · 剩余 50 项' }),
+    ).toHaveTextContent('修改 · 展开更多 (+50) · 剩余 50 项');
+    expect(
+      within(diffPanel).getByRole('button', { name: '删除：展开更多 (+10) · 剩余 10 项' }),
+    ).toHaveTextContent('删除 · 展开更多 (+10) · 剩余 10 项');
+
+    await user.click(addMoreBtn);
+    expect(within(diffPanel).getAllByTestId('diff-file-row-added')).toHaveLength(700);
+    expect(within(diffPanel).getByTestId('diff-bucket-load-more-added')).toHaveAttribute(
+      'aria-label',
+      '新增：展开更多 (+100) · 剩余 100 项',
+    );
+    expect(within(diffPanel).getByTestId('diff-bucket-load-more-added')).toHaveTextContent(
+      '新增 · 展开更多 (+100) · 剩余 100 项',
+    );
+    await user.click(within(diffPanel).getByTestId('diff-bucket-load-more-added'));
+    expect(within(diffPanel).getAllByTestId('diff-file-row-added')).toHaveLength(800);
+    expect(within(diffPanel).queryByTestId('diff-bucket-load-more-added')).not.toBeInTheDocument();
+
+    // Modified and removed buckets expand independently
+    await user.click(within(diffPanel).getByTestId('diff-bucket-load-more-modified'));
+    expect(within(diffPanel).getAllByTestId('diff-file-row-modified')).toHaveLength(250);
+    expect(within(diffPanel).queryByTestId('diff-bucket-load-more-modified')).not.toBeInTheDocument();
+
+    await user.click(within(diffPanel).getByTestId('diff-bucket-load-more-removed'));
+    expect(within(diffPanel).getAllByTestId('diff-file-row-removed')).toHaveLength(210);
+    expect(within(diffPanel).queryByTestId('diff-bucket-load-more-removed')).not.toBeInTheDocument();
+  });
+
+  it('resets diff bucket limits synchronously on the first commit when switching diffResult or projectSlug', async () => {
+    const user = userEvent.setup();
+
+    const makeDiff = (prefix: string, count: number): ProjectRevisionDiff => ({
+      projectSlug: 'proj-a',
+      fromRevisionNo: 1,
+      toRevisionNo: 2,
+      fromBranch: 'main',
+      toBranch: 'main',
+      fromLabel: 'v1',
+      toLabel: 'v2',
+      addedFiles: Array.from({ length: count }, (_, idx) => ({
+        relPath: `${prefix}/f_${idx}.dat`,
+        fileRole: 'other',
+        oldHash: null,
+        newHash: `h-${idx}`,
+        oldSize: null,
+        newSize: 128,
+        sizeDelta: 128,
+      })),
+      modifiedFiles: [],
+      removedFiles: [],
+      unchangedCount: 0,
+      totalSizeDelta: count * 128,
+      refDiffs: [],
+    });
+
+    const diffA = makeDiff('a', 320);
+    const diffB = makeDiff('b', 330);
+    const diffC = { ...makeDiff('c', 310), projectSlug: 'proj-b' };
+    const noop = () => {};
+
+    let trackCommits = false;
+    const committedAddedCounts: number[] = [];
+    const onRender = () => {
+      if (!trackCommits) return;
+      committedAddedCounts.push(
+        document.querySelectorAll('[data-testid="diff-file-row-added"]').length,
+      );
+    };
+
+    const { rerender } = render(
+      <Profiler id="timeline" onRender={onRender}>
+        <ProjectVersionTimeline
+          projectSlug="proj-a"
+          activeBranch="main"
+          currentRevisionNo={2}
+          revisions={[]}
+          refs={[]}
+          isDockerServer={false}
+          diffResult={diffA}
+          diffLoading={false}
+          diffError={null}
+          onSelectRevision={noop}
+          onSwitchBranch={noop}
+          onCreateRef={noop}
+          onDeleteRef={noop}
+          onUpdateRevision={noop}
+          onCompare={noop}
+          onClearCompare={noop}
+          onRollback={noop}
+          onPrune={noop}
+        />
+      </Profiler>,
+    );
+
+    expect(screen.getAllByTestId('diff-file-row-added')).toHaveLength(200);
+    await user.click(screen.getByTestId('diff-bucket-load-more-added'));
+    expect(screen.getAllByTestId('diff-file-row-added')).toHaveLength(320);
+
+    // Swap diffResult directly without clearing first: every commit must stay at 200
+    committedAddedCounts.length = 0;
+    trackCommits = true;
+    rerender(
+      <Profiler id="timeline" onRender={onRender}>
+        <ProjectVersionTimeline
+          projectSlug="proj-a"
+          activeBranch="main"
+          currentRevisionNo={2}
+          revisions={[]}
+          refs={[]}
+          isDockerServer={false}
+          diffResult={diffB}
+          diffLoading={false}
+          diffError={null}
+          onSelectRevision={noop}
+          onSwitchBranch={noop}
+          onCreateRef={noop}
+          onDeleteRef={noop}
+          onUpdateRevision={noop}
+          onCompare={noop}
+          onClearCompare={noop}
+          onRollback={noop}
+          onPrune={noop}
+        />
+      </Profiler>,
+    );
+    expect(committedAddedCounts).toEqual([200]);
+
+    // Expand diffB, then switch projectSlug even while keeping the same diffResult reference
+    trackCommits = false;
+    await user.click(screen.getByTestId('diff-bucket-load-more-added'));
+    expect(screen.getAllByTestId('diff-file-row-added')).toHaveLength(330);
+
+    committedAddedCounts.length = 0;
+    trackCommits = true;
+    rerender(
+      <Profiler id="timeline" onRender={onRender}>
+        <ProjectVersionTimeline
+          projectSlug="proj-b"
+          activeBranch="main"
+          currentRevisionNo={2}
+          revisions={[]}
+          refs={[]}
+          isDockerServer={false}
+          diffResult={diffB}
+          diffLoading={false}
+          diffError={null}
+          onSelectRevision={noop}
+          onSwitchBranch={noop}
+          onCreateRef={noop}
+          onDeleteRef={noop}
+          onUpdateRevision={noop}
+          onCompare={noop}
+          onClearCompare={noop}
+          onRollback={noop}
+          onPrune={noop}
+        />
+      </Profiler>,
+    );
+    expect(committedAddedCounts.length).toBeGreaterThan(0);
+    expect(committedAddedCounts.every((c) => c === 200)).toBe(true);
+
+    // Ensure swapping to a new diffResult on proj-b also keeps initial commit at 200
+    committedAddedCounts.length = 0;
+    rerender(
+      <Profiler id="timeline" onRender={onRender}>
+        <ProjectVersionTimeline
+          projectSlug="proj-b"
+          activeBranch="main"
+          currentRevisionNo={2}
+          revisions={[]}
+          refs={[]}
+          isDockerServer={false}
+          diffResult={diffC}
+          diffLoading={false}
+          diffError={null}
+          onSelectRevision={noop}
+          onSwitchBranch={noop}
+          onCreateRef={noop}
+          onDeleteRef={noop}
+          onUpdateRevision={noop}
+          onCompare={noop}
+          onClearCompare={noop}
+          onRollback={noop}
+          onPrune={noop}
+        />
+      </Profiler>,
+    );
+    expect(committedAddedCounts).toEqual([200]);
+  });
+
+  it('resets visible file limit synchronously on the first commit when switching revisions via detail swap', async () => {
+    const user = userEvent.setup();
+
+    const makeFiles = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        relPath: `${prefix}/item_${idx}.png`,
+        blake3Hash: `${prefix}-${idx}`,
+        rawSize: 256,
+        fileRole: 'image',
+        isExecutable: false,
+      }));
+
+    const detailRev2: ProjectDetail = {
+      project: {
+        ...SAMPLE_PROJECT_SUMMARY,
+        slug: 'proj-sync',
+        name: '同步重置工程',
+        activeBranch: 'main',
+        currentRevisionNo: 2,
+        fileCount: 320,
+      },
+      files: makeFiles('r2', 320),
+      revisions: [
+        {
+          id: 'rev-sync-2',
+          projectSlug: 'proj-sync',
+          revisionNo: 2,
+          branchName: 'main',
+          contentHash: 'h2',
+          changelog: '主干修订',
+          sourceNode: 'win',
+          fileCount: 320,
+          totalBytes: 320 * 256,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'rev-sync-1',
+          projectSlug: 'proj-sync',
+          revisionNo: 1,
+          branchName: 'feat/alt',
+          contentHash: 'h1',
+          changelog: '分支修订',
+          sourceNode: 'win',
+          fileCount: 310,
+          totalBytes: 310 * 256,
+          changedFilesJson: '{}',
+          createdAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+      references: [],
+      refs: [
+        {
+          id: 'b-main',
+          projectSlug: 'proj-sync',
+          kind: 'branch',
+          name: 'main',
+          targetRevisionId: 'rev-sync-2',
+          targetRevisionNo: 2,
+          isProtected: true,
+          createdAt: '2026-12-29T08:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+        {
+          id: 'b-alt',
+          projectSlug: 'proj-sync',
+          kind: 'branch',
+          name: 'feat/alt',
+          targetRevisionId: 'rev-sync-1',
+          targetRevisionNo: 1,
+          isProtected: false,
+          createdAt: '2026-12-29T08:00:00Z',
+          updatedAt: '2026-12-29T08:00:00Z',
+        },
+      ],
+    };
+
+    const detailRev1: ProjectDetail = {
+      ...detailRev2,
+      project: {
+        ...detailRev2.project,
+        activeBranch: 'feat/alt',
+        currentRevisionNo: 1,
+        fileCount: 310,
+      },
+      files: makeFiles('r1', 310),
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v2/tools')) return makeJsonResponse({ bundles: [], total: 0 });
+      if (url.includes('/api/v2/references')) return makeJsonResponse({ references: [], total: 0 });
+      if (url.includes('/api/v2/projects/proj-sync/switch-branch') && method === 'POST') {
+        return makeJsonResponse(detailRev1);
+      }
+      if (url.includes('/api/v2/projects/proj-sync')) {
+        return makeJsonResponse(detailRev2);
+      }
+      if (url.includes('/api/v2/projects')) {
+        return makeJsonResponse({ projects: [detailRev2.project], total: 1 });
+      }
+      return makeJsonResponse({}, 404);
+    }) as typeof fetch;
+
+    let trackCommits = false;
+    const committedFileRowCounts: number[] = [];
+    const onRender = () => {
+      if (!trackCommits) return;
+      const count = document.querySelectorAll('[data-testid="project-file-row"]').length;
+      if (count > 0) committedFileRowCounts.push(count);
+    };
+
+    render(
+      <Profiler id="projects-view" onRender={onRender}>
+        <ProjectsView library={SAMPLE_LIBRARY} isDockerServer={false} />
+      </Profiler>,
+    );
+
+    expect(await screen.findAllByTestId('project-file-row')).toHaveLength(200);
+    await user.click(screen.getByTestId('project-files-show-all'));
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(320);
+
+    // Filter to feat/alt branch and switch branch: no commit should ever mount >200 rows of r1
+    await user.click(screen.getByTestId('project-branch-filter-feat/alt'));
+    committedFileRowCounts.length = 0;
+    trackCommits = true;
+    await user.click(screen.getByTestId('project-timeline-switch-branch-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByText('r1/item_0.png')).toBeInTheDocument();
+    });
+    expect(screen.getAllByTestId('project-file-row')).toHaveLength(200);
+    // Every commit after the switch renders 200 rows (never mounting 310 rows transiently)
+    const r1CommitCounts = committedFileRowCounts.filter((c) => c !== 320);
+    expect(r1CommitCounts.length).toBeGreaterThan(0);
+    expect(r1CommitCounts.every((c) => c <= 200)).toBe(true);
   });
 });

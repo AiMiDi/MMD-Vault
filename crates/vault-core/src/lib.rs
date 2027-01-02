@@ -1356,6 +1356,10 @@ impl VaultEngine {
             .list_projects(project_type_filter, status_filter, query, include_deleted)
     }
 
+    pub fn list_project_refs_by_slug(&self, slug: &str) -> VaultResult<Vec<ProjectRefRecord>> {
+        self.db.list_project_refs_by_slug(slug)
+    }
+
     pub fn get_project(
         &self,
         slug: &str,
@@ -1363,6 +1367,60 @@ impl VaultEngine {
         include_deleted: bool,
     ) -> VaultResult<ProjectDetail> {
         self.db.get_project(slug, revision_no, include_deleted)
+    }
+
+    pub fn get_project_detail(
+        &self,
+        slug: &str,
+        revision_id: Option<&str>,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.get_project_detail(slug, revision_id)
+    }
+
+    pub fn get_project_detail_with_options(
+        &self,
+        slug: &str,
+        revision_id: Option<&str>,
+        include_files: bool,
+        files_offset: Option<usize>,
+        files_limit: Option<usize>,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.get_project_detail_with_options(
+            slug,
+            revision_id,
+            include_files,
+            files_offset,
+            files_limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_project_with_options(
+        &self,
+        slug: &str,
+        revision_no: Option<u64>,
+        revision_id: Option<&str>,
+        include_deleted: bool,
+        include_files: bool,
+        files_offset: Option<usize>,
+        files_limit: Option<usize>,
+    ) -> VaultResult<ProjectDetail> {
+        self.db.get_project_with_options(
+            slug,
+            revision_no,
+            revision_id,
+            include_deleted,
+            include_files,
+            files_offset,
+            files_limit,
+        )
+    }
+
+    pub fn ensure_blobs_present_batch(
+        &self,
+        items: &[(String, u64, u64, CompressionKind)],
+    ) -> VaultResult<()> {
+        self.db.ensure_blobs_present_batch(items)
     }
 
     pub fn upsert_project_meta(

@@ -36,7 +36,7 @@ use vault_core::{
 };
 use zip::{ZipArchive, ZipWriter};
 
-const PROJECT_MANIFEST_BODY_LIMIT: usize = 16 * 1024 * 1024; // 16 MiB
+const PROJECT_MANIFEST_BODY_LIMIT: usize = 64 * 1024 * 1024; // 64 MiB
 const PROJECT_UPLOAD_BUNDLE_BODY_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
 const PROJECT_UPLOAD_BATCH_MAX_RAW_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB
 const PROJECT_UPLOAD_BATCH_MAX_FILES: usize = 1024;
@@ -52,8 +52,7 @@ const PROJECT_DOWNLOAD_BUNDLE_MAX_WIRE_BYTES: u64 =
     PROJECT_DOWNLOAD_BUNDLE_MAX_UNCOMPRESSED_BYTES + 16 * 1024 * 1024;
 const PROJECT_UPLOAD_FALLBACK_CONCURRENCY: usize = 4;
 const PROJECT_STREAM_IO_BUF_SIZE: usize = 64 * 1024; // 64 KiB
-const MAX_PROJECT_FILES: usize = 20_000;
-const MAX_PROJECT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+const PROJECT_PIN_BATCH_SIZE: usize = 512;
 const BLOB_CHECK_BATCH_SIZE: usize = 500;
 const DIFF_SAMPLE_LIMIT: usize = 20;
 const BACKUP_DIR_PREFIX: &str = ".mv-project-backup-";
@@ -168,6 +167,12 @@ pub struct GetProjectQuery {
     pub revision_no: Option<u64>,
     #[serde(default, alias = "include_deleted")]
     pub include_deleted: Option<bool>,
+    #[serde(default, alias = "include_files")]
+    pub include_files: Option<bool>,
+    #[serde(default, alias = "files_offset")]
+    pub files_offset: Option<usize>,
+    #[serde(default, alias = "files_limit")]
+    pub files_limit: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -525,10 +530,20 @@ fn map_project_error(err: VaultError) -> ApiError {
 fn build_project_http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .redirect(same_origin_redirect_policy())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .build()
         .map_err(|e| ApiError::internal(format!("Failed to build HTTP client: {e}")))
+}
+
+fn build_project_download_http_client() -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .redirect(same_origin_redirect_policy())
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(180))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .build()
+        .map_err(|e| ApiError::internal(format!("Failed to build HTTP download client: {e}")))
 }
 
 async fn run_blocking_project<F, T>(f: F) -> Result<T, ApiError>
@@ -793,19 +808,11 @@ fn scan_source_dir_for_pack(
             let normalized = normalize_rel_path(&rel_path)
                 .map_err(|e| ApiError::bad_request(format!("文件名不合法 '{rel_path}': {e}")))?;
             let size = entry_meta.len();
-            if files.len() >= MAX_PROJECT_FILES {
-                return Err(ApiError::bad_request(format!(
-                    "工程文件数超过上限 ({MAX_PROJECT_FILES})，请清理无关缓存或分拆归档。"
-                )));
-            }
             total_bytes = total_bytes
                 .checked_add(size)
                 .ok_or_else(|| ApiError::bad_request("工程总大小溢出"))?;
-            if total_bytes > MAX_PROJECT_BYTES {
-                return Err(ApiError::bad_request(
-                    "工程总体积超过 8 GiB 上限，请缩减快照范围。",
-                ));
-            }
+            i64::try_from(total_bytes)
+                .map_err(|_| ApiError::bad_request("工程总大小超过 SQLite 范围上限"))?;
             files.push(ScannedProjectFile {
                 rel_path: normalized,
                 abs_path: path,
@@ -922,6 +929,18 @@ pub(crate) fn get_project_sync(
     revision_no: Option<u64>,
     include_deleted: bool,
 ) -> Result<ProjectDetail, ApiError> {
+    get_project_with_options_sync(state, slug, revision_no, include_deleted, true, None, None)
+}
+
+pub(crate) fn get_project_with_options_sync(
+    state: &AppState,
+    slug: &str,
+    revision_no: Option<u64>,
+    include_deleted: bool,
+    include_files: bool,
+    files_offset: Option<usize>,
+    files_limit: Option<usize>,
+) -> Result<ProjectDetail, ApiError> {
     let slug_clean = slug.trim();
     if !is_valid_project_slug(slug_clean) {
         return Err(ApiError::bad_request(format!(
@@ -930,7 +949,15 @@ pub(crate) fn get_project_sync(
     }
     let engine = state.lock_engine()?;
     engine
-        .get_project(slug_clean, revision_no, include_deleted)
+        .get_project_with_options(
+            slug_clean,
+            revision_no,
+            None,
+            include_deleted,
+            include_files,
+            files_offset,
+            files_limit,
+        )
         .map_err(map_project_error)
 }
 
@@ -1270,7 +1297,7 @@ async fn resolve_project_for_restore(
                 "未配置 NAS 远端地址，无法从 NAS 拉取工程快照。",
             ));
         }
-        let client = build_project_http_client()?;
+        let client = build_project_download_http_client()?;
         let (detail_opt, err_opt) =
             fetch_remote_project(&client, &base_url, &auth, slug, revision_no).await?;
         let detail = detail_opt.ok_or_else(|| {
@@ -1282,7 +1309,7 @@ async fn resolve_project_for_restore(
     // "auto": prefer NAS when configured, fall back cleanly to local cache.
     let mut remote_err: Option<String> = None;
     if !base_url.is_empty() {
-        if let Ok(client) = build_project_http_client() {
+        if let Ok(client) = build_project_download_http_client() {
             match fetch_remote_project(&client, &base_url, &auth, slug, revision_no).await {
                 Ok((Some(detail), _)) => {
                     return Ok((detail, "nas".to_string(), base_url, auth));
@@ -1382,6 +1409,31 @@ fn estimate_missing_wire_sizes(state: &AppState, items: &[(String, u64)]) -> Has
     map
 }
 
+enum UploadBlobSource {
+    DiskFile(File),
+    StreamReader(vault_core::ArchivedStreamReader),
+}
+
+impl Read for UploadBlobSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::DiskFile(f) => f.read(buf),
+            Self::StreamReader(r) => r.read(buf),
+        }
+    }
+}
+
+struct TempZipFileReader {
+    file: File,
+    _guard: TempFileGuard,
+}
+
+impl Read for TempZipFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn push_single_blob_to_nas(
     state: &Arc<AppState>,
@@ -1400,27 +1452,36 @@ async fn push_single_blob_to_nas(
     }
     let h_read = hash.to_string();
     let st_read = Arc::clone(state);
-    let (payload, is_zstd) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
+    let (reader, wire_len, is_zstd) =
+        tokio::task::spawn_blocking(move || -> Result<(UploadBlobSource, u64, bool), String> {
             let _io = st_read.acquire_storage_read().map_err(|e| e.message)?;
-            if let Some((raw_disk, comp)) = st_read
-                .read_raw_blob_on_disk(&h_read)
-                .map_err(|e| e.message)?
+            st_read.pin_cas_hashes([h_read.as_str()]);
+            let cas = st_read.cas_snapshot().map_err(|e| e.message)?;
+            if let Some((path, comp, stored_size)) =
+                cas.locate_existing_blob(&h_read).map_err(|e| e.to_string())?
             {
-                return Ok((raw_disk, comp == CompressionKind::Zstd));
+                let file = File::open(&path)
+                    .map_err(|e| format!("打开本地 CAS 块文件失败 ({}): {e}", path.display()))?;
+                let actual_len = file.metadata().map(|m| m.len()).unwrap_or(stored_size);
+                return Ok((
+                    UploadBlobSource::DiskFile(file),
+                    actual_len,
+                    comp == CompressionKind::Zstd,
+                ));
             }
-            let plain = st_read.read_blob_bytes(&h_read).map_err(|e| e.message)?;
-            Ok((plain, false))
+            let handle = st_read.open_blob_handle(&h_read).map_err(|e| e.message)?;
+            let wire_len = handle.raw_size;
+            let stream_reader = handle.open_stream_reader().map_err(|e| e.to_string())?;
+            Ok((UploadBlobSource::StreamReader(stream_reader), wire_len, false))
         })
         .await
-        .map_err(|e| PushNasError::Failed(format!("读取本地 CAS 块失败: {e}")))?
+        .map_err(|e| PushNasError::Failed(format!("打开本地 CAS 块失败: {e}")))?
         .map_err(PushNasError::Failed)?;
 
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(PushNasError::Cancelled);
     }
 
-    let wire_len = payload.len() as u64;
     if wire_len != est_wire_size {
         state
             .transfers
@@ -1435,20 +1496,17 @@ async fn push_single_blob_to_nas(
             .header("X-Vault-Codec", "zstd")
             .header("X-Vault-Raw-Size", reported_raw.to_string());
     }
-    let resp = await_cancellable(
-        crate::transfer_telemetry::with_counting_upload_body(
-            apply_remote_auth(req_builder, auth),
-            payload,
-            Arc::clone(&state.transfers),
-            Some(task_id.to_string()),
-        )
-        .send(),
-        cancel_flag,
-        cancel_notify,
-    )
-    .await
-    .ok_or(PushNasError::Cancelled)?
-    .map_err(|e| PushNasError::Failed(format!("上传文件块 {hash} 失败: {e}")))?;
+    let (stream_req, _sent_wire) = crate::transfer_telemetry::with_counting_upload_reader_tracked(
+        apply_remote_auth(req_builder, auth),
+        reader,
+        wire_len,
+        Arc::clone(&state.transfers),
+        Some(task_id.to_string()),
+    );
+    let resp = await_cancellable(stream_req.send(), cancel_flag, cancel_notify)
+        .await
+        .ok_or(PushNasError::Cancelled)?
+        .map_err(|e| PushNasError::Failed(format!("上传文件块 {hash} 失败: {e}")))?;
 
     let status = resp.status();
     let content_type = resp
@@ -1614,7 +1672,7 @@ fn build_packed_upload_zip(
     state: &Arc<AppState>,
     batch_hashes: &[String],
     cancel_flag: &AtomicBool,
-) -> Result<(Vec<u8>, u64, bool), PushNasError> {
+) -> Result<(TempZipFileReader, u64, bool), PushNasError> {
     let io_read = state
         .acquire_storage_read()
         .map_err(|e| PushNasError::Failed(e.message))?;
@@ -1626,7 +1684,7 @@ fn build_packed_upload_zip(
         .map_err(|e| PushNasError::Failed(format!("创建打包临时目录失败: {e}")))?;
 
     let tmp_path = staging_dir.join(format!(".tmp-project-push-batch-{}.zip", Uuid::new_v4()));
-    let _tmp_guard = TempFileGuard(tmp_path.clone());
+    let tmp_guard = TempFileGuard(tmp_path.clone());
 
     let out_file = File::create(&tmp_path)
         .map_err(|e| PushNasError::Failed(format!("创建打包临时 ZIP 失败: {e}")))?;
@@ -1672,23 +1730,27 @@ fn build_packed_upload_zip(
             "单批压缩包超过 128 MiB 上限 ({zip_len} bytes)"
         )));
     }
-    let mut reader = BufReader::with_capacity(PROJECT_STREAM_IO_BUF_SIZE, read_file);
-    let mut zip_bytes = Vec::with_capacity(zip_len as usize);
-    let mut buf = [0u8; PROJECT_STREAM_IO_BUF_SIZE];
-    loop {
-        if cancel_flag.load(Ordering::SeqCst) {
-            return Err(PushNasError::Cancelled);
-        }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| PushNasError::Failed(format!("分块读取打包临时 ZIP 失败: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        zip_bytes.extend_from_slice(&buf[..n]);
-    }
-    Ok((zip_bytes, zip_len, has_zstd_entry))
+    Ok((
+        TempZipFileReader {
+            file: read_file,
+            _guard: tmp_guard,
+        },
+        zip_len,
+        has_zstd_entry,
+    ))
 }
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+const UPLOAD_PIN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(180);
 
 async fn push_project_to_remote_nas(
     state: &Arc<AppState>,
@@ -1712,6 +1774,30 @@ async fn push_project_to_remote_nas(
     }
     let mut all_hashes: Vec<String> = unique_map.keys().cloned().collect();
     all_hashes.sort();
+    // Immediately pin all project hashes and refresh every 3 minutes for the entire Phase 3 push
+    // so multi-hour multi-GB uploads cannot lose local staged blobs/chunks to GC.
+    let _pin_heartbeat = if !all_hashes.is_empty() {
+        state.pin_cas_hashes(all_hashes.iter().map(String::as_str));
+        let st_pin = Arc::clone(state);
+        let pin_hashes = Arc::new(all_hashes.clone());
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(UPLOAD_PIN_HEARTBEAT_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let st_inner = Arc::clone(&st_pin);
+                let hashes_inner = Arc::clone(&pin_hashes);
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_inner.pin_cas_hashes(hashes_inner.iter().map(String::as_str));
+                })
+                .await;
+            }
+        });
+        AbortOnDrop(Some(handle))
+    } else {
+        AbortOnDrop(None)
+    };
     let mut missing_hashes: Vec<String> = Vec::new();
 
     for chunk in all_hashes.chunks(BLOB_CHECK_BATCH_SIZE) {
@@ -1725,6 +1811,7 @@ async fn push_project_to_remote_nas(
             apply_remote_auth(
                 client
                     .post(format!("{base_url}/api/blobs/check"))
+                    .timeout(Duration::from_secs(60))
                     .json(&req_body),
                 auth,
             )
@@ -1865,7 +1952,7 @@ async fn push_project_to_remote_nas(
         let st_zip = Arc::clone(state);
         let bh_zip = batch_hashes.clone();
         let cf_zip = Arc::clone(cancel_flag);
-        let (zip_bytes, zip_len, has_zstd_entry) =
+        let (zip_reader, zip_len, has_zstd_entry) =
             tokio::task::spawn_blocking(move || build_packed_upload_zip(&st_zip, &bh_zip, &cf_zip))
                 .await
                 .map_err(|e| PushNasError::Failed(format!("打包线程异常: {e}")))??;
@@ -1897,17 +1984,19 @@ async fn push_project_to_remote_nas(
             None,
         );
 
-        let (req_builder, sent_wire) = crate::transfer_telemetry::with_counting_upload_body_tracked(
-            apply_remote_auth(
-                client
-                    .post(format!("{base_url}/api/blobs/upload-bundle"))
-                    .header("Content-Type", "application/zip"),
-                auth,
-            ),
-            zip_bytes,
-            Arc::clone(&state.transfers),
-            Some(task_id.to_string()),
-        );
+        let (req_builder, sent_wire) =
+            crate::transfer_telemetry::with_counting_upload_reader_tracked(
+                apply_remote_auth(
+                    client
+                        .post(format!("{base_url}/api/blobs/upload-bundle"))
+                        .header("Content-Type", "application/zip"),
+                    auth,
+                ),
+                zip_reader,
+                zip_len,
+                Arc::clone(&state.transfers),
+                Some(task_id.to_string()),
+            );
         let resp = await_cancellable(req_builder.send(), cancel_flag, cancel_notify)
             .await
             .ok_or(PushNasError::Cancelled)?
@@ -2796,7 +2885,12 @@ pub async fn pack_and_upload_project(
         }
 
         let total_files = scanned.len() as u64;
-        let total_bytes: u64 = scanned.iter().map(|f| f.raw_size).sum();
+        let total_bytes: u64 = scanned
+            .iter()
+            .try_fold(0u64, |acc, f| acc.checked_add(f.raw_size))
+            .ok_or_else(|| ApiError::bad_request("工程总大小溢出"))?;
+        i64::try_from(total_bytes)
+            .map_err(|_| ApiError::bad_request("工程总大小超过 SQLite 范围上限"))?;
         st_pack.transfers.update_task(
             &tid_c,
             Some("hashing"),
@@ -2811,13 +2905,18 @@ pub async fn pack_and_upload_project(
         let _io_read = st_pack.acquire_storage_read()?;
         let cas = st_pack.cas_snapshot()?;
         let mut staged_blobs = Vec::with_capacity(scanned.len());
+        let mut pending_pins: Vec<String> = Vec::with_capacity(PROJECT_PIN_BATCH_SIZE);
         let mut file_refs: Vec<ProjectFileRefInput> = Vec::with_capacity(scanned.len());
         let mut processed_bytes = 0u64;
 
         for (idx, item) in scanned.into_iter().enumerate() {
             check_cancelled(&cf_pack, CANCEL_UPLOAD_MSG)?;
             let info = cas.put_file(&item.abs_path).map_err(ApiError::from)?;
-            st_pack.pin_cas_hashes([info.blake3_hash.as_str()]);
+            pending_pins.push(info.blake3_hash.clone());
+            if pending_pins.len() >= PROJECT_PIN_BATCH_SIZE {
+                st_pack.pin_cas_hashes(pending_pins.iter().map(String::as_str));
+                pending_pins.clear();
+            }
             processed_bytes = processed_bytes.saturating_add(item.raw_size);
             let file_role = classify_project_file_role(&item.rel_path).to_string();
             file_refs.push(ProjectFileRefInput {
@@ -2841,6 +2940,9 @@ pub async fn pack_and_upload_project(
                     None,
                 );
             }
+        }
+        if !pending_pins.is_empty() {
+            st_pack.pin_cas_hashes(pending_pins.iter().map(String::as_str));
         }
 
         let input = UpsertProjectRevisionInput {
@@ -2866,16 +2968,12 @@ pub async fn pack_and_upload_project(
         };
 
         check_cancelled(&cf_pack, CANCEL_UPLOAD_MSG)?;
+        let blob_items: Vec<(String, u64, u64, CompressionKind)> = staged_blobs
+            .into_iter()
+            .map(|blob| (blob.blake3_hash, blob.raw_size, blob.stored_size, blob.compression))
+            .collect();
         let engine = st_pack.lock_engine()?;
-        let db = engine.db();
-        for blob in &staged_blobs {
-            db.ensure_blob_present(
-                &blob.blake3_hash,
-                blob.raw_size,
-                blob.stored_size,
-                blob.compression,
-            )?;
-        }
+        engine.db().ensure_blobs_present_batch(&blob_items)?;
         Ok(input)
     })
     .await;
@@ -2925,7 +3023,7 @@ pub async fn pack_and_upload_project(
         // merge them with remote references by `id` (preserving remote-only refs).
         if !local_refs.is_empty() {
             let mut merged_refs = local_refs;
-            if let Ok(client) = build_project_http_client() {
+            if let Ok(client) = build_project_download_http_client() {
                 match await_cancellable(
                     fetch_remote_project(&client, &base_url, &auth, &slug, None),
                     &cancel_flag,
@@ -3348,7 +3446,8 @@ pub async fn apply_project_restore(
         .iter()
         .map(|f| f.raw_size)
         .chain(plan.to_update.iter().map(|(f, _)| f.raw_size))
-        .sum();
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(|| ApiError::bad_request("恢复工程总大小溢出"))?;
     state.transfers.update_task(
         &task_id,
         Some("restoring"),
@@ -3404,7 +3503,7 @@ pub async fn apply_project_restore(
     let mut downloaded_blobs = 0usize;
     let mut downloaded_bytes = 0u64;
     if !missing_blobs.is_empty() {
-        let client = build_project_http_client()?;
+        let client = build_project_download_http_client()?;
         let total_missing = missing_blobs.len();
 
         let mut pack_batches: Vec<Vec<(String, u64)>> = Vec::new();
@@ -3743,8 +3842,19 @@ async fn handle_get_project(
     Query(query): Query<GetProjectQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let include_deleted = query.include_deleted.unwrap_or(false);
+    let include_files = query.include_files.unwrap_or(true);
+    let files_offset = query.files_offset;
+    let files_limit = query.files_limit;
     let res = run_blocking_project(move || {
-        get_project_sync(&state, &slug, query.revision_no, include_deleted)
+        get_project_with_options_sync(
+            &state,
+            &slug,
+            query.revision_no,
+            include_deleted,
+            include_files,
+            files_offset,
+            files_limit,
+        )
     })
     .await?;
     Ok(Json(res))
@@ -3768,11 +3878,13 @@ async fn handle_upsert_project_revision(
             )));
         }
     }
-    if body.files.len() > MAX_PROJECT_FILES {
-        return Err(ApiError::bad_request(format!(
-            "Project file count exceeds limit ({MAX_PROJECT_FILES})"
-        )));
-    }
+    let total_bytes: u64 = body
+        .files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.raw_size))
+        .ok_or_else(|| ApiError::bad_request("Project total byte size overflows u64"))?;
+    i64::try_from(total_bytes)
+        .map_err(|_| ApiError::bad_request("Project total byte size exceeds i64 limit"))?;
     let input = UpsertProjectRevisionInput {
         slug: slug_clean,
         name: body.name,
@@ -5597,5 +5709,112 @@ mod tests {
         assert_eq!(fb_task_item.transferred_bytes, zip_sent + put_sent);
 
         fb_task.abort();
+    }
+
+    #[tokio::test]
+    async fn project_accepts_over_20k_files_over_8gib_and_supports_file_pagination() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(
+            AppState::initialize_with_options(
+                Some(&tmp.path().join("vault")),
+                Some(&tmp.path().join("ws")),
+                None,
+                "server",
+            )
+            .unwrap(),
+        );
+        let app = crate::http_server::build_router(Arc::clone(&state), None);
+
+        let fake_hash = CasStore::hash_bytes(b"huge-blob-placeholder");
+        let giant_raw_size: u64 = 9 * 1024 * 1024 * 1024; // 9 GiB (> old 8 GiB cap)
+        {
+            let engine = state.lock_engine().unwrap();
+            engine
+                .db()
+                .ensure_blobs_present_batch(&[(
+                    fake_hash.clone(),
+                    giant_raw_size,
+                    16,
+                    CompressionKind::None,
+                )])
+                .unwrap();
+        }
+
+        // 1. Rejects i64 overflow safely even without file count/size caps
+        let (st_overflow, _) = json_req(
+            &app,
+            "PUT",
+            "/api/v2/projects/overflow-proj",
+            Some(serde_json::json!({
+                "name": "Overflow",
+                "files": [
+                    { "relPath": "a.bin", "blake3Hash": fake_hash, "rawSize": (i64::MAX as u64) },
+                    { "relPath": "b.bin", "blake3Hash": fake_hash, "rawSize": 1u64 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_overflow, StatusCode::BAD_REQUEST);
+
+        // 2. Accepts > 20,000 files and > 8 GiB total size without rejection
+        let file_count = 20_005usize;
+        let files: Vec<serde_json::Value> = (0..file_count)
+            .map(|i| {
+                serde_json::json!({
+                    "relPath": format!("assets/f_{i:05}.bin"),
+                    "blake3Hash": fake_hash,
+                    "rawSize": giant_raw_size
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "name": "Huge Project",
+            "projectType": "general",
+            "status": "in_progress",
+            "files": files
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v2/projects/huge-proj")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let put_bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap();
+        let put_val: serde_json::Value = serde_json::from_slice(&put_bytes).unwrap();
+        assert_eq!(put_val["project"]["fileCount"], file_count);
+        assert_eq!(put_val["files"].as_array().unwrap().len(), file_count);
+
+        // 3. GET with includeFiles=false skips loading file rows
+        let (st_no_files, no_files) = json_req(
+            &app,
+            "GET",
+            "/api/v2/projects/huge-proj?includeFiles=false",
+            None,
+        )
+        .await;
+        assert_eq!(st_no_files, StatusCode::OK);
+        assert_eq!(no_files["project"]["fileCount"], file_count);
+        assert_eq!(no_files["files"].as_array().unwrap().len(), 0);
+
+        // 4. GET with filesOffset & filesLimit returns exact sorted slice
+        let (st_page, page) = json_req(
+            &app,
+            "GET",
+            "/api/v2/projects/huge-proj?filesOffset=10&filesLimit=25",
+            None,
+        )
+        .await;
+        assert_eq!(st_page, StatusCode::OK);
+        let page_files = page["files"].as_array().unwrap();
+        assert_eq!(page_files.len(), 25);
+        assert_eq!(page_files[0]["relPath"], "assets/f_00010.bin");
+        assert_eq!(page_files[24]["relPath"], "assets/f_00034.bin");
     }
 }

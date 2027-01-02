@@ -2103,7 +2103,7 @@ pub fn handle_sync_finalize_preverified(
         }
         apply_synced_asset_kind(engine, &asset_id, req.asset_kind.as_deref());
         if !req.variant_tags.is_empty() {
-            let _ = engine.db().update_variant_metadata(
+            if let Err(err) = engine.db().update_variant_metadata(
                 &variant_id,
                 vault_core::UpdateVariantInput {
                     name: None,
@@ -2112,7 +2112,12 @@ pub fn handle_sync_finalize_preverified(
                     work_dir: None,
                     tags: Some(req.variant_tags.clone()),
                 },
-            );
+            ) {
+                tracing::warn!(
+                    "sync_finalize failed to update variant tags for variant '{variant_id}': {err}"
+                );
+                return Err(err.into());
+            }
         }
         Ok(())
     })();

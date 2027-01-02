@@ -74,6 +74,7 @@ const MAX_BLOB_PACK_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BLOB_PACK_TOTAL_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BLOB_UPLOAD_BUNDLE_WIRE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHUNK_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZSTD_SINGLE_BLOB_RAW_BYTES: u64 = 128 * 1024 * 1024 * 1024; // 128 GiB
 const MAX_REFERENCE_IMAGE_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_VARIANT_THUMBNAIL_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -1130,6 +1131,19 @@ async fn handle_put_blob(
     body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
+    if let Some(raw_size) = expected_raw_size {
+        if raw_size > MAX_ZSTD_SINGLE_BLOB_RAW_BYTES || raw_size > i64::MAX as u64 {
+            return Err(ApiError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: format!(
+                    "Blob declared X-Vault-Raw-Size ({raw_size} bytes) exceeds {} GiB limit",
+                    MAX_ZSTD_SINGLE_BLOB_RAW_BYTES / (1024 * 1024 * 1024)
+                ),
+                error_code: Some("PAYLOAD_TOO_LARGE"),
+                extra: None,
+            });
+        }
+    }
     let precompressed_zstd = match codec.as_deref().map(|c| c.trim().to_ascii_lowercase()).as_deref()
     {
         Some("zstd") => true,
@@ -1202,11 +1216,12 @@ async fn handle_put_blob(
     writer_res?;
 
     let res = run_blocking(move || {
-        state.put_verified_blob_file_with_codec(
+        state.put_verified_blob_file_with_codec_capped(
             &hash,
             &tmp_path,
             precompressed_zstd,
             expected_raw_size,
+            Some(MAX_ZSTD_SINGLE_BLOB_RAW_BYTES),
         )
     })
     .await?;
@@ -2163,6 +2178,19 @@ async fn handle_v2_put_chunk(
 ) -> Result<impl IntoResponse, ApiError> {
     let try_compress = !query.raw;
     let (codec, expected_raw_size) = extract_codec_headers(&headers)?;
+    if let Some(raw_size) = expected_raw_size {
+        if raw_size > MAX_CHUNK_UPLOAD_BYTES {
+            return Err(ApiError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: format!(
+                    "Chunk declared X-Vault-Raw-Size ({raw_size} bytes) exceeds {} MiB limit",
+                    MAX_CHUNK_UPLOAD_BYTES / (1024 * 1024)
+                ),
+                error_code: Some("PAYLOAD_TOO_LARGE"),
+                extra: None,
+            });
+        }
+    }
     let body = read_upload_body_metered(
         &headers,
         body,
@@ -2172,12 +2200,13 @@ async fn handle_v2_put_chunk(
     )
     .await?;
     let res = run_blocking(move || {
-        state.put_verified_chunk_v2_with_codec(
+        state.put_verified_chunk_v2_with_codec_capped(
             &hash,
             &body,
             try_compress,
             codec.as_deref(),
             expected_raw_size,
+            Some(MAX_CHUNK_UPLOAD_BYTES),
         )
     })
     .await?;
@@ -3787,5 +3816,106 @@ mod tests {
             assert_eq!(err.error_code, Some("PAYLOAD_TOO_LARGE"));
             assert_eq!(hub.snapshot_with_jobs(&[]).upload_bytes_per_sec, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn put_blob_and_put_chunk_reject_forged_huge_raw_size_with_413() {
+        use axum::http::Request;
+        use tempfile::TempDir;
+        use tower::ServiceExt;
+
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let state = Arc::new(
+            AppState::initialize_with_full_auth_options(
+                Some(&vault_root),
+                Some(&workspace),
+                None,
+                "server",
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let app = build_router(Arc::clone(&state), None);
+        let fake_hash = "a".repeat(64);
+        let sample = b"bomb-test ".repeat(64);
+        let cas = state.cas_snapshot().unwrap();
+        let stored = cas.put_bytes(&sample, Some("bomb.txt")).unwrap();
+        assert_eq!(stored.compression, CompressionKind::Zstd);
+        let (tiny_zst, _) = cas
+            .read_raw_blob_on_disk(&stored.blake3_hash)
+            .unwrap()
+            .unwrap();
+
+        // Forged u64::MAX X-Vault-Raw-Size on PUT /api/blobs/:hash must fail upfront with 413
+        let blob_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{fake_hash}"))
+                    .header("x-vault-codec", "zstd")
+                    .header("x-vault-raw-size", u64::MAX.to_string())
+                    .body(Body::from(tiny_zst.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Just over MAX_ZSTD_SINGLE_BLOB_RAW_BYTES (128 GiB + 1) also fails upfront with 413
+        let blob_over_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/blobs/{fake_hash}"))
+                    .header("x-vault-codec", "zstd")
+                    .header(
+                        "x-vault-raw-size",
+                        (MAX_ZSTD_SINGLE_BLOB_RAW_BYTES + 1).to_string(),
+                    )
+                    .body(Body::from(tiny_zst.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob_over_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Forged u64::MAX X-Vault-Raw-Size on PUT /api/v2/chunks/:hash must fail upfront with 413
+        let chunk_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{fake_hash}"))
+                    .header("x-vault-codec", "zstd")
+                    .header("x-vault-raw-size", u64::MAX.to_string())
+                    .body(Body::from(tiny_zst.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Just over MAX_CHUNK_UPLOAD_BYTES (32 MiB + 1) also fails upfront with 413
+        let chunk_over_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v2/chunks/{fake_hash}"))
+                    .header("x-vault-codec", "zstd")
+                    .header("x-vault-raw-size", (MAX_CHUNK_UPLOAD_BYTES + 1).to_string())
+                    .body(Body::from(tiny_zst))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk_over_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

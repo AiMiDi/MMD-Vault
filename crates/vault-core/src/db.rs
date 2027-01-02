@@ -1564,87 +1564,204 @@ impl VaultDb {
         variant_id: &str,
         input: UpdateVariantInput,
     ) -> VaultResult<VariantSummary> {
-        let (cur_char, cur_skin, cur_var) = self.get_character_and_skin_for_variant(variant_id)?;
-        let now = Utc::now().to_rfc3339();
-
-        let target_char_name = input
-            .character_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cur_char.name)
-            .to_string();
-        let target_skin_name = input
-            .skin_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cur_skin.name)
-            .to_string();
-        let target_var_name = input
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cur_var.name)
-            .to_string();
-        let target_work_dir = input
-            .work_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cur_var.work_dir)
-            .to_string();
-        let target_tags = input.tags.unwrap_or(cur_var.tags);
-        let tags_json = serde_json::to_string(&target_tags)?;
-
-        let target_char = if target_char_name != cur_char.name {
-            self.upsert_character(&target_char_name, None, None, cur_var.thumbnail_path.as_deref())?
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
         } else {
-            cur_char
-        };
+            self.conn
+                .execute_batch("SAVEPOINT update_variant_metadata")?;
+        }
+        let tx_res: VaultResult<()> = (|| {
+            let (cur_char, cur_skin, cur_var) =
+                self.get_character_and_skin_for_variant(variant_id)?;
+            let old_skin_id = cur_skin.id.clone();
+            let old_character_id = cur_char.id.clone();
+            let old_thumb = cur_var.thumbnail_path.clone();
+            let old_sec_thumb = cur_var.secondary_thumbnail_path.clone();
+            let now = Utc::now().to_rfc3339();
 
-        let target_skin = if target_skin_name != cur_skin.name || target_char.id != cur_skin.character_id {
-            self.upsert_skin(&target_char.id, &target_skin_name, None, None)?
-        } else {
-            cur_skin
-        };
+            let target_char_name = input
+                .character_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cur_char.name)
+                .to_string();
+            let target_skin_name = input
+                .skin_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cur_skin.name)
+                .to_string();
+            let target_var_name = input
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cur_var.name)
+                .to_string();
+            let target_work_dir = input
+                .work_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cur_var.work_dir)
+                .to_string();
+            let target_tags = input.tags.unwrap_or(cur_var.tags);
+            let tags_json = serde_json::to_string(&target_tags)?;
 
-        // Check for unique (skin_id, name) collision with a different variant
-        let conflict: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM variants WHERE skin_id = ?1 AND name = ?2 AND id != ?3",
-                params![target_skin.id, target_var_name, variant_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if conflict.is_some() {
-            return Err(VaultError::Conflict(format!(
-                "Variant '{target_var_name}' already exists under skin '{target_skin_name}'"
-            )));
+            let target_char = if target_char_name != cur_char.name {
+                self.upsert_character(
+                    &target_char_name,
+                    None,
+                    None,
+                    cur_var.thumbnail_path.as_deref(),
+                )?
+            } else {
+                cur_char
+            };
+
+            let target_skin =
+                if target_skin_name != cur_skin.name || target_char.id != cur_skin.character_id {
+                    self.upsert_skin(&target_char.id, &target_skin_name, None, None)?
+                } else {
+                    cur_skin
+                };
+
+            // Check for unique (skin_id, name) collision with a different variant
+            let conflict: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM variants WHERE skin_id = ?1 AND name = ?2 AND id != ?3",
+                    params![target_skin.id, target_var_name, variant_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if conflict.is_some() {
+                return Err(VaultError::Conflict(format!(
+                    "Variant '{target_var_name}' already exists under skin '{target_skin_name}'"
+                )));
+            }
+
+            self.conn.execute(
+                "UPDATE variants
+                 SET skin_id = ?1, name = ?2, work_dir = ?3, tags_json = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    target_skin.id,
+                    target_var_name,
+                    target_work_dir,
+                    tags_json,
+                    now,
+                    variant_id
+                ],
+            )?;
+
+            self.conn.execute(
+                "UPDATE assets SET name = ?1, updated_at = ?2 WHERE legacy_variant_id = ?3",
+                params![target_var_name, now, variant_id],
+            )?;
+
+            if target_skin.id != old_skin_id {
+                self.prune_vacated_parent_and_reseed_cover_in_tx(
+                    &old_skin_id,
+                    if target_char.id != old_character_id {
+                        Some(old_character_id.as_str())
+                    } else {
+                        None
+                    },
+                    old_thumb.as_deref(),
+                    old_sec_thumb.as_deref(),
+                    &now,
+                )?;
+            }
+
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                if own_tx {
+                    self.conn.execute_batch("COMMIT")?;
+                } else {
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT update_variant_metadata")?;
+                }
+            }
+            Err(err) => {
+                if own_tx {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                } else {
+                    let _ = self.conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT update_variant_metadata; RELEASE SAVEPOINT update_variant_metadata",
+                    );
+                }
+                return Err(err);
+            }
         }
 
-        self.conn.execute(
-            "UPDATE variants
-             SET skin_id = ?1, name = ?2, work_dir = ?3, tags_json = ?4, updated_at = ?5
-             WHERE id = ?6",
-            params![
-                target_skin.id,
-                target_var_name,
-                target_work_dir,
-                tags_json,
-                now,
-                variant_id
-            ],
-        )?;
-
-        self.conn.execute(
-            "UPDATE assets SET name = ?1, updated_at = ?2 WHERE legacy_variant_id = ?3",
-            params![target_var_name, now, variant_id],
-        )?;
-
         self.get_variant_summary(variant_id)
+    }
+
+    fn prune_vacated_parent_and_reseed_cover_in_tx(
+        &self,
+        skin_id: &str,
+        character_id: Option<&str>,
+        removed_thumb: Option<&str>,
+        removed_sec_thumb: Option<&str>,
+        now: &str,
+    ) -> VaultResult<()> {
+        self.conn.execute(
+            "DELETE FROM skins WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM variants WHERE skin_id = ?1)",
+            params![skin_id],
+        )?;
+        if let Some(cid) = character_id {
+            let char_deleted = self.conn.execute(
+                "DELETE FROM characters WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM skins WHERE character_id = ?1)",
+                params![cid],
+            )?;
+            if char_deleted == 0 {
+                let cur_cover: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT cover_path FROM characters WHERE id = ?1",
+                        params![cid],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let cur_cover_trimmed = cur_cover
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let del_thumb = removed_thumb.map(str::trim).filter(|s| !s.is_empty());
+                let del_sec = removed_sec_thumb.map(str::trim).filter(|s| !s.is_empty());
+                if let Some(cover) = cur_cover_trimmed {
+                    if Some(cover) == del_thumb || Some(cover) == del_sec {
+                        let replacement: Option<String> = self
+                            .conn
+                            .query_row(
+                                "SELECT v.thumbnail_path
+                                 FROM variants v
+                                 JOIN skins s ON s.id = v.skin_id
+                                 WHERE s.character_id = ?1
+                                   AND v.thumbnail_path IS NOT NULL
+                                   AND TRIM(v.thumbnail_path) != ''
+                                 ORDER BY v.updated_at DESC, v.id ASC
+                                 LIMIT 1",
+                                params![cid],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        self.conn.execute(
+                            "UPDATE characters SET cover_path = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![replacement, now, cid],
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn delete_variant(&self, variant_id: &str, force: bool) -> VaultResult<()> {
@@ -1717,65 +1834,14 @@ impl VaultDb {
             )?;
             self.conn
                 .execute("DELETE FROM variants WHERE id = ?1", params![variant_id])?;
-            self.conn.execute(
-                "DELETE FROM skins WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM variants WHERE skin_id = ?1)",
-                params![skin_id],
+            let now_cover = Utc::now().to_rfc3339();
+            self.prune_vacated_parent_and_reseed_cover_in_tx(
+                &skin_id,
+                character_id.as_deref(),
+                variant.thumbnail_path.as_deref(),
+                variant.secondary_thumbnail_path.as_deref(),
+                &now_cover,
             )?;
-            if let Some(ref cid) = character_id {
-                let char_deleted = self.conn.execute(
-                    "DELETE FROM characters WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM skins WHERE character_id = ?1)",
-                    params![cid],
-                )?;
-                if char_deleted == 0 {
-                    let cur_cover: Option<String> = self
-                        .conn
-                        .query_row(
-                            "SELECT cover_path FROM characters WHERE id = ?1",
-                            params![cid],
-                            |row| row.get(0),
-                        )
-                        .optional()?
-                        .flatten();
-                    let cur_cover_trimmed = cur_cover
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let del_thumb = variant
-                        .thumbnail_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let del_sec = variant
-                        .secondary_thumbnail_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(cover) = cur_cover_trimmed {
-                        if Some(cover) == del_thumb || Some(cover) == del_sec {
-                            let replacement: Option<String> = self
-                                .conn
-                                .query_row(
-                                    "SELECT v.thumbnail_path
-                                     FROM variants v
-                                     JOIN skins s ON s.id = v.skin_id
-                                     WHERE s.character_id = ?1
-                                       AND v.thumbnail_path IS NOT NULL
-                                       AND TRIM(v.thumbnail_path) != ''
-                                     ORDER BY v.updated_at DESC, v.id ASC
-                                     LIMIT 1",
-                                    params![cid],
-                                    |row| row.get(0),
-                                )
-                                .optional()?;
-                            let now = Utc::now().to_rfc3339();
-                            self.conn.execute(
-                                "UPDATE characters SET cover_path = ?1, updated_at = ?2 WHERE id = ?3",
-                                params![replacement, now, cid],
-                            )?;
-                        }
-                    }
-                }
-            }
             if record_tombstone {
                 let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
                 self.conn.execute(
@@ -2568,6 +2634,60 @@ impl VaultDb {
             )?;
         }
         Ok(existed)
+    }
+
+    /// Ensures multiple blob rows (and their `whole_blob` `file_layouts` rows) exist in SQLite
+    /// inside a single `BEGIN IMMEDIATE ... COMMIT` transaction using cached prepared statements.
+    pub fn ensure_blobs_present_batch(
+        &self,
+        items: &[(String, u64, u64, CompressionKind)],
+    ) -> VaultResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: VaultResult<()> = (|| {
+            let mut blob_stmt = self.conn.prepare_cached(
+                "INSERT OR IGNORE INTO blobs (blake3_hash, raw_size, stored_size, compression, ref_count, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            )?;
+            let mut layout_stmt = self.conn.prepare_cached(
+                "INSERT OR IGNORE INTO file_layouts (file_hash, raw_size, layout_kind, legacy_blob_hash, chunker_id, created_at)
+                 VALUES (?1, ?2, 'whole_blob', ?1, NULL, ?3)",
+            )?;
+            for (blake3_hash, raw_size, stored_size, compression) in items {
+                let raw_i64 = i64::try_from(*raw_size).map_err(|_| {
+                    VaultError::InvalidArgument(format!(
+                        "raw_size exceeds i64 range for blob '{blake3_hash}'"
+                    ))
+                })?;
+                let stored_i64 = i64::try_from(*stored_size).map_err(|_| {
+                    VaultError::InvalidArgument(format!(
+                        "stored_size exceeds i64 range for blob '{blake3_hash}'"
+                    ))
+                })?;
+                blob_stmt.execute(params![
+                    blake3_hash,
+                    raw_i64,
+                    stored_i64,
+                    compression.as_str(),
+                    &now,
+                ])?;
+                layout_stmt.execute(params![blake3_hash, raw_i64, &now])?;
+            }
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     /// Registers a blob if missing (returns `true` if newly inserted), and increments its `ref_count` by 1.
